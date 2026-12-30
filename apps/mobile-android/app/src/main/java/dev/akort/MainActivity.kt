@@ -481,9 +481,9 @@ fun AkortAppShell(viewModel: AkortMobileViewModel) {
                             activeThreadMissionId = null
                             activeThreadId = null
                         },
-                        onDraftChange = { viewModel.updateDraft(resolvedThreadId, it) },
-                        onQueueMessage = { viewModel.queueMessage(resolvedThreadId, it) },
-                        onSendMessage = { viewModel.sendMessage(resolvedThreadId, it) },
+                        onDraftChange = { token, text -> viewModel.updateDraft(token, text) },
+                        onQueueMessage = { token, text -> viewModel.queueMessage(token, text) },
+                        onSendMessage = { token, text -> viewModel.sendMessage(token, text) },
                         onSteerAgent = { agentId, text ->
                             viewModel.steerAgent(agentId = agentId, text = text, threadId = resolvedThreadId)
                         },

@@ -87,10 +87,10 @@ public struct ThreadView: View {
         }
     }
 
-    private var draftBinding: Binding<String> {
+    private func draftBinding(_ shown: ComposerDraft) -> Binding<String> {
         Binding(
-            get: { store.draftsByThread[activeThreadId] ?? "" },
-            set: { store.draftsByThread[activeThreadId] = $0 }
+            get: { store.composerDraft(threadId: shown.token.threadId).text },
+            set: { store.updateDraft(shown.token, text: $0) }
         )
     }
 
@@ -98,6 +98,8 @@ public struct ThreadView: View {
         let visibleMessages = computeSortedMessages()
         let latestHandoff = visibleMessages.last(where: { $0.handoff != nil })?.handoff ?? cachedHandoff
         let lastMessageId = visibleMessages.last?.id
+        // Read once, so that a control hands back the text it showed with the token of that text.
+        let draft = store.composerDraft(threadId: activeThreadId)
 
         VStack(spacing: 0) {
             if store.confirmedRecoveryBannerCount > 0 {
@@ -372,18 +374,18 @@ public struct ThreadView: View {
 
             // 358x106 r20 composer aligned to board 302
             VStack(spacing: 8) {
-                TextField("composer.placeholder", text: draftBinding, axis: .vertical)
+                TextField("composer.placeholder", text: draftBinding(draft), axis: .vertical)
                     .font(AkortTypography.editable)
                     .foregroundStyle(AkortColor.ink)
                     .lineLimit(1...3)
                     .accessibilityIdentifier("thread.composer.input")
 
                 HStack(spacing: 8) {
-                    let hasDraft = !draftBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let hasDraft = !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if store.isEnvironmentDisconnected {
                         Button {
-                            guard let claim = store.claimDraft(threadId: activeThreadId, text: draftBinding.wrappedValue) else { return }
-                            Task { await store.queueDraft(claim) }
+                            guard let claim = store.claimDraft(draft.token, text: draft.text) else { return }
+                            store.startQueueing(claim)
                         } label: {
                             Text("composer.queue_offline")
                                 .font(AkortTypography.sectionTitle)
@@ -396,7 +398,7 @@ public struct ThreadView: View {
                         .accessibilityIdentifier("thread.composer.queue")
                     } else {
                         Button {
-                            guard let claim = store.claimDraft(threadId: activeThreadId, text: draftBinding.wrappedValue) else { return }
+                            guard let claim = store.claimDraft(draft.token, text: draft.text) else { return }
                             Task { await store.sendDraft(claim) }
                         } label: {
                             Text("composer.send")
@@ -470,7 +472,7 @@ public struct ThreadView: View {
                     store.lastBridgeError = String(localized: "error.agent_not_bound")
                     return
                 }
-                let text = draftBinding.wrappedValue
+                let text = draft.text
                 let turnId = activeTurnId
                 let thread = activeThreadId
                 Task {
@@ -482,7 +484,7 @@ public struct ThreadView: View {
                     store.lastBridgeError = String(localized: "error.agent_not_bound")
                     return
                 }
-                let text = draftBinding.wrappedValue
+                let text = draft.text
                 let turnId = activeTurnId
                 let thread = activeThreadId
                 Task {

@@ -217,8 +217,8 @@ class ChatTest {
                     state = state,
                     mission = mission,
                     onBack = {},
-                    onDraftChange = { viewModel.updateDraft(mission.rootThreadId, it) },
-                    onQueueMessage = { viewModel.queueMessage(mission.rootThreadId, it) },
+                    onDraftChange = { token, text -> viewModel.updateDraft(token, text) },
+                    onQueueMessage = { token, text -> viewModel.queueMessage(token, text) },
                     onResumeAll = { viewModel.resumeAllUnresolvedLeads() },
                     onDismissRecovery = { viewModel.dismissRecoveryBanner() },
                     onFetchArtifact = { id, digest, maxBytes ->

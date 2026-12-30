@@ -217,7 +217,7 @@ class InboxAccountsTest {
         val threadId = viewModel.uiState.value.missions.first().rootThreadId
 
         viewModel.setEnvironmentDisconnected(true)
-        viewModel.queueMessageAsync(threadId, "Initial queued command")
+        viewModel.queueMessageAsync(viewModel.uiState.value.composerDraft(threadId).token, "Initial queued command")
         val queuedItem = viewModel.uiState.value.pendingOutbox.single()
         assertEquals("env-studio", queuedItem.environmentId)
         assertEquals("android-local", queuedItem.deviceId)
@@ -271,7 +271,7 @@ class InboxAccountsTest {
         assertEquals(queuedItem.clientRequestId, cancelledId)
 
         // Queue another item offline, reconnect, and click Flush
-        viewModel.queueMessageAsync(threadId, "Second queued command")
+        viewModel.queueMessageAsync(viewModel.uiState.value.composerDraft(threadId).token, "Second queued command")
         viewModel.setEnvironmentDisconnected(false)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("inbox.outbox.flush").assertIsEnabled().performClick()
@@ -606,7 +606,7 @@ class InboxAccountsTest {
         val rootThreadId = viewModel.uiState.value.missions.first().rootThreadId
 
         viewModel.setEnvironmentDisconnected(true)
-        viewModel.queueMessageAsync(rootThreadId, "Queued plan verification")
+        viewModel.queueMessageAsync(viewModel.uiState.value.composerDraft(rootThreadId).token, "Queued plan verification")
         val queuedItem = viewModel.uiState.value.pendingOutbox.single()
         viewModel.setEnvironmentDisconnected(false)
 
@@ -637,9 +637,9 @@ class InboxAccountsTest {
                             refreshedRoiMissionId = missionId
                             viewModel.refreshMissionRoi(missionId)
                         },
-                        onSendMessage = { threadId, text ->
-                            sentMissionArgs = threadId to text
-                            viewModel.sendMessage(threadId, text)
+                        onSendMessage = { token, text ->
+                            sentMissionArgs = token.threadId to text
+                            viewModel.sendMessage(token, text)
                         },
                         onEditOutboxEntry = { id, body ->
                             editedOutboxArgs = id to body
@@ -717,7 +717,7 @@ class InboxAccountsTest {
         assertEquals(queuedItem.clientRequestId, cancelledOutboxId)
 
         viewModel.setEnvironmentDisconnected(true)
-        viewModel.queueMessageAsync(rootThreadId, "Second queued plan message")
+        viewModel.queueMessageAsync(viewModel.uiState.value.composerDraft(rootThreadId).token, "Second queued plan message")
         viewModel.setEnvironmentDisconnected(false)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("plan_pr.outbox.flush").assertIsEnabled().performClick()

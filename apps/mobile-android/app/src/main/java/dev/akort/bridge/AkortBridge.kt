@@ -14,6 +14,7 @@ import dev.akort.ffi.SecureSecretStore
 import dev.akort.theme.AgentState
 import dev.akort.theme.ReconnectingOverlay
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.UUID
@@ -1026,8 +1028,10 @@ interface AkortMobileClient {
     fun newRequestId(): String
     suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
         throw UnsupportedOperationException("sendMessage is not implemented by ${mode::class.simpleName}")
-    /** After any receipt the outbox or the host has the message; an exception means that neither does. */
-    suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord
+    /** Stores a message in the outbox without waiting for the network; an exception means that it is not stored. */
+    suspend fun queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String)
+    /** Sends a stored message; whatever happens here, the outbox or the host has it. */
+    suspend fun deliverDraft(environmentId: String, clientRequestId: String): ReceiptRecord
     suspend fun steerAgent(
         agentId: String,
         turnId: String = "",
@@ -1215,38 +1219,6 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         isOffline = offline
     }
 
-    private fun queueLocally(threadId: String, text: String, clientRequestId: String): ReceiptRecord {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "EMPTY_MESSAGE")
-        receiptRevision += 1L
-        if (isOffline) {
-            pendingOutbox.add(
-                PendingOutboxItem(
-                    clientRequestId = clientRequestId,
-                    threadId = threadId,
-                    body = trimmed,
-                    createdAtLabel = "Pending on this device",
-                    environmentId = currentEnvironmentId
-                )
-            )
-            return ReceiptRecord(clientRequestId, ReceiptPhase.PendingOffline, receiptRevision)
-        }
-        val queued = queuedMessagesByThread.getOrPut(threadId) { mutableListOf() }
-        queued.add(
-            ThreadMessage(
-                id = clientRequestId,
-                author = "You",
-                roleBadge = "Queued",
-                body = trimmed,
-                timestamp = "Now",
-                isDecision = false,
-                isError = false,
-                ordinal = 100L + queued.size
-            )
-        )
-        return ReceiptRecord(clientRequestId, ReceiptPhase.Accepted, receiptRevision, resultId = clientRequestId)
-    }
-
     fun answerLocally(requestId: String, answer: String, optionKey: String?): ReceiptRecord {
         val clientRequestId = UUID.randomUUID().toString()
         if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.Rejected, receiptRevision, issueCode = "OFFLINE_ACTION_FORBIDDEN")
@@ -1288,13 +1260,46 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
         return ReceiptRecord(clientRequestId, ReceiptPhase.Completed, receiptRevision, resultId = clientRequestId)
     }
 
-    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord {
+    override suspend fun queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String) {
         val isKnown = fetchMissions().any { mission ->
             mission.rootThreadId == threadId || fetchTreeNodes(mission.id).any { it.threadId == threadId }
         }
         check(isKnown) { "The mission of thread $threadId is not loaded, so the message was not queued. Refresh and try again." }
         check(environmentId == currentEnvironmentId) { "The message was written for host $environmentId, but $currentEnvironmentId is connected" }
-        return queueLocally(threadId, text, clientRequestId)
+        val trimmed = text.trim()
+        require(trimmed.isNotEmpty()) { "A message must not be empty" }
+        pendingOutbox.add(
+            PendingOutboxItem(
+                clientRequestId = clientRequestId,
+                threadId = threadId,
+                body = trimmed,
+                createdAtLabel = "Pending on this device",
+                environmentId = currentEnvironmentId
+            )
+        )
+    }
+
+    override suspend fun deliverDraft(environmentId: String, clientRequestId: String): ReceiptRecord {
+        check(environmentId == currentEnvironmentId) { "The message waits in the outbox of host $environmentId, because $currentEnvironmentId is connected" }
+        receiptRevision += 1L
+        if (isOffline) return ReceiptRecord(clientRequestId, ReceiptPhase.PendingOffline, receiptRevision)
+        val draft = pendingOutbox.firstOrNull { it.clientRequestId == clientRequestId }
+            ?: throw IllegalStateException("Message $clientRequestId was discarded before it was sent")
+        pendingOutbox.remove(draft)
+        val queued = queuedMessagesByThread.getOrPut(draft.threadId) { mutableListOf() }
+        queued.add(
+            ThreadMessage(
+                id = clientRequestId,
+                author = "You",
+                roleBadge = "Queued",
+                body = draft.body,
+                timestamp = "Now",
+                isDecision = false,
+                isError = false,
+                ordinal = 100L + queued.size
+            )
+        )
+        return ReceiptRecord(clientRequestId, ReceiptPhase.Accepted, receiptRevision, resultId = clientRequestId)
     }
 
     override suspend fun steerAgent(
@@ -2802,6 +2807,12 @@ class ShadowAkortMobileClient(override val mode: BackendMode = BackendMode.Shado
 
 }
 
+/** Names one state of one draft; it is made with the text on screen and is spent by the first tap that uses it. */
+data class DraftToken(val environmentId: String, val threadId: String, val revision: Long)
+
+/** What a composer shows, and the token it hands back with that text. */
+data class ComposerDraft(val token: DraftToken, val text: String)
+
 data class AkortUiState(
     val backendMode: BackendMode = BackendMode.Grpc(""),
     val missions: List<MissionRow> = emptyList(),
@@ -2817,7 +2828,10 @@ data class AkortUiState(
     val recoveryOutcomesByLead: Map<String, RecoveryLeadOutcome> = emptyMap(),
     val isRecoveryBannerDismissed: Boolean = false,
     val isResumingRecovery: Boolean = false,
+    /** The host the composers and their drafts belong to; it changes with the screen, not with the session. */
+    val composerEnvironmentId: String = "",
     val draftsByThread: Map<String, String> = emptyMap(),
+    val draftRevisions: Map<String, Long> = emptyMap(),
     val pendingOutbox: List<PendingOutboxItem> = emptyList(),
     val isEnvironmentDisconnected: Boolean = false,
     val accountSources: List<AccountSourceRecord> = emptyList(),
@@ -2846,6 +2860,11 @@ data class AkortUiState(
     val activeDeepLinkDoc: MobileDeepLinkTarget.Doc? = null,
     val registeredPushToken: String? = null
 ) {
+    fun composerDraft(threadId: String): ComposerDraft = ComposerDraft(
+        token = DraftToken(composerEnvironmentId, threadId, draftRevisions[threadId] ?: 0L),
+        text = draftsByThread[threadId].orEmpty()
+    )
+
     val confirmedRecoveryBannerCount: Int
         get() = if (!isRecoveryBannerDismissed && recoveryBatch != null && recoveryBatch.unresolvedCount > 0) {
             recoveryBatch.unresolvedCount
@@ -2862,6 +2881,11 @@ data class DraftClaim(
     val text: String
 )
 
+private data class HostDrafts(
+    val texts: Map<String, String> = emptyMap(),
+    val revisions: Map<String, Long> = emptyMap()
+)
+
 class AkortMobileViewModel(
     private val client: AkortMobileClient,
     private val lastHostPreference: LastHostPreference? = null
@@ -2869,7 +2893,8 @@ class AkortMobileViewModel(
     private val _uiState = MutableStateFlow(
         AkortUiState(
             backendMode = client.mode,
-            hasActiveSession = client.hasActiveSession()
+            hasActiveSession = client.hasActiveSession(),
+            composerEnvironmentId = client.sessionEnvironmentId()
         )
     )
     val uiState: StateFlow<AkortUiState> = _uiState.asStateFlow()
@@ -2889,10 +2914,10 @@ class AkortMobileViewModel(
     private val threadTranscriptGenerations = ConcurrentHashMap<String, Long>()
     private val nextThreadTranscriptGen = AtomicLong(0L)
     private val draftLock = Any()
-    /** The host the composer and its drafts belong to; it changes with the screen, not with the session. */
-    private var draftsEnvironmentId: String = client.sessionEnvironmentId()
-    private val draftsOfOtherHosts = mutableMapOf<String, Map<String, String>>()
-    private val draftsInFlight = mutableSetOf<DraftClaim>()
+    private var lastDraftRevision = 0L
+    private val draftsOfOtherHosts = mutableMapOf<String, HostDrafts>()
+    /** Held while one draft is stored; it is fair, so drafts are stored in the order of the taps. */
+    private val handoffMutex = Mutex()
     @Volatile
     private var pendingPushRegistration: Pair<String, PushPrivacy>? = null
 
@@ -3090,6 +3115,7 @@ class AkortMobileViewModel(
                 return
             }
             client.refreshSnapshot()
+            client.sessionEnvironmentId().takeIf { it.isNotEmpty() }?.let { showDraftsOf(it) }
             val missions = client.fetchMissions()
             val firstMission = missions.firstOrNull()
             val (bootstrapTreeGen, bootstrapTreeMissionId) = missionTreeMutex.withLock {
@@ -3301,12 +3327,30 @@ class AkortMobileViewModel(
         _uiState.update { it.copy(isRecoveryBannerDismissed = true) }
     }
 
-    fun updateDraft(threadId: String, text: String) {
-        synchronized(draftLock) {
-            if (draftsEnvironmentId.isEmpty()) draftsEnvironmentId = client.sessionEnvironmentId()
+    /** Keeps what the user typed with the host of the composer it was typed in, even when another one is on screen by now. */
+    fun updateDraft(token: DraftToken, text: String) {
+        synchronized(draftLock) { changeDraft(token.environmentId, token.threadId) { text } }
+    }
+
+    /** Changes a draft and spends every token made for its earlier text; the caller holds `draftLock`. */
+    private fun changeDraft(environmentId: String, threadId: String, change: (String) -> String) {
+        lastDraftRevision += 1L
+        val revision = lastDraftRevision
+        // A draft written before any host was known moved to the first host that was shown.
+        val isOnScreen = environmentId.isEmpty() || environmentId == _uiState.value.composerEnvironmentId
+        if (!isOnScreen) {
+            val drafts = draftsOfOtherHosts[environmentId] ?: HostDrafts()
+            draftsOfOtherHosts[environmentId] = HostDrafts(
+                texts = drafts.texts + (threadId to change(drafts.texts[threadId].orEmpty())),
+                revisions = drafts.revisions + (threadId to revision)
+            )
+            return
         }
         _uiState.update { state ->
-            state.copy(draftsByThread = state.draftsByThread + (threadId to text))
+            state.copy(
+                draftsByThread = state.draftsByThread + (threadId to change(state.draftsByThread[threadId].orEmpty())),
+                draftRevisions = state.draftRevisions + (threadId to revision)
+            )
         }
     }
 
@@ -3318,80 +3362,56 @@ class AkortMobileViewModel(
     /** Swaps the drafts of the host on screen for those of `envId`. */
     private fun showDraftsOf(envId: String) {
         synchronized(draftLock) {
-            if (envId == draftsEnvironmentId) return
-            draftsOfOtherHosts[draftsEnvironmentId] = _uiState.value.draftsByThread
-            val drafts = draftsOfOtherHosts.remove(envId).orEmpty()
-            draftsEnvironmentId = envId
-            _uiState.update { it.copy(draftsByThread = drafts) }
+            val shown = _uiState.value
+            if (envId == shown.composerEnvironmentId) return
+            if (shown.composerEnvironmentId.isEmpty()) {
+                _uiState.update { it.copy(composerEnvironmentId = envId) }
+                return
+            }
+            draftsOfOtherHosts[shown.composerEnvironmentId] = HostDrafts(shown.draftsByThread, shown.draftRevisions)
+            val drafts = draftsOfOtherHosts.remove(envId) ?: HostDrafts()
+            _uiState.update {
+                it.copy(composerEnvironmentId = envId, draftsByThread = drafts.texts, draftRevisions = drafts.revisions)
+            }
         }
     }
 
-    /** Takes the text out of the composer at the tap, before anything can suspend; null when a tap already took it. */
-    private fun claimDraft(threadId: String, text: String): DraftClaim? = synchronized(draftLock) {
+    /** Spends the token and takes the text out of the composer at the tap; null when the token is stale, and then the draft stays where it is. */
+    private fun claimDraft(token: DraftToken, text: String): DraftClaim? = synchronized(draftLock) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return@synchronized null
-        if (draftsEnvironmentId.isEmpty()) draftsEnvironmentId = client.sessionEnvironmentId()
-        val wasInComposer = _uiState.value.draftsByThread[threadId]?.trim() == trimmed
-        val isInFlight = draftsInFlight.any {
-            it.environmentId == draftsEnvironmentId && it.threadId == threadId && it.text == trimmed
+        val state = _uiState.value
+        if (token.environmentId != state.composerEnvironmentId) {
+            _uiState.update { it.copy(lastBridgeError = "The message was written for host ${token.environmentId} and stays there, because ${it.composerEnvironmentId} is on screen") }
+            return@synchronized null
         }
-        if (isInFlight && !wasInComposer) return@synchronized null
-        val claim = DraftClaim(client.newRequestId(), draftsEnvironmentId, threadId, trimmed)
-        if (wasInComposer) _uiState.update { it.copy(draftsByThread = it.draftsByThread + (threadId to "")) }
-        draftsInFlight += claim
-        claim
-    }
-
-    private fun endClaim(claim: DraftClaim) {
-        synchronized(draftLock) { draftsInFlight.remove(claim) }
+        // The first tap on this text, or an edit, has spent the token already.
+        if (token.revision != (state.draftRevisions[token.threadId] ?: 0L)) return@synchronized null
+        changeDraft(token.environmentId, token.threadId) { current -> if (current.trim() == trimmed) "" else current }
+        DraftClaim(client.newRequestId(), token.environmentId, token.threadId, trimmed)
     }
 
     /** Gives the text to the composer of the host it was written for, before anything written since. */
     private fun restoreDraft(claim: DraftClaim) {
-        fun restored(drafts: Map<String, String>): Map<String, String> {
-            val current = drafts[claim.threadId].orEmpty()
-            val text = if (current.isBlank()) claim.text else "${claim.text}\n$current"
-            return drafts + (claim.threadId to text)
-        }
         synchronized(draftLock) {
-            if (claim.environmentId != draftsEnvironmentId) {
-                draftsOfOtherHosts[claim.environmentId] = restored(draftsOfOtherHosts[claim.environmentId].orEmpty())
-                return
+            changeDraft(claim.environmentId, claim.threadId) { current ->
+                if (current.isBlank()) claim.text else "${claim.text}\n$current"
             }
-            _uiState.update { it.copy(draftsByThread = restored(it.draftsByThread)) }
         }
     }
 
-    /** Delivers a claimed draft; only a failed `deliver` gives the text back, because after it the message has left the composer. */
-    private suspend fun submitDraft(claim: DraftClaim, action: String, deliver: suspend () -> ReceiptRecord) {
-        val receipt = try {
-            deliver()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            restoreDraft(claim)
-            reportBridgeError(error)
-            return
-        } finally {
-            endClaim(claim)
-        }
-        try {
-            client.refreshSnapshot()
-            val outbox = client.fetchPendingOutbox()
-            val messages = client.fetchThreadMessages(claim.threadId)
-            val isOnScreen = synchronized(draftLock) { claim.environmentId == draftsEnvironmentId }
-            _uiState.update { state ->
-                state.copy(
-                    pendingOutbox = outbox,
-                    messagesByThread = if (isOnScreen) state.messagesByThread + (claim.threadId to messages) else state.messagesByThread,
-                    lastBridgeError = null
-                )
-            }
-            if (!receipt.isConfirmed) throw BridgeReceiptException(action, receipt)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Throwable) {
-            reportBridgeError(error)
+    /** Shows what became of a message that has left the composer. */
+    private suspend fun showDelivery(claim: DraftClaim) {
+        client.refreshSnapshot()
+        val outbox = client.fetchPendingOutbox()
+        val messages = client.fetchThreadMessages(claim.threadId)
+        _uiState.update { state ->
+            val isOnScreen = claim.environmentId == state.composerEnvironmentId
+            state.copy(
+                pendingOutbox = outbox,
+                messagesByThread = if (isOnScreen) state.messagesByThread + (claim.threadId to messages) else state.messagesByThread,
+                lastBridgeError = null
+            )
         }
     }
 
@@ -3401,21 +3421,38 @@ class AkortMobileViewModel(
         return true
     }
 
-    fun sendMessage(threadId: String, text: String) {
-        if (text.isBlank() || rejectOfflineSend()) return
-        val claim = claimDraft(threadId, text) ?: return
+    /** False when nothing was taken: the token is stale or the host is not connected. */
+    fun sendMessage(token: DraftToken, text: String): Boolean {
+        if (text.isBlank() || rejectOfflineSend()) return false
+        val claim = claimDraft(token, text) ?: return false
         viewModelScope.launch { sendDraft(claim) }
+        return true
     }
 
-    suspend fun sendMessageAsync(threadId: String, text: String) {
+    suspend fun sendMessageAsync(token: DraftToken, text: String) {
         if (text.isBlank() || rejectOfflineSend()) return
-        claimDraft(threadId, text)?.let { sendDraft(it) }
+        claimDraft(token, text)?.let { sendDraft(it) }
     }
 
-    private suspend fun sendDraft(claim: DraftClaim) = submitDraft(claim, "sendMessage") {
-        val receipt = client.sendMessage(claim.environmentId, claim.threadId, claim.text)
-        if (!receipt.isConfirmed) throw BridgeReceiptException("sendMessage", receipt)
-        receipt
+    /** Only a failed send gives the text back, because after it the message has left the composer. */
+    private suspend fun sendDraft(claim: DraftClaim) {
+        try {
+            val receipt = client.sendMessage(claim.environmentId, claim.threadId, claim.text)
+            if (!receipt.isConfirmed) throw BridgeReceiptException("sendMessage", receipt)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            restoreDraft(claim)
+            reportBridgeError(error)
+            return
+        }
+        try {
+            showDelivery(claim)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            reportBridgeError(error)
+        }
     }
 
     fun steerAgent(
@@ -3448,9 +3485,15 @@ class AkortMobileViewModel(
             return
         }
         val trimmed = text?.trim()?.takeIf { it.isNotEmpty() }
+        val environmentId = _uiState.value.composerEnvironmentId
         try {
             val receipt = client.steerAgent(agentId, turnId, method, trimmed, promoteItemId)
             if (!receipt.isConfirmed) throw BridgeReceiptException("steerAgent", receipt)
+            if (threadId != null && trimmed != null) {
+                synchronized(draftLock) {
+                    changeDraft(environmentId, threadId) { current -> if (current.trim() == trimmed) "" else current }
+                }
+            }
             val missions = client.fetchMissions()
             val activeMissionId = desiredMissionTreeId ?: _uiState.value.treeNodes.firstOrNull()?.missionId
             val refreshedTree = activeMissionId?.let { client.fetchTreeNodes(it) }
@@ -3463,11 +3506,6 @@ class AkortMobileViewModel(
                         state.messagesByThread + (threadId to refreshedMessages)
                     } else {
                         state.messagesByThread
-                    },
-                    draftsByThread = if (threadId != null && trimmed != null) {
-                        clearedDraft(state.draftsByThread, threadId, trimmed)
-                    } else {
-                        state.draftsByThread
                     },
                     lastBridgeError = null
                 )
@@ -3548,22 +3586,49 @@ class AkortMobileViewModel(
         }
     }
 
-    fun queueMessage(threadId: String, text: String) {
-        val claim = claimDraft(threadId, text) ?: return
+    /** False when the token is stale and nothing was taken. */
+    fun queueMessage(token: DraftToken, text: String): Boolean {
+        val claim = claimDraft(token, text) ?: return false
         viewModelScope.launch { queueDraft(claim) }
+        return true
     }
 
-    suspend fun queueMessageAsync(threadId: String, text: String) {
-        claimDraft(threadId, text)?.let { queueDraft(it) }
+    suspend fun queueMessageAsync(token: DraftToken, text: String) {
+        claimDraft(token, text)?.let { queueDraft(it) }
     }
 
-    private suspend fun queueDraft(claim: DraftClaim) = submitDraft(claim, "queueMessageFenced") {
-        client.queueMessageFenced(claim.environmentId, claim.threadId, claim.text, claim.requestId)
-    }
-
-    private fun clearedDraft(drafts: Map<String, String>, threadId: String, submitted: String): Map<String, String> {
-        val current = drafts[threadId]
-        return if (current == null || current.trim() == submitted) drafts + (threadId to "") else drafts
+    /** Only a draft that could not be stored gives its text back; a stored one is in the outbox whatever its delivery says. */
+    private suspend fun queueDraft(claim: DraftClaim) {
+        try {
+            withContext(NonCancellable) {
+                handoffMutex.withLock {
+                    client.queueDraft(claim.environmentId, claim.threadId, claim.text, claim.requestId)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            restoreDraft(claim)
+            reportBridgeError(error)
+            return
+        }
+        var failure: Throwable? = null
+        try {
+            val receipt = client.deliverDraft(claim.environmentId, claim.requestId)
+            if (!receipt.isConfirmed) failure = BridgeReceiptException("deliverDraft", receipt)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            failure = error
+        }
+        try {
+            showDelivery(claim)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            failure = failure ?: error
+        }
+        failure?.let { reportBridgeError(it) }
     }
 
     fun submitNeedsYouAnswer(requestId: String, answer: String, optionKey: String? = null) {
@@ -4540,7 +4605,8 @@ interface FfiSessionBridge {
     suspend fun refreshSnapshot()
     fun sessionEnvironmentId(): String
     fun newRequestId(): String
-    suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord
+    suspend fun queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String)
+    suspend fun deliverDraft(environmentId: String, clientRequestId: String): ReceiptRecord
     suspend fun answerRequest(requestId: String, answer: String, optionKey: String? = null): ReceiptRecord
     suspend fun fetchPendingOutbox(): List<PendingOutboxItem>
     suspend fun fetchDesignGates(): List<DesignGateRecord>
@@ -4704,8 +4770,10 @@ class FfiAkortMobileClient(
     override fun newRequestId(): String = bridge.newRequestId()
     override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
         bridge.sendMessage(environmentId, threadId, text)
-    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord =
-        bridge.queueMessageFenced(environmentId, threadId, text, clientRequestId)
+    override suspend fun queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String) =
+        bridge.queueDraft(environmentId, threadId, text, clientRequestId)
+    override suspend fun deliverDraft(environmentId: String, clientRequestId: String): ReceiptRecord =
+        bridge.deliverDraft(environmentId, clientRequestId)
     override suspend fun steerAgent(
         agentId: String,
         turnId: String,
@@ -4978,8 +5046,10 @@ class LazyUniFfiBridgeAdapter(
     override fun newRequestId(): String = UniFfiBridgeAdapter.newRequestId()
     override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
         ensureAdapter().sendMessage(environmentId, threadId, text)
-    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord =
-        ensureAdapter().queueMessageFenced(environmentId, threadId, text, clientRequestId)
+    override suspend fun queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String) =
+        ensureAdapter().queueDraft(environmentId, threadId, text, clientRequestId)
+    override suspend fun deliverDraft(environmentId: String, clientRequestId: String): ReceiptRecord =
+        ensureAdapter().deliverDraft(environmentId, clientRequestId)
     override suspend fun steerAgent(agentId: String, turnId: String, method: SteerMethod, text: String?, promoteItemId: String?): ReceiptRecord =
         ensureAdapter().steerAgent(agentId, turnId, method, text, promoteItemId)
     override suspend fun stopAgent(agentId: String, turnId: String): ReceiptRecord = ensureAdapter().stopAgent(agentId, turnId)

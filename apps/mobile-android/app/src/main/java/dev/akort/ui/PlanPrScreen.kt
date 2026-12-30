@@ -48,6 +48,7 @@ import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.DesignArtifactSource
 import dev.akort.bridge.DesignGateRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftToken
 import dev.akort.bridge.LaneInspectionRecord
 import dev.akort.bridge.MissionRoiSummaryRecord
 import dev.akort.bridge.MissionRow
@@ -82,8 +83,8 @@ data class PlanPrActions(
     val onAdoptAgent: (String, String) -> Unit = { _, _ -> },
     val onInspectLane: suspend (String) -> LaneInspectionRecord? = { null },
     val onRefreshMissionRoi: (String) -> Unit = {},
-    val onSendMessage: (String, String) -> Unit = { _, _ -> },
-    val onQueueMessage: (String, String) -> Unit = { _, _ -> },
+    val onSendMessage: (DraftToken, String) -> Boolean = { _, _ -> false },
+    val onQueueMessage: (DraftToken, String) -> Boolean = { _, _ -> false },
     val onConnectHost: (String) -> Unit = {},
     val onEditOutboxEntry: (String, String) -> Unit = { _, _ -> },
     val onCancelOutboxEntry: (String) -> Unit = {},
@@ -614,6 +615,7 @@ fun PlanPrScreen(
                                 else -> "$title: $prompt"
                             }
                         }
+                        val newMissionToken = state.composerDraft(resolvedNewMissionThreadId).token
                         val canSubmit = resolvedNewMissionThreadId.isNotEmpty() && formattedPayload.isNotEmpty()
 
                         Row(
@@ -622,10 +624,11 @@ fun PlanPrScreen(
                         ) {
                             Button(
                                 onClick = {
-                                    actions.onSendMessage(resolvedNewMissionThreadId, formattedPayload)
-                                    lastSubmittedTarget = resolvedNewMissionThreadId
-                                    missionTitleInput = ""
-                                    missionPromptInput = ""
+                                    if (actions.onSendMessage(newMissionToken, formattedPayload)) {
+                                        lastSubmittedTarget = newMissionToken.threadId
+                                        missionTitleInput = ""
+                                        missionPromptInput = ""
+                                    }
                                 },
                                 enabled = canSubmit && !state.isEnvironmentDisconnected,
                                 modifier = Modifier
@@ -645,10 +648,11 @@ fun PlanPrScreen(
 
                             OutlinedButton(
                                 onClick = {
-                                    actions.onQueueMessage(resolvedNewMissionThreadId, formattedPayload)
-                                    lastSubmittedTarget = resolvedNewMissionThreadId
-                                    missionTitleInput = ""
-                                    missionPromptInput = ""
+                                    if (actions.onQueueMessage(newMissionToken, formattedPayload)) {
+                                        lastSubmittedTarget = newMissionToken.threadId
+                                        missionTitleInput = ""
+                                        missionPromptInput = ""
+                                    }
                                 },
                                 enabled = canSubmit,
                                 modifier = Modifier

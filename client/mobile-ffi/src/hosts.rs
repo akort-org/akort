@@ -778,16 +778,16 @@ impl MobileHosts {
 
     /// Removes the host, its credentials and its mode settings from this device, and closes its sessions.
     pub fn forget_host(&self, env_id: String) -> Result<(), MobileError> {
-        self.mutate_at(
+        let host = self.mutate_at(
             None,
-            |hosts| {
-                hosts
-                    .remove(&env_id)
-                    .map(drop)
-                    .ok_or_else(|| host_not_found(&env_id))
-            },
+            |hosts| hosts.remove(&env_id).ok_or_else(|| host_not_found(&env_id)),
             |_, state| state.bump(&env_id, None),
         )?;
+        // Its sessions are closed by now, so none can write the missions again.
+        for device_id in host.retired_device_ids.iter().chain([&host.device_id]) {
+            let scope = self.retired_scope(&env_id, device_id);
+            self.store.storage.forget_thread_missions(&scope)?;
+        }
         self.inner
             .lock()
             .pending
@@ -2620,6 +2620,34 @@ mod tests {
             [direct_hop()],
             "a re-paired host starts from defaults"
         );
+    }
+
+    #[test]
+    fn forgetting_a_host_forgets_the_missions_of_its_threads() {
+        let fx = fixture();
+        let env = fx.paired().env_id;
+        let session = fx.hosts.connect_host(env.clone()).unwrap();
+        let storage = fx.hosts.store.storage.clone();
+        let scope = session.scope().clone();
+        let shown = || {
+            vec![crate::outbox::StoredThreadMission {
+                thread_id: "thread-1".to_owned(),
+                mission_id: "mission-1".to_owned(),
+                owner_epoch: 3,
+            }]
+        };
+        storage
+            .remember_thread_missions(&scope, shown(), || session.is_closed())
+            .unwrap();
+        let known = || storage.thread_mission(&scope, "thread-1").unwrap();
+        assert_eq!(known().unwrap().owner_epoch, 3);
+
+        fx.hosts.forget_host(env).unwrap();
+        assert_eq!(known(), None);
+        storage
+            .remember_thread_missions(&scope, shown(), || session.is_closed())
+            .unwrap();
+        assert_eq!(known(), None, "a closed session writes nothing");
     }
 
     #[test]

@@ -742,12 +742,15 @@ class UniFfiBridgeAdapter private constructor(
 
     override fun newRequestId(): String = dev.akort.ffi.newRequestId()
 
-    // No refresh in these two: an exception after the call would claim that the message is not sent.
+    // No refresh in these: an exception after the call would claim that the message is not sent or stored.
     override suspend fun sendMessage(environmentId: String, threadId: String, text: String): ReceiptRecord =
         mapReceipt(io { it.sendMessage(environmentId, threadId, text) })
 
-    override suspend fun queueMessageFenced(environmentId: String, threadId: String, text: String, clientRequestId: String): ReceiptRecord =
-        mapReceipt(io { it.queueMessageFenced(environmentId, threadId, text, clientRequestId) })
+    override suspend fun queueDraft(environmentId: String, threadId: String, text: String, clientRequestId: String) =
+        io { it.queueDraft(environmentId, threadId, text, clientRequestId) }
+
+    override suspend fun deliverDraft(environmentId: String, clientRequestId: String): ReceiptRecord =
+        mapReceipt(io { it.deliverDraft(environmentId, clientRequestId) })
 
     override suspend fun steerAgent(
         agentId: String,

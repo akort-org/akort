@@ -56,6 +56,7 @@ import dev.akort.bridge.AkortUiState
 import dev.akort.bridge.ArtifactBytesResult
 import dev.akort.bridge.DesignGateRecord
 import dev.akort.bridge.DesignGateState
+import dev.akort.bridge.DraftToken
 import dev.akort.bridge.MissionRow
 import dev.akort.bridge.PendingOutboxItem
 import dev.akort.bridge.ThreadMessage
@@ -83,8 +84,8 @@ fun ThreadScreen(
     state: AkortUiState,
     mission: MissionRow,
     onBack: () -> Unit,
-    onDraftChange: (String) -> Unit,
-    onQueueMessage: (String) -> Unit,
+    onDraftChange: (DraftToken, String) -> Unit,
+    onQueueMessage: (DraftToken, String) -> Unit,
     onResumeAll: () -> Unit,
     onDismissRecovery: () -> Unit,
     threadId: String = mission.rootThreadId,
@@ -99,7 +100,7 @@ fun ThreadScreen(
     onFlushOutbox: (() -> Unit)? = null,
     onOpenThreadLifecycle: ((threadId: String) -> Unit)? = null,
     onCloseThreadLifecycle: ((threadId: String) -> Unit)? = null,
-    onSendMessage: ((String) -> Unit)? = null,
+    onSendMessage: ((DraftToken, String) -> Unit)? = null,
     onSteerAgent: ((agentId: String, text: String) -> Unit)? = null,
     onStopAgent: ((agentId: String) -> Unit)? = null,
     onPauseMission: ((missionId: String) -> Unit)? = null,
@@ -117,7 +118,7 @@ fun ThreadScreen(
 
     val transcriptState = rememberLazyListState()
     val scope = rememberCoroutineScope()
-    val draft = state.draftsByThread[threadId].orEmpty()
+    val draft = state.composerDraft(threadId)
     val allMessages = remember(state.messagesByThread[threadId]) {
         state.messagesByThread[threadId].orEmpty()
             .sortedBy { if (it.ordinal > 0L) it.ordinal else Long.MAX_VALUE }
@@ -463,8 +464,8 @@ fun ThreadScreen(
             if (state.isEnvironmentDisconnected) {
                 item(key = "queue-offline") {
                     Button(
-                        onClick = { onQueueMessage(draft) },
-                        enabled = draft.isNotBlank(),
+                        onClick = { onQueueMessage(draft.token, draft.text) },
+                        enabled = draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
                             .testTag("thread.composer.queue"),
@@ -477,8 +478,8 @@ fun ThreadScreen(
             } else {
                 item(key = "send-live") {
                     Button(
-                        onClick = { (onSendMessage ?: onQueueMessage)(draft) },
-                        enabled = draft.isNotBlank(),
+                        onClick = { (onSendMessage ?: onQueueMessage)(draft.token, draft.text) },
+                        enabled = draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
                             .testTag("thread.composer.send"),
@@ -490,8 +491,8 @@ fun ThreadScreen(
                 }
                 item(key = "queue-live") {
                     Button(
-                        onClick = { onQueueMessage(draft) },
-                        enabled = draft.isNotBlank(),
+                        onClick = { onQueueMessage(draft.token, draft.text) },
+                        enabled = draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
                             .testTag("thread.composer.queue"),
@@ -505,9 +506,9 @@ fun ThreadScreen(
                     Button(
                         onClick = {
                             val agentId = targetAgentId ?: return@Button
-                            onSteerAgent?.invoke(agentId, draft)
+                            onSteerAgent?.invoke(agentId, draft.text)
                         },
-                        enabled = onSteerAgent != null && targetAgentId != null && draft.isNotBlank(),
+                        enabled = onSteerAgent != null && targetAgentId != null && draft.text.isNotBlank(),
                         modifier = Modifier
                             .heightIn(min = AkortDimens.MinTarget)
                             .testTag("thread.composer.steer"),
@@ -566,8 +567,8 @@ fun ThreadScreen(
         }
 
         OutlinedTextField(
-            value = draft,
-            onValueChange = onDraftChange,
+            value = draft.text,
+            onValueChange = { onDraftChange(draft.token, it) },
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = AkortDimens.ComposerFieldHeight)

@@ -95,13 +95,14 @@ impl Inner {
             preview,
         };
         let shown = ShownCommand::publish(inner, row);
-        Box::pin(Self::submit_shown(shown, command))
+        Box::pin(Self::submit_shown(shown, command, None))
     }
 
-    /// Records and dispatches `command`; if it cannot be recorded it is not sent and its row goes away.
+    /// Records and dispatches `command`, with the identity of a repeatable one; if it cannot be recorded it is not sent and its row goes away.
     pub(super) async fn submit_shown(
         shown: ShownCommand,
         mut command: Command,
+        identity: Option<String>,
     ) -> Result<v1::Receipt, ClientError> {
         let inner = shown.inner.clone();
         let id = command.bind(&inner.scope.environment_id, &inner.scope.device_id);
@@ -112,6 +113,9 @@ impl Inner {
             method: command.method().to_owned(),
             payload: command.encode(),
         });
+        batch
+            .put_identities
+            .extend(identity.map(|identity| (id.clone(), identity)));
         inner.storage.commit(batch).await?;
         shown.set_recorded(command.clone());
         match command.dispatch(inner.client.as_ref()).await {

@@ -6,6 +6,7 @@ use akort_client::shadow::atlas::*;
 use akort_client::{Command, DeviceStorage, LocalBatch, PendingIntent, v1};
 use akort_mobile_ffi::*;
 
+use super::support::QueueMessage;
 use super::wave4_ffi::{
     FakeState, QueueMode, TIMEOUT, fake_session, load_agents, queue_offline_in, send_error,
 };
