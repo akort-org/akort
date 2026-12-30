@@ -249,6 +249,13 @@ fn the_limits_shrink_what_is_too_long_or_too_large() {
     let large = limits.fit([4_000.0, 4_000.0], 1.0);
     let side = (4_000.0 * large).ceil();
     assert!(large < 1.0 && side * side <= limits.pixels as f64);
+    // 4,096 x 2,049 whole pixels are one row too many, though the area alone would fit.
+    for page in [[4_095.25, 2_048.1], [2_896.4, 2_896.2], [0.5, 9_000.0]] {
+        let scale = limits.fit(page, 1.0);
+        let [w, h] = page.map(|side| (side.max(1.0) * scale).ceil());
+        assert!(scale < 1.0 && w * h <= limits.pixels as f64, "{page:?}");
+        assert!(w.max(h) <= f64::from(limits.edge), "{page:?}");
+    }
     assert!(!limits.allow([9_000.0, 100.0], PictureStep::X1));
     assert!(limits.allow([2_048.0, 100.0], PictureStep::X2));
 }

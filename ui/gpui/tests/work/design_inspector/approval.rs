@@ -123,21 +123,20 @@ fn a_decoded_picture_in_no_window_does_not_unlock_approve(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn another_design_on_the_canvas_blocks_approve(cx: &mut TestAppContext) {
-    let mut bench = Bench::reviewing(cx, &first_design());
-    let key = key_of(&version(1, &first_design()));
+fn approve_sends_the_design_of_the_latest_frame(cx: &mut TestAppContext) {
+    let design = first_design();
+    let mut bench = Bench::reviewing(cx, &design);
+    let key = key_of(&version(1, &design));
     let other = Arc::new(bench.load(&second_design()));
     let window = bench.window_id();
-    // The next frame puts the reviewed design back, so both happen in one update.
-    let blocked = bench.on_session(|s, cx| {
+    // The canvas holds another design, but no frame has shown it yet.
+    let sent = bench.on_session(|s, cx| {
         show_design(s, Arc::clone(&other), "home", cx);
         trigger_approve(s, &key, window, cx)
     });
-    assert_eq!(blocked, Err(NOT_DRAWN));
-    assert_eq!(bench.approvals(), []);
-
-    bench.until_drawn();
-    assert_eq!(bench.approve(&key), Ok(()));
+    assert_eq!(sent, Ok(()));
+    bench.settle();
+    assert_eq!(bench.approvals(), [(1, design.digest())]);
 }
 
 #[gpui::test]

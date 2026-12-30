@@ -144,11 +144,16 @@ impl Clip {
 
 /// The middle of what the clips leave of `shape`; `None` if that is nothing.
 pub(super) fn visible_middle(shape: &LayerShape, clip: Option<&Arc<Clip>>) -> Option<Point> {
+    let is_visible = |point: &Point| shape.contains(*point) && Clip::let_through(clip, *point);
     let mut left = shape.outline();
+    let whole = centroid(&left);
     for clip in Clip::chain(clip) {
         left = cut(left, &clip.shape.as_ref()?.outline());
     }
-    centroid(&left).filter(|&middle| shape.contains(middle) && Clip::let_through(clip, middle))
+    // The outline of an ellipse is a little inside it, so a sliver at its edge has only its own middle.
+    centroid(&left)
+        .filter(is_visible)
+        .or_else(|| whole.filter(is_visible))
 }
 
 /// Twice the signed area of a triangle.

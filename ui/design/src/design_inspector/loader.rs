@@ -127,17 +127,16 @@ impl PictureLimits {
 
     /// The largest scale up to `wanted` that keeps a page of this size within the limits.
     pub fn fit(self, page_size: [f64; 2], wanted: f64) -> f64 {
-        // Whole pixels are a little more than the page needs.
-        const ROUNDING: f64 = 0.999;
         let [width, height] = page_size.map(|side| side.max(1.0));
-        let by_edge = f64::from(self.edge) / width.max(height);
-        let by_pixels = (self.pixels as f64 / (width * height)).sqrt();
-        let by_pixels = if by_pixels < wanted {
-            by_pixels * ROUNDING
-        } else {
-            by_pixels
-        };
-        wanted.min(by_edge).min(by_pixels)
+        let scale = wanted.min(f64::from(self.edge) / width.max(height));
+        let pixels = self.pixels as f64;
+        if (width * scale).ceil() * (height * scale).ceil() <= pixels {
+            return scale;
+        }
+        // Each side rounds up by less than a pixel: solves (width * s + 1) * (height * s + 1) = pixels.
+        let (sides, area) = (width + height, width * height);
+        let root = (sides * sides + 4.0 * area * (pixels - 1.0)).sqrt();
+        scale.min((root - sides) / (2.0 * area))
     }
 
     pub fn allow(self, page_size: [f64; 2], step: PictureStep) -> bool {
