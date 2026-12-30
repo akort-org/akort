@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
 
-use super::queueing::Returned;
 use super::start_gate::{Start, start_waits};
-use super::{AGENT_OUTBOX_KINDS, ENVELOPE_RETURNED, decode_claimed_intent, delivery, envelope};
+use super::{AGENT_OUTBOX_KINDS, decode_claimed_intent, delivery};
 use crate::scheduler;
 use crate::state::ref_id;
 use crate::storage::Tx;
@@ -19,10 +18,7 @@ pub(super) fn install() {
 fn faults(tx: &Tx) -> BTreeSet<String> {
     let mut faults = idle_work(tx);
     match intents(tx) {
-        Ok(intents) => {
-            faults.extend(misplaced_messages(tx, &intents));
-            faults.extend(lost_replay(tx, &intents));
-        }
+        Ok(intents) => faults.extend(misplaced_messages(tx, &intents)),
         Err(error) => {
             faults.insert(format!("the outbox cannot be read: {error}"));
         }
@@ -60,60 +56,11 @@ fn idle_route(tx: &Tx, agent_id: &str) -> Option<String> {
     }
 }
 
-/// A session replays from what it was given or from a clear that stands, never from one that was undone.
-fn lost_replay(tx: &Tx, intents: &[Intent]) -> BTreeSet<String> {
-    let mut faults = BTreeSet::new();
-    for intent in intents {
-        let (Some(Returned::NeverTaken(_)), Some(undone)) = (intent.returned, intent.cleared)
-        else {
-            continue;
-        };
-        let agent_id = &intent.agent_id;
-        let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
-            continue;
-        };
-        let handles = match crate::harness::session_store::list_for_agent(tx.sql(), agent_id) {
-            Ok(handles) => handles,
-            Err(error) => {
-                faults.insert(format!("{agent_id}: its sessions cannot be read: {error}"));
-                continue;
-            }
-        };
-        // The position is free again, so a message delivered there later is a baseline of its own.
-        let rows = tx
-            .transcripts()
-            .thread_range(&agent.thread_id, undone..=undone);
-        let delivered = rows.is_ok_and(|rows| {
-            rows.iter()
-                .any(|row| matches!(row.body, Some(v1::transcript_item::Body::Text(_))))
-        });
-        let meta = tx.internal_ref().agents.get(agent_id);
-        let stands = meta.is_some_and(|meta| meta.fresh_context_watermark == Some(undone));
-        let at = Some(undone).and_then(|undone| i64::try_from(undone).ok());
-        for handle in handles {
-            let skips =
-                Some(handle.last_delivered_ordinal) == at || handle.checkpoint().fresh == at;
-            if skips && !delivered && !stands {
-                let (key, account) = (&intent.key, &handle.key.account_key);
-                faults.insert(format!(
-                    "{agent_id} on {account} skips the history through #{undone}, a clear {key} took back"
-                ));
-            }
-        }
-    }
-    faults
-}
-
 struct Intent {
     key: String,
     command_id: String,
     live: bool,
     promoted: Option<String>,
-    draft: Option<v1::Ref>,
-    message: Option<String>,
-    returned: Option<Returned>,
-    agent_id: String,
-    cleared: Option<u64>,
 }
 
 fn intents(tx: &Tx) -> Result<Vec<Intent>, rusqlite::Error> {
@@ -131,29 +78,17 @@ fn intents(tx: &Tx) -> Result<Vec<Intent>, rusqlite::Error> {
             continue;
         };
         let settlement = intent.settlement();
-        let returned = envelope::<Returned>(&payload, ENVELOPE_RETURNED);
         intents.push(Intent {
-            returned,
-            agent_id: settlement.agent_id.clone(),
-            cleared: settlement
-                .cleared_context
-                .as_ref()
-                .map(|cleared| cleared.watermark()),
             key,
             command_id: settlement.command_id,
             live,
             promoted: settlement.promoted_item_id,
-            draft: settlement.draft.map(|(_, draft)| draft.message),
-            message: settlement
-                .result_ref
-                .filter(|result| result.kind == "transcript")
-                .map(|result| result.id),
         });
     }
     Ok(intents)
 }
 
-/// A message is in one place: queued with no transcript row, or claimed by exactly one live intent.
+/// A claimed item has exactly one live intent, and no live intent is without the item it claimed.
 fn misplaced_messages(tx: &Tx, intents: &[Intent]) -> BTreeSet<String> {
     let mut live: BTreeMap<&str, Vec<&Intent>> = BTreeMap::new();
     for intent in intents.iter().filter(|intent| intent.live) {
@@ -167,18 +102,6 @@ fn misplaced_messages(tx: &Tx, intents: &[Intent]) -> BTreeSet<String> {
             let key = &carriers[0].key;
             faults.insert(format!(
                 "live intent {key} carries {item_id}, which is gone"
-            ));
-        }
-    }
-    for intent in intents {
-        let Some(message) = &intent.message else {
-            continue;
-        };
-        let proven = matches!(intent.returned, Some(Returned::NeverTaken(_)));
-        if !proven && matches!(tx.transcripts().get(message), Ok(None)) {
-            let key = &intent.key;
-            faults.insert(format!(
-                "{message} of {key} was undone without proof that it was never taken"
             ));
         }
     }
@@ -197,26 +120,8 @@ fn misplaced_messages(tx: &Tx, intents: &[Intent]) -> BTreeSet<String> {
         }
         if !carriers.is_empty() {
             faults.insert(format!(
-                "{item_id} is queued while a live intent carries it"
+                "a live intent carries {item_id}, which is not claimed"
             ));
-        }
-        let shown = intents.iter().filter(|intent| {
-            intent.returned != Some(Returned::Unknown)
-                && (intent.promoted.as_ref() == Some(&item_id)
-                    || intent.draft.is_some() && intent.draft == item.message_ref)
-        });
-        for message in shown.filter_map(|intent| intent.message.as_ref()) {
-            match tx.transcripts().get(message) {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    faults.insert(format!(
-                        "{item_id} is queued and in the transcript as {message}"
-                    ));
-                }
-                Err(error) => {
-                    faults.insert(format!("{message} cannot be read: {error}"));
-                }
-            }
         }
     }
     faults

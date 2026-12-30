@@ -130,7 +130,7 @@ pub(crate) fn account_freed(tx: &mut Tx, account_key: &str, except: Option<&str>
     waiting.retain(|agent_id| Some(agent_id.as_str()) != except);
     for agent_id in waiting {
         let continued =
-            tx.savepoint(|tx| waves::wake_if_idle(tx, &agent_id).map_err(DaemonError::from));
+            tx.savepoint(|tx| waves::retry_waiting_work(tx, &agent_id).map_err(DaemonError::from));
         if let Err(error) | Ok(Err(error)) = continued {
             tracing::error!(%agent_id, %account_key, %error, "an agent waiting for this account could not go on");
         }

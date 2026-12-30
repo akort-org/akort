@@ -19,8 +19,6 @@ pub(crate) enum Start {
     NextTurn,
     /// A queued item steered into the turn that already runs, so that turn and its waves do not count.
     JoinTurn,
-    /// The turn of an item claimed earlier: its own Send is the open one.
-    Claimed,
     /// The agent's parked route, which starts or restarts a turn.
     Route,
 }
@@ -80,11 +78,6 @@ impl StartWait {
     pub(crate) fn refusal(&self) -> Rejection {
         issue(IssueCode::GateBlocked).with_reason(&self.reason())
     }
-
-    /// Whether work claimed before this reason arose goes back to the queue; a stopped or paused claim keeps its row.
-    pub(crate) fn returns_claim(&self) -> bool {
-        !matches!(self, Self::Stopped | Self::Paused)
-    }
 }
 
 /// Decides from current state only; `None` means it may start. An `Err` is a storage failure, never a reason.
@@ -129,9 +122,6 @@ pub(crate) fn start_waits(
     }
     if waits_for_wave(tx, agent_id) {
         return Ok(Some(StartWait::Barrier));
-    }
-    if start == Start::Claimed {
-        return Ok(None);
     }
     // A turn is settled before its attempt is cleared, so only an attempt of another turn is still open then.
     let other_attempt = meta.active_attempt.as_ref().is_some_and(|attempt| {

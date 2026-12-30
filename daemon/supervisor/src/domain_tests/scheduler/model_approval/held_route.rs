@@ -140,7 +140,7 @@ async fn set_source_enabled(daemon: &AkortDaemon, enabled: bool) {
     let changed = daemon
         .host(move |tx| {
             // The host's own account commands write this; no queue event follows yet.
-            crate::storage::commit_check::expect_silent_change();
+            crate::storage::commit_check::expect_silent_change(tx);
             let sql = "UPDATE account_sources SET enabled = ?2 WHERE account_id = ?1";
             tx.sql
                 .execute(sql, rusqlite::params![ids::ACCOUNT_CLAUDE_MAX, enabled])
@@ -208,7 +208,7 @@ async fn a_route_held_by_a_full_or_unhealthy_account_starts_once_when_it_recover
         open_question(&daemon, &agent).await;
         decide(&daemon, &agent, true).await;
         let edit_account = move |tx: &mut Tx, blocked: bool| {
-            crate::storage::commit_check::expect_silent_change();
+            crate::storage::commit_check::expect_silent_change(tx);
             let id = ids::ACCOUNT_CLAUDE_MAX;
             let mut account = tx.get::<v1::Account>(id).cloned().expect("account");
             if full {
