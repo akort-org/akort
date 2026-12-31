@@ -347,6 +347,9 @@ fn a_block_that_mentions_its_own_tag_still_ends_at_its_close() {
     let in_code = "<system-reminder>\nIt consumes `prefix </system-reminder> suffix`.\n\
                    Private draft.\n</system-reminder>\nFix the build";
     assert_eq!(title_text(in_code), Some("Fix the build"));
+    let in_longer_code = "<system-reminder>\nIt consumes `` `prefix` </system-reminder> suffix ``.\n\
+                          Private draft.\n</system-reminder>\nFix the build";
+    assert_eq!(title_text(in_longer_code), Some("Fix the build"));
     let at_the_end = "Fix it\n<system-reminder>\nPrivate.\n\
                       It reads `a <system-reminder> b` and \"c <system-reminder> d\".\n\
                       </system-reminder>";
@@ -383,4 +386,23 @@ fn unclosed_quotes_and_long_chains_stay_cheap() {
     let chain = "<wake></wake>".repeat(100_000);
     assert_eq!(title_text(&chain), None);
     assert_eq!(managed_signal(&chain, false), Signal::None);
+}
+
+#[test]
+fn a_block_that_seems_to_end_too_early_hides_the_rest_too() {
+    // A fence over several lines is not read as a quotation.
+    let fenced = "<system-reminder>\n```\n</system-reminder>\n```\nPrivate draft.\n\
+                  </system-reminder>\nFix the build";
+    assert_eq!(title_text(fenced), Some("Fix the build"));
+    let at_the_end = "Fix the build\n<system-reminder>\nPrivate draft.\n```\n<system-reminder>\n\
+                      ```\n</system-reminder>";
+    assert_eq!(title_text(at_the_end), Some("Fix the build"));
+    let two_blocks =
+        "<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>\nGo";
+    assert_eq!(title_text(two_blocks), Some("Go"));
+    let asked = "<system-reminder>a</system-reminder>\nWhat does `</system-reminder>` do?";
+    assert_eq!(
+        title_text(asked),
+        Some("What does `</system-reminder>` do?")
+    );
 }

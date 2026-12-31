@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
@@ -62,7 +63,7 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
         let span = find_close(s, &open)?;
         match kind {
             TagKind::Drop => {
-                s = s[span.end..].trim();
+                s = s[end_of_injected(s, span.end, open.name)..].trim();
             }
             TagKind::Unwrap => {
                 unwraps += 1;
@@ -406,38 +407,99 @@ impl Quotes {
     }
 }
 
-/// Pairs each mark with the next equal one; a mark without a partner is plain text.
+/// Pairs each mark with the next equal one, as Markdown does with runs of backticks; a mark without a
+/// partner is plain text.
 fn quotations(bytes: &[u8], line: Range<usize>) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut unpaired = [false; 2];
+    let mut marks: Vec<(usize, usize)> = Vec::new();
     let mut at = line.start;
     while at < line.end {
-        let kind = match bytes[at] {
-            b'`' => 0,
+        let length = match bytes[at] {
+            b'`' => bytes[at..line.end]
+                .iter()
+                .take_while(|byte| **byte == b'`')
+                .count(),
             b'"' => 1,
             _ => {
                 at += 1;
                 continue;
             }
         };
-        let rest = &bytes[at + 1..line.end];
-        // Without a partner here there is none further on either.
-        let partner = (!unpaired[kind])
-            .then(|| rest.iter().position(|byte| *byte == bytes[at]))
-            .flatten();
-        match partner {
-            Some(length) => {
-                let close = at + 1 + length;
-                spans.push((at, close));
-                at = close + 1;
+        marks.push((at, length));
+        at += length;
+    }
+    let mut partners = vec![None; marks.len()];
+    let mut later = HashMap::new();
+    for (index, &(at, length)) in marks.iter().enumerate().rev() {
+        partners[index] = later.insert((bytes[at], length), index);
+    }
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < marks.len() {
+        index = match partners[index] {
+            Some(partner) => {
+                spans.push((marks[index].0, marks[partner].0));
+                partner + 1
             }
-            None => {
-                unpaired[kind] = true;
-                at += 1;
-            }
-        }
+            None => index + 1,
+        };
     }
     spans
+}
+
+/// Every opening (true) and closing tag of `name` in a part of `s` that is no mention, with its place.
+fn tags_of(s: &str, part: Range<usize>, name: &str) -> Vec<(bool, usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut quotes = Quotes::default();
+    let mut tags = Vec::new();
+    for at in part.clone().filter(|at| bytes[*at] == b'<') {
+        let tag = match parse_close_tag(s, at) {
+            Some((found, end)) => Some((false, found, end)),
+            None => parse_open_tag(s, at)
+                .filter(|open| !open.self_closing)
+                .and_then(|open| Some((true, open.name, open.end?))),
+        };
+        if let Some((is_open, found, end)) = tag
+            && found == name
+            && end <= part.end
+            && !quotes.hold(bytes, at, end)
+        {
+            tags.push((is_open, at, end));
+        }
+    }
+    tags
+}
+
+/// Where the text after a block really begins. No reading of quotations is perfect: a close that nothing
+/// opened tells that the block ended too early, and what lies before it is still injected.
+fn end_of_injected(s: &str, end: usize, name: &str) -> usize {
+    let mut depth = 0usize;
+    let mut really = end;
+    for (is_open, _, tag_end) in tags_of(s, end..s.len(), name) {
+        if is_open {
+            depth += 1;
+        } else if depth == 0 {
+            really = tag_end;
+        } else {
+            depth -= 1;
+        }
+    }
+    really
+}
+
+/// The same for a block at the end: an opening that nothing closed before it is where it really begins.
+fn start_of_injected(s: &str, start: usize, name: &str) -> usize {
+    let mut depth = 0usize;
+    let mut really = start;
+    for (is_open, tag_start, _) in tags_of(s, 0..start, name).into_iter().rev() {
+        if !is_open {
+            depth += 1;
+        } else if depth == 0 {
+            really = tag_start;
+        } else {
+            depth -= 1;
+        }
+    }
+    really
 }
 
 /// The balanced end of a block. A first close alone may belong to a block inside a cut one.
@@ -535,7 +597,7 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
         {
             depth -= 1;
             if depth == 0 {
-                return Some(s[..pos].trim_end());
+                return Some(s[..start_of_injected(s, pos, name)].trim_end());
             }
         }
     }
