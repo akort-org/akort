@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use parking_lot::Mutex;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::launch::{Placement, PlacementGrant};
@@ -67,6 +67,8 @@ struct Started {
     messages: mpsc::UnboundedSender<Message>,
     /// Every live session has its row, so a missing row means that nothing ran.
     rows_complete: bool,
+    /// True once the keeper panicked; closed without that when it ended with the daemon.
+    crashed: watch::Receiver<bool>,
 }
 
 /// The keeper's side of [`Resources`].
@@ -204,16 +206,19 @@ pub(super) async fn start(
         tracing::error!(code = "resource_scopes_unreadable", %error, "launch rows could not be brought up to date");
     }
     let (messages, inbox) = mpsc::unbounded_channel();
+    let (crash, crashed) = watch::channel(false);
     let started = Started {
         host: host.clone(),
         messages,
         rows_complete: rows.is_ok(),
+        crashed,
     };
     if mailbox.started.set(started).is_err() {
         return Err("the memory limit keeper is already running".to_owned());
     }
     let (ready, first_pass) = oneshot::channel();
-    tokio::spawn(task::Task::new(resources, host, inbox).run(ready));
+    let keeper = tokio::spawn(task::Task::new(resources, host, inbox).run(ready));
+    tokio::spawn(report_crash(keeper, crash));
     first_pass
         .await
         .map_err(|_| "the memory limit keeper stopped in its first pass".to_owned())?;
@@ -238,8 +243,30 @@ async fn first_rows(resources: &Resources, host: &Arc<dyn ResourceHost>) -> Resu
     .await
 }
 
-fn stopped<E>(_: E) -> PermitError {
+/// The keeper returns when nobody can ask it any more and is cancelled with the runtime; only a panic is a crash.
+async fn report_crash(keeper: JoinHandle<()>, crash: watch::Sender<bool>) {
+    if let Err(error) = keeper.await
+        && error.is_panic()
+    {
+        tracing::error!(code = "resource_keeper_stopped", %error, "memory limits stopped working; launches are refused until Akort is restarted");
+        crash.send_replace(true);
+    }
+}
+
+fn shutting_down() -> PermitError {
     PermitError::Refused("Akort is shutting down, so nothing new is started".to_owned())
+}
+
+/// Why the keeper no longer answers; waits until its end is known.
+async fn stopped(started: &Started) -> PermitError {
+    let mut crashed = started.crashed.clone();
+    if crashed.wait_for(|crashed| *crashed).await.is_ok() {
+        return PermitError::Refused(
+            "Memory limits stopped working, so nothing new is started. Restart Akort to continue."
+                .to_owned(),
+        );
+    }
+    shutting_down()
 }
 
 /// Cancel-safe at every await: the permit inside goes back through its `Drop`.
@@ -250,15 +277,21 @@ pub(super) async fn permit(resources: &Resources, who: Launch) -> Result<Permit,
         ));
     };
     let (reply, answer) = oneshot::channel();
-    started
+    if started
         .messages
         .send(Message::Reserve { who, reply })
-        .map_err(stopped)?;
+        .is_err()
+    {
+        return Err(stopped(started).await);
+    }
+    let Ok(offer) = answer.await else {
+        return Err(stopped(started).await);
+    };
     let Offer {
         mut permit,
         row,
         placement,
-    } = answer.await.map_err(stopped)??;
+    } = offer?;
     if let Some(row) = row {
         let host = started.host.clone();
         let undecided: BTreeSet<String> = resources.keeper.ledger.undecided();

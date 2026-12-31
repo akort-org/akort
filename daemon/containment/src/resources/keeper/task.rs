@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use super::ledger::{Ledger, Out};
 use super::world::World;
-use super::{Message, Offer, Permit, Returned, Signals, States, records_rows, report};
+use super::{
+    Message, Offer, Permit, Returned, Signals, States, records_rows, report, shutting_down,
+};
 use crate::process::ProcfsHost;
 use crate::resources::launch::{LaunchPrefix, Placement};
 use crate::resources::limits::{self, Home, Slice, Step};
@@ -406,9 +408,7 @@ impl Task {
     }
 
     async fn offer(&mut self, who: Launch) -> Result<Offer, PermitError> {
-        let messages = self.messages.upgrade().ok_or_else(|| {
-            PermitError::Refused("Akort is shutting down, so nothing new is started".to_owned())
-        })?;
+        let messages = self.messages.upgrade().ok_or_else(shutting_down)?;
         let launch = Uuid::now_v7();
         let (project, agent, attempt) = match &who {
             Launch::Session { agent_id } | Launch::InProcess { agent_id } => {

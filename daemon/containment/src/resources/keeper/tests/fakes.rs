@@ -113,6 +113,8 @@ pub(in crate::resources) struct FakeHost {
     /// Writes wait for a permit here while a test holds them back.
     pub gate: Semaphore,
     pub writes_fail: Mutex<bool>,
+    /// The next question about an agent's project panics, inside the keeper's own task.
+    pub projects_panic: Mutex<bool>,
 }
 
 const OPEN: usize = 1 << 20;
@@ -127,6 +129,7 @@ impl FakeHost {
             without_project: Mutex::default(),
             gate: Semaphore::new(OPEN),
             writes_fail: Mutex::new(false),
+            projects_panic: Mutex::new(false),
         })
     }
 
@@ -158,6 +161,7 @@ impl FakeHost {
 
 impl ResourceHost for FakeHost {
     fn agent_project(&self, agent_id: &str) -> Option<String> {
+        assert!(!*self.projects_panic.lock(), "the project lookup broke");
         if self.without_project.lock().contains(agent_id) {
             return None;
         }
