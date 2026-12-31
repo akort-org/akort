@@ -244,7 +244,11 @@ fn only_the_first_metadata_describes_a_file() {
     long["payload"]["base_instructions"] = json!("x".repeat(MAX_JSONL_LINE_BYTES));
     home.write("long", 4, &(lines(&[long]) + &parent));
     let nameless = json!({"type": "session_meta", "payload": {"source": "cli"}});
-    home.write("nameless", 5, &(lines(&[nameless.clone()]) + &parent));
+    home.write(
+        "nameless",
+        5,
+        &(lines(std::slice::from_ref(&nameless)) + &parent),
+    );
     // The replay begins after the start of the file that is always read.
     let settled = [
         nameless,
