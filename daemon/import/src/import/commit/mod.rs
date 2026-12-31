@@ -48,7 +48,7 @@ impl<'a> CommitItems<'a> {
     }
 }
 
-fn source_display_name(kind: SourceKind) -> &'static str {
+pub(super) fn source_display_name(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::T3Code => "T3 Code",
         SourceKind::ClaudeCode => "Claude Code",

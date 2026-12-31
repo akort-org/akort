@@ -790,6 +790,7 @@ dependencies = [
  "akort-daemon-runtime",
  "akort-daemon-updater",
  "akort-daemon-workspace",
+ "akort-mesh",
  "akort-proto",
  "akort-providers",
  "akort-rpc",

@@ -57,6 +57,7 @@ pub fn remove_import(tx: &mut Tx, request: &v1::RemoveImportRequest) -> Decision
     remove_projects(tx, created)?;
     remove_mcp_servers(tx, created)?;
     remove_preferences(tx, &row)?;
+    remove_activity(tx, &row.id);
     save(tx, &row, from)
 }
 
@@ -167,6 +168,16 @@ fn remove_preferences(tx: &Tx, row: &ImportRow) -> Result<(), Rejection> {
         delete_meta(tx, IMPORT_PREFERENCES_META_KEY)?;
     }
     Ok(())
+}
+
+/// Deletes the journal rows this import owns; no eviction, so the floor stays as it is.
+fn remove_activity(tx: &mut Tx, import_id: &str) {
+    let rows = tx.rows::<v1::ActivityEvent>().iter();
+    let owned = rows.filter(|(_, row)| row.owning_manifest_id.as_deref() == Some(import_id));
+    let owned: Vec<String> = owned.map(|(id, _)| id.clone()).collect();
+    for id in owned {
+        tx.remove::<v1::ActivityEvent>(&id);
+    }
 }
 
 #[cfg(test)]

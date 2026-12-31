@@ -18,11 +18,12 @@ mod worktree_collapse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use akort_daemon_kernel::activity::{ActivityDraft, DraftAudience};
 use akort_daemon_kernel::ledger::expect_revision;
 use akort_daemon_workspace::harness::workspace::DIR_BINDING_KIND;
 #[cfg(any(test, feature = "test-support"))]
 use akort_daemon_workspace::harness::workspace::IMPORTED_WORKSPACE_KIND;
-use akort_proto::v1::{self};
+use akort_proto::v1::{self, ActivityKind, ActivitySeverity};
 
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bind_repo, project_bound_to};
@@ -30,8 +31,9 @@ use crate::error::{Rejection, invalid, not_found, revision_conflict, unsupported
 pub use crate::import_scope::{
     IMPORT_THREAD_PREFIX, ImportedThreadScope, encode_imported_author, parse_imported_author,
 };
+use crate::import_scope::{ImportOrigin, encode_import_origin, import_origin_key};
 use crate::storage::{Accepted, Decision, Tx};
-use commit::commit_snapshot;
+use commit::{commit_snapshot, source_display_name};
 use preview::{duplicates, preview_snapshot, snapshot_item_disposition};
 #[doc(hidden)]
 pub use removal::remove_import;
@@ -618,12 +620,83 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
     Ok(scan)
 }
 
-fn save(tx: &Tx, row: &ImportRow, from: State) -> Decision {
+/// The one place that writes and deletes the origins of an import's threads and projects.
+fn save(tx: &mut Tx, row: &ImportRow, from: State) -> Decision {
     store::update(tx.sql(), row, from, tx.now.timestamp_millis())?;
+    match row.state {
+        State::Committed => {
+            let origin = ImportOrigin {
+                import_id: row.id.clone(),
+                creator: row.actor.clone(),
+            };
+            write_origins(tx, row, &origin)?;
+            record_committed(tx, row, origin);
+        }
+        State::Removed => delete_origins(tx, row)?,
+        State::Previewed | State::Staged | State::Cancelled => {}
+    }
     Ok(Accepted::completed(
         row.record.revision(),
         manifest_ref(row),
     ))
+}
+
+/// The `meta` key of the origin of a created entity; only threads and projects have one.
+fn origin_key(created: &v1::Ref) -> Option<String> {
+    matches!(created.kind.as_str(), MISSIONS | PROJECTS)
+        .then(|| import_origin_key(&created.kind, &created.id))
+}
+
+fn origin_keys(row: &ImportRow) -> Result<String, Rejection> {
+    let keys: Vec<String> = row.record.created.iter().filter_map(origin_key).collect();
+    serde_json::to_string(&keys).map_err(|error| origins_failed(row, error))
+}
+
+fn origins_failed(row: &ImportRow, error: impl std::fmt::Display) -> Rejection {
+    tracing::error!(import = %row.id, %error, "the origins of an import cannot be stored; it is refused");
+    unsupported()
+}
+
+/// One statement for any number of threads, which all share one value.
+fn write_origins(tx: &Tx, row: &ImportRow, origin: &ImportOrigin) -> Result<(), Rejection> {
+    let value = encode_import_origin(origin).map_err(|error| origins_failed(row, error))?;
+    tx.sql()
+        .execute(
+            "INSERT INTO meta (key, value) SELECT value, ?2 FROM json_each(?1) WHERE TRUE
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [origin_keys(row)?, value],
+        )
+        .map_err(|error| origins_failed(row, error))?;
+    Ok(())
+}
+
+fn delete_origins(tx: &Tx, row: &ImportRow) -> Result<(), Rejection> {
+    tx.sql()
+        .execute(
+            "DELETE FROM meta WHERE key IN (SELECT value FROM json_each(?1))",
+            [origin_keys(row)?],
+        )
+        .map_err(|error| origins_failed(row, error))?;
+    Ok(())
+}
+
+fn record_committed(tx: &mut Tx, row: &ImportRow, origin: ImportOrigin) {
+    let mut draft = ActivityDraft::new(ActivityKind::ImportCommitted, ActivitySeverity::Success);
+    draft.audience = DraftAudience::Import(origin);
+    draft.subject = Some(tx.make_ref(MANIFESTS, &row.id, 0));
+    draft.subject_title = source_title(row).to_owned();
+    tx.record_activity(draft);
+}
+
+/// The folder's own name for a repo or folder, never its path; else the name of the source.
+fn source_title(row: &ImportRow) -> &str {
+    let folder = matches!(row.kind, SourceKind::Repo | SourceKind::Dir).then(|| {
+        let resolved = row.record.resolved_workspace_root.as_deref();
+        akort_host_fs::worktree::workspace_basename(resolved.unwrap_or(&row.path))
+    });
+    folder
+        .flatten()
+        .unwrap_or_else(|| source_display_name(row.kind))
 }
 
 fn manifest_ref(row: &ImportRow) -> Option<v1::Ref> {
@@ -737,6 +810,8 @@ fn create_transcript(
 #[doc(hidden)]
 pub mod test_support;
 
+#[cfg(test)]
+mod activity_tests;
 #[cfg(test)]
 mod open_then_history_tests;
 #[cfg(test)]

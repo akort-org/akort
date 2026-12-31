@@ -12,7 +12,7 @@ use akort_proto::v1;
 use rusqlite::Connection;
 
 use crate::error::{Rejection, unsupported};
-use crate::import::{AGENTS, MCP_SERVERS};
+use crate::import::{AGENTS, MCP_SERVERS, origin_key};
 use crate::state::TableEntity;
 use crate::storage::Tx;
 use state::{ENTITY_KINDS, STATE_FIELDS};
@@ -61,6 +61,7 @@ impl<'a> Footprint<'a> {
                 continue;
             }
             footprint.ids.insert(Cow::Borrowed(id));
+            footprint.own_meta.extend(origin_key(entity));
             if id.contains('/') {
                 footprint.slashed.push(id);
             }

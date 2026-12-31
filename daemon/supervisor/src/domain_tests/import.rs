@@ -21,6 +21,7 @@ use crate::test_support::TempDir;
 mod removal;
 mod reuse;
 mod t3_code;
+mod umcode_activity;
 mod umcode_removal;
 mod umcode_source;
 mod umcode_support;
