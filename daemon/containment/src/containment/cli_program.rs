@@ -5,7 +5,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
-use super::{ContainmentError, Mount, reject_state_dir_overlap, rejects_host_secret_exposure};
+use super::mounts::Mount;
+use super::{ContainmentError, reject_state_dir_overlap, rejects_host_secret_exposure};
 use crate::exec_path::is_executable_file;
 use crate::private_dirs::{exposes_home_top_level, exposes_private_dir};
 

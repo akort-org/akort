@@ -38,14 +38,6 @@ impl ContainmentPolicy {
         self
     }
 
-    /// The same policy for work that belongs to no session, such as a model list or a version probe.
-    pub fn outside_placements(&self) -> Self {
-        Self {
-            placements: None,
-            ..self.clone()
-        }
-    }
-
     /// Whether launches under this policy start in memory groups on this computer.
     pub fn places_launches(&self) -> bool {
         self.placements.as_ref().is_some_and(Placements::supported)

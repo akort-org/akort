@@ -28,7 +28,8 @@ fn read_project_slice(
     project_id: &str,
     state: Option<&ProjectState>,
 ) -> Result<Option<SliceUsage>, (String, std::io::Error)> {
-    let prefer_shared = state.is_none_or(|s| matches!(s.limit, LimitState::None | LimitState::Capped));
+    let prefer_shared =
+        state.is_none_or(|s| matches!(s.limit, LimitState::None | LimitState::Capped));
     let (primary, secondary) = if prefer_shared {
         (names.shared_child(project_id), names.own(project_id))
     } else {
@@ -36,9 +37,7 @@ fn read_project_slice(
     };
     match slices.read(&primary) {
         Ok(Some(usage)) => Ok(Some(usage)),
-        Ok(None) => slices
-            .read(&secondary)
-            .map_err(|error| (secondary, error)),
+        Ok(None) => slices.read(&secondary).map_err(|error| (secondary, error)),
         Err(error) => Err((primary, error)),
     }
 }

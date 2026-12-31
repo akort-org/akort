@@ -266,7 +266,7 @@ pub(super) fn worker_mounts(
 }
 
 #[cfg(target_os = "linux")]
-fn cli_scope<'a>(
+pub(super) fn cli_scope<'a>(
     planned: &'a [Mount],
     spec: &WorkerSandboxSpec,
     paths: &'a ValidatedPaths,

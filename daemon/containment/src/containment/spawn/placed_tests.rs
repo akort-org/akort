@@ -142,8 +142,10 @@ async fn a_launch_without_a_permit_is_refused_and_starts_nothing() {
     );
     assert_eq!(world.argv(), None);
 
-    let outside = policy.outside_placements();
-    assert!(outside.placements.is_none() && outside.allow_uncontained_local_workers);
+    let outside = ContainmentPolicy {
+        placements: None,
+        ..policy
+    };
     let (said, _) = output(launch(&outside, &world.spec(), "echo ran").unwrap()).await;
     assert_eq!((said.as_str(), world.argv()), ("ran\n", None));
 }

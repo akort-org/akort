@@ -61,7 +61,7 @@ pub(super) fn run(state_dir: &Path) -> Result<Support, Unavailable> {
     let manager = tools
         .manager_group(left(steps_end))
         .map_err(at("user_manager"))?;
-    exercise(&tools, &names.for_probe(Uuid::new_v4()), &manager, started)?;
+    exercise(&tools, &names.for_probe(Uuid::now_v7()), &manager, started)?;
     Ok(Support {
         slices: Arc::new(SystemdSlices::new(tools.clone(), names.clone(), &manager)),
         tools,
@@ -81,7 +81,7 @@ pub(super) fn exercise(
     let steps_end = started + STEPS_LIMIT;
     let placement = Placement {
         slice: names.own("probe"),
-        unit: names.session("probe", Uuid::new_v4()),
+        unit: names.session("probe", Uuid::now_v7()),
     };
     let tested = try_steps(tools, &slices(steps_end), &placement, steps_end);
     let cleaned = clean_up(&slices(steps_end + CLEANUP_LIMIT), &placement).map_err(at("cleanup"));
@@ -241,7 +241,7 @@ impl Launched {
     }
 
     fn check_job_group(&mut self, scope: &Path, deadline: Instant) -> io::Result<()> {
-        let job = scope.join(format!("job-{}", Uuid::new_v4().simple()));
+        let job = scope.join(format!("job-{}", Uuid::now_v7().simple()));
         std::fs::create_dir(&job)?;
         writeln!(self.stdin, "{}", job.display())?;
         if self.line(deadline)? != "joined" {

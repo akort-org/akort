@@ -108,7 +108,7 @@ mod with_systemd {
     impl Rig {
         fn new() -> Option<Self> {
             let (tools, manager) = real_host()?;
-            let names = Names::new(Path::new(&format!("/test/{}", Uuid::new_v4())));
+            let names = Names::new(Path::new(&format!("/test/{}", Uuid::now_v7())));
             Some(Self {
                 slices: SystemdSlices::new(tools.clone(), names.clone(), &manager),
                 tools,
@@ -177,7 +177,7 @@ mod with_systemd {
     #[test]
     fn scopes_are_found_by_prefix_and_ended_one_by_one() {
         let Some(rig) = Rig::new() else { return };
-        let unit = rig.names.session("agent", Uuid::new_v4());
+        let unit = rig.names.session("agent", Uuid::now_v7());
         let second = format!("{}-2.scope", unit_stem(&unit));
         let mut children = [rig.sleeper(&unit), rig.sleeper(&second)];
         let own = rig.names.own("proj");

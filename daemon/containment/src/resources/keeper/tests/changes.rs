@@ -160,8 +160,8 @@ async fn t8_two_updates_race_against_ten_launches() {
     let rig = Arc::new(Rig::started(&[]).await);
     let mut launches = tokio::task::JoinSet::new();
     for agent in 0..10 {
-        let rig = rig.clone();
-        launches.spawn(async move { rig.launch(&format!("p-{agent}")).await });
+        let launcher = rig.clone();
+        launches.spawn(async move { launcher.launch(&format!("p-{agent}")).await });
         if agent == 3 {
             rig.wish(&[("p", 20)]);
         }

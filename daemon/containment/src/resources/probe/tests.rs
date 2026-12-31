@@ -107,7 +107,7 @@ mod with_systemd {
             return;
         };
         assert!(started.elapsed() < Duration::from_secs(6));
-        let names = Names::new(Path::new(&format!("/test/{}", Uuid::new_v4())));
+        let names = Names::new(Path::new(&format!("/test/{}", Uuid::now_v7())));
         host::exercise(&tools, &names, &manager, Instant::now()).unwrap();
         assert_nothing_left(&names, &tools, &manager);
     }
@@ -134,7 +134,7 @@ mod with_systemd {
             ("scope", broken(|tools| tools.mkdir = "/bin/false".into())),
         ];
         for (step, broken) in cases {
-            let names = Names::new(Path::new(&format!("/test/{}", Uuid::new_v4())));
+            let names = Names::new(Path::new(&format!("/test/{}", Uuid::now_v7())));
             let failed = host::exercise(&broken, &names, &manager, Instant::now()).unwrap_err();
             assert_eq!(failed.step, step, "{failed}");
             assert_nothing_left(&names, &tools, &manager);

@@ -2,8 +2,9 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::process::Output;
 
 use super::*;
+use crate::containment::mounts::cli_scope;
 use crate::containment::{
-    ContainmentMode, ContainmentPolicy, SpawnIo, WorkerSandboxSpec, cli_scope, collect_sandbox_env,
+    ContainmentMode, ContainmentPolicy, SpawnIo, WorkerSandboxSpec, collect_sandbox_env,
     ensure_agent_socket_dir, hidden_program, is_os_ro_mounted, launch_contained, os_ro_mounts,
     planned_bwrap_mount_args, probe_containment_available, validate_spec,
 };
