@@ -172,7 +172,14 @@ impl DesktopSession {
             }
             "w2-command-center-drawer" => {
                 self.dev_mode = false;
-                self.active_mission_id = MISSION_LIVE.to_owned();
+                if self.shadow.is_some() {
+                    self.active_mission_id = MISSION_LIVE.to_owned();
+                } else {
+                    tracing::warn!(
+                        stem = view_stem,
+                        "keeping the current thread; the Atlas thread exists only on the simulated host"
+                    );
+                }
                 self.seed_command_center(view_stem);
                 self.center.drawer_open = true;
             }
@@ -465,6 +472,66 @@ mod tests {
 
             s.apply_initial_view("w2-tree").unwrap();
             assert!(s.snapshot.activity.rows.contains_key(&unseeded));
+        });
+    }
+
+    #[gpui::test]
+    fn without_a_shadow_the_drawer_board_keeps_the_current_thread(cx: &mut TestAppContext) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            s.shadow = None;
+            s.active_mission_id = "real-daemon-thread".to_owned();
+            s.apply_initial_view("w2-command-center-drawer").unwrap();
+            assert_eq!(s.active_mission_id, "real-daemon-thread");
+            assert!(s.center.drawer_open);
+            assert!(s.center.captured_events.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn switching_boards_after_a_partial_arrival_deletes_all_seeded_rows_and_marks(
+        cx: &mut TestAppContext,
+    ) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            let shadow = s.shadow.clone().expect("test session uses shadow");
+            let seeded_ids = {
+                // Entering the runtime makes `read_from_host` skip waiting, leaving arrival partial.
+                let _guard = s.rt.enter();
+                s.apply_initial_view("w2-command-center-drawer").unwrap();
+                s.center.captured_events.clone()
+            };
+            assert_eq!(seeded_ids.len(), 6);
+            // Wait for at least two rows so the snapshot holds a partial subset before switching.
+            let subset = [seeded_ids[0].clone(), seeded_ids[1].clone()];
+            s.wait_for_events("partial", move |snapshot| {
+                subset
+                    .iter()
+                    .all(|id| snapshot.activity.rows.contains_key(id))
+            });
+            let mut partial = (*s.snapshot).clone();
+            for id in &seeded_ids[2..] {
+                Arc::make_mut(&mut partial.activity).rows.remove(id);
+            }
+            s.snapshot = Arc::new(partial);
+            let marks = Arc::make_mut(&mut s.center.marks);
+            for id in &seeded_ids[..3] {
+                marks.read.insert(id.clone());
+            }
+            for id in &seeded_ids[3..] {
+                marks.dismissed.insert(id.clone());
+            }
+
+            s.apply_initial_view("w2-tree").unwrap();
+            for id in &seeded_ids {
+                assert!(
+                    !shadow.delete_activity(id),
+                    "seeded row {id} should already be gone from the host journal"
+                );
+                assert!(!s.snapshot.activity.rows.contains_key(id));
+                assert!(!s.center.marks.is_read(id));
+                assert!(!s.center.marks.is_dismissed(id));
+            }
         });
     }
 }
