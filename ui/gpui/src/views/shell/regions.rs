@@ -15,6 +15,7 @@ use akort_ui_session::session::{DesktopSession, SessionEvent};
 
 use super::{ShellUiState, layout_for};
 use crate::views::command_center::keys::CenterUi;
+use crate::views::overlays::Covers;
 
 pub(super) use bodies::{Center, Chat, Header, Overlays, Panel, Rail, RegionBody, Status};
 pub(super) use frame::{Part, Reporters, Splitter, arrange};
@@ -106,6 +107,7 @@ pub(super) struct SharedUi<'a> {
     pub(super) shell: &'a Entity<ShellUiState>,
     pub(super) coordinator: &'a Entity<CoordinatorUiState>,
     pub(super) center: &'a Entity<CenterUi>,
+    pub(super) covers: &'a Covers,
 }
 
 /// Every region of one main window.
@@ -133,6 +135,7 @@ impl Regions {
             shell: shell_ui,
             coordinator: coordinator_ui,
             center: center_ui,
+            covers,
         } = *ui;
         let rail = |in_drawer, cx: &mut App| {
             let body = Rail::new(Some(shell_ui.clone()), in_drawer);
@@ -147,6 +150,7 @@ impl Regions {
             window_id: Some(window.window_handle().window_id()),
             palette_focus: Some(palette_focus.clone()),
             overlay_focus: Some(overlay_focus.clone()),
+            covers: covers.clone(),
         };
         Self {
             rail: rail(false, cx),

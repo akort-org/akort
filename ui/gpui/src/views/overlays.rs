@@ -24,6 +24,7 @@ use akort_ui_settings::settings::{self, SearchTarget};
 mod account_popover;
 mod action_prompt;
 mod context_menu;
+mod covers;
 mod folder_picker;
 mod import_modal;
 mod new_thread;
@@ -38,6 +39,7 @@ mod thread_recency;
 mod toasts;
 
 pub(crate) use action_prompt::prompt_severity;
+pub(crate) use covers::Covers;
 pub use context_menu::handle_context_menu_key_for_window;
 pub(crate) use folder_picker::{
     next_project_id, resolve_selected_project, validate_submission_selection,
@@ -256,7 +258,7 @@ pub fn render_overlays_for_window(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if is_main_window {
-        return render_main_overlays(session, layout, window_id, palette_focus, None, cx);
+        return render_main_overlays(session, layout, window_id, palette_focus, None, &Covers::default(), cx);
     }
     #[cfg(test)]
     akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
@@ -270,10 +272,12 @@ pub(crate) fn render_main_overlays(
     window_id: Option<WindowId>,
     palette_focus: Option<&FocusHandle>,
     mut shell_menu: Option<AnyElement>,
+    covers: &Covers,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     #[cfg(test)]
     akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
+    covers.begin_render();
     sync_palette_lifecycle(session, cx);
     new_thread::sync_new_thread_lifecycle(session, cx);
     route_picker::sync_route_picker_lifecycle(session, cx);
@@ -282,7 +286,7 @@ pub(crate) fn render_main_overlays(
     let mut layers: Vec<AnyElement> = Vec::new();
     for target in DismissTarget::LAYERS.into_iter().rev() {
         match target {
-            DismissTarget::RecoveryDrawer => layers.extend(render_banners(session, layout, cx)),
+            DismissTarget::RecoveryDrawer => layers.extend(render_banners(session, layout, covers, cx)),
             DismissTarget::ShellDropdown => layers.extend(shell_menu.take()),
             DismissTarget::ActionPromptModal => {
                 layers.extend(action_prompt::render_action_prompt_modal(
@@ -318,7 +322,7 @@ pub(crate) fn render_main_overlays(
             }
             DismissTarget::ContextMenu => {
                 if !session.toasts.is_empty() {
-                    layers.push(toasts::render_toasts(session, layout, cx));
+                    layers.push(toasts::render_toasts(session, layout, covers, cx));
                 }
                 layers.extend(render_context_layer(session, layout, window_id, true, cx));
             }
@@ -357,13 +361,14 @@ fn stack(layers: impl IntoIterator<Item = AnyElement>) -> AnyElement {
 fn render_banners(
     session: &DesktopSession,
     layout: &LayoutRects,
+    covers: &Covers,
     cx: &mut Context<DesktopSession>,
 ) -> impl Iterator<Item = AnyElement> + use<> {
     let recovery = session.shown_recovery_banner();
     let banner = recovery
         .as_ref()
-        .map(|banner| recovery_banner::render_recovery_banner(session, layout, banner, cx));
-    let prompt = action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), cx);
+        .map(|banner| recovery_banner::render_recovery_banner(session, layout, banner, covers, cx));
+    let prompt = action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), covers, cx);
     banner.into_iter().chain(prompt)
 }
 

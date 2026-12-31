@@ -51,6 +51,7 @@ impl RootView {
         let layers = WindowLayers {
             shell: Some(shell_ui.clone()),
             window_id: Some(main_window_id),
+            covers: Default::default(),
         };
         let center_ui = CenterUi::open(&session, layers.clone(), cx);
         let center_focus = center_ui.read(cx).focus.clone();
@@ -120,6 +121,7 @@ impl RootView {
                 shell: &shell_ui,
                 coordinator: &coordinator_ui,
                 center: &center_ui,
+                covers: &layers.covers,
             },
             &palette_focus,
             &overlay_focus,
@@ -181,6 +183,10 @@ impl RootView {
         let drawer_covered =
             covers_all || model.top_overlay != Some(DismissTarget::CommandCenterDrawer);
         Reporters {
+            covers: self.layers.covers.clone(),
+            press_watch: model
+                .center_open
+                .then(|| center_keys::press_watch(&self.center_ui)),
             page_covered: covers_all || self.page_overlay(window, cx).is_some(),
             center: model
                 .center_open

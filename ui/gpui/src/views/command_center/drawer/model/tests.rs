@@ -1,5 +1,8 @@
+use gpui::TestAppContext;
+
 use super::*;
 use akort_ui_session::command_center::{EventClass, Jump, Progress, RecentItem, Severity};
+use akort_ui_session::test_support::test_session;
 
 fn recovery(id: &str) -> Need {
     Need::Recovery {
@@ -37,8 +40,12 @@ fn event(id: u64) -> RecentItem {
     }
 }
 
-fn recent(listed: u64, total: usize, hidden_unread_failures: usize) -> Rc<RecentView> {
-    Rc::new(RecentView {
+fn shown(view: RecentView) -> Rc<RecentSection> {
+    Rc::new(RecentSection { view, clearable: 0 })
+}
+
+fn recent(listed: u64, total: usize, hidden_unread_failures: usize) -> Rc<RecentSection> {
+    shown(RecentView {
         items: (0..listed).map(event).collect(),
         total_items: total,
         hidden_unread_failures,
@@ -59,10 +66,14 @@ fn an_empty_model_says_all_quiet_and_nothing_else() {
 #[test]
 fn sections_keep_their_order_and_name_what_they_leave_out() {
     let model = CenterModel {
-        needs: vec![recovery("a")],
-        needs_total: 4,
-        ongoing: vec![ongoing(OngoingKey::Update)],
-        ongoing_total: 1,
+        needs: Rc::new(NeedsSection {
+            items: vec![recovery("a")],
+            total: 4,
+        }),
+        ongoing: Rc::new(OngoingSection {
+            items: vec![ongoing(OngoingKey::Update)],
+            total: 1,
+        }),
         recent: recent(2, 9, 3),
         ..Default::default()
     };
@@ -86,7 +97,7 @@ fn sections_keep_their_order_and_name_what_they_leave_out() {
 #[test]
 fn a_journal_that_did_not_load_shows_without_events() {
     let model = CenterModel {
-        recent: Rc::new(RecentView {
+        recent: shown(RecentView {
             load_failed: true,
             ..Default::default()
         }),
@@ -101,10 +112,10 @@ fn a_journal_that_did_not_load_shows_without_events() {
 #[test]
 fn the_oldest_date_ends_a_list_that_is_complete() {
     let with_date = |total| {
-        let mut view = Rc::unwrap_or_clone(recent(1, total, 0));
+        let mut view = recent(1, total, 0).view.clone();
         view.showing_since = Some("Showing events since 12 May".to_owned());
         let model = CenterModel {
-            recent: Rc::new(view),
+            recent: shown(view),
             ..Default::default()
         };
         lines(&model).pop()
@@ -121,4 +132,45 @@ fn jobs_and_threads_are_cut_apart() {
     assert_eq!(cut.len(), DRAWER_MAX_JOBS + DRAWER_MAX_THREADS);
     assert!(!cut[..DRAWER_MAX_JOBS].iter().any(is_thread));
     assert!(cut[DRAWER_MAX_JOBS..].iter().all(is_thread));
+}
+
+#[gpui::test]
+fn unchanged_inputs_give_the_same_sections_and_each_change_only_its_own(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    let kept = SectionCache::default();
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        let changed = |s: &DesktopSession, before: &CenterModel| {
+            let now = CenterModel::of(s, &kept, false);
+            let changed = (
+                !Rc::ptr_eq(&now.needs, &before.needs),
+                !Rc::ptr_eq(&now.ongoing, &before.ongoing),
+                !Rc::ptr_eq(&now.recent, &before.recent),
+            );
+            (now, changed)
+        };
+        let first = CenterModel::of(s, &kept, false);
+        let (_, same) = changed(s, &first);
+        assert_eq!(same, (false, false, false));
+
+        s.publish_edit_for_test(|_| {}, cx);
+        let (model, same) = changed(s, &first);
+        assert_eq!(same, (false, false, false), "a publish without a change");
+
+        s.publish_edit_for_test(|next| _ = Arc::make_mut(&mut next.activity), cx);
+        let (model, events) = changed(s, &model);
+        assert_eq!(events, (false, false, true));
+
+        s.publish_edit_for_test(|next| _ = Arc::make_mut(&mut next.requests), cx);
+        let (model, requests) = changed(s, &model);
+        assert_eq!(requests, (true, false, false));
+
+        s.publish_edit_for_test(|next| _ = Arc::make_mut(&mut next.waves), cx);
+        let (model, waves) = changed(s, &model);
+        assert_eq!(waves, (false, true, false));
+
+        s.active_mission_id = "another".to_owned();
+        let (_, thread) = changed(s, &model);
+        assert_eq!(thread, (true, false, false));
+    });
 }

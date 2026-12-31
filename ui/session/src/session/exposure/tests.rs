@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::{ActivityFeed, StoreSnapshot};
-use gpui::{Entity, TestAppContext, px};
+use gpui::{Bounds, Entity, Pixels, TestAppContext, point, px, size};
 
 use super::{RecentOnScreen, RecentSurface};
 use crate::command_center::{EventKey, RecentFilter, RecentQuery, pulse, recent};
-use crate::session::{DesktopSession, ExposedRows, Failure};
+use crate::session::{DesktopSession, ExposedRows, Failure, SessionEvent};
 use crate::test_support::test_session;
 use crate::v1;
 
@@ -62,17 +62,19 @@ fn session_with(cx: &mut TestAppContext, rows: Vec<v1::ActivityEvent>) -> Entity
     session
 }
 
+fn rect(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
+    Bounds::new(point(px(left), px(top)), size(px(width), px(height)))
+}
+
 /// Four whole rows fit: 44 px high, 48 px apart.
 fn list() -> RecentOnScreen {
     RecentOnScreen {
         surface: RecentSurface::Drawer,
         query: RecentQuery::default(),
-        first_row_top: Some(px(100.0)),
-        row_height: px(44.0),
+        first_row: Some(rect(0.0, 100.0, 320.0, 44.0)),
         row_stride: px(48.0),
-        row_width: px(320.0),
-        visible_width: px(320.0),
-        visible: Some((px(100.0), px(292.0))),
+        visible: Some(rect(0.0, 100.0, 320.0, 192.0)),
+        covers: Vec::new(),
         window_active: true,
         covered: false,
     }
@@ -109,7 +111,7 @@ fn wait(cx: &mut TestAppContext, by: Duration) {
 fn a_row_is_shown_when_half_of_its_place_is_inside() {
     let at = |first: f32, index| {
         let list = RecentOnScreen {
-            first_row_top: Some(px(first)),
+            first_row: Some(rect(0.0, first, 320.0, 44.0)),
             ..list()
         };
         list.shows_row(index)
@@ -121,19 +123,45 @@ fn a_row_is_shown_when_half_of_its_place_is_inside() {
     assert!(at(270.0, 0), "exactly half below");
     assert!(!at(271.0, 0));
     let low = RecentOnScreen {
-        visible: Some((px(100.0), px(121.0))),
+        visible: Some(rect(0.0, 100.0, 320.0, 21.0)),
         ..list()
     };
     assert!(!low.shows_row(0), "a scroll area lower than half a row");
     let cut_off = |visible: f32| {
         let list = RecentOnScreen {
-            visible_width: px(visible),
+            visible: Some(rect(0.0, 100.0, visible, 192.0)),
             ..list()
         };
         list.shows_row(0)
     };
     assert!(cut_off(160.0), "exactly half of its width");
     assert!(!cut_off(159.0));
+}
+
+#[test]
+fn what_banners_and_toasts_hide_of_a_row_does_not_count() {
+    let under = |covers: &[Bounds<Pixels>], index| {
+        let list = RecentOnScreen {
+            covers: covers.to_vec(),
+            ..list()
+        };
+        list.shows_row(index)
+    };
+    let half = rect(160.0, 100.0, 400.0, 44.0);
+    assert!(under(&[half], 0), "half of it is free");
+    let more = rect(159.0, 100.0, 400.0, 44.0);
+    assert!(!under(&[more], 0));
+    assert!(under(&[more], 1), "the row below is free");
+    let quarter = rect(0.0, 100.0, 160.0, 22.0);
+    assert!(under(&[quarter, quarter], 0), "a shared part counts once");
+    assert!(!under(&[half, quarter], 0));
+
+    let low = RecentOnScreen {
+        visible: Some(rect(0.0, 100.0, 320.0, 22.0)),
+        covers: vec![rect(0.0, 100.0, 1.0, 1.0)],
+        ..list()
+    };
+    assert!(!low.shows_row(0), "clip and cover add up");
 }
 
 #[gpui::test]
@@ -233,13 +261,17 @@ fn closing_the_list_shows_what_was_held(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_error_that_lands_out_of_sight_shows_its_toast_at_once(cx: &mut TestAppContext) {
-    let edits: [(&str, fn(&mut RecentOnScreen)); 9] = [
-        ("cut off sideways", |l| l.visible_width = px(100.0)),
-        ("scrolled away", |l| l.first_row_top = Some(px(0.0))),
-        ("only the heading is visible", |l| {
-            l.first_row_top = Some(px(280.0));
+    let edits: [(&str, fn(&mut RecentOnScreen)); 10] = [
+        ("cut off sideways", |l| {
+            l.visible = Some(rect(0.0, 100.0, 100.0, 192.0));
         }),
-        ("no row was drawn", |l| l.first_row_top = None),
+        ("scrolled away", |l| {
+            l.first_row = Some(rect(0.0, 0.0, 320.0, 44.0));
+        }),
+        ("only the heading is visible", |l| {
+            l.first_row = Some(rect(0.0, 280.0, 320.0, 44.0));
+        }),
+        ("no row was drawn", |l| l.first_row = None),
         ("filtered out", |l| l.query.filter = RecentFilter::Routes),
         ("beyond the limit", |l| l.query.limit = Some(0)),
         ("only a project is listed", |l| {
@@ -247,6 +279,9 @@ fn an_error_that_lands_out_of_sight_shows_its_toast_at_once(cx: &mut TestAppCont
         }),
         ("another window is active", |l| l.window_active = false),
         ("covered", |l| l.covered = true),
+        ("under a banner", |l| {
+            l.covers = vec![rect(100.0, 90.0, 300.0, 100.0)];
+        }),
     ];
     for (name, edit) in edits {
         let session = session_with(cx, Vec::new());
@@ -448,4 +483,31 @@ fn marks_and_log_are_replaced_only_when_they_change(cx: &mut TestAppContext) {
         assert!(!Arc::ptr_eq(&marks, &s.center.marks));
         assert!(!Arc::ptr_eq(&log, &s.center.log));
     });
+}
+
+#[gpui::test]
+fn a_change_of_marks_alone_is_no_notify(cx: &mut TestAppContext) {
+    let session = session_with(cx, vec![failed_agent(1, "m1", 0), failed_agent(2, "m2", 0)]);
+    let heard = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    let _listen = cx.update(|cx| {
+        let (notified, told) = (heard.clone(), heard.clone());
+        [
+            cx.observe(&session, move |_, _| {
+                notified.set((notified.get().0 + 1, notified.get().1));
+            }),
+            cx.subscribe(&session, move |_, SessionEvent::StoreChanged, _| {
+                told.set((told.get().0, told.get().1 + 1));
+            }),
+        ]
+    });
+    let (one, two) = (EventKey::Host(row_id(1)), EventKey::Host(row_id(2)));
+    session.update(cx, |s, cx| s.note_exposed(events([one.clone()]), cx));
+    cx.run_until_parked();
+    assert_eq!(heard.get(), (0, 1), "read");
+    session.update(cx, |s, cx| s.note_exposed(events([one]), cx));
+    cx.run_until_parked();
+    assert_eq!(heard.get(), (0, 1), "read before");
+    session.update(cx, |s, cx| s.dismiss_event(&[two], cx));
+    cx.run_until_parked();
+    assert_eq!(heard.get(), (0, 2), "dismissed");
 }

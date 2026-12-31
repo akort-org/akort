@@ -9,25 +9,20 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, EntityId, IntoElement, ParentElement, Pixels, Point, ScrollHandle,
-    Size, Styled, Window, canvas, div, px,
+    Size, Styled, Window, canvas, div, point, px, size,
 };
 
-use akort_ui_session::command_center::EventKey;
-use akort_ui_session::session::ExposedRows;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct VisibleRange {
-    pub top: f32,
-    pub bottom: f32,
-}
+use super::rows::EVENT_ROW_H;
+use crate::views::overlays::Covers;
+use akort_ui_session::command_center::{EventKey, RecentQuery};
+use akort_ui_session::session::{ExposedRows, RecentOnScreen, RecentSurface, is_row_on_screen};
 
 /// Where the row at index 0 sits, derived from the first event row that was painted.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct FirstEvent {
+    pub left: f32,
     pub top: f32,
     pub width: f32,
-    /// The part of `width` inside the scroll area and every clip around it.
-    pub visible_width: f32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -36,9 +31,37 @@ pub(crate) struct ExposureReport {
     /// Requests that were built, also if they were covered or less than half visible.
     pub drawn_requests: BTreeSet<String>,
     pub first_event: Option<FirstEvent>,
-    pub visible_range: Option<VisibleRange>,
+    /// The scroll area inside every clip around it.
+    pub visible: Option<Bounds<Pixels>>,
+    /// Banners and toasts over the window.
+    pub covers: Vec<Bounds<Pixels>>,
     pub window_active: bool,
     pub covered: bool,
+}
+
+impl ExposureReport {
+    /// What the session needs to tell where a new row of this Recent list would land.
+    pub(crate) fn recent(
+        &self,
+        surface: RecentSurface,
+        query: RecentQuery,
+        row_stride: f32,
+    ) -> RecentOnScreen {
+        let place = |first: FirstEvent| {
+            let row = size(px(first.width), px(EVENT_ROW_H));
+            Bounds::new(point(px(first.left), px(first.top)), row)
+        };
+        RecentOnScreen {
+            surface,
+            query,
+            first_row: self.first_event.map(place),
+            row_stride: px(row_stride),
+            visible: self.visible,
+            covers: self.covers.clone(),
+            window_active: self.window_active,
+            covered: self.covered,
+        }
+    }
 }
 
 /// The scroll area and window as they were while a row was laid out.
@@ -66,15 +89,48 @@ struct PaintedList {
     layout: ListLayout,
     /// The layout changed between two probes, so positions and offset do not belong together.
     is_torn: bool,
-    visible_range: Option<VisibleRange>,
+    visible: Option<Bounds<Pixels>>,
     first_event: Option<(usize, FirstEvent)>,
-    rows: ExposedRows,
-    drawn_requests: BTreeSet<String>,
+    rows: Vec<PaintedRow>,
+}
+
+struct PaintedRow {
+    bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+    shows: Shows,
+}
+
+enum Shows {
+    Request(String),
+    Events(Vec<EventKey>),
 }
 
 impl PaintedList {
     fn still_fits(&self, window: &Window) -> bool {
         !self.is_torn && ListLayout::of(&self.scroll, window) == self.layout
+    }
+
+    /// The rows on screen beside `covers`.
+    fn exposed(&self, covers: &[Bounds<Pixels>]) -> ExposedRows {
+        let mut exposed = ExposedRows::default();
+        let on_screen = |row: &&PaintedRow| is_row_on_screen(row.bounds, row.clip, covers);
+        for row in self.rows.iter().filter(on_screen) {
+            match &row.shows {
+                Shows::Request(id) => {
+                    exposed.requests.insert(id.clone());
+                }
+                Shows::Events(keys) => exposed.events.extend(keys.iter().cloned()),
+            }
+        }
+        exposed
+    }
+
+    fn drawn_requests(&self) -> BTreeSet<String> {
+        let requests = self.rows.iter().filter_map(|row| match &row.shows {
+            Shows::Request(id) => Some(id.clone()),
+            Shows::Events(_) => None,
+        });
+        requests.collect()
     }
 }
 
@@ -127,18 +183,20 @@ impl ExposureTracker {
         }
     }
 
-    /// Place after the list and outside every cached view, so that it paints in each frame that shows the list.
+    /// Place after the list and the overlays, outside every cached view, so that it paints in each frame that shows the list.
+    /// `covered`: a layer lies over the whole list; `covers`: what lies over parts of the window.
     /// It repaints a list whose scroll or size no longer fits; after `invalidate_geometry` the owner must notify.
     pub(crate) fn reporter(
         &self,
         covered: bool,
+        covers: &Covers,
         on_report: impl FnOnce(ExposureReport, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let tracker = self.clone();
+        let (tracker, covers) = (self.clone(), covers.clone());
         canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
-                let seen = tracker.observe(covered, window);
+                let seen = tracker.observe(covered, covers.places(), window);
                 // A notify during a draw schedules no frame, so everything follows after the draw.
                 window.defer(cx, move |window, cx| {
                     if let Some(report) = seen.and_then(|seen| tracker.deliver(seen, window)) {
@@ -164,7 +222,12 @@ impl ExposureTracker {
         outdated.map(|list| list.view)
     }
 
-    fn observe(&self, covered: bool, window: &Window) -> Option<Observation> {
+    fn observe(
+        &self,
+        covered: bool,
+        covers: Vec<Bounds<Pixels>>,
+        window: &Window,
+    ) -> Option<Observation> {
         let state = self.state.borrow();
         let painted = state
             .painted
@@ -172,7 +235,7 @@ impl ExposureTracker {
             .filter(|list| list.still_fits(window))?;
         let window_active = window.is_window_active();
         let exposed = if window_active && !covered {
-            painted.rows.clone()
+            painted.exposed(&covers)
         } else {
             ExposedRows::default()
         };
@@ -180,9 +243,10 @@ impl ExposureTracker {
             revision: state.revision,
             report: ExposureReport {
                 exposed,
-                drawn_requests: painted.drawn_requests.clone(),
+                drawn_requests: painted.drawn_requests(),
                 first_event: painted.first_event.map(|(_, event)| event),
-                visible_range: painted.visible_range,
+                visible: painted.visible,
+                covers,
                 window_active,
                 covered,
             },
@@ -216,12 +280,7 @@ pub(crate) struct ExposureFrame {
 
 impl ExposureFrame {
     pub(crate) fn track_request(&self, request_id: String, content: AnyElement) -> AnyElement {
-        self.probe_row(content, move |list, _, is_visible| {
-            if is_visible {
-                list.rows.requests.insert(request_id.clone());
-            }
-            list.drawn_requests.insert(request_id);
-        })
+        self.probe_row(content, None, Shows::Request(request_id))
     }
 
     pub(crate) fn track_event(
@@ -230,14 +289,7 @@ impl ExposureFrame {
         keys: &[EventKey],
         content: AnyElement,
     ) -> AnyElement {
-        let keys = keys.to_vec();
-        let stride = self.event_stride;
-        self.probe_row(content, move |list, row, is_visible| {
-            list.note_event(index, stride, row);
-            if is_visible {
-                list.rows.events.extend(keys);
-            }
-        })
+        self.probe_row(content, Some(index), Shows::Events(keys.to_vec()))
     }
 
     /// Reports the scroll area, also of a list without rows. Place it first in the scroll area, or beside and after a `uniform_list`.
@@ -248,7 +300,7 @@ impl ExposureFrame {
             move |_, _, window, _| {
                 let mask = window.content_mask().bounds;
                 painted.record(|list| {
-                    list.visible_range = visible_range(list.layout.bounds.intersect(&mask));
+                    list.visible = non_empty(list.layout.bounds.intersect(&mask));
                 });
             },
         )
@@ -260,18 +312,26 @@ impl ExposureFrame {
     fn probe_row(
         &self,
         content: AnyElement,
-        note: impl FnOnce(&mut PaintedList, PaintedRow, bool) + 'static,
+        event_index: Option<usize>,
+        shows: Shows,
     ) -> AnyElement {
         let (frame, painted) = (self.clone(), self.clone());
+        let stride = self.event_stride;
         let probe = canvas(
             move |_, window, _| frame.stamp(window),
             move |bounds, _, window, _| {
                 let mask = window.content_mask().bounds;
                 painted.record(|list| {
                     let clip = list.layout.bounds.intersect(&mask);
-                    list.visible_range = visible_range(clip);
-                    let is_visible = is_half_visible(clip, bounds);
-                    note(list, PaintedRow { bounds, clip }, is_visible);
+                    list.visible = non_empty(clip);
+                    if let Some(index) = event_index {
+                        list.note_event(index, stride, bounds);
+                    }
+                    list.rows.push(PaintedRow {
+                        bounds,
+                        clip,
+                        shows,
+                    });
                 });
             },
         );
@@ -296,10 +356,9 @@ impl ExposureFrame {
             scroll: self.scroll.clone(),
             layout,
             is_torn: false,
-            visible_range: None,
+            visible: None,
             first_event: None,
-            rows: ExposedRows::default(),
-            drawn_requests: BTreeSet::new(),
+            rows: Vec::new(),
         });
         list.is_torn |= list.layout != layout;
     }
@@ -315,43 +374,25 @@ impl ExposureFrame {
     }
 }
 
-struct PaintedRow {
-    bounds: Bounds<Pixels>,
-    clip: Bounds<Pixels>,
-}
-
 impl PaintedList {
-    fn note_event(&mut self, index: usize, stride: f32, row: PaintedRow) {
+    fn note_event(&mut self, index: usize, stride: f32, row: Bounds<Pixels>) {
         let is_first = self.first_event.is_none_or(|(first, _)| index < first);
-        let size = row.bounds.size;
-        if !is_first || size.width <= Pixels::ZERO || size.height <= Pixels::ZERO {
+        if !is_first || row.is_empty() {
             return;
         }
         let event = FirstEvent {
-            top: row_zero_top(f32::from(row.bounds.top()), index, stride),
-            width: f32::from(size.width),
-            visible_width: f32::from(row.clip.intersect(&row.bounds).size.width),
+            left: f32::from(row.left()),
+            top: row_zero_top(f32::from(row.top()), index, stride),
+            width: f32::from(row.size.width),
         };
         self.first_event = Some((index, event));
     }
 }
 
-fn visible_range(clip: Bounds<Pixels>) -> Option<VisibleRange> {
-    let has_area = clip.size.width > Pixels::ZERO && clip.size.height > Pixels::ZERO;
-    has_area.then(|| VisibleRange {
-        top: f32::from(clip.top()),
-        bottom: f32::from(clip.bottom()),
-    })
+fn non_empty(bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    (!bounds.is_empty()).then_some(bounds)
 }
 
 fn row_zero_top(row_top: f32, index: usize, row_stride: f32) -> f32 {
     row_top - index as f32 * row_stride
-}
-
-fn is_half_visible(clip: Bounds<Pixels>, row: Bounds<Pixels>) -> bool {
-    let area = |bounds: Bounds<Pixels>| {
-        f32::from(bounds.size.width).max(0.0) * f32::from(bounds.size.height).max(0.0)
-    };
-    let row_area = area(row);
-    row_area > 0.0 && area(clip.intersect(&row)) * 2.0 >= row_area
 }

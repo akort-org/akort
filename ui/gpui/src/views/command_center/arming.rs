@@ -104,7 +104,7 @@ impl Arming {
     }
 
     /// Whether the click being handled is the second one on Stop of `thread`.
-    pub(crate) fn confirms_stop(&mut self, thread: &str) -> bool {
+    fn confirms_stop(&mut self, thread: &str) -> bool {
         let is_second = matches!(&self.pressed, Some(Armed::Stop(id)) if id == thread);
         is_second && self.release()
     }

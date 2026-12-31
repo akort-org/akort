@@ -213,6 +213,7 @@ pub(super) fn render_action_prompt_banner(
     session: &DesktopSession,
     layout: &LayoutRects,
     recovery: Option<&RecoveryBanner>,
+    covers: &super::Covers,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let request = session.shown_prompt_banner()?;
@@ -274,6 +275,7 @@ pub(super) fn render_action_prompt_banner(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(card)
+            .child(covers.probe())
             .into_any_element(),
     )
 }

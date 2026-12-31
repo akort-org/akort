@@ -1,8 +1,9 @@
-use gpui::{Keystroke, OperatingSystem, TestAppContext, size};
+use gpui::{Keystroke, OperatingSystem, TestAppContext};
 
 use super::*;
+use akort_client::shadow::atlas::MISSION_LIVE;
 use akort_ui_session::command_center::{EventClass, EventKey, Severity};
-use akort_ui_session::test_support::test_session;
+use akort_ui_session::test_support::{shadow_session, test_session, wait_until};
 
 fn press(keys: &str) -> Option<Command> {
     let os = if cfg!(target_os = "macos") {
@@ -81,16 +82,6 @@ fn steps_stop_at_both_ends() {
     assert_eq!(step_from(Some(2), 1, 3), Some(2));
     assert_eq!(step_from(Some(0), -1, 3), Some(0));
     assert_eq!(step_from(None, 1, 0), None);
-}
-
-#[test]
-fn a_row_counts_as_on_screen_from_one_half() {
-    let area = Bounds::new(point(px(0.0), px(100.0)), size(px(420.0), px(200.0)));
-    let row = |top| Bounds::new(point(px(0.0), px(top)), size(px(420.0), px(40.0)));
-    assert!(is_half_inside(row(80.0), area));
-    assert!(!is_half_inside(row(79.0), area));
-    assert!(is_half_inside(row(280.0), area));
-    assert!(!is_half_inside(row(281.0), area));
 }
 
 #[test]
@@ -215,4 +206,37 @@ fn dismissing_an_event_moves_the_highlight_to_the_next_event(cx: &mut TestAppCon
         ui.step_off_event();
         assert_eq!(ui.highlight, None);
     });
+}
+
+#[gpui::test]
+fn stop_is_not_sent_for_a_thread_that_changed_between_the_clicks(cx: &mut TestAppContext) {
+    let (rt, store, session) = shadow_session(cx);
+    wait_until(cx, &rt, &session, |s| {
+        s.snapshot.missions.contains_key(MISSION_LIVE)
+    });
+    let ui = cx.update(|cx| CenterUi::open(&session, WindowLayers::default(), cx));
+    let click = |cx: &mut TestAppContext| {
+        ui.update(cx, |ui, cx| {
+            ui.arming.press();
+            let confirmed = ui.click_stop(MISSION_LIVE, cx);
+            ui.arming.release();
+            confirmed
+        })
+    };
+    assert!(!click(cx));
+    assert!(click(cx), "the same work");
+
+    assert!(!click(cx));
+    let revision = |s: &akort_client::StoreSnapshot| {
+        let mission = s.missions[MISSION_LIVE].r#ref.as_ref();
+        mission.map(|r| r.revision)
+    };
+    let shown = revision(&store.snapshot());
+    rt.block_on(store.pause_tree(MISSION_LIVE)).expect("pauses");
+    let changed = store.wait_for(move |s| revision(s) != shown);
+    let limit = std::time::Duration::from_secs(5);
+    rt.block_on(async { tokio::time::timeout(limit, changed).await })
+        .expect("in time")
+        .expect("the store is open");
+    assert!(!click(cx), "the thread has changed since the first click");
 }

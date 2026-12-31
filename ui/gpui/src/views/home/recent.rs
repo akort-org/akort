@@ -110,21 +110,8 @@ pub(super) fn on_screen(
     report: &ExposureReport,
     cx: &mut Context<DesktopSession>,
 ) -> RecentOnScreen {
-    let first = report.first_event;
-    RecentOnScreen {
-        surface: RecentSurface::Page,
-        query: state(cx).recent.query(session),
-        first_row_top: first.map(|event| px(event.top)),
-        row_height: px(EVENT_ROW_H),
-        row_stride: px(ROW_STRIDE),
-        row_width: px(first.map_or(0.0, |event| event.width)),
-        visible_width: px(first.map_or(0.0, |event| event.visible_width)),
-        visible: report
-            .visible_range
-            .map(|range| (px(range.top), px(range.bottom))),
-        window_active: report.window_active,
-        covered: report.covered,
-    }
+    let query = state(cx).recent.query(session);
+    report.recent(RecentSurface::Page, query, ROW_STRIDE)
 }
 
 /// Events that Clear would dismiss, also those the filters hide.

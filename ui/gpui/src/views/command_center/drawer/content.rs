@@ -51,11 +51,11 @@ impl Rows<'_> {
         line: Line,
         cx: &mut Context<DesktopSession>,
     ) -> Option<AnyElement> {
-        let view = &self.model.recent;
+        let view = &self.model.recent.view;
         match line {
             Line::Header(section) => Some(self.render_header(section, cx)),
             Line::Need(at) => {
-                let need = self.model.needs.get(at)?;
+                let need = self.model.needs.items.get(at)?;
                 Some(self.render_need(need, cx))
             }
             Line::Ongoing(at) => self.render_ongoing(at, cx),
@@ -110,13 +110,13 @@ impl Rows<'_> {
             Section::NeedsYou => (
                 "cc-needs-header",
                 "NEEDS YOU",
-                Some((self.model.needs_total, Tone::Warn)),
+                Some((self.model.needs.total, Tone::Warn)),
                 Some(all("cc-needs-all", CommandCenterView::NeedsYou, cx)),
             ),
             Section::Ongoing => (
                 "cc-ongoing-header",
                 "ONGOING",
-                Some((self.model.ongoing_total, Tone::Neutral)),
+                Some((self.model.ongoing.total, Tone::Neutral)),
                 Some(all("cc-ongoing-all", CommandCenterView::Ongoing, cx)),
             ),
             Section::Recent => ("cc-recent-header", "RECENT", None, self.clear_button(cx)),
@@ -125,7 +125,7 @@ impl Rows<'_> {
     }
 
     fn clear_button(&self, cx: &mut Context<DesktopSession>) -> Option<SectionAction> {
-        let count = self.model.clearable;
+        let count = self.model.recent.clearable;
         if count == 0 {
             return None;
         }
@@ -165,7 +165,7 @@ impl Rows<'_> {
             Section::Recent => ("cc-more-events", format!("{count} more events")),
         };
         // The headings of the other sections have the button, and so has the line about failures.
-        let is_last = self.model.recent.hidden_unread_failures == 0;
+        let is_last = self.model.recent.view.hidden_unread_failures == 0;
         let all = (section == Section::Recent && is_last)
             .then(|| view_all(CommandCenterView::Recent, cx));
         rows::more_line(id, label, false, self.bump, all)
@@ -252,7 +252,7 @@ impl Rows<'_> {
     }
 
     fn render_ongoing(&self, at: usize, cx: &mut Context<DesktopSession>) -> Option<AnyElement> {
-        let item = self.model.ongoing.get(at)?;
+        let item = self.model.ongoing.items.get(at)?;
         let flags = self.flags(&RowKey::Ongoing(item.key.clone()), cx);
         let jump = item.jump.clone();
         let on_click: ClickCallback =
@@ -269,7 +269,7 @@ impl Rows<'_> {
     }
 
     fn render_event(&self, at: usize, cx: &mut Context<DesktopSession>) -> Option<AnyElement> {
-        let item = self.model.recent.items.get(at)?;
+        let item = self.model.recent.view.items.get(at)?;
         let flags = self.flags(&RowKey::Event(item.keys.first()?.clone()), cx);
         let keys = item.keys.clone();
         let on_click = item.jump.clone().map(|jump| -> ClickCallback {

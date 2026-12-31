@@ -35,6 +35,7 @@ pub(super) fn render_recovery_banner(
     session: &DesktopSession,
     layout: &LayoutRects,
     banner: &akort_client::RecoveryBanner,
+    covers: &super::Covers,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
@@ -278,5 +279,6 @@ pub(super) fn render_recovery_banner(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(card)
+        .child(covers.probe())
         .into_any_element()
 }

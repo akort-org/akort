@@ -122,6 +122,28 @@ pub(super) struct RequestAnswers {
     link_generation: u64,
 }
 
+/// Counts every mutable access to `T`, so that a cache can tell that nothing changed.
+#[derive(Default)]
+pub(super) struct Counted<T> {
+    value: T,
+    accesses: u64,
+}
+
+impl<T> std::ops::Deref for Counted<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T> std::ops::DerefMut for Counted<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.accesses += 1;
+        &mut self.value
+    }
+}
+
 fn revision(request: &v1::OwnerRequest) -> u64 {
     request.r#ref.as_ref().map_or(0, |r| r.revision)
 }
@@ -134,6 +156,11 @@ impl RequestAnswers {
 }
 
 impl DesktopSession {
+    /// Rises whenever what is known about answers, or about requests beyond the snapshot, may have changed.
+    pub fn answers_revision(&self) -> u64 {
+        self.request_answers.accesses
+    }
+
     /// The newest version of a request this session has seen, cached or read from the host.
     fn known_request(&self, request_id: &str) -> Option<&v1::OwnerRequest> {
         let read = self.request_answers.host_rows.get(request_id);
@@ -481,22 +508,29 @@ impl DesktopSession {
 
     fn drop_caught_up_rows(&mut self, cx: &mut Context<Self>) {
         let cached = &self.snapshot.requests;
-        let kept = self.request_answers.host_rows.len();
-        self.request_answers.host_rows.retain(|id, row| {
+        let is_newer = |id: &String, row: &v1::OwnerRequest| {
             cached.get(id).is_none_or(|cached| {
                 cached.resolution.is_none() && revision(cached) < revision(row)
             })
-        });
-        if self.request_answers.host_rows.len() != kept {
-            cx.notify();
+        };
+        let rows = &self.request_answers.host_rows;
+        if rows.iter().all(|(id, row)| is_newer(id, row)) {
+            return;
         }
+        self.request_answers
+            .host_rows
+            .retain(|id, row| is_newer(id, row));
+        cx.notify();
     }
 
     /// Asks again about every unconfirmed answer once the host is reachable again.
     fn recheck_after_reconnect(&mut self, cx: &mut Context<Self>) {
         let link = self.snapshot.interest("environment");
         let generation = link.map_or(0, |interest| interest.generation);
-        let seen = std::mem::replace(&mut self.request_answers.link_generation, generation);
+        let seen = self.request_answers.link_generation;
+        if generation != seen {
+            self.request_answers.link_generation = generation;
+        }
         if generation <= seen {
             return;
         }

@@ -8,6 +8,7 @@ use gpui::{
 };
 
 use crate::views::command_center::exposure::{ExposureFrame, ExposureReport, ExposureTracker};
+use crate::views::overlays::Covers;
 use akort_ui_kit::repaint;
 use akort_ui_session::session::{DesktopSession, ExposedRows, RecentSurface};
 
@@ -174,33 +175,39 @@ fn take_report(
     }
 }
 
-/// Reports the page's rows. Place it in the uncached root, after the page and only while the page is shown.
+/// Reports the page's rows. Place it in the uncached root, after the page and the overlays, and only while the page is shown.
 #[derive(IntoElement)]
 pub struct PageReporter {
     session: Entity<DesktopSession>,
     covered: bool,
+    covers: Covers,
 }
 
 impl PageReporter {
-    /// `covered`: a layer lies over the page in this frame.
-    pub fn new(session: &Entity<DesktopSession>, covered: bool) -> Self {
+    /// `covered`: a layer lies over the whole page in this frame; `covers`: banners and toasts.
+    pub(crate) fn new(session: &Entity<DesktopSession>, covered: bool, covers: &Covers) -> Self {
         Self {
             session: session.clone(),
             covered,
+            covers: covers.clone(),
         }
     }
 }
 
 impl RenderOnce for PageReporter {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { session, covered } = self;
+        let Self {
+            session,
+            covered,
+            covers,
+        } = self;
         let exposure = &mut page_state(session.entity_id(), cx).exposure;
         let reporters = PARTS.map(|part| {
             let session = session.downgrade();
             exposure
                 .area(part)
                 .tracker
-                .reporter(covered, move |report, _, cx| {
+                .reporter(covered, &covers, move |report, _, cx| {
                     session
                         .update(cx, |session, cx| take_report(session, part, report, cx))
                         .ok();

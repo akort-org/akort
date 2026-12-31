@@ -139,6 +139,8 @@ pub(crate) struct Overlays {
     pub(crate) palette_focus: Option<FocusHandle>,
     /// Focused while an overlay owns the keyboard.
     pub(crate) overlay_focus: Option<FocusHandle>,
+    /// Learns where banners and toasts lie.
+    pub(crate) covers: overlays::Covers,
 }
 
 impl Overlays {
@@ -203,6 +205,7 @@ impl RegionBody for Overlays {
             self.window_id,
             self.palette_focus.as_ref(),
             menu,
+            &self.covers,
             cx,
         );
         let draws_top = session

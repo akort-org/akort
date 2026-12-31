@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Context, Pixels};
+use gpui::{Bounds, Context, Pixels, point, px, size};
 
-use super::{DesktopSession, DeviceLogEntry, ExposedRows, ToastKind};
+use super::{DesktopSession, DeviceLogEntry, ExposedRows, SessionEvent, ToastKind};
 use crate::command_center::{EventKey, RecentQuery, recent};
 use crate::v1;
 
@@ -29,35 +29,65 @@ pub enum RecentSurface {
 pub struct RecentOnScreen {
     pub surface: RecentSurface,
     pub query: RecentQuery,
-    /// Top of the first event row; `None` when the list drew no row.
-    pub first_row_top: Option<Pixels>,
-    pub row_height: Pixels,
+    /// The place of the first event row; `None` when the list drew no row.
+    pub first_row: Option<Bounds<Pixels>>,
     /// From the top of one row to the top of the next.
     pub row_stride: Pixels,
-    pub row_width: Pixels,
-    /// The part of `row_width` inside the scroll area and every clip around it.
-    pub visible_width: Pixels,
-    /// Top and bottom of the scroll area.
-    pub visible: Option<(Pixels, Pixels)>,
+    /// The scroll area inside every clip around it.
+    pub visible: Option<Bounds<Pixels>>,
+    /// Banners and toasts, which may lie over rows.
+    pub covers: Vec<Bounds<Pixels>>,
     pub window_active: bool,
-    /// A dialog or another layer lies over the list.
+    /// A dialog or another layer lies over the whole list.
     pub covered: bool,
 }
 
 impl RecentOnScreen {
-    /// Whether at least half of the row at `index` is inside the scroll area of an uncovered list in the active window.
+    /// Whether the row at `index` would be on screen, in an uncovered list of the active window.
     fn shows_row(&self, index: usize) -> bool {
-        let (Some(first), Some((top, bottom))) = (self.first_row_top, self.visible) else {
+        let (Some(first), Some(visible)) = (self.first_row, self.visible) else {
             return false;
         };
-        let row_area = f32::from(self.row_height) * f32::from(self.row_width);
-        if !self.window_active || self.covered || row_area <= 0.0 {
-            return false;
-        }
-        let row_top = first + self.row_stride * index as f32;
-        let shown = (row_top + self.row_height).min(bottom) - row_top.max(top);
-        f32::from(shown).max(0.0) * f32::from(self.visible_width) * 2.0 >= row_area
+        let down = point(px(0.0), self.row_stride * index as f32);
+        self.window_active
+            && !self.covered
+            && is_row_on_screen(first + down, visible, &self.covers)
     }
+}
+
+/// The one rule for a row being on screen: half of its area is inside `visible` and under none of `covers`.
+pub fn is_row_on_screen(
+    row: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+    covers: &[Bounds<Pixels>],
+) -> bool {
+    let row_area = area(row);
+    row_area > 0.0 && uncovered_area(row.intersect(&visible), covers) * 2.0 >= row_area
+}
+
+fn area(bounds: Bounds<Pixels>) -> f32 {
+    f32::from(bounds.size.width).max(0.0) * f32::from(bounds.size.height).max(0.0)
+}
+
+/// The area of `place` outside every cover; what several covers share counts once.
+fn uncovered_area(place: Bounds<Pixels>, covers: &[Bounds<Pixels>]) -> f32 {
+    let Some((cover, others)) = covers.split_first().filter(|_| area(place) > 0.0) else {
+        return area(place);
+    };
+    let hidden = place.intersect(cover);
+    if area(hidden) <= 0.0 {
+        return uncovered_area(place, others);
+    }
+    let between = |left, top, right, bottom| {
+        Bounds::new(point(left, top), size(right - left, bottom - top))
+    };
+    let around = [
+        between(place.left(), place.top(), place.right(), hidden.top()),
+        between(place.left(), hidden.bottom(), place.right(), place.bottom()),
+        between(place.left(), hidden.top(), hidden.left(), hidden.bottom()),
+        between(hidden.right(), hidden.top(), place.right(), hidden.bottom()),
+    ];
+    around.into_iter().map(|part| uncovered_area(part, others)).sum()
 }
 
 /// Failures that were never on screen when `clear_recent` asked about them; the second click hands them back.
@@ -230,7 +260,7 @@ impl DesktopSession {
         for id in &rows.requests {
             is_news |= self.note_banner_seen(id);
         }
-        let mut marked = false;
+        let (mut marked, mut read_log) = (false, false);
         for key in &rows.events {
             match key {
                 EventKey::Host(id) => {
@@ -249,7 +279,7 @@ impl DesktopSession {
                     let is_seen_now = |entry: &DeviceLogEntry| entry.id == *id && entry.unread;
                     if let Some(at) = self.center.log.iter().position(is_seen_now) {
                         Arc::make_mut(&mut self.center.log)[at].unread = false;
-                        is_news = true;
+                        read_log = true;
                     }
                 }
             }
@@ -258,8 +288,11 @@ impl DesktopSession {
         if marked {
             self.marks_changed(cx);
         }
-        if is_news || marked {
+        if is_news {
             cx.notify();
+        } else if marked || read_log {
+            // Not a notify, which a chat answers with a repaint.
+            cx.emit(SessionEvent::StoreChanged);
         }
     }
 
@@ -315,6 +348,6 @@ impl DesktopSession {
             marks.dismissed.insert(id);
         }
         self.marks_changed(cx);
-        cx.notify();
+        cx.emit(SessionEvent::StoreChanged);
     }
 }

@@ -1,12 +1,15 @@
 //! What the drawer shows, compared to decide whether it repaints, and the order of its lines.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::super::rows::{
     DRAWER_MAX_EVENTS, DRAWER_MAX_JOBS, DRAWER_MAX_REQUESTS, DRAWER_MAX_THREADS,
 };
 use crate::v1;
+use akort_ui_session::command_center::ongoing::imports::{self, ImportInputs};
 use akort_ui_session::command_center::recent::RecentInputs;
 use akort_ui_session::command_center::{
     Action, EventKey, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentFilter, RecentQuery,
@@ -176,80 +179,215 @@ pub(crate) fn drawer_query() -> RecentQuery {
     }
 }
 
-/// The last events shown and what they were made from.
-struct LatestEvents {
-    inputs: RecentInputs,
-    view: Rc<RecentView>,
-    clearable: usize,
+type Rows<T> = Arc<BTreeMap<String, T>>;
+
+/// Everything Needs you is built from.
+struct NeedsInputs {
+    requests: Rows<v1::OwnerRequest>,
+    missions: Rows<v1::Mission>,
+    agents: Rows<v1::Agent>,
+    batches: Rows<v1::RecoveryBatch>,
+    dismissed: Arc<BTreeSet<String>>,
+    answers: u64,
+    /// The prompts of the open thread come first.
+    open_thread: String,
+    without_requests: bool,
 }
 
-impl LatestEvents {
-    fn is_of(&self, session: &DesktopSession) -> bool {
-        self.inputs == recent::inputs(session)
+impl NeedsInputs {
+    fn of(session: &DesktopSession) -> Self {
+        let snapshot = &session.snapshot;
+        Self {
+            requests: Arc::clone(&snapshot.requests),
+            missions: Arc::clone(&snapshot.missions),
+            agents: Arc::clone(&snapshot.agents),
+            batches: Arc::clone(&snapshot.recovery_batches),
+            dismissed: Arc::clone(&snapshot.dismissed_recoveries),
+            answers: session.answers_revision(),
+            open_thread: session.active_mission_id.clone(),
+            without_requests: session.capture_home_zero,
+        }
     }
 
+    fn are_of(&self, session: &DesktopSession) -> bool {
+        let snapshot = &session.snapshot;
+        Arc::ptr_eq(&self.requests, &snapshot.requests)
+            && Arc::ptr_eq(&self.missions, &snapshot.missions)
+            && Arc::ptr_eq(&self.agents, &snapshot.agents)
+            && Arc::ptr_eq(&self.batches, &snapshot.recovery_batches)
+            && Arc::ptr_eq(&self.dismissed, &snapshot.dismissed_recoveries)
+            && self.answers == session.answers_revision()
+            && self.open_thread == session.active_mission_id
+            && self.without_requests == session.capture_home_zero
+    }
+}
+
+/// Everything Ongoing is built from.
+struct OngoingInputs {
+    missions: Rows<v1::Mission>,
+    waves: Rows<v1::Wave>,
+    agents: Rows<v1::Agent>,
+    update: Option<Arc<v1::UpdateStatus>>,
+    imports: ImportInputs,
+}
+
+impl OngoingInputs {
+    fn of(session: &DesktopSession) -> Self {
+        let snapshot = &session.snapshot;
+        Self {
+            missions: Arc::clone(&snapshot.missions),
+            waves: Arc::clone(&snapshot.waves),
+            agents: Arc::clone(&snapshot.agents),
+            update: snapshot.update_status.clone(),
+            imports: imports::inputs(session),
+        }
+    }
+
+    fn are_of(&self, session: &DesktopSession) -> bool {
+        let snapshot = &session.snapshot;
+        let same_update = match (&self.update, &snapshot.update_status) {
+            (Some(one), Some(two)) => Arc::ptr_eq(one, two),
+            (None, None) => true,
+            _ => false,
+        };
+        same_update
+            && Arc::ptr_eq(&self.missions, &snapshot.missions)
+            && Arc::ptr_eq(&self.waves, &snapshot.waves)
+            && Arc::ptr_eq(&self.agents, &snapshot.agents)
+            && self.imports == imports::inputs(session)
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct NeedsSection {
+    pub(crate) items: Vec<Need>,
+    pub(crate) total: usize,
+}
+
+impl NeedsSection {
+    fn of(session: &DesktopSession) -> Self {
+        let needs = needs_items(session, &NeedsScope::All, DRAWER_MAX_REQUESTS);
+        let keys = needs.items.into_iter();
+        Self {
+            total: needs.total,
+            items: keys.filter_map(|key| Need::of(session, key)).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct OngoingSection {
+    /// Jobs, then threads, each cut to its own limit.
+    pub(crate) items: Vec<OngoingItem>,
+    pub(crate) total: usize,
+}
+
+impl OngoingSection {
+    fn of(session: &DesktopSession) -> Self {
+        let items = ongoing::items(session, None);
+        Self {
+            total: items.len(),
+            items: cut_ongoing(items),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct RecentSection {
+    pub(crate) view: RecentView,
+    /// Events that Clear would dismiss, also those beyond the limit.
+    pub(crate) clearable: usize,
+}
+
+impl RecentSection {
     fn of(session: &DesktopSession) -> Self {
         let (feed, marks) = (&session.snapshot.activity, &session.center.marks);
         let rows = feed.rows.keys().filter(|id| !marks.is_dismissed(id));
         Self {
             clearable: rows.count() + session.center.log.len(),
-            view: Rc::new(recent::view(session, &drawer_query())),
-            inputs: recent::inputs(session),
+            view: recent::view(session, &drawer_query()),
         }
     }
 }
 
-/// Keeps the events between two looks, because reading them costs about a millisecond.
+/// A section between two looks, beside what it was built from.
+struct Kept<I, S>(RefCell<Option<(I, Rc<S>)>>);
+
+impl<I, S> Default for Kept<I, S> {
+    fn default() -> Self {
+        Self(RefCell::new(None))
+    }
+}
+
+impl<I, S> Kept<I, S> {
+    fn read(
+        &self,
+        is_current: impl FnOnce(&I) -> bool,
+        build: impl FnOnce() -> (I, S),
+    ) -> Rc<S> {
+        let mut kept = self.0.borrow_mut();
+        if let Some((_, section)) = kept.as_ref().filter(|(inputs, _)| is_current(inputs)) {
+            return Rc::clone(section);
+        }
+        let (inputs, section) = build();
+        let section = Rc::new(section);
+        *kept = Some((inputs, Rc::clone(&section)));
+        section
+    }
+}
+
+/// Keeps all three sections, so that a look at unchanged inputs builds and allocates nothing.
 #[derive(Default)]
-pub(crate) struct EventCache(RefCell<Option<LatestEvents>>);
-
-impl EventCache {
-    fn read(&self, session: &DesktopSession) -> (Rc<RecentView>, usize) {
-        let mut latest = self.0.borrow_mut();
-        if !latest.as_ref().is_some_and(|old| old.is_of(session)) {
-            *latest = Some(LatestEvents::of(session));
-        }
-        latest
-            .as_ref()
-            .map(|events| (Rc::clone(&events.view), events.clearable))
-            .unwrap_or_default()
-    }
+pub(crate) struct SectionCache {
+    needs: Kept<NeedsInputs, NeedsSection>,
+    ongoing: Kept<OngoingInputs, OngoingSection>,
+    recent: Kept<RecentInputs, RecentSection>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CenterModel {
-    pub(crate) needs: Vec<Need>,
-    pub(crate) needs_total: usize,
-    /// Jobs, then threads, each cut to its own limit.
-    pub(crate) ongoing: Vec<OngoingItem>,
-    pub(crate) ongoing_total: usize,
-    pub(crate) recent: Rc<RecentView>,
-    /// Events that Clear would dismiss, also those beyond the limit.
-    pub(crate) clearable: usize,
+    pub(crate) needs: Rc<NeedsSection>,
+    pub(crate) ongoing: Rc<OngoingSection>,
+    pub(crate) recent: Rc<RecentSection>,
     pub(crate) can_reload: bool,
     /// The journal is not known yet, so an empty list proves nothing.
     pub(crate) is_loading: bool,
     pub(crate) reduce_motion: bool,
 }
 
+impl PartialEq for CenterModel {
+    fn eq(&self, other: &Self) -> bool {
+        fn same<S: PartialEq>(one: &Rc<S>, two: &Rc<S>) -> bool {
+            Rc::ptr_eq(one, two) || one == two
+        }
+        same(&self.needs, &other.needs)
+            && same(&self.ongoing, &other.ongoing)
+            && same(&self.recent, &other.recent)
+            && self.can_reload == other.can_reload
+            && self.is_loading == other.is_loading
+            && self.reduce_motion == other.reduce_motion
+    }
+}
+
 impl CenterModel {
-    pub(crate) fn of(session: &DesktopSession, events: &EventCache, reduce_motion: bool) -> Self {
-        let needs = needs_items(session, &NeedsScope::All, DRAWER_MAX_REQUESTS);
-        let ongoing = ongoing::items(session, None);
-        let (recent, clearable) = events.read(session);
+    pub(crate) fn of(session: &DesktopSession, kept: &SectionCache, reduce_motion: bool) -> Self {
+        let recent = kept.recent.read(
+            |inputs| *inputs == recent::inputs(session),
+            || (recent::inputs(session), RecentSection::of(session)),
+        );
+        let load_failed = recent.view.load_failed;
         Self {
-            needs_total: needs.total,
-            needs: needs
-                .items
-                .into_iter()
-                .filter_map(|key| Need::of(session, key))
-                .collect(),
-            ongoing_total: ongoing.len(),
-            ongoing: cut_ongoing(ongoing),
-            can_reload: recent.load_failed && session.can_reload_activity(),
-            is_loading: session.snapshot.activity.loads == 0 && !recent.load_failed,
+            needs: kept.needs.read(
+                |inputs| inputs.are_of(session),
+                || (NeedsInputs::of(session), NeedsSection::of(session)),
+            ),
+            ongoing: kept.ongoing.read(
+                |inputs| inputs.are_of(session),
+                || (OngoingInputs::of(session), OngoingSection::of(session)),
+            ),
+            can_reload: load_failed && session.can_reload_activity(),
+            is_loading: session.snapshot.activity.loads == 0 && !load_failed,
             recent,
-            clearable,
             reduce_motion,
         }
     }
@@ -296,13 +434,13 @@ impl Line {
 
     pub(crate) fn key(self, model: &CenterModel) -> Option<RowKey> {
         match self {
-            Self::Need(at) => model.needs.get(at).map(|need| RowKey::Need(need.key())),
+            Self::Need(at) => model.needs.items.get(at).map(|need| RowKey::Need(need.key())),
             Self::Ongoing(at) => {
-                let item = model.ongoing.get(at)?;
+                let item = model.ongoing.items.get(at)?;
                 Some(RowKey::Ongoing(item.key.clone()))
             }
             Self::Event(at) => {
-                let item = model.recent.items.get(at)?;
+                let item = model.recent.view.items.get(at)?;
                 item.keys.first().cloned().map(RowKey::Event)
             }
             _ => None,
@@ -312,9 +450,9 @@ impl Line {
     /// What the first button of the row does.
     pub(crate) fn offer(self, model: &CenterModel) -> Option<Offer> {
         match self {
-            Self::Need(at) => model.needs.get(at)?.offer(),
-            Self::Ongoing(at) => Offer::run(model.ongoing.get(at)?.actions.first()),
-            Self::Event(at) => Offer::run(model.recent.items.get(at)?.action.as_ref()),
+            Self::Need(at) => model.needs.items.get(at)?.offer(),
+            Self::Ongoing(at) => Offer::run(model.ongoing.items.get(at)?.actions.first()),
+            Self::Event(at) => Offer::run(model.recent.view.items.get(at)?.action.as_ref()),
             _ => None,
         }
     }
@@ -347,35 +485,35 @@ fn push_more(section: Section, total: usize, listed: usize, lines: &mut Vec<Line
 }
 
 fn push_needs(model: &CenterModel, lines: &mut Vec<Line>) {
-    if model.needs.is_empty() {
+    if model.needs.items.is_empty() {
         return;
     }
     lines.push(Line::Header(Section::NeedsYou));
-    lines.extend((0..model.needs.len()).map(Line::Need));
+    lines.extend((0..model.needs.items.len()).map(Line::Need));
     push_more(
         Section::NeedsYou,
-        model.needs_total,
-        model.needs.len(),
+        model.needs.total,
+        model.needs.items.len(),
         lines,
     );
 }
 
 fn push_ongoing(model: &CenterModel, lines: &mut Vec<Line>) {
-    if model.ongoing.is_empty() {
+    if model.ongoing.items.is_empty() {
         return;
     }
     lines.push(Line::Header(Section::Ongoing));
-    lines.extend((0..model.ongoing.len()).map(Line::Ongoing));
+    lines.extend((0..model.ongoing.items.len()).map(Line::Ongoing));
     push_more(
         Section::Ongoing,
-        model.ongoing_total,
-        model.ongoing.len(),
+        model.ongoing.total,
+        model.ongoing.items.len(),
         lines,
     );
 }
 
 fn push_recent(model: &CenterModel, lines: &mut Vec<Line>) {
-    let view = &model.recent;
+    let view = &model.recent.view;
     if view.items.is_empty() && !view.load_failed && view.refused_note.is_none() {
         return;
     }

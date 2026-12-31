@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::views::home;
+use crate::views::overlays::Covers;
 use crate::views::shell::{PORTRAIT_DRAWER_W, RootView};
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::surface::{local, placed};
@@ -41,8 +42,12 @@ pub(crate) struct Splitter {
 pub(crate) struct Reporters {
     /// A layer lies over the page; the open Command Center drawer counts.
     pub(crate) page_covered: bool,
+    /// Banners and toasts over parts of the window.
+    pub(crate) covers: Covers,
     /// The drawer's own reporter, while it is open.
     pub(crate) center: Option<AnyElement>,
+    /// Takes an armed button of the drawer back on any press.
+    pub(crate) press_watch: Option<AnyElement>,
 }
 
 /// Arranges the parts that `model` shows. It runs in every drawn frame, so it reads no row of anything.
@@ -72,9 +77,6 @@ pub(crate) fn arrange(
     }
     if model.full_page_open() {
         root = root.child(placed(management_area(layout)).child(part(Part::Panel)));
-        if model.page == Page::Management(ManagementView::Home) {
-            root = root.child(home::PageReporter::new(session, reporters.page_covered));
-        }
     } else {
         root = root.child(placed(layout.coordinator).child(part(Part::Chat)));
         if layout.panel_visible() {
@@ -95,9 +97,15 @@ pub(crate) fn arrange(
     if model.center_open {
         root = root
             .child(placed(layout.window).child(part(Part::Center)))
-            .children(reporters.center);
+            .children(reporters.press_watch);
     }
+    // The reporters come last, because the overlays tell in this frame what they cover.
+    let page_reporter = (model.page == Page::Management(ManagementView::Home)).then(|| {
+        home::PageReporter::new(session, reporters.page_covered, &reporters.covers)
+    });
     root.child(placed(layout.window).child(part(Part::Overlays)))
+        .children(page_reporter)
+        .children(reporters.center)
         .into_any_element()
 }
 

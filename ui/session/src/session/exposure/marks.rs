@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use akort_client::{ActivityFeed, AkortStore};
 use gpui::{AppContext as _, Context, Task};
 
-use crate::session::{DesktopSession, Failure};
+use crate::session::{DesktopSession, Failure, SessionEvent};
 
 const WRITE_EVERY: Duration = Duration::from_secs(2);
 
@@ -236,7 +236,7 @@ impl DesktopSession {
         if self.center.exposure.marks.changed {
             self.marks_changed(cx);
         }
-        cx.notify();
+        cx.emit(SessionEvent::StoreChanged);
     }
 
     fn tell_refused_marks(&mut self, cx: &mut Context<Self>) {

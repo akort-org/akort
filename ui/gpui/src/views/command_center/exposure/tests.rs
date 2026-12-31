@@ -63,6 +63,7 @@ struct Host {
     tracker: ExposureTracker,
     open: bool,
     covered: bool,
+    covers: Covers,
     clip_width: f32,
     /// Runs once, after the whole frame painted and before its report is delivered.
     before_delivery: Option<Step>,
@@ -86,7 +87,7 @@ impl Render for Host {
             .overflow_hidden()
             .child(area.flex_none());
         let reports = Rc::clone(&self.reports);
-        let reporter = self.tracker.reporter(self.covered, move |report, _, _| {
+        let reporter = self.tracker.reporter(self.covered, &self.covers, move |report, _, _| {
             reports.borrow_mut().push(report);
         });
         let before_delivery = self.before_delivery.take();
@@ -129,6 +130,7 @@ impl<'a> Fixture<'a> {
             tracker: tracker.clone(),
             open: true,
             covered: true,
+            covers: Covers::default(),
             clip_width: LIST_WIDTH,
             before_delivery: None,
             reports: reports.clone(),
@@ -320,7 +322,8 @@ fn a_list_cut_off_sideways_reports_the_visible_width(cx: &mut TestAppContext) {
     assert_eq!(reports[0].exposed.events, events(0..0));
     let first = reports[0].first_event.expect("event rows were painted");
     assert_eq!(first.width, LIST_WIDTH);
-    assert_eq!(first.visible_width, LIST_WIDTH / 4.0);
+    let visible = reports[0].visible.expect("the area has a size");
+    assert_eq!(visible.size.width, px(LIST_WIDTH / 4.0));
 }
 
 #[gpui::test]
@@ -334,27 +337,27 @@ fn a_list_without_rows_still_reports_its_scroll_area(cx: &mut TestAppContext) {
     let reports = fixture.take_reports();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].first_event, None);
-    let range = reports[0].visible_range.expect("the area has a size");
-    assert_eq!((range.top, range.bottom), (0.0, LIST_HEIGHT));
+    let visible = reports[0].visible.expect("the area has a size");
+    assert_eq!((visible.top(), visible.bottom()), (px(0.0), px(LIST_HEIGHT)));
 }
 
 #[test]
 fn a_row_counts_when_half_of_its_full_area_is_visible() {
     let clip = rect(0.0, 100.0, 300.0, 200.0);
     let row = |top| rect(0.0, top, 300.0, 44.0);
-    assert!(is_half_visible(clip, row(100.0)));
-    assert!(is_half_visible(clip, row(78.0)));
-    assert!(!is_half_visible(clip, row(77.0)));
-    assert!(is_half_visible(clip, row(278.0)));
-    assert!(!is_half_visible(clip, row(279.0)));
-    assert!(!is_half_visible(clip, row(400.0)));
+    assert!(is_row_on_screen(row(100.0), clip, &[]));
+    assert!(is_row_on_screen(row(78.0), clip, &[]));
+    assert!(!is_row_on_screen(row(77.0), clip, &[]));
+    assert!(is_row_on_screen(row(278.0), clip, &[]));
+    assert!(!is_row_on_screen(row(279.0), clip, &[]));
+    assert!(!is_row_on_screen(row(400.0), clip, &[]));
 
     // An 8 px slice that fills its scroll area is still not half of a 44 px row.
-    assert!(!is_half_visible(rect(0.0, 100.0, 300.0, 8.0), row(100.0)));
+    assert!(!is_row_on_screen(row(100.0), rect(0.0, 100.0, 300.0, 8.0), &[]));
 
-    assert!(is_half_visible(rect(0.0, 0.0, 150.0, 600.0), row(100.0)));
-    assert!(!is_half_visible(rect(0.0, 0.0, 149.0, 600.0), row(100.0)));
-    assert!(!is_half_visible(clip, rect(0.0, 100.0, 300.0, 0.0)));
+    assert!(is_row_on_screen(row(100.0), rect(0.0, 0.0, 150.0, 600.0), &[]));
+    assert!(!is_row_on_screen(row(100.0), rect(0.0, 0.0, 149.0, 600.0), &[]));
+    assert!(!is_row_on_screen(rect(0.0, 100.0, 300.0, 0.0), clip, &[]));
 }
 
 #[test]

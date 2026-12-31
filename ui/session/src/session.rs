@@ -98,7 +98,9 @@ pub use command_center::{
 };
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
-pub use exposure::{ExposureState, RecentOnScreen, RecentSurface, UnseenFailures};
+pub use exposure::{
+    ExposureState, RecentOnScreen, RecentSurface, UnseenFailures, is_row_on_screen,
+};
 pub use failures::{Failure, FailureToast};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
@@ -267,7 +269,7 @@ pub struct DesktopSession {
     unfinished_switch: Option<navigation::UnfinishedSwitch>,
     /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
     navigation_gen: u64,
-    request_answers: request_answers::RequestAnswers,
+    request_answers: request_answers::Counted<request_answers::RequestAnswers>,
     /// Requests whose banner or modal was closed here; they stay open in Needs you.
     dismissed_action_prompt_overlays: HashSet<String>,
     /// Last failed mutation or window open, shown until the next success.

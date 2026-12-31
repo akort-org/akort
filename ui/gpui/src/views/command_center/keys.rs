@@ -1,12 +1,12 @@
 //! The drawer's own view state, and what its keys do.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, IntoElement,
-    KeyDownEvent, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, ScrollHandle, Styled,
-    Subscription, WeakEntity, canvas, div, point, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, MouseDownEvent, MouseUpEvent, ScrollHandle, Styled,
+    Subscription, WeakEntity, canvas, point, px,
 };
 
-use super::arming::{Armed, Arming, when_stop_expires};
+use super::arming::{Armed, Arming, StopClick, when_stop_expires};
 use super::drawer::model::{Offer, RequestStep, RowKey, drawer_query};
 use super::exposure::{ExposureReport, ExposureTracker};
 use super::rows::EVENT_ROW_H;
@@ -17,7 +17,7 @@ use akort_ui_session::command_center::{
     ongoing, recent,
 };
 use akort_ui_session::session::{
-    DesktopSession, RecentOnScreen, RecentSurface, SessionEvent, UnseenFailures,
+    DesktopSession, RecentSurface, SessionEvent, UnseenFailures, is_row_on_screen,
 };
 use akort_ui_work::needs_you::{build_decision_answer, request_id};
 
@@ -163,21 +163,28 @@ impl CenterUi {
 
     /// Whether this click on Stop is the second one; the first only arms it.
     pub(crate) fn click_stop(&mut self, thread: &str, cx: &mut Context<Self>) -> bool {
-        let confirmed = self.arming.confirms_stop(thread);
-        if !confirmed {
-            let click = self.arming.arm(Armed::Stop(thread.to_owned()));
-            let ui = cx.weak_entity();
-            when_stop_expires(click, cx, move |click, cx| {
-                ui.update(cx, |ui, cx| {
-                    if ui.arming.expire(click) {
-                        cx.notify();
-                    }
-                })
-                .ok();
-            });
-        }
+        let Some(session) = self.session.upgrade() else {
+            return false;
+        };
+        let now = cx.background_executor().now();
+        let click = self.arming.click_stop(thread, session.read(cx), now);
         cx.notify();
-        confirmed
+        match click {
+            StopClick::Confirmed => true,
+            StopClick::Outdated => false,
+            StopClick::Armed(first) => {
+                let ui = cx.weak_entity();
+                when_stop_expires(first, cx, move |click, cx| {
+                    ui.update(cx, |ui, cx| {
+                        if ui.arming.expire(click) {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                });
+                false
+            }
+        }
     }
 
     pub(crate) fn ask_about(&mut self, unseen: UnseenFailures, cx: &mut Context<Self>) {
@@ -211,12 +218,13 @@ impl CenterUi {
         cx.notify();
     }
 
-    /// The highlighted row if at least half of it is inside the scroll area.
+    /// The highlighted row if at least half of it shows.
     fn highlight_on_screen(&self) -> Option<&RowKey> {
         let row = self.drawn.get(self.place_of_highlight()?)?;
         let laid_out = self.scroll.bounds_for_item(row.child)?;
         let bounds = laid_out + self.scroll.offset();
-        is_half_inside(bounds, self.scroll.bounds()).then_some(&row.key)
+        let covers = self.layers.covers.places();
+        is_row_on_screen(bounds, self.scroll.bounds(), &covers).then_some(&row.key)
     }
 
     /// Moves the highlight off an event about to go, to the next event or else the one before.
@@ -233,7 +241,7 @@ impl CenterUi {
     }
 
     fn take_report(&mut self, report: ExposureReport, cx: &mut Context<Self>) {
-        let list = on_screen(&report);
+        let list = report.recent(RecentSurface::Drawer, drawer_query(), EVENT_STRIDE);
         self.session
             .update(cx, |session, cx| {
                 session.set_recent_on_screen(list);
@@ -243,40 +251,21 @@ impl CenterUi {
     }
 }
 
-fn on_screen(report: &ExposureReport) -> RecentOnScreen {
-    let first = report.first_event;
-    RecentOnScreen {
-        surface: RecentSurface::Drawer,
-        query: drawer_query(),
-        first_row_top: first.map(|event| px(event.top)),
-        row_height: px(EVENT_ROW_H),
-        row_stride: px(EVENT_STRIDE),
-        row_width: px(first.map_or(0.0, |event| event.width)),
-        visible_width: px(first.map_or(0.0, |event| event.visible_width)),
-        visible: report
-            .visible_range
-            .map(|range| (px(range.top), px(range.bottom))),
-        window_active: report.window_active,
-        covered: report.covered,
-    }
-}
-
-/// Reports the drawn rows and watches every click of the window. Place it in the uncached root after the drawer.
+/// Reports the drawn rows. Place it in the uncached root after the overlays.
 pub(crate) fn reporter(ui: &Entity<CenterUi>, covered: bool, cx: &App) -> AnyElement {
     let owner = ui.downgrade();
-    let rows = ui.read(cx).tracker.reporter(covered, move |report, _, cx| {
+    let CenterUi {
+        tracker, layers, ..
+    } = ui.read(cx);
+    tracker.reporter(covered, &layers.covers, move |report, _, cx| {
         owner.update(cx, |ui, cx| ui.take_report(report, cx)).ok();
-    });
-    div()
-        .absolute()
-        .size(px(0.0))
-        .child(rows)
-        .child(press_watch(ui.downgrade()))
-        .into_any_element()
+    })
 }
 
+/// Watches every click of the window. Place it in the uncached root after the drawer.
 /// Listens on the window itself, because an element under a toast or dialog hears no click on it.
-fn press_watch(ui: WeakEntity<CenterUi>) -> impl IntoElement {
+pub(crate) fn press_watch(ui: &Entity<CenterUi>) -> AnyElement {
+    let ui = ui.downgrade();
     canvas(
         |_, _, _| {},
         move |_, _, window, _| {
@@ -304,11 +293,7 @@ fn press_watch(ui: WeakEntity<CenterUi>) -> impl IntoElement {
     )
     .absolute()
     .size(px(0.0))
-}
-
-fn is_half_inside(row: Bounds<Pixels>, area: Bounds<Pixels>) -> bool {
-    let shown = row.bottom().min(area.bottom()) - row.top().max(area.top());
-    row.size.height > Pixels::ZERO && shown * 2.0 >= row.size.height
+    .into_any_element()
 }
 
 /// The place `by` rows away, held at both ends; the first step lands on the first row, or the last when going up.

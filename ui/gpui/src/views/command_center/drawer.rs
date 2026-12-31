@@ -185,7 +185,7 @@ fn render_body(
     });
     let drawn: Vec<DrawnRow> = drawn.collect();
     let (scroll, frame) = ui.update(cx, |ui, _| {
-        ui.set_drawn(drawn, &model.recent.items);
+        ui.set_drawn(drawn, &model.recent.view.items);
         let frame = ui.tracker.begin_frame(ui.scroll.clone(), EVENT_STRIDE);
         (ui.scroll.clone(), frame)
     });

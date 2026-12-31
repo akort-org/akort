@@ -18,11 +18,13 @@ pub(crate) enum TopLayer {
     Layer(DismissTarget),
 }
 
-/// What decides the top layer beside the session.
+/// What lies over the page and is not in the session.
 #[derive(Clone, Default)]
 pub(crate) struct WindowLayers {
     pub(crate) shell: Option<Entity<ShellUiState>>,
     pub(crate) window_id: Option<WindowId>,
+    /// Written by the overlays, read by the lists under them.
+    pub(crate) covers: overlays::Covers,
 }
 
 impl WindowLayers {

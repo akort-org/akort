@@ -48,6 +48,7 @@ fn toast_placement(window_w: f32, mode: LayoutMode, drawer_open: bool) -> (f32, 
 pub(super) fn render_toasts(
     session: &DesktopSession,
     layout: &LayoutRects,
+    covers: &super::Covers,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
@@ -70,7 +71,7 @@ pub(super) fn render_toasts(
     }
 
     for toast in &session.toasts {
-        stack = stack.child(render_toast_card(toast, width, bump, cx));
+        stack = stack.child(render_toast_card(toast, width, bump, covers, cx));
     }
 
     stack.into_any_element()
@@ -80,6 +81,7 @@ fn render_toast_card(
     toast: &ToastItem,
     width: f32,
     bump: f32,
+    covers: &super::Covers,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let id = toast.id;
@@ -220,7 +222,8 @@ fn render_toast_card(
                 .child(components::icon(icon_name, 14.0, icon_color))
                 .child(text_col),
         )
-        .child(actions);
+        .child(actions)
+        .child(covers.probe());
 
     if cx.reduce_motion() {
         card.into_any_element()
