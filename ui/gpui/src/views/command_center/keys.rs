@@ -6,7 +6,7 @@ use gpui::{
     Subscription, WeakEntity, Window, canvas, div, point, px,
 };
 
-use super::arming::{Armed, Arming};
+use super::arming::{Armed, Arming, when_stop_expires};
 use super::drawer::model::{RequestStep, RowKey, drawer_query};
 use super::exposure::{ExposureReport, ExposureTracker};
 use super::rows::EVENT_ROW_H;
@@ -135,7 +135,16 @@ impl CenterUi {
     pub(crate) fn click_stop(&mut self, thread: &str, cx: &mut Context<Self>) -> bool {
         let confirmed = self.arming.confirms_stop(thread);
         if !confirmed {
-            self.arming.arm(Armed::Stop(thread.to_owned()));
+            let click = self.arming.arm(Armed::Stop(thread.to_owned()));
+            let ui = cx.weak_entity();
+            when_stop_expires(click, cx, move |click, cx| {
+                ui.update(cx, |ui, cx| {
+                    if ui.arming.expire(click) {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
         }
         cx.notify();
         confirmed

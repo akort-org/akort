@@ -372,7 +372,6 @@ fn render_event(
     let id = rows::event_element_id(item)?;
     let flags = RowFlags {
         hovered: is_hovered(&id, cx),
-        reduce_motion: cx.reduce_motion(),
         ..Default::default()
     };
     let keys = item.keys.clone();

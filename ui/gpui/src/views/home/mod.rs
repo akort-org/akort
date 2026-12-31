@@ -3,6 +3,8 @@
 mod cards;
 mod composer;
 mod exposure;
+#[cfg(test)]
+mod page_tests;
 mod pulse;
 mod recent;
 mod rows;
@@ -105,6 +107,20 @@ fn live_filter<'a>(index: &ProjectIndex, selected: Option<&'a str>) -> Option<&'
     selected.filter(|id| index.active.iter().any(|p| p.project.id == *id))
 }
 
+/// The one way to change the filter on the page. The composer follows it, and so do all lists.
+fn select_project(
+    session: &mut DesktopSession,
+    project: Option<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    session.center.project = project;
+    let page = state(cx);
+    page.composer_project = None;
+    page.draft_project = None;
+    page.recent.scroll_to_top();
+    cx.notify();
+}
+
 /// Shows all projects again once the filtered one is gone; the composer keeps asking for a project.
 fn drop_dead_filter(
     session: &DesktopSession,
@@ -120,12 +136,17 @@ fn drop_dead_filter(
     cx.defer(move |cx| {
         session
             .update(cx, |session, cx| {
-                if session.center.project == gone {
-                    session.center.project = None;
-                    let page = state(cx);
-                    page.composer_project = page.composer_project.take().or(gone);
-                    cx.notify();
+                if session.center.project != gone {
+                    return;
                 }
+                let name = gone
+                    .as_ref()
+                    .and_then(|id| session.snapshot.projects.get(id))
+                    .map_or("This project", |project| project.name.as_str());
+                let detail = format!("{name} is archived or was removed.");
+                select_project(session, None, cx);
+                state(cx).composer_project = gone;
+                session.push_info_toast("Showing all projects", Some(detail.into()), cx);
             })
             .ok();
     });
@@ -312,7 +333,7 @@ pub fn render_home(
     );
     cx.default_global::<FaviconCache>()
         .begin_render_pass(FaviconSurface::Page);
-    exposure::start_render(cx);
+    exposure::start_render(session, cx);
     if session.main_window_overlay_open() {
         state(cx).arming.disarm();
     }
@@ -447,23 +468,22 @@ fn render_top_row(
         .into_any_element()
 }
 
-/// The filter of the whole page; `None` while there is nothing to choose from.
+/// The filter of the whole page, as high as its lines; `None` while there is nothing to choose from.
 fn project_pills(
     session: &DesktopSession,
     index: &ProjectIndex,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    if index.active.len() < 2 {
+    let filter = session.center.project.as_deref();
+    if index.active.len() < 2 && filter.is_none() {
         return None;
     }
-    let filter = session.center.project.as_deref();
-    let mut pills = row().flex_1().flex_wrap().gap(px(6.0)).child(filter_pill(
-        "home-filter-all",
-        "All",
-        None,
-        filter,
-        cx,
-    ));
+    let mut pills = row()
+        .w_full()
+        .flex_none()
+        .flex_wrap()
+        .gap(px(6.0))
+        .child(filter_pill("home-filter-all", "All", None, filter, cx));
     for threads in &index.active {
         let project = &threads.project;
         pills = pills.child(filter_pill(
@@ -491,12 +511,7 @@ fn filter_pill(
         .debug_selector(move || selector)
         .cursor_pointer()
         .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
-            session.center.project = target.clone();
-            let st = state(cx);
-            st.composer_project = None;
-            st.draft_project = None;
-            st.recent.scroll_to_top();
-            cx.notify();
+            select_project(session, target.clone(), cx);
         }))
         .into_any_element()
 }

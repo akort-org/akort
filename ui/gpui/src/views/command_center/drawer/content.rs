@@ -43,7 +43,6 @@ impl Rows<'_> {
                 key,
                 RowKey::Ongoing(OngoingKey::Thread(id)) if ui.arming.is_stop_shown(id)
             ),
-            reduce_motion: self.model.reduce_motion,
         }
     }
 

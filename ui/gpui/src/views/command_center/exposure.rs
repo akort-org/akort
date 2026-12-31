@@ -4,6 +4,7 @@
 mod tests;
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::{
@@ -32,6 +33,8 @@ pub(crate) struct FirstEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ExposureReport {
     pub exposed: ExposedRows,
+    /// Requests that were built, also if they were covered or less than half visible.
+    pub drawn_requests: BTreeSet<String>,
     pub first_event: Option<FirstEvent>,
     pub visible_range: Option<VisibleRange>,
     pub window_active: bool,
@@ -66,6 +69,7 @@ struct PaintedList {
     visible_range: Option<VisibleRange>,
     first_event: Option<(usize, FirstEvent)>,
     rows: ExposedRows,
+    drawn_requests: BTreeSet<String>,
 }
 
 impl PaintedList {
@@ -176,6 +180,7 @@ impl ExposureTracker {
             revision: state.revision,
             report: ExposureReport {
                 exposed,
+                drawn_requests: painted.drawn_requests.clone(),
                 first_event: painted.first_event.map(|(_, event)| event),
                 visible_range: painted.visible_range,
                 window_active,
@@ -213,8 +218,9 @@ impl ExposureFrame {
     pub(crate) fn track_request(&self, request_id: String, content: AnyElement) -> AnyElement {
         self.probe_row(content, move |list, _, is_visible| {
             if is_visible {
-                list.rows.requests.insert(request_id);
+                list.rows.requests.insert(request_id.clone());
             }
+            list.drawn_requests.insert(request_id);
         })
     }
 
@@ -293,6 +299,7 @@ impl ExposureFrame {
             visible_range: None,
             first_event: None,
             rows: ExposedRows::default(),
+            drawn_requests: BTreeSet::new(),
         });
         list.is_torn |= list.layout != layout;
     }

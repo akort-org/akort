@@ -8,7 +8,7 @@ use gpui::{
     uniform_list,
 };
 
-use crate::views::command_center::arming::Armed;
+use crate::views::command_center::arming::{Armed, when_stop_expires};
 use crate::views::command_center::rows::{
     self, ActionCallback, RequestCallbacks, RequestCardContent, RowFlags, THREAD_ROW_H,
 };
@@ -23,7 +23,7 @@ use akort_ui_work::needs_you;
 
 use super::exposure::Part;
 use super::pulse::now_unix_secs;
-use super::{PAGE_PAD, col, page_column, state};
+use super::{PAGE_PAD, col, page_column, page_state, state};
 
 const THREAD_CARD_GAP: f32 = 8.0;
 /// A thread row in a card with its two borders, and the gap below.
@@ -42,21 +42,29 @@ pub(super) fn background_jobs(
     {
         return Vec::new();
     }
-    let items = ongoing::items(session, None).into_iter();
-    items.filter(|item| !is_thread(item)).collect()
+    ongoing::jobs(session)
 }
 
 /// Runs a row's action. Stop only arms on its first click.
 pub(super) fn action_callback(cx: &mut Context<DesktopSession>) -> ActionCallback {
     let session = cx.weak_entity();
     Rc::new(
-        move |action: Action, _: &ClickEvent, _: &mut Window, cx: &mut App| {
+        move |action: Action, _: &ClickEvent, window: &mut Window, cx: &mut App| {
             session
                 .update(cx, |session, cx| {
                     if let Action::Stop(thread) = &action
                         && !state(cx).arming.confirms_stop(thread)
                     {
-                        state(cx).arming.arm(Armed::Stop(thread.clone()));
+                        let click = state(cx).arming.arm(Armed::Stop(thread.clone()));
+                        let (id, window) = (cx.entity_id(), window.window_handle());
+                        when_stop_expires(click, cx, move |click, cx| {
+                            if page_state(id, cx).arming.expire(click) {
+                                // A window that has closed has nothing to repaint.
+                                window
+                                    .update(cx, |_, window, cx| repaint::panel(window, cx))
+                                    .ok();
+                            }
+                        });
                         cx.notify();
                         return;
                     }
@@ -93,10 +101,7 @@ pub(super) fn hoverable(
 }
 
 fn render_job(item: &OngoingItem, bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let flags = RowFlags {
-        reduce_motion: cx.reduce_motion(),
-        ..Default::default()
-    };
+    let flags = RowFlags::default();
     let jump = item.jump.clone();
     let on_click = cx.listener(move |session, _: &ClickEvent, _, cx| {
         session.jump(jump.clone(), cx);
@@ -135,7 +140,6 @@ fn render_thread(item: &OngoingItem, bump: f32, cx: &mut Context<DesktopSession>
     let flags = RowFlags {
         hovered: is_hovered(&id, cx),
         stop_armed: matches!(&item.key, OngoingKey::Thread(thread) if state(cx).arming.is_stop_shown(thread)),
-        reduce_motion: cx.reduce_motion(),
         ..Default::default()
     };
     let jump = item.jump.clone();

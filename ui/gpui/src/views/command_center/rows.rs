@@ -59,7 +59,6 @@ pub(crate) struct RowFlags {
     pub highlighted: bool,
     pub hovered: bool,
     pub stop_armed: bool,
-    pub reduce_motion: bool,
 }
 
 pub(crate) struct SectionAction {

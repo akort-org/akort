@@ -81,7 +81,7 @@ impl RootView {
         let watch_keys = cx.intercept_keystrokes(move |event, window, cx| {
             let ks = &event.keystroke;
             let is_ours = window.window_handle().window_id() == main_window_id;
-            if is_ours && ks.key != "escape" && !ks.is_modifier_key() {
+            if is_ours && ks.key != "escape" {
                 armed_ui
                     .update(cx, |ui, cx| {
                         ui.disarm(cx);

@@ -1,5 +1,7 @@
 //! Which rows of the page were on screen, merged over its scroll areas, and what ends when the page is left.
 
+use std::collections::BTreeSet;
+
 use gpui::{
     AnyElement, App, Context, Entity, IntoElement, ParentElement, RenderOnce, ScrollHandle, Styled,
     Subscription, WeakEntity, Window, canvas, div, px,
@@ -21,12 +23,15 @@ pub(super) enum Part {
 }
 
 const PARTS: [Part; 3] = [Part::Recent, Part::Pinned, Part::Requests];
+const REQUEST_PARTS: [Part; 2] = [Part::Pinned, Part::Requests];
 
 #[derive(Default)]
 struct Area {
     tracker: ExposureTracker,
     /// What the last report had on screen.
     rows: ExposedRows,
+    /// Requests the last report had built; `None` until there is one.
+    requests: Option<BTreeSet<String>>,
     is_drawn: bool,
     was_drawn: bool,
 }
@@ -59,6 +64,25 @@ impl PageExposure {
         self.area(part).tracker.clear();
     }
 
+    /// Has the requests built in the next frame reported even if they are the same.
+    fn forget_requests(&mut self) {
+        for part in REQUEST_PARTS {
+            self.forget_report(part);
+            self.area(part).requests = None;
+        }
+    }
+
+    /// The requests the page has built; `None` until each area with requests has reported a frame.
+    fn drawn_requests(&self) -> Option<BTreeSet<String>> {
+        let areas = REQUEST_PARTS.map(|part| &self.areas[part as usize]);
+        let mut shown = areas.into_iter().filter(|area| area.is_drawn).peekable();
+        shown.peek()?;
+        shown.try_fold(BTreeSet::new(), |mut all, area| {
+            all.extend(area.requests.as_ref()?.iter().cloned());
+            Some(all)
+        })
+    }
+
     /// Forgets the areas this render left out and names them.
     fn close_undrawn(&mut self) -> Vec<Part> {
         let mut closed = Vec::new();
@@ -67,6 +91,7 @@ impl PageExposure {
             if area.was_drawn && !area.is_drawn {
                 area.tracker.clear();
                 area.rows = ExposedRows::default();
+                area.requests = None;
                 closed.push(part);
             }
         }
@@ -83,8 +108,12 @@ impl PageExposure {
     }
 }
 
-pub(super) fn start_render(cx: &mut Context<DesktopSession>) {
-    state(cx).exposure.start_render();
+pub(super) fn start_render(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let exposure = &mut state(cx).exposure;
+    exposure.start_render();
+    if session.drawn_requests().is_none() {
+        exposure.forget_requests();
+    }
 }
 
 /// Tells the session about areas that another view of the page has replaced.
@@ -100,8 +129,10 @@ pub(super) fn finish_render(cx: &mut Context<DesktopSession>) {
                 if closed.contains(&Part::Recent) {
                     session.clear_recent_on_screen(RecentSurface::Page, cx);
                 }
-                let rows = state(cx).exposure.rows();
+                let exposure = &state(cx).exposure;
+                let (rows, drawn) = (exposure.rows(), exposure.drawn_requests());
                 session.note_exposed(rows, cx);
+                session.set_drawn_requests(drawn, cx);
             })
             .ok();
     });
@@ -118,9 +149,12 @@ fn take_report(
         session.set_recent_on_screen(list);
     }
     let exposure = &mut state(cx).exposure;
-    exposure.area(part).rows = report.exposed;
-    let rows = exposure.rows();
+    let area = exposure.area(part);
+    area.rows = report.exposed;
+    area.requests = Some(report.drawn_requests);
+    let (rows, drawn) = (exposure.rows(), exposure.drawn_requests());
     session.note_exposed(rows, cx);
+    session.set_drawn_requests(drawn, cx);
 }
 
 /// Reports the page's rows. Place it in the uncached root, after the page and only while the page is shown.
@@ -165,10 +199,13 @@ struct PageVisit {
 }
 
 impl PageVisit {
-    fn open(session: WeakEntity<DesktopSession>, cx: &mut Context<Self>) -> Self {
+    fn open(session: WeakEntity<DesktopSession>, window: &Window, cx: &mut Context<Self>) -> Self {
         let id = session.entity_id();
-        let keys = cx.observe_keystrokes(move |_, _, window, cx| {
-            if page_state(id, cx).arming.disarm() {
+        let page_window = window.window_handle().window_id();
+        // Runs before the key is handled, so that a handler cannot keep it from here.
+        let keys = cx.intercept_keystrokes(move |_, window, cx| {
+            let is_ours = window.window_handle().window_id() == page_window;
+            if is_ours && page_state(id, cx).arming.disarm() {
                 repaint::panel(window, cx);
             }
         });
@@ -181,6 +218,7 @@ impl PageVisit {
             session
                 .update(cx, |session, cx| {
                     session.clear_recent_on_screen(RecentSurface::Page, cx);
+                    session.set_drawn_requests(None, cx);
                 })
                 .ok();
         })
@@ -194,7 +232,9 @@ pub(super) fn visit(cx: &mut Context<DesktopSession>) -> AnyElement {
     let session = cx.weak_entity();
     canvas(
         move |_, window, cx| {
-            window.use_keyed_state("home-visit", cx, |_, cx| PageVisit::open(session, cx));
+            window.use_keyed_state("home-visit", cx, |window, cx| {
+                PageVisit::open(session, window, cx)
+            });
         },
         |_, _, _, _| {},
     )
@@ -235,5 +275,31 @@ mod tests {
         page.start_render();
         assert_eq!(page.close_undrawn(), []);
         assert_eq!(page.rows(), ExposedRows::default());
+    }
+
+    #[test]
+    fn drawn_requests_are_known_once_each_shown_area_with_requests_has_reported() {
+        let ids = |ids: &[&str]| -> Option<BTreeSet<String>> {
+            Some(ids.iter().map(|id| (*id).to_owned()).collect())
+        };
+        let mut page = PageExposure::default();
+        page.start_render();
+        page.begin(Part::Recent, ScrollHandle::new(), 0.0);
+        page.area(Part::Recent).requests = ids(&[]);
+        assert_eq!(
+            page.drawn_requests(),
+            None,
+            "no area with requests is shown"
+        );
+
+        page.begin(Part::Pinned, ScrollHandle::new(), 0.0);
+        page.begin(Part::Requests, ScrollHandle::new(), 0.0);
+        page.area(Part::Requests).requests = ids(&["request"]);
+        assert_eq!(page.drawn_requests(), None, "the leads have not reported");
+        page.area(Part::Pinned).requests = ids(&["batch"]);
+        assert_eq!(page.drawn_requests(), ids(&["batch", "request"]));
+
+        page.forget_requests();
+        assert_eq!(page.drawn_requests(), None);
     }
 }

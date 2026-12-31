@@ -1,6 +1,29 @@
 //! Command Center buttons that ask for a second click, and what takes the first one back.
 
+use std::time::Duration;
+
 use akort_ui_session::session::UnseenFailures;
+use gpui::App;
+
+/// How long the first click on Stop waits for the second; the work it was meant for may end and new work start.
+pub(crate) const STOP_WAITS: Duration = Duration::from_secs(4);
+
+/// Names one first click, so that its deadline cannot end a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FirstClick(u64);
+
+/// Calls `expire` with `click` when the time for the second click on Stop is over.
+pub(crate) fn when_stop_expires(
+    click: FirstClick,
+    cx: &App,
+    expire: impl FnOnce(FirstClick, &mut App) + 'static,
+) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(STOP_WAITS).await;
+        cx.update(|cx| expire(click, cx));
+    })
+    .detach();
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Armed {
@@ -10,16 +33,24 @@ pub(crate) enum Armed {
     Clear(UnseenFailures),
 }
 
-/// Any press or key takes the armed button back; only a click that began with that press can still use it.
+/// Any press or key, also a modifier alone, takes the armed button back; only a click that began with that press can still use it.
 #[derive(Debug, Default)]
 pub(crate) struct Arming {
     armed: Option<Armed>,
     pressed: Option<Armed>,
+    clicks: u64,
 }
 
 impl Arming {
-    pub(crate) fn arm(&mut self, button: Armed) {
+    pub(crate) fn arm(&mut self, button: Armed) -> FirstClick {
         self.armed = Some(button);
+        self.clicks += 1;
+        FirstClick(self.clicks)
+    }
+
+    /// Takes `click` back if it is still the latest, also under a held mouse button; returns whether a button changes its look.
+    pub(crate) fn expire(&mut self, click: FirstClick) -> bool {
+        click.0 == self.clicks && self.disarm()
     }
 
     pub(crate) fn shown(&self) -> Option<&Armed> {
@@ -95,5 +126,20 @@ mod tests {
         assert!(arming.disarm());
         assert!(!arming.disarm());
         assert!(!click_stop(&mut arming, "a"));
+    }
+
+    #[test]
+    fn the_first_click_expires_also_while_the_button_is_held_down() {
+        let mut arming = Arming::default();
+        let first = arming.arm(Armed::Stop("a".to_owned()));
+        arming.press();
+        assert!(arming.expire(first));
+        assert!(!arming.confirms_stop("a"));
+
+        let second = arming.arm(Armed::Stop("a".to_owned()));
+        assert!(!arming.expire(first), "a later click has its own time");
+        assert!(arming.is_stop_shown("a"));
+        assert!(arming.expire(second));
+        assert!(!arming.expire(second));
     }
 }

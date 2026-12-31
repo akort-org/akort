@@ -26,19 +26,13 @@ pub(crate) struct EventCallbacks {
     pub on_dismiss: Option<ClickCallback>,
 }
 
-fn job_glyph(base_id: &str, progress: Progress, reduce_motion: bool) -> AnyElement {
-    match progress {
-        Progress::Idle => {
-            components::icon("arrow-down", 13.0, theme::RUNNING_DOT).into_any_element()
-        }
-        Progress::Busy | Progress::Counted { .. } if reduce_motion => {
-            components::icon("loader", 13.0, theme::RUNNING_DOT).into_any_element()
-        }
-        Progress::Busy | Progress::Counted { .. } => {
-            let anim_id = SharedString::from(format!("{base_id}-spin"));
-            components::running_icon(anim_id, 13.0, theme::RUNNING_DOT).into_any_element()
-        }
-    }
+/// Stands still, because an animated row repaints its whole list; the trigger shows that something runs.
+fn job_glyph(progress: Progress) -> AnyElement {
+    let name = match progress {
+        Progress::Idle => "arrow-down",
+        Progress::Busy | Progress::Counted { .. } => "loader",
+    };
+    components::icon(name, 13.0, theme::RUNNING_DOT).into_any_element()
 }
 
 pub(crate) fn job_row(
@@ -76,7 +70,7 @@ pub(crate) fn job_row(
     let lead = row_flex()
         .flex_1()
         .gap(px(8.0))
-        .child(job_glyph(&base_id, item.progress, flags.reduce_motion))
+        .child(job_glyph(item.progress))
         .child(copy);
 
     let mut top = row_flex()
