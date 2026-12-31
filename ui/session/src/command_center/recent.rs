@@ -30,9 +30,11 @@ pub enum RecentFilter {
     Routes,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct RecentQuery {
     pub filter: RecentFilter,
+    /// Only journal rows of this project; the failures of this device belong to none.
+    pub project: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -54,7 +56,7 @@ pub fn items(session: &DesktopSession, query: &RecentQuery) -> Vec<RecentItem> {
 
 /// Full Recent projection including eviction footer, load failure state, and hidden unread count.
 pub fn view(session: &DesktopSession, query: &RecentQuery) -> RecentView {
-    let entries = collect_entries(session, query.filter);
+    let entries = collect_entries(session, query);
     let mut folded = fold_entries(entries);
     let total_items = folded.len();
     let hidden_unread_failures = match query.limit {
@@ -190,8 +192,9 @@ fn warn_missing_timestamp_once(id: &str) {
     }
 }
 
-fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEntry> {
-    let project_filter = session.center.project.as_deref();
+fn collect_entries(session: &DesktopSession, query: &RecentQuery) -> Vec<RawEntry> {
+    let filter = query.filter;
+    let project_filter = query.project.as_deref();
     let marks = &session.center.marks;
     let mut entries = Vec::new();
     // An undated row takes the latest time before it, so undated rows keep their cursor order

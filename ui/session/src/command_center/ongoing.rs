@@ -12,10 +12,9 @@ use crate::session::DesktopSession;
 #[cfg(test)]
 mod tests;
 
-/// Active background jobs followed by working and queued threads.
-pub fn items(session: &DesktopSession) -> Vec<OngoingItem> {
+/// Active background jobs followed by working and queued threads; with `project`, only its threads.
+pub fn items(session: &DesktopSession, project: Option<&str>) -> Vec<OngoingItem> {
     let mut out = Vec::new();
-    let project = session.center.project.as_deref();
     if project.is_none() {
         push_import_items(session, &mut out);
         if let Some(update) = update_item(session) {

@@ -334,8 +334,8 @@ fn showing_since_only_appears_after_eviction(cx: &mut TestAppContext) {
     });
 
     let v_query = RecentQuery {
-        filter: RecentFilter::All,
         limit: Some(20),
+        ..Default::default()
     };
     session.read_with(cx, |s, _| {
         let v = view(s, &v_query);
@@ -445,8 +445,8 @@ fn filters_hidden_unread_failures_and_status_notes(cx: &mut TestAppContext) {
         let v = view(
             s,
             &RecentQuery {
-                filter: RecentFilter::All,
                 limit: Some(1),
+                ..Default::default()
             },
         );
         assert_eq!(v.items.len(), 1);
@@ -464,7 +464,7 @@ fn filters_hidden_unread_failures_and_status_notes(cx: &mut TestAppContext) {
             s,
             &RecentQuery {
                 filter: RecentFilter::Failures,
-                limit: None,
+                ..Default::default()
             },
         );
         assert_eq!(failures.len(), 3);
@@ -478,16 +478,16 @@ fn filters_hidden_unread_failures_and_status_notes(cx: &mut TestAppContext) {
         assert_eq!(failures[2].keys, vec![EventKey::Device(7)]);
     });
 
-    // Filtering by project drops device log entries and rows from other projects.
+    // The query's project drops device log entries and rows of other projects; the page's own filter does not.
     session.update(cx, |s, _| s.center.project = Some("p1".to_owned()));
     session.read_with(cx, |s, _| {
-        let failures = items(
-            s,
-            &RecentQuery {
-                filter: RecentFilter::Failures,
-                limit: None,
-            },
-        );
+        let mut query = RecentQuery {
+            filter: RecentFilter::Failures,
+            ..Default::default()
+        };
+        assert_eq!(items(s, &query).len(), 3);
+        query.project = Some("p1".to_owned());
+        let failures = items(s, &query);
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].keys, vec![EventKey::Host(id_sched)]);
     });

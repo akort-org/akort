@@ -233,7 +233,7 @@ fn closing_the_list_shows_what_was_held(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_error_that_lands_out_of_sight_shows_its_toast_at_once(cx: &mut TestAppContext) {
-    let edits: [(&str, fn(&mut RecentOnScreen)); 8] = [
+    let edits: [(&str, fn(&mut RecentOnScreen)); 9] = [
         ("cut off sideways", |l| l.visible_width = px(100.0)),
         ("scrolled away", |l| l.first_row_top = Some(px(0.0))),
         ("only the heading is visible", |l| {
@@ -242,6 +242,9 @@ fn an_error_that_lands_out_of_sight_shows_its_toast_at_once(cx: &mut TestAppCont
         ("no row was drawn", |l| l.first_row_top = None),
         ("filtered out", |l| l.query.filter = RecentFilter::Routes),
         ("beyond the limit", |l| l.query.limit = Some(0)),
+        ("only a project is listed", |l| {
+            l.query.project = Some("p1".to_owned());
+        }),
         ("another window is active", |l| l.window_active = false),
         ("covered", |l| l.covered = true),
     ];

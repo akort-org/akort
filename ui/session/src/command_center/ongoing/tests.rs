@@ -154,7 +154,7 @@ fn thread_table_matches_spec_5_3(cx: &mut TestAppContext) {
     });
 
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         let keys: Vec<&OngoingKey> = rows.iter().map(|r| &r.key).collect();
         assert_eq!(
             keys,
@@ -313,7 +313,7 @@ fn sealed_waiting_wave_stays_and_unknown_pause_phase_has_no_actions(cx: &mut Tes
     });
 
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         let sealed = rows
             .iter()
             .find(|r| r.key == OngoingKey::Thread("m-sealed".to_owned()))
@@ -385,7 +385,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
     ] {
         session.update(cx, |s, cx| set_update(s, cx, hidden, None));
         session.read_with(cx, |s, _| {
-            let rows = items(s);
+            let rows = items(s, None);
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].key, OngoingKey::Thread("m1".to_owned()));
             assert_eq!(running_update_count(s), 0);
@@ -396,7 +396,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
         set_update(s, cx, v1::UpdatePhase::Available, None)
     });
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].key, OngoingKey::Update);
         assert_eq!(rows[0].title, "Update 0.2.0 available");
@@ -421,7 +421,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
         );
     });
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         assert_eq!(rows[0].title, "Downloading update 0.2.0");
         assert_eq!(
             rows[0].progress,
@@ -436,7 +436,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
 
     session.update(cx, |s, cx| set_update(s, cx, v1::UpdatePhase::Staged, None));
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         assert_eq!(rows[0].title, "Update 0.2.0 ready to install");
         assert_eq!(rows[0].progress, Progress::Idle);
         assert_eq!(rows[0].actions, vec![Action::OpenUpdates]);
@@ -447,7 +447,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
         set_update(s, cx, v1::UpdatePhase::Draining, None)
     });
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         assert_eq!(rows[0].title, "Preparing update 0.2.0");
         assert_eq!(rows[0].progress, Progress::Busy);
         assert_eq!(rows[0].actions, vec![Action::CancelUpdate]);
@@ -458,16 +458,18 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
         set_update(s, cx, v1::UpdatePhase::Applying, None)
     });
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        let rows = items(s, None);
         assert_eq!(rows[0].title, "Installing update 0.2.0");
         assert_eq!(rows[0].progress, Progress::Busy);
         assert!(rows[0].actions.is_empty());
         assert_eq!(running_update_count(s), 1);
     });
 
+    // The page's own filter is not read here; only the argument counts.
     session.update(cx, |s, _| s.center.project = Some("p1".to_owned()));
     session.read_with(cx, |s, _| {
-        let rows = items(s);
+        assert_eq!(items(s, None)[0].key, OngoingKey::Update);
+        let rows = items(s, Some("p1"));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key, OngoingKey::Thread("m1".to_owned()));
     });
