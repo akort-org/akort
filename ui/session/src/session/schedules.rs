@@ -23,6 +23,8 @@ pub struct SchedulesUi {
     pub list_error: Option<String>,
     /// The host has answered a request for every schedule, so no rows means there are none.
     pub is_listed: bool,
+    list_seq: u64,
+    list_settled_seq: u64,
 }
 
 enum RunCheck {
@@ -68,6 +70,8 @@ impl DesktopSession {
 
     pub fn refresh_scheduled_tasks(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         const LABEL: &str = "refresh scheduled tasks";
+        self.schedules_ui.list_seq += 1;
+        let seq = self.schedules_ui.list_seq;
         self.schedules_ui.list_error = None;
         cx.notify();
         let is_full_list = project_id.is_none();
@@ -81,6 +85,10 @@ impl DesktopSession {
                 Err(join) => Some(join.to_string()),
             };
             this.update(cx, |session, cx| {
+                if seq < session.schedules_ui.list_settled_seq {
+                    return;
+                }
+                session.schedules_ui.list_settled_seq = seq;
                 match &failure {
                     None => session.clear_error_of(&ErrorOwner::ScheduledTaskList),
                     Some(reason) => {

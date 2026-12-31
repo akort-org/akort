@@ -185,3 +185,82 @@ fn details_action_retry_clears_last_error_after_visiting_another_mission() {
     });
     h.close();
 }
+
+#[test]
+fn grant_and_release_with_matching_id_do_not_clear_each_others_error() {
+    const SHARED_ID: &str = "grant-fresh";
+    const CONFIRM: &str = "details-files-confirm-grant-fresh";
+    const ADD: &str = "details-files-add-grant-fresh";
+    const SEND_GRANT: &str = "details-files-grant";
+    let mut h = Harness::open(false);
+    let node = v1::PlanNode {
+        id: SHARED_ID.to_owned(),
+        title: Some("Colliding lane".to_owned()),
+        owner: "owner-test".to_owned(),
+        worktree_ref: reference("worktree", "wt-fresh"),
+        ownership_version: 1,
+        ..Default::default()
+    };
+    let mut rows = h.session.read_with(&h.vcx, |s, _| {
+        s.snapshot.plan_nodes.values().cloned().collect::<Vec<_>>()
+    });
+    rows.push(node.clone());
+    h.change(|s| {
+        let mut snapshot = (*s.snapshot).clone();
+        Arc::make_mut(&mut snapshot.plan_nodes).insert(SHARED_ID.to_owned(), node);
+        s.snapshot = Arc::new(snapshot);
+    });
+    h.scripts.list_nodes.reply(v1::ListNodesResponse {
+        rows,
+        ..Default::default()
+    });
+    h.scripts.list_file_locks.reply(v1::ListFileLocksResponse {
+        rows: vec![v1::FileLock {
+            r#ref: reference("file_locks", FILE),
+            repo_id: "repo-live".to_owned(),
+            canonical_path: FILE.to_owned(),
+            holder_lane_id: SHARED_ID.to_owned(),
+            ownership_version: 1,
+            grant_ref: reference("grants", SHARED_ID),
+            acquired_at: None,
+        }],
+        ..Default::default()
+    });
+
+    show(&mut h, "details-tab-Ownership");
+    h.scripts.release_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::OwnershipUncertain as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    h.click(RELEASE);
+    h.click(CONFIRM);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("release files: ownership uncertain")
+        );
+    });
+
+    h.scripts.grant_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        ..Default::default()
+    });
+    h.click(ADD);
+    h.vcx.simulate_input("src/live/other.rs");
+    h.click(SEND_GRANT);
+    h.redraw();
+    assert_eq!(h.scripts.grant_files.calls().len(), 1);
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("release files: ownership uncertain"),
+            "granting a file on a lane with the same id must not clear the release error"
+        );
+    });
+    h.close();
+}

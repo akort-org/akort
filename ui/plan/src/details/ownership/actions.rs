@@ -74,6 +74,14 @@ fn sending(bump: f32) -> gpui::Div {
     components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, "Sending…")
 }
 
+fn release_key(grant_id: &str) -> String {
+    format!("release:{grant_id}")
+}
+
+fn add_file_key(lane_id: &str) -> String {
+    format!("add-file:{lane_id}")
+}
+
 pub(super) fn release(
     grant: &Grant,
     holder: &str,
@@ -81,7 +89,7 @@ pub(super) fn release(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Div {
-    if busy == Some(grant.grant_ref.id.as_str()) {
+    if busy == Some(release_key(&grant.grant_ref.id).as_str()) {
         return sending(bump);
     }
     if busy.is_some() {
@@ -140,7 +148,7 @@ pub(super) fn add_file(
         return None;
     }
     if busy.is_some() {
-        return (busy == Some(lane_id)).then(|| sending(bump));
+        return (busy == Some(add_file_key(lane_id).as_str())).then(|| sending(bump));
     }
     let input = text_input::input_for(
         &format!("details-files-path-{lane_id}"),
@@ -221,7 +229,13 @@ fn send_release(session: &DesktopSession, grant: &Grant, cx: &mut Context<Deskto
         repo_id: grant.repo_id.clone(),
         ownership_version: grant.version,
     });
-    live::act::<Ownership>(session, &grant.grant_ref.id, "release files", command, cx);
+    live::act::<Ownership>(
+        session,
+        release_key(&grant.grant_ref.id),
+        "release files",
+        command,
+        cx,
+    );
 }
 
 fn send_grant(
@@ -242,5 +256,5 @@ fn send_grant(
         paths: vec![path],
         batch_ref: None,
     });
-    live::act::<Ownership>(session, lane_id, "grant files", command, cx);
+    live::act::<Ownership>(session, add_file_key(lane_id), "grant files", command, cx);
 }

@@ -256,6 +256,43 @@ fn overlapping_schedule_list_refresh_clears_earlier_failure(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn late_schedule_list_failure_does_not_overwrite_later_success(cx: &mut TestAppContext) {
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    let (tx1, rx1) = tokio::sync::oneshot::channel();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    {
+        let mut replies = env.faults.schedule_replies.lock();
+        replies.push_back(rx1);
+        replies.push_back(rx2);
+    }
+
+    env.session.update(cx, |s, cx| {
+        s.refresh_scheduled_tasks(None, cx);
+        s.refresh_scheduled_tasks(None, cx);
+    });
+    tx2.send(Ok(v1::ListScheduledTasksResponse::default()))
+        .expect("succeed second refresh");
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.schedules_ui.is_listed
+    });
+
+    tx1.send(Err(ClientError::Transport("stale offline".into())))
+        .expect("fail first refresh late");
+    for _ in 0..8 {
+        env.session_rt.block_on(async {
+            tokio::task::yield_now().await;
+        });
+        cx.run_until_parked();
+    }
+    env.session.read_with(cx, |s, _| {
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.schedules_ui.list_error, None);
+        assert!(s.center.log.is_empty());
+    });
+}
+
+#[gpui::test]
 fn pr_guide_success_does_not_clear_another_pr_guides_same_text_error(cx: &mut TestAppContext) {
     let env = intercepted_session(cx);
     env.session.update(cx, |s, _| s.detach_store_feed());
