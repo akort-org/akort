@@ -1,10 +1,26 @@
 //! History imports as background jobs; the only file here that reads `DesktopSession.history_import`.
 
 use crate::command_center::{Action, Headline, Jump, OngoingItem, OngoingKey, Progress};
-use crate::session::{DesktopSession, DeviceLogEntry, HistoryImportPhase, HistoryImportSource};
+use crate::session::{
+    DesktopSession, DeviceLogEntry, HistoryImportPhase, HistoryImportSource, HistoryImportState,
+};
 
 #[cfg(test)]
 mod tests;
+
+/// All that Ongoing and Recent read of the imports. Copying and comparing it allocates nothing.
+#[derive(Debug, Clone)]
+pub struct ImportInputs(HistoryImportState);
+
+impl PartialEq for ImportInputs {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_same(&other.0)
+    }
+}
+
+pub fn inputs(session: &DesktopSession) -> ImportInputs {
+    ImportInputs(session.history_import.clone())
+}
 
 pub(super) fn push_items(session: &DesktopSession, out: &mut Vec<OngoingItem>) {
     out.extend(session.history_import.sources().iter().filter_map(item));

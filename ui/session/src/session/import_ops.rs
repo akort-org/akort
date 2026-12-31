@@ -664,6 +664,48 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_or_unfinished_answer_leaves_a_call_unanswered() {
+        let receipt = |phase| {
+            Ok(v1::Receipt {
+                phase: Some(phase as i32),
+                ..Default::default()
+            })
+        };
+        let list = |complete| {
+            Ok(PagedList::<()> {
+                rows: Vec::new(),
+                complete,
+                next_page_token: None,
+            })
+        };
+        let lost = || ClientError::Transport("lost".into());
+        let refused = || ClientError::NotFound("gone".into());
+        let mut progress = ImportProgress::default();
+        for (answer, expected) in [
+            (receipt(v1::ReceiptPhase::Accepted), true),
+            (receipt(v1::ReceiptPhase::Completed), false),
+            (Err(ClientError::Closed), true),
+            (receipt(v1::ReceiptPhase::Rejected), false),
+            (Err(lost()), true),
+            (receipt(v1::ReceiptPhase::Failed), false),
+            (Err(lost()), true),
+            (Err(refused()), false),
+        ] {
+            progress.note_receipt(&answer);
+            assert_eq!(progress.unanswered, expected, "{answer:?}");
+        }
+        for (answer, expected) in [
+            (list(false), true),
+            (list(true), false),
+            (Err(lost()), true),
+            (Err(refused()), false),
+        ] {
+            progress.note_list(&answer);
+            assert_eq!(progress.unanswered, expected, "{answer:?}");
+        }
+    }
+
+    #[test]
     fn reconcile_never_substitutes_t3_project_even_when_thread_reassigned() {
         let (b, main, wt) = wt_roots("t3-no-sub");
         let old = [

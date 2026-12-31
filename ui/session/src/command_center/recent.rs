@@ -6,9 +6,9 @@ use std::sync::{Arc, OnceLock};
 use akort_client::{ActivityFeed, ActivityMarks, v1};
 use parking_lot::Mutex;
 
-use crate::command_center::ongoing::imports;
+use crate::command_center::ongoing::imports::{self, ImportInputs};
 use crate::command_center::{EventClass, EventKey, Jump, ProjectLabel, RecentItem, Severity};
-use crate::session::{DesktopSession, DeviceLogEntry, HistoryImportState};
+use crate::session::{DesktopSession, DeviceLogEntry};
 
 #[cfg(test)]
 mod tests;
@@ -57,7 +57,7 @@ pub struct RecentInputs {
     log: Arc<Vec<DeviceLogEntry>>,
     projects: Arc<BTreeMap<String, v1::Project>>,
     gone_targets: Arc<HashSet<Jump>>,
-    imports: HistoryImportState,
+    imports: ImportInputs,
 }
 
 impl PartialEq for RecentInputs {
@@ -67,7 +67,7 @@ impl PartialEq for RecentInputs {
             && Arc::ptr_eq(&self.log, &other.log)
             && Arc::ptr_eq(&self.projects, &other.projects)
             && Arc::ptr_eq(&self.gone_targets, &other.gone_targets)
-            && self.imports.is_same(&other.imports)
+            && self.imports == other.imports
     }
 }
 
@@ -78,7 +78,7 @@ pub fn inputs(session: &DesktopSession) -> RecentInputs {
         log: Arc::clone(&session.center.log),
         projects: Arc::clone(&session.snapshot.projects),
         gone_targets: Arc::clone(&session.center.gone_targets),
-        imports: session.history_import.clone(),
+        imports: imports::inputs(session),
     }
 }
 

@@ -30,6 +30,29 @@ struct Script {
     projects_fail: Mutex<bool>,
     projects_end_early: Mutex<bool>,
     items_end_early: Mutex<bool>,
+    /// Every item is listed as skipped.
+    items_are_skipped: Mutex<bool>,
+    /// The answer of the next such call is lost; reads of items are `items <manifest id>`.
+    lost: Mutex<HashMap<String, Loss>>,
+    /// The next look for a receipt fails; the store follows every lost answer with one.
+    receipt_is_lost: Mutex<bool>,
+    /// Nothing reaches the host, and its event stream does not open.
+    is_offline: Mutex<bool>,
+    /// The host answers no call about imports, but its event stream goes on.
+    is_silent: Mutex<bool>,
+    /// How often the manifests were listed.
+    listings: Mutex<usize>,
+}
+
+/// How a call loses its answer, and with it the receipt the store then asks for.
+#[derive(Default)]
+pub(super) struct Loss {
+    /// The host did what was asked.
+    pub(super) is_done: bool,
+    /// The connection breaks with it, until `Setup::reconnect`.
+    pub(super) breaks_link: bool,
+    /// The call ends only when the sender is used or dropped.
+    pub(super) held: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -38,10 +61,38 @@ struct Verdict {
     refusal: Option<v1::Receipt>,
     is_down: bool,
     is_cut_short: bool,
+    is_skipped: bool,
+    loss: Option<Loss>,
+}
+
+/// Takes what is set for `call`, or for any subject of its verb.
+fn take<T>(set: &Mutex<HashMap<String, T>>, call: &str) -> Option<T> {
+    let mut set = set.lock();
+    let verb = call.split(' ').next().unwrap_or_default();
+    set.remove(call)
+        .or_else(|| set.remove(&format!("{verb} *")))
 }
 
 impl Script {
     fn judge(&self, request: &dyn Any) -> Verdict {
+        let is_listing = request.is::<v1::ListImportsRequest>();
+        *self.listings.lock() += usize::from(is_listing);
+        let mut verdict = self.judge_call(request);
+        let is_import = is_listing
+            || request.is::<v1::ListImportItemsRequest>()
+            || request.is::<v1::CommitImportRequest>()
+            || request.is::<v1::CancelImportRequest>();
+        verdict.is_down |= *self.is_offline.lock() || (is_import && *self.is_silent.lock());
+        verdict
+    }
+
+    fn judge_call(&self, request: &dyn Any) -> Verdict {
+        if request.is::<v1::ReceiptQuery>() {
+            return Verdict {
+                is_down: std::mem::take(&mut *self.receipt_is_lost.lock()),
+                ..Default::default()
+            };
+        }
         if request.is::<v1::ListProjectRecordsRequest>() {
             return Verdict {
                 is_down: *self.projects_fail.lock(),
@@ -49,9 +100,12 @@ impl Script {
                 ..Default::default()
             };
         }
-        if request.is::<v1::ListImportItemsRequest>() {
+        if let Some(call) = request.downcast_ref::<v1::ListImportItemsRequest>() {
+            let id = call.manifest_ref.as_ref().map_or("", |r| r.id.as_str());
             return Verdict {
                 is_cut_short: *self.items_end_early.lock(),
+                is_skipped: *self.items_are_skipped.lock(),
+                loss: take(&self.lost, &format!("items {id}")),
                 ..Default::default()
             };
         }
@@ -81,11 +135,13 @@ impl Script {
             }),
             ..Default::default()
         });
-        let held = self.held.lock().remove(&call);
+        let held = take(&self.held, &call);
+        let loss = take(&self.lost, &call);
         self.calls.lock().push(call);
         Verdict {
             held,
             refusal,
+            loss,
             ..Default::default()
         }
     }
@@ -99,6 +155,7 @@ fn as_answer<R: 'static>(value: impl Any) -> Option<R> {
 struct ScriptedClient {
     inner: Arc<dyn AkortClient>,
     script: Arc<Script>,
+    controls: ShadowControls,
 }
 
 impl ScriptedClient {
@@ -109,6 +166,7 @@ impl ScriptedClient {
     ) -> Rpc<R> {
         let verdict = self.script.judge(&request);
         let inner = self.inner.clone();
+        let (script, controls) = (self.script.clone(), self.controls.clone());
         Box::pin(async move {
             if let Some(held) = verdict.held {
                 // A dropped sender lets the call go as well.
@@ -120,7 +178,32 @@ impl ScriptedClient {
             if let Some(refusal) = verdict.refusal {
                 return Ok(as_answer(refusal).expect("a receipt"));
             }
+            if let Some(loss) = verdict.loss {
+                if loss.is_done {
+                    ask(inner.as_ref(), request).await?;
+                }
+                if let Some(held) = loss.held {
+                    held.await.ok();
+                }
+                // A broken link answers no question about receipts either.
+                *script.receipt_is_lost.lock() = !loss.breaks_link;
+                if loss.breaks_link {
+                    *script.is_offline.lock() = true;
+                    let cut = controls.inject(ScenarioInput::DisconnectClients);
+                    cut.await.expect("the link breaks");
+                }
+                return Err(ClientError::Transport("answer lost".into()));
+            }
             let mut answer = ask(inner.as_ref(), request).await?;
+            if verdict.is_skipped
+                && let Some(list) =
+                    (&mut answer as &mut dyn Any).downcast_mut::<v1::ListImportItemsResponse>()
+            {
+                for item in &mut list.rows {
+                    item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                    item.verified_existing_copy = None;
+                }
+            }
             let listed = &mut answer as &mut dyn Any;
             let page = if let Some(list) = listed.downcast_mut::<v1::ListProjectRecordsResponse>() {
                 Some(&mut list.page)
@@ -158,6 +241,9 @@ macro_rules! impl_scripted_client {
             for_each_extended_unary_rpc!(impl_extended);
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+                if *self.script.is_offline.lock() {
+                    return Box::pin(async { Err(ClientError::Transport("host down".into())) });
+                }
                 self.inner.sync_events(outbound)
             }
         }
@@ -180,9 +266,11 @@ impl Setup {
         let script = Arc::new(Script::default());
         let (store, controls, mission_id) = rt.block_on(async {
             let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let controls = connected.shadow.expect("shadow controls");
             let client = ScriptedClient {
                 inner: connected.client,
                 script: script.clone(),
+                controls: controls.clone(),
             };
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
@@ -191,7 +279,6 @@ impl Setup {
             };
             let store = AkortStore::new(Arc::new(client), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            let controls = connected.shadow.expect("shadow controls");
             controls.seed_onboarding_imports();
             store.refresh_imports().await.expect("imports are listed");
             (store, controls, mission_id)
@@ -247,6 +334,55 @@ impl Setup {
         let (release, held) = oneshot::channel();
         self.script.held.lock().insert(call.to_owned(), held);
         release
+    }
+
+    /// Loses the answer of the next such call, for example `commit *`.
+    pub(super) fn lose(&self, call: &str, loss: Loss) {
+        self.script.lost.lock().insert(call.to_owned(), loss);
+    }
+
+    pub(super) fn skip_all_items(&self) {
+        *self.script.items_are_skipped.lock() = true;
+    }
+
+    pub(super) fn fall_silent(&self) {
+        *self.script.is_silent.lock() = true;
+    }
+
+    pub(super) fn listings(&self) -> usize {
+        *self.script.listings.lock()
+    }
+
+    /// Ends the outage of a broken link, or drops a link that stands, and waits until the journal was loaded again.
+    pub(super) fn reconnect(&self, cx: &mut TestAppContext) {
+        let loads = |s: &DesktopSession| s.snapshot.activity.loads;
+        let before = self.session.read_with(cx, |s, _| loads(s));
+        if !std::mem::take(&mut *self.script.is_offline.lock()) {
+            let cut = self.controls.inject(ScenarioInput::DisconnectClients);
+            self.rt.block_on(cut).expect("the link breaks");
+        }
+        self.until(cx, |s| loads(s) > before);
+    }
+
+    /// Writes the journal's row about a commit, and waits until the session has it.
+    pub(super) fn record_commit(&self, cx: &mut TestAppContext, manifest_id: &str) {
+        let id = self.controls.record_activity(v1::ActivityEvent {
+            kind: Some(v1::ActivityKind::ImportCommitted as i32),
+            severity: Some(v1::ActivitySeverity::Success as i32),
+            audience: Some(v1::ActivityAudience::HostReaders as i32),
+            subject: Some(v1::Ref {
+                kind: "imports".to_owned(),
+                id: manifest_id.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        self.until(cx, |s| s.snapshot.activity.rows.contains_key(&id));
+    }
+
+    /// Commits the host really made.
+    pub(super) fn commits_made(&self) -> u64 {
+        self.controls.dispatch_count("commit_import")
     }
 
     pub(super) fn end_project_lists_early(&self) {

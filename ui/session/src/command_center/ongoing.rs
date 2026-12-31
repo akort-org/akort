@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use crate::command_center::{Action, Headline, Jump, OngoingItem, OngoingKey, Progress};
 use crate::session::DesktopSession;
 
-pub(super) mod imports;
+pub mod imports;
 #[cfg(test)]
 mod tests;
 
