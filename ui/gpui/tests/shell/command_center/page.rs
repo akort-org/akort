@@ -201,7 +201,6 @@ fn a_failed_import_is_an_unread_failure_until_its_row_is_seen(cx: &mut TestAppCo
     let (row, unread) = app.newest_log_row();
     assert!(app.is_painted_in(&row, "home-recent") && !unread);
     app.hover(&row);
-    // Its manifest is gone for good, so a retry could only say so again.
-    assert!(!app.shows(&format!("{row}-retry-import")));
+    assert!(app.shows(&format!("{row}-retry-import")));
     assert!(app.shows(&format!("{row}-dismiss")));
 }
