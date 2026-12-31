@@ -19,9 +19,8 @@ use super::updater_host::*;
 
 const OLD: &str = "1.9.0";
 const VERSION: &str = "2.0.0";
-/// Makes every command fail when it is saved, after it has decided.
-pub const REFUSE_RECEIPTS: &str =
-    "CREATE TRIGGER refuse BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+/// Makes a cancel or a change of the policy fail when it is saved, after it has decided.
+pub const REFUSE_RECEIPTS: &str = "CREATE TRIGGER refuse BEFORE INSERT ON receipts WHEN NEW.method IN ('CancelUpdateRequest', 'SetUpdatePolicyRequest') BEGIN SELECT RAISE(ABORT, 'refused'); END;";
 
 /// A host without auto-stage that has release `a` of [`OLD`] staged.
 async fn with_old_staged(label: &str) -> (Host, Release) {
