@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui::{Entity, TestAppContext};
@@ -6,6 +6,7 @@ use gpui::{Entity, TestAppContext};
 use super::*;
 use crate::command_center::NeedsKey;
 use crate::command_center::scope::NeedsScope;
+use crate::session::ExposedRows;
 use crate::test_support::test_session;
 use crate::v1;
 use crate::v1::owner_request::Body;
@@ -164,15 +165,15 @@ fn compact_list_promotes_open_thread_banner_and_modal_first(cx: &mut TestAppCont
             ]
         );
 
-        // Dismissing the modal leaves the banner first, followed by normal order.
+        // Marking the modal overlay dismissed hides only its dialog, not its promoted place.
         s.dismiss_action_prompt_overlay("r-modal", cx);
         let after_dismiss = items(s, &NeedsScope::All, 3);
         assert_eq!(
             after_dismiss.items,
             vec![
+                NeedsKey::Request("r-modal".to_owned()),
                 NeedsKey::Request("r-banner".to_owned()),
                 NeedsKey::Request("r1".to_owned()),
-                NeedsKey::Request("r2".to_owned()),
             ]
         );
 
@@ -574,5 +575,55 @@ fn request_is_listed_handles_recovery_batch(cx: &mut TestAppContext) {
 
         s.center.view = CommandCenterView::Recent;
         assert!(!s.request_is_listed("rec-1"));
+    });
+}
+
+#[gpui::test]
+fn seen_fourth_prompt_stays_first_and_listed(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a")],
+        vec![
+            make_request("r1", Some("m1"), true, 1, None),
+            make_request("r2", Some("m1"), true, 2, None),
+            make_request("r3", Some("m1"), true, 3, None),
+            make_request(
+                "r-banner",
+                Some("m1"),
+                false,
+                40,
+                Some(prompt_body(v1::PromptSurface::Banner, Vec::new())),
+            ),
+        ],
+        Vec::new(),
+    );
+
+    session.update(cx, |s, cx| {
+        s.active_mission_id = "m1".to_owned();
+        s.center.drawer_open = true;
+
+        let before = items(s, &NeedsScope::All, DRAWER_NEEDS_LIMIT);
+        assert_eq!(
+            before.items,
+            vec![
+                NeedsKey::Request("r-banner".to_owned()),
+                NeedsKey::Request("r1".to_owned()),
+                NeedsKey::Request("r2".to_owned()),
+            ]
+        );
+        assert!(s.request_is_listed("r-banner"));
+
+        s.note_exposed(
+            ExposedRows {
+                requests: BTreeSet::from(["r-banner".to_owned()]),
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(s.active_action_prompt_banner().is_none());
+
+        let after = items(s, &NeedsScope::All, DRAWER_NEEDS_LIMIT);
+        assert_eq!(after.items, before.items);
+        assert!(s.request_is_listed("r-banner"));
     });
 }

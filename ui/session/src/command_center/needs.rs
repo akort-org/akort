@@ -11,8 +11,6 @@ use crate::v1::prompt_action::Behavior;
 mod tests;
 
 pub const DRAWER_NEEDS_LIMIT: usize = 3;
-/// Matches `MAX_TRIAGE_CARDS` in `ui/gpui/src/views/home/triage.rs`.
-pub const OVERVIEW_NEEDS_LIMIT: usize = 4;
 
 impl DesktopSession {
     /// Whether `request_id` (a request or recovery batch id) is drawn in the drawer or on the page.
@@ -25,7 +23,7 @@ impl DesktopSession {
         } else if self.visible_management() == Some(ManagementView::Home) {
             let scope = self.page_needs_scope();
             match self.center.view {
-                CommandCenterView::Overview => items(self, &scope, OVERVIEW_NEEDS_LIMIT),
+                CommandCenterView::Overview => items(self, &scope, OVERVIEW_NEEDS),
                 CommandCenterView::NeedsYou => items(self, &scope, usize::MAX),
                 CommandCenterView::Ongoing | CommandCenterView::Recent => return false,
             }
@@ -37,6 +35,9 @@ impl DesktopSession {
         })
     }
 }
+
+/// Items of the section that Overview on the page draws.
+pub const OVERVIEW_NEEDS: usize = 4;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NeedsView {
@@ -59,6 +60,24 @@ impl RequestPrimaryAction {
     }
 }
 
+fn is_open_thread_prompt(
+    session: &DesktopSession,
+    request: &v1::OwnerRequest,
+    surface: v1::PromptSurface,
+) -> bool {
+    let Some(Body::ActionPrompt(prompt)) = request.body.as_ref() else {
+        return false;
+    };
+    if prompt.surface != Some(surface as i32) {
+        return false;
+    }
+    session
+        .snapshot
+        .needs_you_source(request)
+        .mission_id
+        .is_none_or(|id| id == session.active_mission_id)
+}
+
 /// Items of the Needs you section for `scope`, truncated to `limit`, with the full count.
 pub fn items(session: &DesktopSession, scope: &NeedsScope, limit: usize) -> NeedsView {
     let requests = session.requests_in(scope);
@@ -75,19 +94,15 @@ pub fn items(session: &DesktopSession, scope: &NeedsScope, limit: usize) -> Need
         .saturating_add(usize::from(recovery_id.is_some()));
 
     let mut promoted: Vec<String> = Vec::new();
-    for overlay in [
-        session.active_action_prompt_modal(),
-        session.active_action_prompt_banner(),
-    ] {
-        let Some((req, _)) = overlay else {
-            continue;
-        };
-        let id = request_id(&req);
-        if !id.is_empty()
-            && requests.iter().any(|listed| request_id(listed) == id)
-            && !promoted.iter().any(|seen| seen == id)
-        {
-            promoted.push(id.to_owned());
+    for surface in [v1::PromptSurface::Modal, v1::PromptSurface::Banner] {
+        for req in &requests {
+            if !is_open_thread_prompt(session, req, surface) {
+                continue;
+            }
+            let id = request_id(req);
+            if !id.is_empty() && !promoted.iter().any(|seen| seen == id) {
+                promoted.push(id.to_owned());
+            }
         }
     }
 
