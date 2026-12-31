@@ -21,6 +21,7 @@ use crate::updater::manifest::{
     current_target, parse_verifying_key, validate_safe_version, validate_update_url,
     verify_manifest_with,
 };
+use crate::updater::outcome::{OutcomeKind, UpdateOutcome};
 
 pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
 pub const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
@@ -227,7 +228,8 @@ pub enum DaemonActivationOutcome {
     Failed,
 }
 
-/// Durably records `outcome` for `update_id` in the updater state; false when another update is active.
+/// Saves `outcome` of `update_id` in the updater state and as the last outcome; false when another update is active.
+/// The caller holds one SQL transaction around it, and a host transaction then calls `outcome::announce_update_state`.
 pub fn record_daemon_activation_outcome(
     sql: &Connection,
     update_id: &str,
@@ -238,11 +240,21 @@ pub fn record_daemon_activation_outcome(
     if state.active_update_id.as_deref() != Some(update_id) {
         return Ok(false);
     }
-    state.phase = match outcome {
-        DaemonActivationOutcome::Completed => v1::UpdatePhase::Idle,
-        DaemonActivationOutcome::RolledBack => v1::UpdatePhase::RolledBack,
-        DaemonActivationOutcome::Failed => v1::UpdatePhase::Failed,
-    } as i32;
+    let (phase, kind) = match outcome {
+        DaemonActivationOutcome::Completed => (v1::UpdatePhase::Idle, OutcomeKind::Installed),
+        DaemonActivationOutcome::RolledBack => {
+            (v1::UpdatePhase::RolledBack, OutcomeKind::RolledBack)
+        }
+        DaemonActivationOutcome::Failed => (v1::UpdatePhase::Failed, OutcomeKind::Failed),
+    };
+    let pending = state.pending_daemon_activation.as_ref();
+    let version = pending
+        .map(|pending| pending.version.as_str())
+        .or(state.staged.as_ref().map(|staged| staged.version.as_str()))
+        .unwrap_or_default();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    UpdateOutcome::of_update(update_id, kind, version, now_ms).save(sql)?;
+    state.phase = phase as i32;
     if outcome == DaemonActivationOutcome::Completed {
         state.available = None;
         state.staged = None;

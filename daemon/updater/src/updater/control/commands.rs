@@ -9,10 +9,10 @@ use super::{
     check_expected_revision, clear_error_overlay, clear_runtime_stage_state, is_auto_check_request,
     pending_update_receipt, read_persisted_state, refuse_if_daemon_activation_in_progress,
     runtime_for, settle_dropped_desktop_receipt, update_in_flight, update_ref,
-    write_persisted_state,
 };
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::storage::{Accepted, Decision, Tx};
+use crate::updater::outcome::store_update_state;
 
 #[doc(hidden)]
 pub fn check_for_update(
@@ -36,7 +36,7 @@ pub fn check_for_update(
         if update_in_flight(&state) {
             state.last_checked_at_ms = Some(tx.now.timestamp_millis());
             state.revision += 1;
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             return Ok(Accepted::completed(
                 state.revision,
                 Some(update_ref(tx.env, "current", state.revision)),
@@ -53,7 +53,7 @@ pub fn check_for_update(
             state.last_error = None;
             state.last_checked_at_ms = Some(tx.now.timestamp_millis());
             state.revision += 1;
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(Accepted::completed(
                 state.revision,
@@ -115,7 +115,7 @@ pub fn check_for_update(
             };
 
             state.revision += 1;
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
 
             if should_arm_background {
@@ -177,7 +177,7 @@ pub fn stage_update(
             });
             state.last_error = None;
             state.revision += 1;
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(Accepted::completed(
                 state.revision,
@@ -244,7 +244,7 @@ pub fn apply_update(
             settle_dropped_desktop_receipt(tx, &mut state);
             state.pending_desktop_handoff = Some(record.clone());
             state.pending_desktop_receipt = Some(pending_update_receipt(tx, request.meta.as_ref()));
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
 
             post_commit.arm(PostCommitJob::PublishDesktopHandoff {
@@ -297,7 +297,7 @@ pub fn apply_update(
             state.last_error = None;
             state.revision += 1;
             settle_dropped_desktop_receipt(tx, &mut state);
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(Accepted::intent(
                 state.revision,
@@ -425,7 +425,7 @@ pub fn cancel_update(
             }
             state.revision += 1;
             settle_dropped_desktop_receipt(tx, &mut state);
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_runtime_stage_state(
                 &state_dir,
                 state
@@ -465,7 +465,7 @@ pub fn set_update_policy(
         AdmittedUpdateOpKind::PolicyUpdated { state_dir, policy } => {
             state.policy = policy;
             state.revision += 1;
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(Accepted::completed(
                 state.revision,

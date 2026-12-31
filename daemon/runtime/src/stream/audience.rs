@@ -64,26 +64,14 @@ pub(super) fn row_visible_to(viewer: &Actor, id: &str, scope: &EventScope) -> bo
     }
 }
 
-/// [`row_visible_to`] for journal events; every other event passes.
+/// [`row_visible_to`] for journal events and any event whose scope has an audience; every other event passes.
 pub(super) fn event_visible_to(viewer: &Actor, event: &v1::Event, scope: &EventScope) -> bool {
     let Some((kind, id)) = event.change.as_ref().map(change_identity) else {
         return true;
     };
-    kind != v1::ActivityEvent::KIND || row_visible_to(viewer, &id, scope)
+    let is_limited = kind == v1::ActivityEvent::KIND || scope.audience.is_some();
+    !is_limited || row_visible_to(viewer, &id, scope)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeated_warnings_are_counted_and_reported_with_the_next_one() {
-        let (limit, start) = (WarnLimit::new(), Instant::now());
-        assert_eq!(limit.admit(start), Some(0), "the first is logged");
-        for _ in 0..1_000 {
-            assert_eq!(limit.admit(start + WARN_EVERY / 2), None);
-        }
-        assert_eq!(limit.admit(start + WARN_EVERY), Some(1_000));
-        assert_eq!(limit.admit(start + WARN_EVERY * 2), Some(0));
-    }
-}
+mod tests;

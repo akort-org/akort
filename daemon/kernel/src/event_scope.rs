@@ -8,6 +8,9 @@ use crate::storage::{change_identity, read_meta};
 /// The `meta` key of the cursor of the newest activity row ever evicted.
 pub const ACTIVITY_FLOOR_KEY: &str = "activity.evicted_through";
 
+/// The kind of the `Invalidated` signal that the update status changed; only the owner gets it.
+pub const UPDATE_STATUS_KIND: &str = "update_status";
+
 /// Where an event belongs, fixed at commit (a deletion keeps its row's last scope) for live and replay.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct EventScope {
@@ -22,7 +25,7 @@ pub struct EventScope {
     pub entities: Vec<String>,
     #[prost(string, optional, tag = "5")]
     pub project_id: Option<String>,
-    /// Who may see an activity event; an activity event without it is the owner's alone.
+    /// Who may see the event; an activity event without it is the owner's alone, any other then has no such limit.
     #[prost(enumeration = "v1::ActivityAudience", optional, tag = "6")]
     pub audience: Option<i32>,
     /// The one principal of a `PRINCIPAL` audience.
@@ -225,6 +228,9 @@ pub fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                 .get::<v1::ActivityEvent>(&r.id)
                 .map(activity_scope)
                 .unwrap_or_default();
+        }
+        Change::Deleted(_) | Change::Invalidated(_) if kind == UPDATE_STATUS_KIND => {
+            scope.audience = Some(v1::ActivityAudience::Owner as i32);
         }
         Change::Deleted(r) | Change::Invalidated(r) => match kind.as_str() {
             "projects" => scope.project_id = Some(r.id.clone()),

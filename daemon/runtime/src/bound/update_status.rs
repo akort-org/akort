@@ -13,11 +13,14 @@ use akort_daemon_updater::updater::control::{
     record_handoff_publish_error, record_runtime_error, recover_pending_desktop_handoff_locked,
     remove_handoff_file_locked, runtime_for, settle_pending_update_receipt, stage_policy_for,
     try_acquire_desktop_handoff_lock, try_begin_stage, update_ref, wait_for_post_commit,
-    wait_for_shutdown, write_persisted_state,
+    wait_for_shutdown,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
     verify_manifest_with,
+};
+use akort_daemon_updater::updater::outcome::{
+    OutcomeKind, UpdateOutcome, refuse_unsaved, store_update_state,
 };
 use akort_daemon_updater::updater::stage::{
     ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StageOutcome,
@@ -91,9 +94,17 @@ async fn settle_desktop_apply(
             } else {
                 v1::UpdatePhase::Idle as i32
             };
+            let kind = match failure {
+                Some(_) => OutcomeKind::Failed,
+                None => OutcomeKind::Installed,
+            };
+            let handoff = state.pending_desktop_handoff.take();
+            let version = handoff.map(|handoff| handoff.version).unwrap_or_default();
+            UpdateOutcome::of_update(&update_id, kind, &version, tx.now.timestamp_millis())
+                .save(tx.sql)
+                .map_err(|error| refuse_unsaved("save the outcome of a desktop update", error))?;
             state.active_update_id = None;
             state.pending_target = None;
-            state.pending_desktop_handoff = None;
             state.last_error = failure.clone();
             state.revision += 1;
             if let Some(receipt) = state.pending_desktop_receipt.take() {
@@ -103,7 +114,7 @@ async fn settle_desktop_apply(
                 };
                 settle_pending_update_receipt(tx, receipt, state.revision, outcome);
             }
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(true)
         })

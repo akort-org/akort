@@ -1,3 +1,7 @@
+use akort_daemon_updater::updater::control::{
+    DaemonActivationOutcome, record_daemon_activation_outcome,
+};
+use akort_daemon_updater::updater::outcome::announce_update_state;
 use akort_proto::v1;
 
 use super::AkortDaemon;
@@ -181,17 +185,17 @@ impl AkortDaemon {
     pub async fn record_daemon_activation_outcome(
         &self,
         update_id: &str,
-        outcome: akort_daemon_updater::updater::control::DaemonActivationOutcome,
+        outcome: DaemonActivationOutcome,
         error: Option<String>,
     ) -> Result<bool, DaemonError> {
         let update_id = update_id.to_owned();
         self.host_update(move |tx| {
-            akort_daemon_updater::updater::control::record_daemon_activation_outcome(
-                tx.sql,
-                &update_id,
-                outcome,
-                error.as_deref(),
-            )
+            let recorded =
+                record_daemon_activation_outcome(tx.sql, &update_id, outcome, error.as_deref())?;
+            if recorded {
+                announce_update_state(tx)?;
+            }
+            Ok(recorded)
         })
         .await
     }
