@@ -11,8 +11,8 @@ use super::{DesktopSession, Failure, ToastItem, ToastKind, ToastUndoAction};
 #[cfg(test)]
 mod tests;
 
-/// Readable everywhere as a slice, writable only inside this module.
-#[derive(Debug, Default)]
+/// Readable everywhere as a slice, writable only inside this module; no `Default`, or `mem::take` could empty it.
+#[derive(Debug)]
 pub struct Toasts(Vec<ToastItem>);
 
 impl Toasts {
