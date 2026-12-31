@@ -459,7 +459,6 @@ fn render_lightbox(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_active_media_overlay_for_window(
     window_id: Option<WindowId>,
     bump: f32,
