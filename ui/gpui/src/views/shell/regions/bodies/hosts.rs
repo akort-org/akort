@@ -23,7 +23,7 @@ use akort_ui_plan::plan;
 use akort_ui_session::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab};
 use akort_ui_settings::settings;
 use akort_ui_work::grid;
-use akort_ui_work::needs_you::{self, request_id};
+use akort_ui_work::needs_you;
 use akort_ui_work::prs;
 use akort_ui_work::schedules;
 use akort_ui_work::tree;
@@ -148,13 +148,8 @@ impl Overlays {
             self.window_id
                 .is_none_or(|window_id| menu.matches_window(window_id, true))
         });
-        let recovery_banner = session.active_recovery_banner().is_some_and(|banner| {
-            session.open_recovery_drawer_id() == Some(banner.recovery_id.as_str())
-                || !session.request_is_listed(&banner.recovery_id)
-        });
-        let prompt_banner = session
-            .active_action_prompt_banner()
-            .is_some_and(|(request, _)| !session.request_is_listed(&request_id(&request)));
+        let recovery_banner = session.shown_recovery_banner().is_some();
+        let prompt_banner = session.shown_prompt_banner().is_some();
         menu_in_window
             || recovery_banner
             || prompt_banner
