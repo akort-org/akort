@@ -7,14 +7,14 @@ pub mod recent;
 mod scope;
 
 pub use needs::{
-    NeedsView, RequestPrimaryAction, items as needs_items, primary_resolve_action,
+    NeedsView, OVERVIEW_NEEDS, RequestPrimaryAction, items as needs_items, primary_resolve_action,
     recommended_decision_option, safe_primary_action,
 };
 pub use pulse::{PulseCache, pulse, pulse_cached};
 pub use recent::{RecentFilter, RecentQuery, RecentView};
 pub use scope::{
-    NeedsScope, RequestPlace, TAB_SCOPE, TabScope, needs_count, page_needs_count,
-    sidebar_needs_count, tab_needs_count, trigger_needs_count,
+    InboxFilter, NeedsScope, RequestPlace, TAB_SCOPE, TabScope, needs_count, page_needs_count,
+    request_matches_approvals_filter, sidebar_needs_count, tab_needs_count, trigger_needs_count,
 };
 
 pub const SECTION_ORDER: [Section; 3] = [Section::NeedsYou, Section::Ongoing, Section::Recent];

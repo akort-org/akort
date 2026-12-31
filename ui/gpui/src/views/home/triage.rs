@@ -1,4 +1,4 @@
-//! Needs you: the few requests that block work, answerable in place.
+//! Needs you on Overview: the first requests and paused leads, answerable in place.
 
 use std::collections::HashSet;
 
@@ -15,17 +15,20 @@ use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::format::relative_age;
 use akort_ui_kit::project_icon::render_project_icon;
 use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::command_center::{
+    NeedsKey, NeedsScope, OVERVIEW_NEEDS, RequestPrimaryAction, safe_primary_action,
+};
 use akort_ui_session::project_index::ProjectIndex;
 use akort_ui_session::request_text::request_question;
-use akort_ui_session::session::{DesktopSession, PanelTab};
+use akort_ui_session::session::{CommandCenterView, DesktopSession};
 use akort_ui_work::needs_you::{
     self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id,
 };
 
 use super::pulse::now_unix_secs;
-use super::{GAP, col, row};
+use super::{GAP, HomePage, col, row, work};
 
-pub const MAX_TRIAGE_CARDS: usize = 4;
+pub const MAX_TRIAGE_CARDS: usize = OVERVIEW_NEEDS;
 
 pub(super) fn request_mission<'a>(
     session: &'a DesktopSession,
@@ -35,26 +38,31 @@ pub(super) fn request_mission<'a>(
     Some((id, session.snapshot.missions.get(id)?))
 }
 
-/// Everything Home shows about open requests, read once per render.
-pub(super) struct HomeRequests<'a> {
-    /// Requests to answer, narrowed to the filtered project.
-    pub(super) requests: Vec<&'a v1::OwnerRequest>,
-    /// Threads with an open request, in every project.
-    pub(super) asking: HashSet<&'a str>,
+/// One card of the section.
+pub(super) enum Need {
+    Request(Box<v1::OwnerRequest>),
+    /// A recovery batch by its id.
+    Recovery(String),
 }
 
-impl<'a> HomeRequests<'a> {
-    pub(super) fn project(session: &'a DesktopSession, project_id: Option<&str>) -> Self {
-        let mut requests = session.owner_requests();
-        let mut asking = HashSet::new();
-        requests.retain(|req| {
-            let mission = request_mission(session, req);
-            asking.extend(mission.map(|(id, _)| id));
-            project_id
-                .is_none_or(|project| mission.is_some_and(|(_, m)| m.project_id.trim() == project))
-        });
-        Self { requests, asking }
-    }
+pub(super) fn shown_needs(session: &DesktopSession, keys: Vec<NeedsKey>) -> Vec<Need> {
+    let need = |key| match key {
+        NeedsKey::Request(id) => {
+            let request = session.snapshot.requests.get(&id);
+            request.map(|request| Need::Request(Box::new(request.clone())))
+        }
+        NeedsKey::Recovery(id) => Some(Need::Recovery(id)),
+    };
+    keys.into_iter().filter_map(need).collect()
+}
+
+/// Threads with an open request, in every project.
+pub(super) fn asking_threads(session: &DesktopSession) -> HashSet<&str> {
+    let requests = session.requests_in(&NeedsScope::All);
+    let threads = requests
+        .into_iter()
+        .filter_map(|req| request_mission(session, req));
+    threads.map(|(id, _)| id).collect()
 }
 
 /// Open requests, optionally only those raised by one project's threads.
@@ -62,7 +70,8 @@ pub fn requests_for_project<'a>(
     session: &'a DesktopSession,
     project_id: Option<&str>,
 ) -> Vec<&'a v1::OwnerRequest> {
-    HomeRequests::project(session, project_id).requests
+    session
+        .requests_in(&project_id.map_or(NeedsScope::All, |id| NeedsScope::Project(id.to_owned())))
 }
 
 fn kind(req: &v1::OwnerRequest) -> (&'static str, Tone) {
@@ -77,31 +86,6 @@ fn kind(req: &v1::OwnerRequest) -> (&'static str, Tone) {
         ) => ("Approval", Tone::Warn),
         None => ("Request", Tone::Warn),
     }
-}
-
-fn recommended_option(req: &v1::OwnerRequest) -> Option<&v1::DecisionOption> {
-    match req.body.as_ref()? {
-        Body::Decision(decision) => decision
-            .options
-            .iter()
-            .find(|o| o.recommended && !o.option_key.is_empty() && !o.label.trim().is_empty()),
-        _ => None,
-    }
-}
-
-/// Opens the Needs you tab of the request's thread with that request selected and focused.
-fn review_request(session: &mut DesktopSession, req_id: &str, cx: &mut Context<DesktopSession>) {
-    let mission = session
-        .snapshot
-        .requests
-        .get(req_id)
-        .and_then(|req| request_mission(session, req))
-        .map(|(id, _)| id.to_owned());
-    if let Some(mission) = mission.filter(|id| *id != session.active_mission_id) {
-        session.select_mission(mission, cx);
-    }
-    session.set_tab(PanelTab::NeedsYou, cx);
-    needs_you::reveal_request(req_id, cx);
 }
 
 pub(super) fn render_caught_up(bump: f32) -> AnyElement {
@@ -125,37 +109,47 @@ pub(super) fn render_caught_up(bump: f32) -> AnyElement {
 
 pub(super) fn render_triage(
     session: &DesktopSession,
-    index: &ProjectIndex,
-    shown: &[v1::OwnerRequest],
-    count: usize,
-    two_column: bool,
-    bump: f32,
+    page: &HomePage,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let now = now_unix_secs();
+    let (count, bump) = (page.needs_count, page.rows.bump);
     let mut header = row()
         .h(px(24.0))
         .gap(px(8.0))
         .child(components::section_label("NEEDS YOU"))
         .child(components::count_pill(count, Tone::Warn))
         .child(div().flex_1());
-    if count > MAX_TRIAGE_CARDS {
+    if count > page.needs.len() {
         header = header.child(
             components::ghost_button("home-needs-you-all", "View all")
                 .debug_selector(|| "home-needs-you-all".to_owned())
                 .h(px(24.0))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.set_tab(PanelTab::NeedsYou, cx);
                     cx.default_global::<NeedsYouUiState>().filter = InboxFilter::All;
+                    s.open_command_center(CommandCenterView::NeedsYou, cx);
                 })),
         );
     }
-    let columns = if two_column && shown.len() > 1 { 2 } else { 1 };
+    let two_column = page.rows.two_column && page.needs.len() > 1;
+    let columns = if two_column { 2 } else { 1 };
     let mut section = col().gap(px(GAP)).child(header);
-    for pair in shown.chunks(columns) {
+    for pair in page.needs.chunks(columns) {
         let mut line = div().flex().flex_row().items_stretch().gap(px(GAP));
-        for req in pair {
-            line = line.child(render_card(session, index, req, now, bump, cx));
+        for need in pair {
+            let card = match need {
+                Need::Request(req) => {
+                    let index = &page.rows.cards.index;
+                    let card = render_card(session, index, req, now, bump, cx);
+                    Some((request_id(req), card))
+                }
+                Need::Recovery(id) => {
+                    work::render_recovery(session, id, bump, cx).map(|card| (id.clone(), card))
+                }
+            };
+            let tracked = card.map(|(id, card)| page.exposure.track_request(id, card));
+            let cell = div().flex().flex_row().items_stretch().flex_1().min_w_0();
+            line = line.child(cell.children(tracked));
         }
         if pair.len() < columns {
             line = line.child(div().flex_1());
@@ -163,6 +157,25 @@ pub(super) fn render_triage(
         section = section.child(line);
     }
     section.into_any_element()
+}
+
+fn run_primary(
+    session: &mut DesktopSession,
+    request_id: &str,
+    action: &RequestPrimaryAction,
+    cx: &mut Context<DesktopSession>,
+) {
+    match action {
+        RequestPrimaryAction::DecisionOption { option_key, .. } => {
+            let env_id = session.snapshot.environment_id.clone();
+            if let Some(answer) = build_decision_answer(option_key, "", &env_id) {
+                session.answer_request(request_id, answer, cx);
+            }
+        }
+        RequestPrimaryAction::ActionPrompt(action) => {
+            session.execute_action_prompt_action(request_id, action, cx);
+        }
+    }
 }
 
 fn render_card(
@@ -216,25 +229,18 @@ fn render_card(
         actions = actions.children(needs_you::answering_actions(session, &req_id, id, cx));
     } else if session.can_send_again(&req_id) {
         actions = actions.child(needs_you::send_again_button(&req_id, cx));
-    } else if let Some(option) = recommended_option(req) {
-        let (answer_id, option_key) = (req_id.clone(), option.option_key.clone());
+    } else if let Some(action) = safe_primary_action(req) {
+        let answer_id = req_id.clone();
+        let label = action.label().to_owned();
         let id = SharedString::from(format!("home-answer-{req_id}"));
         let selector = id.to_string();
         actions = actions.child(
             components::primary_button(id, "")
                 .debug_selector(move || selector)
                 .min_w_0()
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .child(option.label.trim().to_owned()),
-                )
+                .child(div().min_w_0().truncate().child(label))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    let env_id = s.snapshot.environment_id.clone();
-                    if let Some(answer) = build_decision_answer(&option_key, "", &env_id) {
-                        s.answer_request(&answer_id, answer, cx);
-                    }
+                    run_primary(s, &answer_id, &action, cx);
                 })),
         );
     }
@@ -247,7 +253,7 @@ fn render_card(
                 .debug_selector(move || selector)
                 .flex_none()
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    review_request(s, &review_id, cx);
+                    s.open_request(&review_id, cx);
                 })),
         )
         .child(div().flex_1());
@@ -257,8 +263,9 @@ fn render_card(
         );
     }
 
+    // As high as its neighbour in the same line.
     let mut card = components::card()
-        .flex_1()
+        .h_full()
         .p(px(16.0))
         .gap(px(12.0))
         .border_color(theme::BORDER_AMBER)

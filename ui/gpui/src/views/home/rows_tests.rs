@@ -6,7 +6,7 @@ use akort_client::StoreSnapshot;
 use gpui::{Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px, size};
 
 use super::cards::listed_projects;
-use super::{MAX_THREADS_PER_PROJECT, composer_input, live_filter, state};
+use super::{MAX_THREADS_PER_PROJECT, composer_input, live_filter, scroll_to_top};
 use crate::v1;
 use crate::window_tests::scale::ScaleApp;
 use akort_ui_kit::scale_counters::{Rows, Surface};
@@ -93,6 +93,13 @@ fn request(id: &str, resolved: bool) -> v1::OwnerRequest {
 
 fn put_request(snapshot: &mut StoreSnapshot, id: &str, resolved: bool) {
     Arc::make_mut(&mut snapshot.requests).insert(id.to_owned(), request(id, resolved));
+}
+
+fn put_update(snapshot: &mut StoreSnapshot, phase: v1::UpdatePhase) {
+    snapshot.update_status = Some(Arc::new(v1::UpdateStatus {
+        phase: Some(phase as i32),
+        ..Default::default()
+    }));
 }
 
 fn put_thread(snapshot: &mut StoreSnapshot, project: &str, thread: &str) {
@@ -202,6 +209,12 @@ fn changes_elsewhere_leave_the_page_where_it_is(cx: &mut TestAppContext) {
     assert_still(&mut app, "the last finished request", |snapshot| {
         put_request(snapshot, "request-2", true);
     });
+    assert_still(&mut app, "a job that starts", |snapshot| {
+        put_update(snapshot, v1::UpdatePhase::Staging);
+    });
+    assert_still(&mut app, "a job that ends", |snapshot| {
+        put_update(snapshot, v1::UpdatePhase::Idle);
+    });
     // Every pair of cards after the new one changes.
     assert_still(&mut app, "a thread in a new project", |snapshot| {
         put_thread(snapshot, "proj-0005", "mission-new");
@@ -221,13 +234,63 @@ fn changes_elsewhere_leave_the_page_where_it_is(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn background_stands_between_needs_you_and_the_threads_while_a_job_runs(cx: &mut TestAppContext) {
+    let mut app = open_home(cx);
+    let top = |app: &mut ScaleApp, id: &str| top_of(app, id.to_owned());
+    app.publish(|snapshot| put_update(snapshot, v1::UpdatePhase::Available));
+    assert_eq!(top(&mut app, "home-background"), None, "nothing runs");
+
+    app.publish(|snapshot| put_update(snapshot, v1::UpdatePhase::Staging));
+    let first = format!("home-thread-{}", mission_id(0));
+    let needs = top(&mut app, "home-caught-up").expect("the block above");
+    let jobs = top(&mut app, "home-background").expect("a job runs");
+    let thread = top(&mut app, &first).expect("the first card");
+    assert!(
+        needs < jobs && jobs < thread,
+        "{needs:?} {jobs:?} {thread:?}"
+    );
+
+    app.act(|session, cx| {
+        session.center.project = Some("proj-000".to_owned());
+        cx.notify();
+    });
+    assert_eq!(
+        top(&mut app, "home-background"),
+        None,
+        "a job has no project"
+    );
+}
+
+#[gpui::test]
+fn overview_can_be_sent_to_the_top(cx: &mut TestAppContext) {
+    let mut app = open_home(cx);
+    scroll(&mut app, -9_000.0);
+    assert!(top_of(&mut app, "home-filter-all".to_owned()).is_none());
+    app.act(|_, cx| scroll_to_top(cx));
+    assert!(top_of(&mut app, "home-filter-all".to_owned()).is_some());
+}
+
+#[gpui::test]
+fn recent_stands_beside_overview_only_where_both_have_room(cx: &mut TestAppContext) {
+    let mut app = open_home(cx);
+    let mut column = |width: f32| {
+        app.vcx.simulate_resize(size(px(width), px(960.0)));
+        app.vcx.run_until_parked();
+        app.vcx.debug_bounds("home-recent-column")
+    };
+    let wide = column(1_512.0).expect("room for both");
+    assert_eq!((wide.size.width, wide.right()), (px(320.0), px(1_512.0)));
+    assert!(column(1_300.0).is_none());
+}
+
+#[gpui::test]
 fn a_filter_shows_its_project_and_home_opens_at_the_top(cx: &mut TestAppContext) {
     let mut app = open_home(cx);
     scroll(&mut app, -9_000.0);
     let filter = |app: &mut ScaleApp, project: Option<&str>| {
         let project = project.map(str::to_owned);
-        app.act(|_, cx| {
-            state(cx).project_filter = project;
+        app.act(|session, cx| {
+            session.center.project = project;
             cx.notify();
         });
     };

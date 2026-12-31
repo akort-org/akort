@@ -187,6 +187,7 @@ pub(crate) fn render_trigger(
                 });
             }
             if s.visible_management() == Some(ManagementView::Home) {
+                crate::views::home::scroll_to_top(cx);
                 if s.center.view != CommandCenterView::Overview {
                     s.center.view = CommandCenterView::Overview;
                     cx.notify();

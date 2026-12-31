@@ -23,7 +23,7 @@ use akort_ui_session::session::{DesktopSession, ThreadLaunch};
 use super::{col, content_width, row, state};
 
 const INPUT_KEY: &str = "home-composer";
-const STACKED_BELOW: f32 = 920.0;
+const STACKED_BELOW: f32 = 900.0;
 const EMPTY_PROMPT: &str = "Describe what you want to work on first.";
 
 pub fn composer_input(cx: &mut App) -> Entity<TextInput> {
@@ -53,8 +53,9 @@ impl Target {
     /// A selection that vanished stays selected, so nothing else takes its place unasked.
     fn resolve(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> Self {
         let st = state(cx);
+        let filter = &session.center.project;
         Self {
-            selected: [&st.composer_project, &st.project_filter, &st.draft_project]
+            selected: [&st.composer_project, filter, &st.draft_project]
                 .into_iter()
                 .find_map(Clone::clone),
             projects: available_projects(session),
