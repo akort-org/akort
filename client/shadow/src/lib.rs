@@ -592,7 +592,7 @@ impl Shared {
         if self.caller_is_owner() {
             return Ok(());
         }
-        Err(ClientError::Unauthorized(
+        Err(ClientError::OwnerOnly(
             "owner-only read denied for paired device".into(),
         ))
     }

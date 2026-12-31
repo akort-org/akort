@@ -131,6 +131,7 @@ fn only_errors_a_repeat_cannot_change_are_permanent() {
         (ClientError::Transport(text()), false),
         (ClientError::Closed, false),
         (ClientError::Unauthorized(text()), false),
+        (ClientError::OwnerOnly(text()), true),
         (ClientError::IncompatibleProtocol(text()), true),
         (ClientError::InvalidArgument(text()), true),
         (ClientError::InvalidPageCut(text()), false),

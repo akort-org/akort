@@ -18,7 +18,7 @@ use crate::{ClientError, v1};
 pub(super) fn optional<T>(result: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(ClientError::Unauthorized(_)) => Ok(None),
+        Err(ClientError::OwnerOnly(_) | ClientError::Unauthorized(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }

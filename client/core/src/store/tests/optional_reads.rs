@@ -68,7 +68,7 @@ async fn a_list_the_host_does_not_serve_fails_the_load() {
 #[tokio::test]
 async fn a_list_kept_for_the_owner_does_not_fail_the_load() {
     for method in OPTIONAL_READS {
-        let denied = ClientError::Unauthorized("owner only".into());
+        let denied = ClientError::OwnerOnly("denied".into());
         assert_eq!(load(method, denied).await, Ok(()), "{method}");
     }
 }

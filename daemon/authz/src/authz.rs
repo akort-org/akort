@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 
 use akort_daemon_kernel::identity::Actor;
-use akort_proto::v1;
+use akort_proto::{REFUSAL_METADATA_KEY, REFUSAL_OWNER_ONLY, v1};
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 use subtle::ConstantTimeEq;
-use tonic::Status;
+use tonic::metadata::{MetadataMap, MetadataValue};
+use tonic::{Code, Status};
 
 use crate::error::DaemonError;
 use crate::selection::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
@@ -1043,6 +1044,20 @@ pub fn agent_can_see_wave_member(state: &DaemonState, viewer: &Viewer<'_>, wave_
     }
 }
 
+/// Tells the client by its marker that this host will never serve the read to a paired device.
+fn owner_only_refusal() -> Status {
+    let mut metadata = MetadataMap::new();
+    metadata.insert(
+        REFUSAL_METADATA_KEY,
+        MetadataValue::from_static(REFUSAL_OWNER_ONLY),
+    );
+    Status::with_metadata(
+        Code::PermissionDenied,
+        "owner-only read denied for paired device",
+        metadata,
+    )
+}
+
 /// The viewer's caps must come from `effective_role_class` / `role_allowlist` for its key.
 pub fn authorize_read(
     state: &DaemonState,
@@ -1052,9 +1067,7 @@ pub fn authorize_read(
     match &viewer.actor.kind {
         ActorKind::Owner => Ok(()),
         ActorKind::Device => match scope {
-            ReadScope::OwnerOnly => Err(Status::permission_denied(
-                "owner-only read denied for paired device",
-            )),
+            ReadScope::OwnerOnly => Err(owner_only_refusal()),
             ReadScope::Thread { thread_id } => {
                 if let Some(tid) = non_empty(thread_id.as_ref())
                     && is_imported_thread(tid)

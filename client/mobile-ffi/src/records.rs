@@ -100,7 +100,9 @@ impl From<ClientError> for MobileError {
     fn from(error: ClientError) -> Self {
         match error {
             ClientError::Transport(message) => Self::Transport { message },
-            ClientError::Unauthorized(message) => Self::Unauthorized { message },
+            ClientError::Unauthorized(message) | ClientError::OwnerOnly(message) => {
+                Self::Unauthorized { message }
+            }
             ClientError::IncompatibleProtocol(message) => Self::Unsupported { message },
             ClientError::InvalidPageCut(message) => Self::Internal { message },
             ClientError::InvalidArgument(message) => Self::InvalidArgument { message },

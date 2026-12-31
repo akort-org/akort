@@ -81,7 +81,7 @@ impl DesktopSession {
         self.center.update_refresh.in_flight = false;
         let (is_unavailable, failure) = match outcome {
             Ok(Ok(_)) => (false, None),
-            Ok(Err(ClientError::Unauthorized(_))) => (true, None),
+            Ok(Err(ClientError::OwnerOnly(_))) => (true, None),
             Ok(Err(error)) => (false, Some(error.to_string())),
             Err(join) => (false, Some(join.to_string())),
         };

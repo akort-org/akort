@@ -260,7 +260,7 @@ fn a_reconnect_during_a_read_causes_one_more_read(cx: &mut TestAppContext) {
 #[gpui::test]
 fn paired_device_refusal_is_not_a_failure(cx: &mut TestAppContext) {
     let (rt, session, control, store) = setup(cx);
-    *control.next_error.lock() = Some(ClientError::Unauthorized("owner only".into()));
+    *control.next_error.lock() = Some(ClientError::OwnerOnly("denied".into()));
 
     session.update(cx, |s, cx| s.refresh_update_status(cx));
     settle(cx, &rt);
@@ -273,6 +273,24 @@ fn paired_device_refusal_is_not_a_failure(cx: &mut TestAppContext) {
 
     publish(cx, &session, |next| next.update_status_invalidations += 1);
     settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
+    store.close();
+}
+
+#[gpui::test]
+fn a_revoked_owner_credential_is_a_failure(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    *control.next_error.lock() = Some(ClientError::Unauthorized("device revoked".into()));
+
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    session.read_with(cx, |s, _| {
+        assert!(!s.update_status_unavailable());
+        let shown = s.last_error.as_deref().expect("shown");
+        assert!(shown.contains("device revoked"), "{shown}");
+        assert_eq!(s.center.log.len(), 1);
+        assert!(s.toasts.is_empty());
+    });
     assert_eq!(control.calls(), 1);
     store.close();
 }

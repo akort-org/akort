@@ -122,7 +122,7 @@ fn no_providers() -> ClientError {
 }
 
 fn denied() -> ClientError {
-    ClientError::Unauthorized("owner only".into())
+    ClientError::OwnerOnly("denied".into())
 }
 
 fn keys(store: &AkortStore) -> Vec<String> {

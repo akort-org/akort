@@ -258,7 +258,7 @@ async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
         })
         .await;
     assert!(
-        matches!(denied, Err(ClientError::Unauthorized(_))),
+        matches!(denied, Err(ClientError::OwnerOnly(_))),
         "the daemon keeps account sources owner-only: {denied:?}"
     );
     let denied = client
@@ -267,7 +267,7 @@ async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
         })
         .await;
     assert!(
-        matches!(denied, Err(ClientError::Unauthorized(_))),
+        matches!(denied, Err(ClientError::OwnerOnly(_))),
         "the daemon keeps update status owner-only: {denied:?}"
     );
 

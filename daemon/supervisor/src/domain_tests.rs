@@ -8,6 +8,7 @@ mod mcp_catalog;
 mod mcp_pipelining;
 mod mesh_interlock;
 mod mission;
+mod owner_only_refusal;
 mod pipelining;
 mod plan_engine;
 mod pr_sync;
