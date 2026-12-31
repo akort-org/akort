@@ -1,5 +1,10 @@
 //! The verify worker, beside the lane verification of the plan-engine crate.
 
+mod evaluate;
+mod recover;
+mod snapshot;
+mod spool;
+
 #[doc(hidden)]
 pub mod worker;
 
