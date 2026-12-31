@@ -363,7 +363,7 @@ fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
         assert!(
             files
                 .iter()
-                .any(|(path, _)| path.starts_with(views.join(dir))),
+                .any(|file| file.path.starts_with(views.join(dir))),
             "no file read under {dir}"
         );
     }
@@ -372,9 +372,14 @@ fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
         "expected every shell module, got {}",
         files.len()
     );
-    for (path, code) in files {
+    for file in files {
+        let (path, code) = (&file.path, file.code());
+        assert!(
+            !file.names("shadow", "atlas"),
+            "production {} must not use the demo fixture",
+            path.display()
+        );
         for forbidden in [
-            "shadow::atlas",
             "PROJECT_ATLAS",
             "PROJECT_BEACON",
             "MISSION_LIVE",
