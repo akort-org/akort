@@ -42,10 +42,8 @@ unset XDG_RUNTIME_DIR; exec "$@""#;
     ];
     assert_eq!(prefix.argv, expected.map(OsStr::new));
     let env = ("XDG_RUNTIME_DIR", "/run/user/7");
-    assert_eq!(
-        prefix.env,
-        [(env.0.into(), env.1.into())] as [(OsString, OsString); 1]
-    );
+    let env = (OsString::from(env.0), OsString::from(env.1));
+    assert_eq!(prefix.env, vec![env]);
 }
 
 #[test]
