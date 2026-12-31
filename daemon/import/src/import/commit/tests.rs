@@ -76,16 +76,22 @@ fn a_tree_is_written_once_in_scope_order() {
         assert_eq!(mission.counts, Some(counts));
 
         let system = v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32;
-        let turns = transcript(tx, &root);
+        let turns = transcript_with_labels(tx, &root);
         assert_eq!(turns.len(), 3);
-        assert_eq!(turns[1], (system, "plan text".into()));
+        assert_eq!(
+            turns[1],
+            (system, Some("Umcode import".into()), "plan text".into())
+        );
         let note = format!(
             "{NOTHING} Agents: 5 (3 imported). Plan \"Ship\": 2 nodes, 1 unfinished. \
              Findings: 1, 1 open. Todos: 3. PRs: 2. 1 side chat not imported. \
              120 earlier messages not imported. Ask the owner before running this plan."
         );
-        assert_eq!(turns[2], (system, note));
-        assert_eq!(transcript(tx, &worker)[1], (system, "note".into()));
+        assert_eq!(turns[2], (system, Some("Umcode import".into()), note));
+        assert_eq!(
+            transcript_with_labels(tx, &worker)[1],
+            (system, Some("Umcode import".into()), "note".into())
+        );
 
         let mission_id = mission.r#ref.as_ref().expect("ref").id.clone();
         let internal = tx.internal_ref();
@@ -378,4 +384,111 @@ fn every_text_is_scrubbed_and_fails_closed() {
             }
         });
     }
+}
+
+#[test]
+fn claude_and_codex_trees_commit_under_their_real_source_and_labels() {
+    let two_level = |provider: &str| {
+        let mut lead = agent("Lead", AgentSlot::Root, false);
+        lead.role_key = "lead";
+        lead.provider = Some(provider.into());
+        let mut worker = agent("Worker", AgentSlot::Child(0), false);
+        worker.role_key = "implementer";
+        worker.provider = Some(provider.into());
+        let mut scout = agent("Scout", AgentSlot::Child(0), false);
+        scout.role_key = "researcher";
+        scout.provider = Some(provider.into());
+        LoadedTree {
+            outline: TreeOutline {
+                agents: tally(3, 3),
+                ..Default::default()
+            },
+            agents: vec![lead, worker, scout],
+            ..Default::default()
+        }
+    };
+
+    for (kind, provider, expected_label, expected_opening) in [
+        (
+            SourceKind::ClaudeCode,
+            "claude",
+            "Claude Code import",
+            "Imported from Claude Code; nothing was resumed.",
+        ),
+        (
+            SourceKind::Codex,
+            "codex",
+            "Codex import",
+            "Imported from Codex; nothing was resumed.",
+        ),
+    ] {
+        with_tx(|tx| {
+            let tree = two_level(provider);
+            let threads = vec![("t", Some(loaded(&["hi"], 0, Some(tree))))];
+            commit(tx, kind, threads).expect("commit");
+
+            let root = agent_named(tx, "Coordinator");
+            let lead = agent_named(tx, "Lead");
+            let worker = agent_named(tx, "Worker");
+            let scout = agent_named(tx, "Scout");
+
+            assert_eq!(lead.parent_id.as_deref(), Some(id_of(&root)));
+            assert_eq!(worker.parent_id.as_deref(), Some(id_of(&lead)));
+            assert_eq!(scout.parent_id.as_deref(), Some(id_of(&lead)));
+            assert_eq!(
+                [&root, &lead, &worker, &scout].map(|a| a.role_key.as_str()),
+                ["coordinator", "lead", "implementer", "researcher"]
+            );
+            assert_eq!(
+                [&root, &lead, &worker, &scout].map(|a| a.title.as_str()),
+                ["Coordinator", "Lead", "Worker", "Scout"]
+            );
+            assert_eq!(
+                [&root, &lead, &worker, &scout].map(|a| a.child_count),
+                [1, 2, 0, 0]
+            );
+            for a in [&root, &lead, &worker, &scout] {
+                assert_eq!(origin(tx, a)["source_flavor"], kind.as_str());
+            }
+
+            let system = v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32;
+            let root_turns = transcript_with_labels(tx, &root);
+            assert_eq!(root_turns.len(), 2);
+            assert_eq!(root_turns[1].0, system);
+            assert_eq!(root_turns[1].1.as_deref(), Some(expected_label));
+            assert_eq!(root_turns[1].2, format!("{expected_opening} Agents: 3."));
+
+            for child in [&lead, &worker, &scout] {
+                let turns = transcript_with_labels(tx, child);
+                assert_eq!(turns.len(), 2);
+                assert_eq!(
+                    turns[1],
+                    (system, Some(expected_label.into()), "note".into())
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn non_t3_redaction_warning_does_not_emit_umcode_reason() {
+    let (_, seen) = warnings(|| {
+        with_tx(|tx| {
+            let mut tree = LoadedTree {
+                outline: TreeOutline {
+                    agents: tally(1, 1),
+                    ..Default::default()
+                },
+                agents: vec![agent("Lead", AgentSlot::Root, false)],
+                ..Default::default()
+            };
+            tree.agents[0].turns[0] = MigrationTurn {
+                fully_scrubbed: false,
+                ..turn("user", "cut short")
+            };
+            let threads = vec![("t", Some(loaded(&["hi"], 0, Some(tree))))];
+            commit(tx, SourceKind::ClaudeCode, threads).expect("commit");
+        });
+    });
+    assert_eq!(seen, ["reason=\"import_text_redacted\" count=1 "]);
 }

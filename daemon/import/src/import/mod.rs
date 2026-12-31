@@ -35,7 +35,9 @@ pub use crate::import_scope::{
 use crate::import_scope::{ImportOrigin, encode_import_origin, import_origin_key};
 use crate::storage::{Accepted, Decision, Tx};
 use commit::{commit_snapshot, source_display_name};
-use preview::{duplicates, preview_snapshot, snapshot_item_disposition};
+use preview::{
+    committed_thread_identities, duplicates, preview_snapshot, snapshot_item_disposition,
+};
 #[doc(hidden)]
 pub use removal::remove_import;
 #[cfg(any(test, feature = "test-support"))]
@@ -357,6 +359,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
     row.record.duplicate_policy = Some(policy as i32);
     if row.kind.is_snapshot() {
         let copied = store::copied_item_paths(tx.sql(), row.kind)?;
+        let committed_threads = committed_thread_identities(tx, row.kind)?;
         let plan = scan.migration.as_ref().ok_or_else(invalid)?;
         let scanned_by_path: HashMap<&str, &ScannedItem> = scan
             .items
@@ -385,7 +388,9 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
             || worktree_collapse::leads_elsewhere(&paths.collect(), plan, &BTreeMap::new());
         for item in &mut row.record.items {
             let disp = match scanned_by_path.get(item.source_path.as_str()) {
-                Some(scanned) => snapshot_item_disposition(tx, scanned, plan, &copied)?,
+                Some(scanned) => {
+                    snapshot_item_disposition(tx, scanned, plan, &copied, &committed_threads)?
+                }
                 None => v1::ImportItemDisposition::Skipped,
             };
             item.disposition = Some(disp as i32);

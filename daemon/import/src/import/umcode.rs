@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Result types of an Umcode thread import, shared by the reader, preview and commit.
+//! Result types of a thread tree import, shared by the readers, preview and commit.
 
 use akort_proto::v1;
 

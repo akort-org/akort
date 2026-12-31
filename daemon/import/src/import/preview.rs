@@ -33,10 +33,11 @@ pub(super) fn preview_snapshot(
     mission_id: Option<String>,
 ) -> Decision {
     let copied = store::copied_item_paths(tx.sql(), kind)?;
+    let committed_threads = committed_thread_identities(tx, kind)?;
     let plan = scan.migration.as_ref().ok_or_else(invalid)?;
     let mut items = Vec::with_capacity(scan.items.len());
     for (index, item) in scan.items.iter().enumerate() {
-        let disp = snapshot_item_disposition(tx, item, plan, &copied)?;
+        let disp = snapshot_item_disposition(tx, item, plan, &copied, &committed_threads)?;
         let meta = plan.item_meta.get(&item.source_path);
         items.push(v1::ImportItem {
             r#ref: Some(tx.make_ref(ITEMS, &format!("{id}:{index:06}"), 1)),
@@ -189,10 +190,44 @@ pub(super) fn project_display_name(proj: &MigrationProject) -> String {
         .unwrap_or_else(|| snapshots::UNTITLED_PROJECT_TITLE.to_owned())
 }
 
+fn t3_provider_family(raw: Option<&str>) -> Option<SourceKind> {
+    let lower = raw?.trim().to_ascii_lowercase();
+    if lower == "anthropic" || lower.starts_with("claude") {
+        return Some(SourceKind::ClaudeCode);
+    }
+    if lower == "openai" || lower.starts_with("codex") {
+        return Some(SourceKind::Codex);
+    }
+    None
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CommittedThreadIdentities {
+    pub(super) thread_ids: HashSet<String>,
+    pub(super) native_ids: HashSet<String>,
+    pub(super) t3_native_ids: HashSet<String>,
+}
+
+impl CommittedThreadIdentities {
+    pub(super) fn matches_t3_agent(&self, plan: &MigrationPlan, source_path: &str) -> bool {
+        if !matches!(plan.flavor, SourceKind::ClaudeCode | SourceKind::Codex)
+            || self.t3_native_ids.is_empty()
+        {
+            return false;
+        }
+        plan.threads
+            .iter()
+            .find(|t| t.source_path == source_path)
+            .and_then(|t| t.native_session_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| self.t3_native_ids.contains(id))
+    }
+}
+
 pub(super) fn committed_thread_identities(
     tx: &Tx,
-    source_flavor: &str,
-) -> Result<(HashSet<String>, HashSet<String>), Rejection> {
+    kind: SourceKind,
+) -> Result<CommittedThreadIdentities, Rejection> {
     let prefix = akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
     let pattern = format!("{prefix}%");
     let mut stmt = tx
@@ -204,33 +239,36 @@ pub(super) fn committed_thread_identities(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(|_| unsupported())?;
-    let mut thread_ids = HashSet::new();
-    let mut native_ids = HashSet::new();
+    let mut identities = CommittedThreadIdentities::default();
+    let check_t3 = matches!(kind, SourceKind::ClaudeCode | SourceKind::Codex);
     for row in rows {
         let (key, raw) = row.map_err(|_| unsupported())?;
         let Some(agent_id) = key.strip_prefix(prefix) else {
             continue;
         };
-        if tx
-            .get::<v1::Agent>(agent_id)
-            .is_none_or(|agent| agent.parent_id.is_some())
-        {
+        let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
             continue;
-        }
+        };
         let Ok(meta) = serde_json::from_str::<MigratedThreadMeta>(&raw) else {
             continue;
         };
-        if meta.source_flavor != source_flavor {
-            continue;
+        if agent.parent_id.is_none() && meta.source_flavor == kind.as_str() {
+            if !meta.source_thread_id.is_empty() {
+                identities.thread_ids.insert(meta.source_thread_id);
+            }
+            if let Some(native) = meta.native_session_id.as_deref().filter(|s| !s.is_empty()) {
+                identities.native_ids.insert(native.to_owned());
+            }
         }
-        if !meta.source_thread_id.is_empty() {
-            thread_ids.insert(meta.source_thread_id);
-        }
-        if let Some(native) = meta.native_session_id.filter(|s| !s.is_empty()) {
-            native_ids.insert(native);
+        if check_t3
+            && meta.source_flavor == SourceKind::T3Code.as_str()
+            && t3_provider_family(meta.source_provider.as_deref()) == Some(kind)
+            && let Some(native) = meta.native_session_id.as_deref().filter(|s| !s.is_empty())
+        {
+            identities.t3_native_ids.insert(native.to_owned());
         }
     }
-    Ok((thread_ids, native_ids))
+    Ok(identities)
 }
 
 pub(super) fn verify_snapshot_existing_copy(
@@ -238,7 +276,7 @@ pub(super) fn verify_snapshot_existing_copy(
     item: &v1::ImportItem,
     plan: &MigrationPlan,
     same_source_copied: &HashSet<String>,
-    committed_threads: &(HashSet<String>, HashSet<String>),
+    committed_threads: &CommittedThreadIdentities,
 ) -> Result<bool, Rejection> {
     let kind = plan
         .item_meta
@@ -247,6 +285,9 @@ pub(super) fn verify_snapshot_existing_copy(
         .or(item.item_kind.as_deref());
     match kind {
         Some("thread") => {
+            if committed_threads.matches_t3_agent(plan, &item.source_path) {
+                return Ok(true);
+            }
             let Some(thread) = plan
                 .threads
                 .iter()
@@ -260,12 +301,12 @@ pub(super) fn verify_snapshot_existing_copy(
                     .native_session_id
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .is_some_and(|id| committed_threads.1.contains(id));
+                    .is_some_and(|id| committed_threads.native_ids.contains(id));
             if native_match {
                 return Ok(true);
             }
-            let thread_match =
-                !thread.thread_id.is_empty() && committed_threads.0.contains(&thread.thread_id);
+            let thread_match = !thread.thread_id.is_empty()
+                && committed_threads.thread_ids.contains(&thread.thread_id);
             Ok(same_source_copied.contains(&item.source_path) && thread_match)
         }
         Some("project") => {
@@ -307,6 +348,7 @@ pub(super) fn snapshot_item_disposition(
     item: &ScannedItem,
     plan: &MigrationPlan,
     copied: &HashSet<String>,
+    committed_threads: &CommittedThreadIdentities,
 ) -> Result<v1::ImportItemDisposition, Rejection> {
     if item.skipped {
         return Ok(v1::ImportItemDisposition::Skipped);
@@ -322,6 +364,11 @@ pub(super) fn snapshot_item_disposition(
     let mut is_dup = copied.contains(&item.source_path);
     if !is_dup && let Some(meta) = plan.item_meta.get(&item.source_path) {
         match meta.item_kind.as_str() {
+            "thread" => {
+                if committed_threads.matches_t3_agent(plan, &item.source_path) {
+                    is_dup = true;
+                }
+            }
             "project" => {
                 if let Some(project) = plan
                     .projects
