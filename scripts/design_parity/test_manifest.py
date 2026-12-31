@@ -48,7 +48,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(str(screen.size), "1512x960")
             self.assertEqual((screen.max_diff_pct, screen.color_threshold, screen.min_ssim), (2.0, 0.10, 0.95))
         enabled = [screen.id for screen in manifest.select_screens(loaded)]
-        self.assertEqual(enabled, [*app_screens, "onboarding-connect"])
+        self.assertEqual(enabled, [*app_screens, "onboarding-connect", "command-center-drawer"])
         by_id = loaded.by_id()
         self.assertEqual(by_id["home-triage"].mode, "dense")
         self.assertEqual(by_id["onboarding-connect"].mode, "guided")

@@ -1,13 +1,24 @@
 //! Deterministic boards the capture harness opens by view stem.
 
+use std::time::Duration;
+
 use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
+    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, MISSION_USAGE, PR_248, PROJECT_ATLAS,
+    PROJECT_BEACON, THREAD_MAP_VIEW,
 };
+use akort_client::{ClientError, StoreSnapshot};
 
 use super::{
-    AgentTarget, ContextMenuState, DesktopSession, DetailsSubView, ManagementView, OnboardingStep,
-    PanelTab, PlanSubView, PrSubTab, SettingsAnchor, SettingsPage, VIEW_STEMS,
+    AgentTarget, CommandCenterView, ContextMenuState, DesktopSession, DetailsSubView,
+    HistoryImportPhase, ManagementView, OnboardingStep, PanelTab, PlanSubView, PrSubTab,
+    SettingsAnchor, SettingsPage, VIEW_STEMS,
 };
+use crate::v1;
+
+/// The import and the journal rows that only the drawer's board shows.
+const CAPTURED: &str = "captured-command-center";
+/// How long a board waits for its events; the simulated host sends them at once.
+const EVENTS_DEADLINE: Duration = Duration::from_secs(5);
 
 impl DesktopSession {
     // ---- deterministic boards -------------------------------------------
@@ -38,6 +49,7 @@ impl DesktopSession {
         self.capture_hover_agent = None;
         self.capture_menu_agent = None;
         self.reset_page_state();
+        self.reset_command_center(view_stem);
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.reset_palette_search_state();
@@ -157,6 +169,11 @@ impl DesktopSession {
                 tab = PanelTab::Tree;
                 self.portrait_fraction = 0.45;
             }
+            "w2-command-center-drawer" => {
+                self.dev_mode = false;
+                self.seed_command_center(view_stem);
+                self.center.drawer_open = true;
+            }
             stem if stem.starts_with("w2-onboarding-connect") => {
                 self.dev_mode = false;
                 self.active_mission_id.clear();
@@ -204,6 +221,117 @@ impl DesktopSession {
     }
 }
 
+fn captured_events(snapshot: &StoreSnapshot) -> Vec<String> {
+    let rows = snapshot.activity.rows.iter();
+    let captured = rows.filter(|(_, row)| row.subject.as_ref().is_some_and(|s| s.id == CAPTURED));
+    captured.map(|(id, _)| id.clone()).collect()
+}
+
+/// The events of the drawer's design, oldest first, by their age in minutes.
+fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
+    use v1::{ActivityKind as Kind, ActivitySeverity as Severity};
+    let row = |kind: Kind, severity: Severity, detail: &str| v1::ActivityEvent {
+        kind: Some(kind as i32),
+        severity: Some(severity as i32),
+        audience: Some(v1::ActivityAudience::HostReaders as i32),
+        subject: Some(v1::Ref {
+            kind: "capture".to_owned(),
+            id: CAPTURED.to_owned(),
+            ..Default::default()
+        }),
+        detail: detail.to_owned(),
+        ..Default::default()
+    };
+    let failure = |agent: &str| v1::ActivityEvent {
+        agent_title: agent.to_owned(),
+        project_id: Some(PROJECT_ATLAS.to_owned()),
+        project_name: "Atlas".to_owned(),
+        ..row(Kind::AgentFailed, Severity::Error, "connection reset")
+    };
+    vec![
+        (55, failure("Tile cache")),
+        (41, failure("Geocoder")),
+        (26, failure("Replay tests")),
+        (
+            18,
+            v1::ActivityEvent {
+                mission_id: Some(MISSION_USAGE.to_owned()),
+                mission_title: "Usage export".to_owned(),
+                project_id: Some(PROJECT_BEACON.to_owned()),
+                project_name: "Beacon".to_owned(),
+                ..row(Kind::WaveFinished, Severity::Success, "6 of 6 done")
+            },
+        ),
+        (
+            9,
+            v1::ActivityEvent {
+                agent_title: "Map view".to_owned(),
+                ..row(
+                    Kind::RouteRollover,
+                    Severity::Warning,
+                    "Live courier tracking",
+                )
+            },
+        ),
+        (2, failure("Address import")),
+    ]
+}
+
+impl DesktopSession {
+    /// Closes the drawer and takes back what an earlier board put into it.
+    fn reset_command_center(&mut self, stem: &str) {
+        self.center.drawer_open = false;
+        self.center.view = CommandCenterView::default();
+        self.center.project = None;
+        self.center.inbox_filter = Default::default();
+        self.center.reveal_request = None;
+        self.history_import.remove(CAPTURED);
+        let events = captured_events(&self.store.snapshot());
+        let Some(shadow) = self.shadow.clone().filter(|_| !events.is_empty()) else {
+            return;
+        };
+        for id in &events {
+            shadow.delete_activity(id);
+        }
+        self.wait_for_events(stem, |snapshot| captured_events(snapshot).is_empty());
+    }
+
+    fn seed_command_center(&mut self, stem: &str) {
+        let Some(shadow) = self.shadow.clone() else {
+            tracing::warn!(
+                stem,
+                "this board is only filled in on the simulated host; the drawer opens as it is"
+            );
+            return;
+        };
+        self.history_import
+            .put_staged(CAPTURED, "Codex", HistoryImportPhase::Running);
+        let now = chrono::Utc::now();
+        let events = drawer_events();
+        let wanted = events.len();
+        for (minutes, mut event) in events {
+            // Half a minute more, so that the age still reads the same when the board is drawn.
+            let at = now - chrono::Duration::seconds(minutes * 60 + 30);
+            event.occurred_at = Some(akort_proto::utc_to_timestamp(at));
+            shadow.record_activity(event);
+        }
+        self.wait_for_events(stem, move |snapshot| {
+            captured_events(snapshot).len() == wanted
+        });
+    }
+
+    fn wait_for_events(
+        &mut self,
+        stem: &str,
+        is_there: impl Fn(&StoreSnapshot) -> bool + Send + 'static,
+    ) {
+        self.read_from_host(stem, async move |store| {
+            let arrived = tokio::time::timeout(EVENTS_DEADLINE, store.wait_for(is_there)).await;
+            arrived.map_err(|_| ClientError::Transport("the events did not arrive".to_owned()))?
+        });
+    }
+}
+
 /// The Settings page a stem captures.
 fn settings_stem(stem: &str) -> Option<SettingsPage> {
     Some(match stem {
@@ -225,4 +353,39 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
         "settings-project" => SettingsPage::Project(PROJECT_ATLAS.to_owned()),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use crate::command_center::{RecentQuery, ongoing, pulse, recent};
+    use crate::test_support::test_session;
+
+    #[gpui::test]
+    fn the_drawer_board_shows_its_events_and_leaves_none_behind(cx: &mut TestAppContext) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            let before = (pulse(s), recent::items(s, &RecentQuery::default()).len());
+            for _ in 0..2 {
+                s.apply_initial_view("w2-command-center-drawer").unwrap();
+                assert!(s.center.drawer_open && s.active_management.is_none());
+                assert_eq!(ongoing::jobs(s)[0].title, "Importing Codex");
+                assert_eq!(pulse(s).unread_failures, before.0.unread_failures + 4);
+                let shown = recent::items(s, &RecentQuery::default());
+                let titles: Vec<_> = shown.iter().map(|item| item.title.as_str()).collect();
+                let newest = [
+                    "Address import failed",
+                    "Map view rolled over",
+                    "Wave finished in Usage export",
+                ];
+                assert_eq!(titles[..3], newest);
+                assert_eq!(titles.len(), before.1 + 6);
+            }
+            s.apply_initial_view("w2-tree").unwrap();
+            assert!(!s.center.drawer_open);
+            let after = (pulse(s), recent::items(s, &RecentQuery::default()).len());
+            assert_eq!(after, before);
+        });
+    }
 }
