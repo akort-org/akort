@@ -726,6 +726,74 @@ fn build_workspace_import_plan_splits_open_and_history_with_has_history(
 }
 
 #[gpui::test]
+fn history_is_planned_by_source_and_cleanups_come_last(cx: &mut gpui::TestAppContext) {
+    use akort_ui_session::session::WorkspaceImportOp;
+    use std::sync::Arc;
+
+    let reference = |kind: &str, id: &str| v1::Ref {
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        ..Default::default()
+    };
+    let rows = [
+        ("m-0", "codex", v1::ImportStatus::Previewed, false),
+        ("m-1", "t3_code", v1::ImportStatus::Previewed, false),
+        ("m-2", "repo", v1::ImportStatus::Previewed, true),
+        ("m-3", "codex", v1::ImportStatus::Previewed, true),
+        ("m-4", "codex", v1::ImportStatus::Staged, true),
+        ("m-5", "claude_code", v1::ImportStatus::Previewed, true),
+        ("m-6", "t3_code", v1::ImportStatus::Staged, true),
+        ("m-7", "t3_code", v1::ImportStatus::Previewed, true),
+    ];
+    let session = akort_ui_session::test_support::test_session(cx, false);
+    session.update(cx, |s, cx| {
+        let snap = Arc::make_mut(&mut s.snapshot);
+        Arc::make_mut(&mut snap.import_manifests).clear();
+        for (id, kind, status, is_selected) in rows {
+            let manifest = v1::ImportManifest {
+                r#ref: Some(reference("imports", id)),
+                source_ref: Some(reference(kind, &format!("/src/{id}"))),
+                status: Some(status as i32),
+                item_count: 1,
+                ..Default::default()
+            };
+            Arc::make_mut(&mut snap.import_manifests).insert(id.to_owned(), manifest);
+            let mut item = make_item(
+                &format!("i-{id}"),
+                Some("thread"),
+                v1::ImportItemDisposition::New,
+            );
+            item.manifest_id = id.to_owned();
+            let root = if is_selected { "/repos/a" } else { "/repos/b" };
+            item.workspace_root = Some(root.to_owned());
+            item.selected = Some(true);
+            snap.apply_import_item(item).unwrap();
+        }
+        set_keep_older_history_background(false, cx);
+        set_selected_workspace_paths(["/repos/a".to_owned()], cx);
+        let (plan, _) = build_workspace_import_plan(s, cx);
+        let planned: Vec<_> = plan
+            .history
+            .iter()
+            .map(|op| match op {
+                WorkspaceImportOp::StageAndCommit { manifest_ref, .. }
+                | WorkspaceImportOp::CommitStaged { manifest_ref, .. }
+                | WorkspaceImportOp::RestageAndCommit { manifest_ref, .. } => {
+                    (manifest_ref.id.as_str(), false)
+                }
+                WorkspaceImportOp::CancelUnselectedManifest { manifest_ref, .. } => {
+                    (manifest_ref.id.as_str(), true)
+                }
+                WorkspaceImportOp::ImportLocalRepo { .. } => panic!("a folder is no history"),
+            })
+            .collect();
+        let imports = ["m-6", "m-7", "m-5", "m-3", "m-4", "m-2"].map(|id| (id, false));
+        let cleanups = ["m-0", "m-1"].map(|id| (id, true));
+        assert_eq!(planned, [&imports[..], &cleanups[..]].concat());
+    });
+}
+
+#[gpui::test]
 fn a_second_workspace_is_planned_although_the_journal_has_the_commit(
     cx: &mut gpui::TestAppContext,
 ) {

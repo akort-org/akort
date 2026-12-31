@@ -46,6 +46,8 @@ pub(super) fn scan(
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
+        managed_paths: Vec::new(),
     };
 
     if !is_dir {

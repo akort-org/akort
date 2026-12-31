@@ -12,6 +12,7 @@ use crate::import::snapshots::MAX_SNAPSHOT_DB_BYTES;
 use crate::import::test_support::UMCODE_FORK_SQL;
 
 const FULL: ForkShape = ForkShape {
+    member_links: true,
     roles: true,
     todos: true,
     plans: true,
@@ -186,7 +187,21 @@ fn older_versions_report_what_they_lack() {
          title, kind, status, thread_id, verified_head_sha, sort_key);";
     let cases = [
         (drop_plans, no_plans),
-        (&members_only, ForkShape::default()),
+        (
+            &members_only,
+            ForkShape {
+                member_links: true,
+                ..ForkShape::default()
+            },
+        ),
+        (
+            "DROP TABLE fork_orch_members;
+             CREATE TABLE fork_orch_members (thread_id, role_slug, reservation_id);",
+            ForkShape {
+                member_links: false,
+                ..FULL
+            },
+        ),
         (
             old_nodes,
             ForkShape {

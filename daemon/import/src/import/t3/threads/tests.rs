@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod hidden;
+
 use std::collections::HashMap;
 
 use rusqlite::Connection;
 
+use super::super::assemble::Fork;
+use super::super::family::Family;
+use super::super::fork_db::ForkShape;
 use super::super::raw::TurnShare;
 use super::super::tests::logs::logged;
 use super::super::tests::{lineage, umcode_db};
@@ -17,10 +22,30 @@ fn token() -> String {
 }
 
 fn candidates(conn: &Connection) -> (Vec<MigrationThread>, String) {
-    let schema = Schema::load(conn).unwrap();
-    let (found, log) =
-        logged(|| read_candidates(&Reader::new(conn), &schema, &HashMap::new()).unwrap());
+    let (found, log) = read(conn, None);
     (found.threads.into_iter().map(|c| c.thread).collect(), log)
+}
+
+/// Lists `conn` with the family index of a real scan.
+fn read(conn: &Connection, fork: Option<&Connection>) -> (Candidates, String) {
+    let schema = Schema::load(conn).unwrap();
+    logged(|| {
+        let main = Reader::new(conn);
+        let members = fork.map(|fork| Reader::beside(fork, &main));
+        let shape = ForkShape {
+            member_links: true,
+            ..ForkShape::default()
+        };
+        let fork = members.as_ref().map(|reader| Fork { reader, shape });
+        let family = Family::read(&main, &schema, fork.as_ref());
+        let cx = Source {
+            main: &main,
+            schema: &schema,
+            fork,
+            family: &family,
+        };
+        read_candidates(&cx, &HashMap::new()).unwrap()
+    })
 }
 
 fn share(turns: usize) -> TurnShare {
@@ -298,7 +323,7 @@ fn a_v1_conversation_comes_before_v2_workflow_steps() {
              INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
                default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
              SELECT 's' || i, 'p', 'S', 'claude', 'full', 'default', '1', '1',
-               '{"lineage":{"rootThreadId":"s","workflowStep":true}}' FROM n;
+               '{"lineage":{"rootThreadId":"s' || i || '","workflowStep":true}}' FROM n;
            INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at)
              VALUES ('old', 'p', 'Old', '1', '1');"#,
     )

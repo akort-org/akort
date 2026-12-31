@@ -176,6 +176,8 @@ pub(super) fn commit(
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
+        managed_paths: Vec::new(),
     };
     let mut turns = BTreeMap::new();
     for (id, found) in threads {

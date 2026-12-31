@@ -9,6 +9,7 @@ mod tests;
 
 use std::collections::HashMap;
 
+use super::family::Family;
 use super::fork_db::ForkShape;
 use super::raw::TurnShare;
 use super::reader::Reader;
@@ -29,6 +30,8 @@ pub(super) struct Source<'c> {
     pub main: &'c Reader<'c>,
     pub schema: &'c Schema,
     pub fork: Option<Fork<'c>>,
+    /// Decides which threads are listed and which are agents, and of whom.
+    pub family: &'c Family,
 }
 
 pub(super) struct Fork<'c> {

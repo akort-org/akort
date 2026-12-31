@@ -2,7 +2,7 @@
 //! Pure agent tree building, capping and budget allocation.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use super::raw::{AgentSource, KeptAgent, RawGroup, RawSub, Relation, SourceStatus};
 use crate::import::umcode::AgentSlot;
@@ -33,29 +33,33 @@ impl Forest {
 /// Rows of this tree that were not taken as they are, for the caller's warnings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct ForestCounts {
-    /// Deleted threads left out; their children moved to the nearest living ancestor.
+    /// Deleted agents left out; their children moved to the nearest living ancestor.
     pub deleted: u32,
-    /// Rows attached to the root because their parent is missing.
-    pub orphans: u32,
-    /// Rows attached to the root to break a parent cycle.
-    pub cycles: u32,
-    /// Orphaned or cyclic rows left to the tree of the group root; set only for a fork.
-    pub unplaced: u32,
+    /// Agents moved up because they were below a side chat, which is not imported.
+    pub from_side_chats: u32,
     /// Older subagent rows ignored in favour of the latest one of the same child thread.
     pub duplicate_subs: u32,
     /// Agents moved up because they were nested too deep.
     pub flattened: u32,
-    /// Agents kept as leaves because the child thread they name was not read.
+    /// Agents kept as leaves because the child thread they name is nowhere in the source.
     pub missing_children: u32,
-    /// Subagent rows ignored because the thread they name is not a subagent.
-    pub foreign_children: u32,
+    /// Living agents whose parents do not lead to the top-level thread.
+    pub unreached: u32,
+}
+
+/// What becomes of a row; the children of one that is not an agent move up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Agent,
+    Deleted,
+    SideChat,
 }
 
 struct Row<'g> {
     id: &'g str,
     parent: Option<&'g str>,
     source: AgentSource,
-    deleted: bool,
+    fate: Fate,
     live: bool,
     updated_at: &'g str,
     duplicate_subs: u32,
@@ -72,21 +76,10 @@ impl Row<'_> {
 struct Index<'g> {
     rows: Vec<Row<'g>>,
     children: HashMap<&'g str, Vec<usize>>,
-    foreign_children: HashMap<&'g str, u32>,
-    known: HashSet<&'g str>,
 }
 
 impl<'g> Index<'g> {
-    fn new(top: &'g str, group_root: &'g str, group: &'g RawGroup) -> Self {
-        let relations: HashMap<&str, Relation> = group
-            .threads
-            .iter()
-            .map(|thread| (thread.id.as_str(), thread.relation))
-            .collect();
-        let mut known: HashSet<&str> = relations.keys().copied().collect();
-        known.extend([top, group_root]);
-
-        let mut foreign_children = HashMap::new();
+    fn new(group: &'g RawGroup) -> Self {
         let mut leaves = Vec::new();
         let mut latest: HashMap<&str, (usize, u32)> = HashMap::new();
         for (index, sub) in group.subs.iter().enumerate() {
@@ -94,12 +87,6 @@ impl<'g> Index<'g> {
                 leaves.push((index, 0));
                 continue;
             };
-            if known.contains(child) && relations.get(child) != Some(&Relation::Subagent) {
-                *foreign_children
-                    .entry(sub.parent_thread.as_str())
-                    .or_insert(0) += 1;
-                continue;
-            }
             latest
                 .entry(child)
                 .and_modify(|(best, older)| {
@@ -113,10 +100,7 @@ impl<'g> Index<'g> {
 
         let mut rows = Vec::with_capacity(group.threads.len() + group.subs.len());
         for (index, thread) in group.threads.iter().enumerate() {
-            if thread.relation != Relation::Subagent {
-                continue;
-            }
-            let sub = latest.get(thread.id.as_str()).copied();
+            let sub = latest.remove(thread.id.as_str());
             rows.push(Row {
                 id: &thread.id,
                 parent: thread.parent.as_deref(),
@@ -124,26 +108,25 @@ impl<'g> Index<'g> {
                     thread: index,
                     sub: sub.map(|(best, _)| best),
                 },
-                deleted: thread.deleted,
+                fate: match thread.relation {
+                    Relation::SideChat => Fate::SideChat,
+                    _ if thread.deleted => Fate::Deleted,
+                    _ => Fate::Agent,
+                },
                 live: sub.is_some_and(|(best, _)| is_live(group.subs[best].status)),
                 updated_at: &thread.updated_at,
                 duplicate_subs: sub.map_or(0, |(_, older)| older),
                 missing_child: false,
             });
         }
-        leaves.extend(
-            latest
-                .iter()
-                .filter(|(child, _)| !known.contains(*child))
-                .map(|(_, &chosen)| chosen),
-        );
+        leaves.extend(latest.into_values());
         rows.extend(leaves.into_iter().map(|(index, older)| {
             let sub = &group.subs[index];
             Row {
                 id: &sub.id,
                 parent: Some(&sub.parent_thread),
                 source: AgentSource::SubOnly { sub: index },
-                deleted: false,
+                fate: Fate::Agent,
                 live: is_live(sub.status),
                 updated_at: &sub.updated_at,
                 duplicate_subs: older,
@@ -159,52 +142,58 @@ impl<'g> Index<'g> {
                 children.entry(parent).or_default().push(index);
             }
         }
-        Self {
-            rows,
-            children,
-            foreign_children,
-            known,
-        }
+        Self { rows, children }
     }
+}
 
-    fn children_of(&self, id: &str) -> &[usize] {
-        self.children.get(id).map_or(&[], Vec::as_slice)
-    }
+/// One row on its way into the tree, below the nearest agent above it.
+struct Step {
+    row: usize,
+    parent: AgentSlot,
+    /// There is a side chat between the row and that agent.
+    from_side_chat: bool,
 }
 
 struct Builder<'g> {
     index: Index<'g>,
-    seen: Vec<bool>,
-    queue: VecDeque<(usize, AgentSlot)>,
+    queue: VecDeque<Step>,
     agents: Vec<KeptAgent>,
     depths: Vec<usize>,
     emitted: Vec<usize>,
     counts: ForestCounts,
 }
 
-impl<'g> Builder<'g> {
-    /// Breadth first over the queue; `seen` makes every row count once even on a cycle.
-    fn walk(&mut self) {
-        while let Some((row, parent)) = self.queue.pop_front() {
-            if std::mem::replace(&mut self.seen[row], true) {
-                continue;
-            }
-            let slot = if self.index.rows[row].deleted {
-                self.counts.deleted += 1;
-                parent
-            } else {
-                self.emit(row, parent)
+impl Builder<'_> {
+    /// Breadth first; it ends because each row has one parent and `top` is no row.
+    fn walk(&mut self, top: &str) {
+        self.expand(top, AgentSlot::Root, false);
+        while let Some(step) = self.queue.pop_front() {
+            let Row { id, fate, .. } = self.index.rows[step.row];
+            let is_thread = self.index.rows[step.row].is_thread();
+            let (slot, from_side_chat) = match fate {
+                Fate::Agent => {
+                    self.counts.from_side_chats += u32::from(step.from_side_chat);
+                    (self.emit(step.row, step.parent), false)
+                }
+                Fate::Deleted => {
+                    self.counts.deleted += 1;
+                    (step.parent, step.from_side_chat)
+                }
+                Fate::SideChat => (step.parent, true),
             };
-            if self.index.rows[row].is_thread() {
-                self.expand(self.index.rows[row].id, slot);
+            if is_thread {
+                self.expand(id, slot, from_side_chat);
             }
         }
     }
 
-    fn expand(&mut self, id: &str, slot: AgentSlot) {
-        self.counts.foreign_children += self.index.foreign_children.get(id).copied().unwrap_or(0);
-        self.queue
-            .extend(self.index.children_of(id).iter().map(|&row| (row, slot)));
+    fn expand(&mut self, id: &str, parent: AgentSlot, from_side_chat: bool) {
+        let rows = self.index.children.get(id).into_iter().flatten();
+        self.queue.extend(rows.map(|&row| Step {
+            row,
+            parent,
+            from_side_chat,
+        }));
     }
 
     fn emit(&mut self, row: usize, parent: AgentSlot) -> AgentSlot {
@@ -230,40 +219,10 @@ impl<'g> Builder<'g> {
         AgentSlot::Child(self.agents.len() - 1)
     }
 
-    /// Marks everything below other top-level threads, forks and side chats.
-    fn exclude(&mut self, mut roots: Vec<&'g str>) {
-        while let Some(id) = roots.pop() {
-            for &row in self.index.children_of(id) {
-                if !std::mem::replace(&mut self.seen[row], true) && self.index.rows[row].is_thread()
-                {
-                    roots.push(self.index.rows[row].id);
-                }
-            }
-        }
-    }
-
-    /// Attaches the rows no tree reached to the root: missing parents first, then one per cycle.
-    fn adopt(&mut self) {
-        for row in 0..self.seen.len() {
-            let parent = self.index.rows[row].parent;
-            let orphan = parent.is_none_or(|id| !self.index.known.contains(id));
-            if orphan && !self.seen[row] {
-                self.counts.orphans += 1;
-                self.queue.push_back((row, AgentSlot::Root));
-                self.walk();
-            }
-        }
-        for row in 0..self.seen.len() {
-            if !self.seen[row] && self.index.rows[row].is_thread() {
-                self.counts.cycles += 1;
-                self.queue.push_back((row, AgentSlot::Root));
-                self.walk();
-            }
-        }
-    }
-
-    fn finish(self) -> Forest {
+    fn finish(mut self) -> Forest {
         let rows = &self.index.rows;
+        let agents = rows.iter().filter(|row| row.fate == Fate::Agent).count();
+        self.counts.unreached = count(agents - self.agents.len());
         let mut priority: Vec<usize> = (0..self.agents.len()).collect();
         priority.sort_by_key(|&agent| {
             let row = &rows[self.emitted[agent]];
@@ -278,37 +237,16 @@ impl<'g> Builder<'g> {
 }
 
 /// Builds the tree below `top` without recursion: O(n log n) time and O(n) memory for n rows.
-pub(super) fn build(top: &str, group_root: &str, group: &RawGroup) -> Forest {
-    let index = Index::new(top, group_root, group);
+pub(super) fn build(top: &str, group: &RawGroup) -> Forest {
     let mut builder = Builder {
-        seen: vec![false; index.rows.len()],
-        index,
+        index: Index::new(group),
         queue: VecDeque::new(),
         agents: Vec::new(),
         depths: Vec::new(),
         emitted: Vec::new(),
         counts: ForestCounts::default(),
     };
-    for (seen, row) in builder.seen.iter_mut().zip(&builder.index.rows) {
-        *seen = row.is_thread() && row.id == top;
-    }
-    builder.expand(top, AgentSlot::Root);
-    builder.walk();
-    let others = group
-        .threads
-        .iter()
-        .filter(|thread| thread.relation != Relation::Subagent)
-        .map(|thread| thread.id.as_str())
-        .chain([group_root])
-        .filter(|&id| id != top)
-        .collect();
-    builder.exclude(others);
-    if top == group_root {
-        builder.adopt();
-    } else {
-        let left = builder.index.rows.iter().zip(&builder.seen);
-        builder.counts.unplaced = count(left.filter(|(row, seen)| !row.deleted && !**seen).count());
-    }
+    builder.walk(top);
     builder.finish()
 }
 

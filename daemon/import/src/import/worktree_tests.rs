@@ -427,7 +427,16 @@ fn ephemeral_worktrees_fold_into_known_parent_or_drop_ghosts() {
         Some(main_s.as_str())
     );
     let threads = items_of_kind(&out.preview_items, "thread");
-    assert_eq!(threads.len(), 5);
+    assert_eq!(threads.len(), 4);
+    assert!(threads.iter().all(|t| t.title.as_deref() != Some("T3 wt")));
+    let notices = items_of_kind(&out.preview_items, "notice");
+    assert_eq!(notices.len(), 1);
+    assert!(
+        notices[0]
+            .title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("1 session "))
+    );
     let ghost = find_item_title(&threads, "Ghost wt");
     assert_eq!(ghost.project_key.as_deref(), None);
     assert_eq!(ghost.workspace_root.as_deref(), None);
@@ -435,7 +444,7 @@ fn ephemeral_worktrees_fold_into_known_parent_or_drop_ghosts() {
         .iter()
         .filter(|t| t.title.as_deref() != Some("Ghost wt"))
         .collect();
-    assert_eq!(folded.len(), 4);
+    assert_eq!(folded.len(), 3);
     assert!(
         folded
             .iter()
@@ -639,13 +648,13 @@ fn rootless_t3_untitled_projects_do_not_collide_across_imports() {
         let rescan = source::scan(SourceKind::T3Code, &t3_s, &state_dir).expect("rescan");
         let plan = rescan.migration.as_ref().expect("plan");
         let empty = HashSet::new();
-        let identities = preview::CommittedThreadIdentities::default();
+        let owned = preview::OwnedThreads::default();
         for item in rescan
             .items
             .iter()
             .filter(|i| i.source_path.starts_with("project:"))
         {
-            let d = snapshot_item_disposition(tx, item, plan, &empty, &identities)?;
+            let d = snapshot_item_disposition(tx, item, plan, &empty, &owned)?;
             assert_eq!(d, v1::ImportItemDisposition::Duplicate);
         }
 

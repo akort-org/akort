@@ -80,6 +80,8 @@ fn empty_plan() -> MigrationPlan {
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
+        managed_paths: Vec::new(),
     }
 }
 
@@ -189,6 +191,7 @@ fn the_root_cap_ignores_managed_sessions_and_never_makes_orphans() {
     ];
     let (plan, map, log) = link(1, nodes);
     assert_eq!(plan.threads.len(), 1);
+    assert_eq!(plan.managed_paths, ["thread:m.jsonl"]);
     assert_eq!(placed(&map, "new"), [("n1", AgentSlot::Root, 1)]);
     for part in [
         "reason=\"umcode_managed_skipped\" source=\"codex\" count=3",

@@ -15,7 +15,7 @@ use super::state::{
 };
 use super::workspace_data::{has_refused_folder_import, is_active_import_status};
 use super::workspace_ops::{manifest_matches_source, unpreviewed_local_sources};
-use run::{DiscoveryRun, SOURCES, SourcePlan};
+use run::{DiscoveryRun, SOURCES, SourcePlan, T3_CODE};
 
 mod manual;
 mod run;
@@ -259,7 +259,7 @@ fn plan_sources(
             manifest_ref.is_some_and(|r| run.failed_items.contains(&r.id))
         })
         .collect();
-    std::array::from_fn(|index| {
+    let plan = |index: usize| {
         let (kind, label) = SOURCES[index];
         let failed = |error: &str| {
             tracing::warn!(source = label, error, "workspace discovery failed");
@@ -303,6 +303,15 @@ fn plan_sources(
             Ok(command) => SourcePlan::Preview(command),
             Err(error) => failed(&error),
         }
+    };
+    let mut is_t3_previewed = false;
+    std::array::from_fn(|index| {
+        if is_t3_previewed || !run.can_plan(index) {
+            return SourcePlan::Deferred;
+        }
+        let planned = plan(index);
+        is_t3_previewed = index == T3_CODE && matches!(planned, SourcePlan::Preview(_));
+        planned
     })
 }
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Which source threads count as already copied, and which rejections the fence lets through.
 
+mod ownership;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -14,7 +16,7 @@ use crate::import::worktree_tests::{
     stage_req, write_claude_session, write_t3_db,
 };
 use crate::import::{
-    AGENTS, Admitted, SOURCE_CHANGED, commit_import, preview_import, stage_import,
+    AGENTS, Admitted, SOURCE_CHANGED, TRANSCRIPT, commit_import, preview_import, stage_import,
 };
 use crate::state::DaemonState;
 use crate::storage::run_detached;
@@ -153,7 +155,7 @@ fn put_child(
     thread_id: &str,
     provider: Option<&str>,
     native: &str,
-) {
+) -> String {
     let id = tx.next_id("agent");
     let meta = MigratedThreadMeta {
         source_flavor: kind.as_str().to_owned(),
@@ -164,13 +166,35 @@ fn put_child(
         imported_through_ordinal: 1,
     };
     write_migrated_thread_meta(tx.sql(), &id, &meta).expect("child meta");
+    let thread = format!("thread-{id}");
     let agent = v1::Agent {
         r#ref: Some(tx.make_ref(AGENTS, &id, 1)),
         parent_id: Some(parent.to_owned()),
-        thread_id: format!("thread-{id}"),
+        thread_id: thread.clone(),
         ..Default::default()
     };
     tx.put(agent);
+    thread
+}
+
+fn put_turn(tx: &mut Tx, thread: &str, ordinal: u64, role: v1::TranscriptSpeakerRole, text: &str) {
+    let id = tx.next_id(TRANSCRIPT);
+    let item = v1::TranscriptItem {
+        r#ref: Some(tx.make_ref(TRANSCRIPT, &id, 1)),
+        thread_id: thread.to_owned(),
+        turn_id: format!("turn-{thread}-{ordinal}"),
+        ordinal,
+        occurred_at: Some(ts(tx.now)),
+        body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+            author_id: "owner".into(),
+            text: text.into(),
+            continuation_ref: None,
+            author_role: Some(role as i32),
+            author_label: None,
+        })),
+        ..Default::default()
+    };
+    tx.put(item);
 }
 
 #[test]
@@ -352,7 +376,7 @@ fn t3_root_and_child_native_ids_match_same_provider_even_under_keep_both() {
     const FRESH: &str = "Fresh task";
     for (kind, provider) in [
         (SourceKind::ClaudeCode, "claudeAgent"),
-        (SourceKind::Codex, "codex_2"),
+        (SourceKind::Codex, "codex"),
     ] {
         let tmp = TempDir::new("t3-provider-dup");
         let state_dir = tmp.state_dir();
@@ -371,7 +395,7 @@ fn t3_root_and_child_native_ids_match_same_provider_even_under_keep_both() {
             let t3_out = import(tx, SourceKind::T3Code, &t3_path, &state_dir, &[A])?;
             assert_eq!(t3_out[A], (true, None));
             let root_a = agent_of_thread(tx, "t-a");
-            put_child(
+            let child = put_child(
                 tx,
                 SourceKind::T3Code,
                 &root_a,
@@ -379,29 +403,30 @@ fn t3_root_and_child_native_ids_match_same_provider_even_under_keep_both() {
                 Some(provider),
                 "native-child",
             );
+            let owner = v1::TranscriptSpeakerRole::TranscriptSpeakerOwner;
+            put_turn(tx, &child, 1, owner, "do it");
 
             let admit = || admit_with_turns(kind, &src_path, &state_dir);
             let manifest = preview_import(tx, &preview_req(kind, &src_path), admit())?
                 .result
                 .expect("manifest");
             let preview_disps = thread_dispositions(tx, &manifest.id);
-            let dup = Some(v1::ImportItemDisposition::Duplicate as i32);
+            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
             let new = Some(v1::ImportItemDisposition::New as i32);
-            assert_eq!(preview_disps[A].0, dup, "{kind:?} root");
-            assert_eq!(preview_disps[B].0, dup, "{kind:?} child");
+            assert_eq!(preview_disps[A].0, skipped, "{kind:?} root");
+            assert_eq!(preview_disps[B].0, skipped, "{kind:?} child");
             assert_eq!(preview_disps[FRESH].0, new, "{kind:?} fresh");
 
             let mut stage = stage_req(manifest, Vec::new());
             stage.duplicate_policy = Some(v1::DuplicatePolicy::KeepBoth as i32);
             let staged = stage_import(tx, &stage, admit())?.result.expect("staged");
             let stage_disps = thread_dispositions(tx, &staged.id);
-            assert_eq!(stage_disps[A].0, dup, "{kind:?} staged root");
-            assert_eq!(stage_disps[B].0, dup, "{kind:?} staged child");
+            assert_eq!(stage_disps[A].0, skipped, "{kind:?} staged root");
+            assert_eq!(stage_disps[B].0, skipped, "{kind:?} staged child");
             assert_eq!(stage_disps[FRESH].0, new, "{kind:?} staged fresh");
 
             commit_import(tx, &commit_req(staged.clone()), admit())?;
             let commit_disps = thread_dispositions(tx, &staged.id);
-            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
             let imported = Some(v1::ImportItemDisposition::Imported as i32);
             assert_eq!(commit_disps[A], (skipped, Some(true)), "{kind:?} root");
             assert_eq!(commit_disps[B], (skipped, Some(true)), "{kind:?} child");

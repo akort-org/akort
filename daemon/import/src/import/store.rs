@@ -4,11 +4,16 @@
 use akort_proto::v1::{self, IssueCode};
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
+use super::snapshots::{OwnedSession, ProviderFamily};
 use super::source::{Fingerprint, SourceKind};
 use crate::error::{DaemonError, Rejection, issue, not_found, revision_conflict};
 use crate::paging::ReadCut;
-use crate::storage::{log_bounds, with_coherent_snapshot};
+use crate::storage::{log_bounds, read_meta, set_meta, with_coherent_snapshot};
+
+/// The native session id follows as it is; the removal footprint leaves these keys out by the same prefix.
+pub(super) const UMCODE_SESSION_META_PREFIX: &str = "import.umcode_session:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
@@ -304,6 +309,88 @@ pub(super) fn copied_item_paths_for_source(
     .collect())
 }
 
+/// The stored evidence that Umcode ran a native session.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredOwner {
+    claude: bool,
+    codex: bool,
+    other: bool,
+    unknown: bool,
+}
+
+impl StoredOwner {
+    fn of(session: &OwnedSession) -> Self {
+        let has = |family| session.families.contains(&family);
+        Self {
+            claude: has(ProviderFamily::Claude),
+            codex: has(ProviderFamily::Codex),
+            other: has(ProviderFamily::Other),
+            unknown: session.is_unknown,
+        }
+    }
+
+    fn into_session(self, native_id: &str) -> OwnedSession {
+        let families = [
+            (self.claude, ProviderFamily::Claude),
+            (self.codex, ProviderFamily::Codex),
+            (self.other, ProviderFamily::Other),
+        ];
+        OwnedSession {
+            native_id: native_id.to_owned(),
+            families: families
+                .into_iter()
+                .filter_map(|(is_set, family)| is_set.then_some(family))
+                .collect(),
+            is_unknown: self.unknown,
+        }
+    }
+}
+
+fn session_index_failed(error: impl std::fmt::Display) -> Rejection {
+    tracing::error!(
+        reason = "import_umcode_index_failed",
+        %error,
+        "the index of Umcode's sessions cannot be used; the import is refused"
+    );
+    issue(IssueCode::Unsupported)
+}
+
+/// What earlier Umcode scans stored about the native session `native_id`.
+pub(super) fn owned_session(
+    sql: &Connection,
+    native_id: &str,
+) -> Result<Option<OwnedSession>, Rejection> {
+    let key = format!("{UMCODE_SESSION_META_PREFIX}{native_id}");
+    let Some(raw) = read_meta(sql, &key).map_err(session_index_failed)? else {
+        return Ok(None);
+    };
+    let stored: StoredOwner = serde_json::from_str(&raw).map_err(session_index_failed)?;
+    Ok(Some(stored.into_session(native_id)))
+}
+
+/// Adds the evidence of one Umcode scan to what is stored; nothing stored is ever taken back.
+pub(super) fn record_owned_sessions(
+    sql: &Connection,
+    sessions: &[OwnedSession],
+) -> Result<(), Rejection> {
+    for session in sessions {
+        let stored = owned_session(sql, &session.native_id)?;
+        let mut merged = session.clone();
+        if let Some(stored) = stored.clone() {
+            merged.merge(stored);
+        }
+        if stored.as_ref() == Some(&merged) {
+            continue;
+        }
+        let key = format!("{UMCODE_SESSION_META_PREFIX}{}", session.native_id);
+        let value =
+            serde_json::to_string(&StoredOwner::of(&merged)).map_err(session_index_failed)?;
+        set_meta(sql, &key, &value).map_err(session_index_failed)?;
+    }
+    Ok(())
+}
+
 /// Reads the SQLite `ReadCut` (`environment_id`, `stream_epoch`, head) inside the active snapshot.
 fn read_cut_in_snapshot(sql: &Connection) -> Result<ReadCut, DaemonError> {
     let (env, epoch): (String, String) = sql.query_row(
@@ -457,6 +544,55 @@ mod tests {
             Ok(())
         });
         stored.expect("run").expect("accepted");
+    }
+
+    fn owned(id: &str, families: &[ProviderFamily], is_unknown: bool) -> OwnedSession {
+        OwnedSession {
+            native_id: id.into(),
+            families: families.iter().copied().collect(),
+            is_unknown,
+        }
+    }
+
+    #[test]
+    fn the_session_index_only_grows_and_ignores_the_scan_order() {
+        use ProviderFamily::{Claude, Codex, Other};
+        let scans = [
+            owned("s:1%_", &[Claude], false),
+            owned("s:1%_", &[Codex, Other], false),
+            owned("s:1%_", &[], true),
+        ];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let mut state = DaemonState::default();
+            let done = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+                let sql = tx.sql();
+                for scan in order {
+                    record_owned_sessions(sql, &scans[scan..=scan])?;
+                    record_owned_sessions(sql, &scans[scan..=scan])?;
+                }
+                let all = owned("s:1%_", &[Claude, Codex, Other], true);
+                assert_eq!(owned_session(sql, "s:1%_")?, Some(all), "{order:?}");
+                for other in ["s:1", "s:1%", "S:1%_", "s:1%_ "] {
+                    assert_eq!(owned_session(sql, other)?, None, "{other:?}");
+                }
+                Ok(())
+            });
+            done.expect("run").expect("accepted");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_index_row_refuses_instead_of_owning_nothing() {
+        let mut state = DaemonState::default();
+        let done = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let key = format!("{UMCODE_SESSION_META_PREFIX}s");
+            set_meta(tx.sql(), &key, "{\"claude\":1}").expect("meta");
+            assert!(owned_session(tx.sql(), "s").is_err());
+            let scan = [owned("s", &[ProviderFamily::Claude], false)];
+            assert!(record_owned_sessions(tx.sql(), &scan).is_err());
+            Ok(())
+        });
+        done.expect("run").expect("accepted");
     }
 
     #[test]

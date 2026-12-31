@@ -11,6 +11,7 @@ use crate::import::test_support::UMCODE_FORK_SQL;
 use crate::import::umcode::LoadedTree;
 
 const LATEST: ForkShape = ForkShape {
+    member_links: true,
     roles: true,
     todos: true,
     plans: true,

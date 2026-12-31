@@ -2,14 +2,22 @@
 
 use rusqlite::Connection;
 
+use super::super::assemble::Fork;
+use super::super::family::Family;
+use super::super::fork_db::ForkShape;
+use super::super::reader::Reader;
 use super::super::tests::logs::logged;
-use super::super::tests::{add_sub, lineage, umcode_db};
+use super::super::tests::{add_sub, add_threads, lineage, umcode_db};
 use super::*;
+use crate::import::test_support::UMCODE_FORK_SQL;
 
 const DROP_ROOT_INDEX: &str = "DROP INDEX orchestration_v2_projection_threads_root_thread_idx;";
 const DROP_SUB_INDEXES: &str = "DROP INDEX orchestration_v2_projection_subagents_thread_idx;
     DROP INDEX orchestration_v2_projection_subagents_settled_idx;
     DROP INDEX orchestration_v2_projection_subagents_routable_idx;";
+/// A copy of a table has no index, so lookups in it are refused.
+const UNINDEX_MESSAGES: &str = "ALTER TABLE orchestration_v2_projection_messages RENAME TO moved;
+    CREATE TABLE orchestration_v2_projection_messages AS SELECT * FROM moved;";
 
 /// `r` has child `a` with child `b`; fork `f` of `r` has child `c`; `side` hangs on `r`.
 fn family() -> Connection {
@@ -32,11 +40,38 @@ fn family() -> Connection {
     conn
 }
 
-fn read(conn: &Connection, root: &str, top: &str) -> RawGroup {
+/// The payload of an agent of `r` with more top-level fields.
+fn child(extra: &str) -> String {
+    let lineage = lineage("r", Some("r"), "subagent", "");
+    format!("{},{extra}}}", lineage.strip_suffix('}').unwrap())
+}
+
+fn with_source<T>(
+    conn: &Connection,
+    fork: Option<&Connection>,
+    run: impl FnOnce(&Source<'_>) -> T,
+) -> T {
     let schema = Schema::load(conn).unwrap();
-    let reader = Reader::new(conn);
-    let group = Groups::new(&reader, &schema).read(root, top);
-    RawGroup::clone(&group)
+    let main = Reader::new(conn);
+    let fork = fork.map(|fork| Reader::beside(fork, &main));
+    let fork = fork.as_ref().map(|reader| Fork {
+        reader,
+        shape: ForkShape {
+            member_links: true,
+            ..ForkShape::default()
+        },
+    });
+    let family = Family::read(&main, &schema, fork.as_ref());
+    run(&Source {
+        main: &main,
+        schema: &schema,
+        fork,
+        family: &family,
+    })
+}
+
+fn read(conn: &Connection, top: &str) -> RawGroup {
+    with_source(conn, None, |cx| Groups::new(cx).read(top))
 }
 
 fn relations(group: &RawGroup) -> Vec<(&str, Relation, Option<&str>)> {
@@ -55,159 +90,163 @@ fn sub_ids(group: &RawGroup) -> Vec<&str> {
     ids
 }
 
-#[test]
-fn an_indexed_group_holds_every_thread_and_is_read_once_for_all_forks() {
-    let conn = family();
-    let schema = Schema::load(&conn).unwrap();
-    let ((group, forked), log) = logged(|| {
-        let reader = Reader::new(&conn);
-        let mut groups = Groups::new(&reader, &schema);
-        (groups.read("r", "r"), groups.read("r", "f"))
-    });
-    assert!(Rc::ptr_eq(&group, &forked));
-    assert_eq!(
-        relations(&group),
-        [
-            ("a", Relation::Subagent, Some("r")),
-            ("b", Relation::Subagent, Some("a")),
-            ("c", Relation::Subagent, Some("f")),
-            ("f", Relation::Fork, Some("r")),
-            ("r", Relation::Top, None),
-            ("side", Relation::SideChat, Some("r")),
-        ]
-    );
-    assert_eq!(sub_ids(&group), ["s1", "s2", "s3", "s4"]);
-    assert!(!group.unread);
-    assert!(!log.contains("umcode_"), "{log}");
+fn find(group: RawGroup, id: &str) -> RawThread {
+    let mut threads = group.threads.into_iter();
+    threads.find(|thread| thread.id == id).expect(id)
 }
 
 #[test]
-fn without_the_root_index_subagent_rows_lead_to_the_same_tree() {
-    let conn = family();
-    conn.execute_batch(DROP_ROOT_INDEX).unwrap();
-    let schema = Schema::load(&conn).unwrap();
-    let reader = Reader::new(&conn);
-    let mut groups = Groups::new(&reader, &schema);
-    let ((root, fork), log) = logged(|| (groups.read("r", "r"), groups.read("r", "f")));
-    assert_eq!(
-        relations(&root),
-        [
-            ("a", Relation::Subagent, Some("r")),
-            ("b", Relation::Subagent, Some("a")),
-            ("r", Relation::Top, None),
-        ]
-    );
-    assert_eq!(sub_ids(&root), ["s1", "s2", "s4"]);
-    assert_eq!(
-        relations(&fork),
-        [
-            ("c", Relation::Subagent, Some("f")),
-            ("f", Relation::Fork, Some("r")),
-        ]
-    );
-    assert!(!root.unread && !fork.unread);
-    assert_eq!(log.matches("umcode_root_index_missing").count(), 1, "{log}");
+fn each_top_level_thread_gets_its_own_rows_with_and_without_the_root_index() {
+    for drop in ["", DROP_ROOT_INDEX] {
+        let conn = family();
+        conn.execute_batch(drop).unwrap();
+        let ((root, fork), log) = logged(|| (read(&conn, "r"), read(&conn, "f")));
+        assert_eq!(
+            relations(&root),
+            [
+                ("a", Relation::Subagent, Some("r")),
+                ("b", Relation::Subagent, Some("a")),
+                ("side", Relation::SideChat, Some("r")),
+            ]
+        );
+        assert_eq!(sub_ids(&root), ["s1", "s2", "s4"]);
+        assert_eq!(relations(&fork), [("c", Relation::Subagent, Some("f"))]);
+        assert_eq!(sub_ids(&fork), ["s3"]);
+        assert!(!root.unread && !fork.unread);
+        assert!(!log.contains("umcode_"), "{log}");
+    }
 }
 
 #[test]
 fn a_missing_subagent_index_or_a_spent_budget_marks_the_group_unread() {
     let conn = family();
     conn.execute_batch(DROP_SUB_INDEXES).unwrap();
-    let (group, log) = logged(|| read(&conn, "r", "r"));
+    let (group, log) = logged(|| read(&conn, "r"));
     assert!(group.unread && group.subs.is_empty());
     assert!(log.contains("umcode_query_refused"), "{log}");
-    conn.execute_batch(DROP_ROOT_INDEX).unwrap();
-    assert!(read(&conn, "r", "r").unread);
 
     let conn = family();
-    let schema = Schema::load(&conn).unwrap();
-    let reader = Reader::new(&conn);
-    let mut groups = Groups::new(&reader, &schema);
-    let whole = groups.read("r", "r");
-    let huge = Query {
-        name: "huge",
-        sql: "SELECT zeroblob(64 * 1024 * 1024 + 1)",
-    };
-    assert_eq!(reader.one(huge, &[], |_| Ok(())), Err(ReadError::Budget));
-    assert!(Rc::ptr_eq(&whole, &groups.read("r", "f")));
-    let late = groups.read("x", "x");
-    assert!(late.unread && late.threads.is_empty());
+    with_source(&conn, None, |cx| {
+        let groups = Groups::new(cx);
+        assert!(!groups.read("r").unread);
+        let huge = Query {
+            name: "huge",
+            sql: "SELECT zeroblob(64 * 1024 * 1024 + 1)",
+        };
+        assert_eq!(cx.main.one(huge, &[], |_| Ok(())), Err(ReadError::Budget));
+        let late = groups.read("f");
+        assert!(late.unread && late.threads.is_empty());
+    });
 }
 
 #[test]
-fn a_named_thread_outside_the_group_is_read_with_the_relation_its_lineage_gives() {
-    for drop in ["", DROP_ROOT_INDEX] {
-        let conn = umcode_db(&[
-            ("r", "1", &lineage("r", None, "", "")),
-            ("own", "1", &lineage("own", None, "", "")),
-            ("bare", "1", "{}"),
-            ("broken", "1", "not json"),
-        ]);
-        for (id, child) in [("1", "own"), ("2", "bare"), ("3", "broken"), ("4", "gone")] {
-            add_sub(&conn, id, "r", Some(child));
-        }
-        add_sub(&conn, "5", "bare", Some("r"));
-        conn.execute_batch(drop).unwrap();
-        let group = read(&conn, "r", "r");
-        assert_eq!(
-            relations(&group),
-            [
-                ("bare", Relation::Subagent, Some("r")),
-                ("broken", Relation::Subagent, Some("r")),
-                ("own", Relation::Top, None),
-                ("r", Relation::Top, None),
-            ]
-        );
-        assert_eq!(sub_ids(&group), ["1", "2", "3", "4", "5"]);
-    }
-}
-
-#[test]
-fn a_root_without_lineage_joins_the_group_that_names_it() {
+fn a_named_thread_is_an_agent_only_where_the_family_index_puts_it() {
+    const LOST: &str = "thread:delegated-task:lost";
     let conn = umcode_db(&[
-        ("r", "1", "{}"),
-        ("a", "1", &lineage("r", Some("r"), "subagent", "")),
+        ("r", "1", &lineage("r", None, "", "")),
+        ("other", "1", &lineage("other", None, "", "")),
+        ("bare", "1", "{}"),
+        ("broken", "1", "not json"),
+        ("fork", "1", &lineage("r", Some("r"), "fork", "")),
+        (
+            "taken",
+            "1",
+            &lineage("other", Some("other"), "subagent", ""),
+        ),
+        (LOST, "1", "{}"),
+        ("unplaced", "1", &lineage(LOST, Some(LOST), "subagent", "")),
     ]);
+    for named in ["bare", "broken", "fork", "taken", "unplaced", "gone"] {
+        add_sub(&conn, &format!("s-{named}"), "r", Some(named));
+    }
+    add_sub(&conn, "unnamed", "r", None);
+    let (group, log) = logged(|| read(&conn, "r"));
     assert_eq!(
-        relations(&read(&conn, "r", "r")),
+        relations(&group),
         [
-            ("a", Relation::Subagent, Some("r")),
-            ("r", Relation::Top, None)
+            ("bare", Relation::Subagent, Some("r")),
+            ("broken", Relation::Subagent, Some("r")),
         ]
     );
+    assert_eq!(sub_ids(&group), ["s-bare", "s-broken", "s-gone", "unnamed"]);
+    for told in [
+        "reason=\"umcode_child_not_subagent\" count=1",
+        "reason=\"umcode_child_placed_elsewhere\" count=1",
+    ] {
+        assert!(log.contains(told), "{told}: {log}");
+    }
+    assert_eq!(
+        relations(&read(&conn, "other")),
+        [("taken", Relation::Subagent, Some("other"))]
+    );
+}
+
+#[test]
+fn a_named_thread_whose_lookup_is_refused_makes_no_leaf() {
+    let conn = umcode_db(&[("r", "1", &lineage("r", None, "", ""))]);
+    add_sub(&conn, "s", "r", Some("gone"));
+    let without_family = |conn: &Connection| {
+        let schema = Schema::load(conn).unwrap();
+        let main = Reader::new(conn);
+        Groups::new(&Source {
+            main: &main,
+            schema: &schema,
+            fork: None,
+            family: &Family::default(),
+        })
+        .read("r")
+    };
+    let (groups, log) = logged(|| [read(&conn, "r"), without_family(&conn)]);
+    for group in groups {
+        assert_eq!(sub_ids(&group), ["s"], "it is nowhere in the source");
+    }
+    assert!(!log.contains("umcode_child_unresolved"), "{log}");
+
+    conn.execute_batch(UNINDEX_MESSAGES).unwrap();
+    // The first is refused in the family index, the second in the lookup of the group.
+    let refused: [&dyn Fn() -> RawGroup; 2] = [&|| read(&conn, "r"), &|| without_family(&conn)];
+    for read in refused {
+        let (group, log) = logged(read);
+        assert!(group.subs.is_empty() && !group.unread);
+        let told = "reason=\"umcode_child_unresolved\" count=1";
+        assert!(log.contains(told), "{log}");
+    }
 }
 
 #[test]
 fn thread_and_subagent_columns_are_mapped() {
     let conn = umcode_db(&[
+        ("r", "1", &lineage("r", None, "", "")),
         (
             "t",
             "7",
-            r#"{"worktreePath":"/w","modelSelection":{"model":"opus","instanceId":"claude-2"},"pullRequests":[{}]}"#,
+            &child(
+                r#""worktreePath":"/w","modelSelection":{"model":"opus","instanceId":"claude-2"},"pullRequests":[{}]"#,
+            ),
         ),
-        ("linked", "1", r#"{"linkedPullRequest":{}}"#),
+        ("linked", "1", &child(r#""linkedPullRequest":{}"#)),
         (
             "empty",
             "1",
-            r#"{"pullRequests":[],"linkedPullRequest":{}}"#,
+            &child(r#""pullRequests":[],"linkedPullRequest":{}"#),
         ),
         ("broken", "1", "not json"),
     ]);
+    add_sub(&conn, "s", "r", Some("broken"));
     conn.execute_batch(
         "UPDATE orchestration_v2_projection_threads
            SET deleted_at = '8', active_provider_thread_id = 'pt', title = printf('%.*c', 600, 'x') WHERE thread_id = 't';
          UPDATE orchestration_v2_projection_threads SET deleted_at = ' ' WHERE thread_id = 'linked';",
     )
     .unwrap();
-    let find = |id: &str| read(&conn, id, id).threads.remove(0);
-    let thread = find("t");
+    let thread = |id: &str| find(read(&conn, "r"), id);
     assert_eq!(
-        thread,
+        thread("t"),
         RawThread {
             id: "t".into(),
             title: String::new(),
-            parent: None,
-            relation: Relation::Top,
+            parent: Some("r".into()),
+            relation: Relation::Subagent,
             deleted: true,
             updated_at: "7".into(),
             provider_thread: Some("pt".into()),
@@ -217,14 +256,13 @@ fn thread_and_subagent_columns_are_mapped() {
             has_pr_links: true,
         }
     );
-    let linked = find("linked");
+    let linked = thread("linked");
     assert!(linked.has_pr_links && !linked.deleted);
-    assert!(!find("empty").has_pr_links);
-    assert!(find("broken").has_pr_links, "the PR reader reports it");
-    assert!(read(&conn, "gone", "gone").threads.is_empty());
+    assert!(!thread("empty").has_pr_links);
+    assert!(thread("broken").has_pr_links, "the PR reader reports it");
+    assert_eq!(read(&conn, "gone"), RawGroup::default());
 
-    let family = family();
-    let sub = read(&family, "r", "r").subs.remove(0);
+    let sub = read(&family(), "r").subs.remove(0);
     assert_eq!((sub.id.as_str(), sub.parent_thread.as_str()), ("s1", "r"));
     assert_eq!(sub.status, SourceStatus::Running);
     assert_eq!(
@@ -235,15 +273,64 @@ fn thread_and_subagent_columns_are_mapped() {
 }
 
 #[test]
+fn v1_rows_and_threads_with_only_messages_are_read_under_a_v1_root() {
+    let conn = umcode_db(&[]);
+    conn.execute_batch(
+        r#"INSERT INTO projection_threads
+             (thread_id, project_id, title, worktree_path, created_at, updated_at, model_selection_json)
+           VALUES ('r', 'p', 'Root', NULL, '1', '1', NULL),
+             ('json', 'p', 'Json', '/w', '1', '7', '{"provider":"codex","model":"gpt"}'),
+             ('old', 'p', 'Old', NULL, '1', '2', 'opus');
+           INSERT INTO projection_thread_messages
+             (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+           VALUES ('m', 'said', 'user', 'hi', 0, '1', '1');"#,
+    )
+    .unwrap();
+    let fork = Connection::open_in_memory().unwrap();
+    fork.execute_batch(UMCODE_FORK_SQL).unwrap();
+    fork.execute_batch(
+        "INSERT INTO fork_orch_members (thread_id, root_thread_id, parent_thread_id, depth, kind, source, created_at)
+         VALUES ('json', 'r', 'r', 1, 'subagent', 'delegate', '1'),
+           ('old', 'r', 'json', 2, 'subagent', 'delegate', '1'),
+           ('said', 'r', 'old', 3, 'subagent', 'delegate', '1');",
+    )
+    .unwrap();
+    let group = with_source(&conn, Some(&fork), |cx| Groups::new(cx).read("r"));
+    assert!(!group.unread);
+    assert_eq!(
+        relations(&group),
+        [
+            ("json", Relation::Subagent, Some("r")),
+            ("old", Relation::Subagent, Some("json")),
+            ("said", Relation::Subagent, Some("old")),
+        ]
+    );
+    let json = find(group.clone(), "json");
+    assert_eq!(
+        (json.title.as_str(), json.updated_at.as_str()),
+        ("Json", "7")
+    );
+    assert_eq!(json.worktree.as_deref(), Some("/w"));
+    assert_eq!(
+        (json.instance.as_deref(), json.model.as_deref()),
+        (Some("codex"), Some("gpt"))
+    );
+    assert_eq!(find(group.clone(), "old").model.as_deref(), Some("opus"));
+    let said = find(group, "said");
+    assert_eq!((said.title.as_str(), said.model), ("", None));
+}
+
+#[test]
 fn a_path_or_title_cut_inside_a_word_never_shows_the_start_of_a_token() {
     let token = format!("eyJhbGciOiJIUzI1NiJ9.{}", "eyJzdWIi".repeat(200));
     let payload = |path: &str| {
-        format!(
-            r#"{{"worktreePath":"{path}","modelSelection":{{"model":"{}"}}}}"#,
+        child(&format!(
+            r#""worktreePath":"{path}","modelSelection":{{"model":"{}"}}"#,
             "m".repeat(600)
-        )
+        ))
     };
     let conn = umcode_db(&[
+        ("r", "1", &lineage("r", None, "", "")),
         ("t", "1", &payload(&format!("/w/{token}"))),
         ("s", "1", &payload(&format!("/w/my dir/{token}"))),
     ]);
@@ -252,7 +339,7 @@ fn a_path_or_title_cut_inside_a_word_never_shows_the_start_of_a_token() {
         [&token],
     )
     .unwrap();
-    let (found, log) = logged(|| ["t", "s"].map(|id| read(&conn, id, id).threads.remove(0)));
+    let (found, log) = logged(|| ["t", "s"].map(|id| find(read(&conn, "r"), id)));
     assert_eq!(found[0].worktree.as_deref(), Some("[redacted]"));
     assert_eq!(found[1].worktree.as_deref(), Some("/w/my"));
     for thread in found {
@@ -265,34 +352,43 @@ fn a_path_or_title_cut_inside_a_word_never_shows_the_start_of_a_token() {
 }
 
 #[test]
-fn an_over_long_id_skips_its_row_and_is_counted() {
+fn an_over_long_id_costs_a_subagent_row_but_never_a_placed_agent() {
     let long = "x".repeat(513);
+    let instance = child(&format!(r#""modelSelection":{{"instanceId":"{long}"}}"#));
     let conn = umcode_db(&[
         ("r", "1", &lineage("r", None, "", "")),
         (&long, "1", &lineage("r", Some("r"), "subagent", "")),
         ("a", "1", &lineage("r", Some(&long), "subagent", "")),
+        ("b", "1", &instance),
     ]);
     add_sub(&conn, "s", "r", Some(&long));
     add_sub(&conn, "ok", "r", None);
-    let (group, log) = logged(|| read(&conn, "r", "r"));
-    assert_eq!(relations(&group), [("r", Relation::Top, None)]);
+    let (group, log) = logged(|| read(&conn, "r"));
+    assert_eq!(
+        relations(&group),
+        [
+            ("a", Relation::Subagent, Some("r")),
+            ("b", Relation::Subagent, Some("r")),
+        ]
+    );
     assert_eq!(sub_ids(&group), ["ok"]);
-    for skipped in [
-        "query=\"group_threads\" count=2",
+    assert_eq!(find(group, "b").instance, None);
+    for told in [
+        "query=\"group_threads\" count=1",
         "query=\"thread_subagents\" count=1",
     ] {
-        assert!(log.contains(skipped), "{skipped}: {log}");
+        assert!(log.contains(told), "{told}: {log}");
     }
 }
 
 #[test]
-fn row_caps_warn_with_counts_and_keep_the_top_thread() {
+fn row_caps_warn_with_counts_and_a_cut_agent_makes_no_leaf() {
     let conn = umcode_db(&[]);
     conn.execute_batch(
         r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5001)
              INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
                default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-             SELECT 't' || i, 'p', 'T', 'claude', 'full', 'default', '1', '1',
+             SELECT printf('t%04d', i), 'p', 'T', 'claude', 'full', 'default', '1', '1',
                '{"lineage":{"rootThreadId":"r","parentThreadId":"r","relationshipToParent":"subagent"}}' FROM n;
            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2001)
              INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id,
@@ -300,20 +396,15 @@ fn row_caps_warn_with_counts_and_keep_the_top_thread() {
              SELECT 's' || i, 'r', 'n', 'claude', 'app', 'completed', '1', '1', '{}' FROM n;"#,
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title,
-           default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
-         VALUES ('r', 'p', 'R', 'claude', 'full', 'default', '1', '1', ?1)",
-        [lineage("r", None, "", "")],
-    )
-    .unwrap();
-    let (group, log) = logged(|| read(&conn, "r", "r"));
-    assert_eq!(group.threads.len(), MAX_GROUP_THREADS + 1);
-    assert_eq!(group.threads.last().unwrap().id, "r");
+    add_threads(&conn, &[("r", "1", &lineage("r", None, "", ""))]);
+    add_sub(&conn, "of-cut", "t0001", Some("t5001"));
+    let (group, log) = logged(|| read(&conn, "r"));
+    assert_eq!(group.threads.len(), MAX_GROUP_THREADS);
+    assert!(group.threads.iter().all(|thread| thread.id != "t5001"));
     assert_eq!(group.subs.len(), MAX_THREAD_SUBS);
     assert!(!group.unread);
     for cut in [
-        "query=\"group_threads\" found_at_least=5002 kept=5001",
+        "query=\"group_threads\" found_at_least=5001 kept=5000",
         "query=\"thread_subagents\" found_at_least=2001 kept=2000",
     ] {
         assert!(log.contains(cut), "{cut}: {log}");
@@ -321,9 +412,9 @@ fn row_caps_warn_with_counts_and_keep_the_top_thread() {
 }
 
 #[test]
-fn a_database_without_v2_threads_has_no_groups() {
+fn a_database_without_v2_threads_has_empty_groups() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch("CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);")
         .unwrap();
-    assert_eq!(read(&conn, "t", "t"), RawGroup::default());
+    assert_eq!(read(&conn, "t"), RawGroup::default());
 }

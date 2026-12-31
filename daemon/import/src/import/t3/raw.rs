@@ -49,9 +49,12 @@ pub(super) struct RawSub {
     pub updated_at: String,
 }
 
+/// The tree below one top-level thread, which is not in it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct RawGroup {
+    /// Agents and side chats; the parent of each is in this list or the top-level thread.
     pub threads: Vec<RawThread>,
+    /// A child thread named here is an agent in `threads`, or is nowhere in the source.
     pub subs: Vec<RawSub>,
     pub unread: bool,
 }

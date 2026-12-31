@@ -36,7 +36,8 @@ use crate::import_scope::{ImportOrigin, encode_import_origin, import_origin_key}
 use crate::storage::{Accepted, Decision, Tx};
 use commit::{commit_snapshot, source_display_name};
 use preview::{
-    committed_thread_identities, duplicates, preview_snapshot, snapshot_item_disposition,
+    committed_thread_identities, duplicates, find_owned_items, preview_snapshot,
+    snapshot_item_disposition,
 };
 #[doc(hidden)]
 pub use removal::remove_import;
@@ -361,6 +362,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         let copied = store::copied_item_paths(tx.sql(), row.kind)?;
         let committed_threads = committed_thread_identities(tx, row.kind)?;
         let plan = scan.migration.as_ref().ok_or_else(invalid)?;
+        let owned = find_owned_items(tx, plan, &committed_threads, Some(&row.record.items))?;
         let scanned_by_path: HashMap<&str, &ScannedItem> = scan
             .items
             .iter()
@@ -382,15 +384,15 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
         // Before the dispositions below, which would hide an item whose new place is a duplicate.
         let previewed = row.record.items.iter();
-        let selected = previewed.filter(|item| is_wanted(item) && item.disposition != skipped);
+        let selected = previewed.filter(|item| {
+            is_wanted(item) && item.disposition != skipped && !owned.contains(&item.source_path)
+        });
         let paths = selected.clone().map(|item| item.source_path.as_str());
         let has_drifted = consistency::has_drifted(selected.clone(), plan)
             || worktree_collapse::leads_elsewhere(&paths.collect(), plan, &BTreeMap::new());
         for item in &mut row.record.items {
             let disp = match scanned_by_path.get(item.source_path.as_str()) {
-                Some(scanned) => {
-                    snapshot_item_disposition(tx, scanned, plan, &copied, &committed_threads)?
-                }
+                Some(scanned) => snapshot_item_disposition(tx, scanned, plan, &copied, &owned)?,
                 None => v1::ImportItemDisposition::Skipped,
             };
             item.disposition = Some(disp as i32);

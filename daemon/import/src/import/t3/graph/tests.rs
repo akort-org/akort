@@ -51,8 +51,7 @@ fn group(threads: Vec<RawThread>, subs: Vec<RawSub>) -> RawGroup {
     }
 }
 
-fn root_with(mut agents: Vec<RawThread>) -> RawGroup {
-    agents.push(thread("R", None, Relation::Top));
+fn root_with(agents: Vec<RawThread>) -> RawGroup {
     group(agents, Vec::new())
 }
 
@@ -111,22 +110,17 @@ impl Random {
         }
     }
 
-    /// One root, two forks, and agents whose parents may be missing, deleted, or on a cycle.
+    /// The tree of `R` with side chat `S` below `a0`, deleted agents and leaves.
     fn group(&mut self) -> RawGroup {
         let size = 1 + self.below(30);
-        let mut threads = vec![
-            thread("R", None, Relation::Top),
-            thread("F", Some("R"), Relation::Fork),
-            thread("S", Some("a1"), Relation::SideChat),
-        ];
+        let mut threads = vec![thread("S", Some("a0"), Relation::SideChat)];
         let mut subs = Vec::new();
         for index in 0..size {
             let parent = match self.below(12) {
+                _ if index == 0 => "R".to_owned(),
                 0 => "R".to_owned(),
-                1 => "F".to_owned(),
-                2 => "S".to_owned(),
-                3 => "missing".to_owned(),
-                _ => format!("a{}", self.below(size)),
+                1 | 2 => "S".to_owned(),
+                _ => format!("a{}", self.below(index)),
             };
             let mut row = agent(&format!("a{index}"), &parent);
             row.deleted = self.below(6) == 0;
@@ -148,41 +142,35 @@ impl Random {
 }
 
 #[test]
-fn a_fork_and_its_children_are_not_in_the_source_tree() {
-    let group = root_with(vec![
+fn agents_below_side_chats_move_to_the_nearest_agent_above_them() {
+    let mut group = root_with(vec![
         agent("a", "R"),
         agent("b", "a"),
-        thread("F", Some("R"), Relation::Fork),
-        agent("f1", "F"),
-        agent("f2", "f1"),
         thread("S", Some("a"), Relation::SideChat),
         agent("s1", "S"),
+        agent("s2", "s1"),
+        thread("T", Some("S"), Relation::SideChat),
+        deleted(agent("gone", "T")),
+        agent("t1", "gone"),
+        thread("U", Some("R"), Relation::SideChat),
+        agent("u1", "U"),
     ]);
-    let root = build("R", "R", &group);
-    assert_eq!(shape(&group, &root.agents), ["a<-", "b<a"]);
-    assert_eq!(root.counts, ForestCounts::default());
-    let fork = build("F", "R", &group);
-    assert_eq!(shape(&group, &fork.agents), ["f1<-", "f2<f1"]);
-    assert_eq!(fork.counts, ForestCounts::default());
-}
-
-#[test]
-fn a_fork_leaves_the_children_of_an_unlisted_root_alone() {
-    let group = group(
-        vec![
-            thread("F", Some("R"), Relation::Fork),
-            agent("f1", "F"),
-            agent("a", "R"),
-        ],
-        Vec::new(),
+    group.subs = vec![sub("leaf", "S", None, SourceStatus::Completed)];
+    let root = build("R", &group);
+    assert_eq!(
+        shape(&group, &root.agents),
+        ["a<-", "u1<-", "b<a", "sub:leaf<a", "s1<a", "s2<s1", "t1<a"]
     );
-    let fork = build("F", "R", &group);
-    assert_eq!(shape(&group, &fork.agents), ["f1<-"]);
-    assert_eq!(fork.counts, ForestCounts::default());
+    let expected = ForestCounts {
+        deleted: 1,
+        from_side_chats: 4,
+        ..ForestCounts::default()
+    };
+    assert_eq!(root.counts, expected);
 }
 
 #[test]
-fn missing_parents_and_cycles_go_to_the_root_and_not_to_a_fork() {
+fn rows_that_do_not_lead_to_the_root_are_counted_and_end_the_walk() {
     let group = root_with(vec![
         agent("a", "R"),
         agent("lost", "gone"),
@@ -192,28 +180,11 @@ fn missing_parents_and_cycles_go_to_the_root_and_not_to_a_fork() {
         agent("y", "z"),
         agent("z", "x"),
         agent("self", "self"),
-        thread("F", Some("R"), Relation::Fork),
+        deleted(agent("old", "gone")),
     ]);
-    let root = build("R", "R", &group);
-    assert_eq!(
-        shape(&group, &root.agents),
-        [
-            "a<-",
-            "lost<-",
-            "lost-child<lost",
-            "nobody<-",
-            "self<-",
-            "x<-",
-            "z<x",
-            "y<z"
-        ]
-    );
-    assert_eq!((root.counts.orphans, root.counts.cycles), (2, 2));
-    assert_eq!(root.found(), 8);
-
-    let fork = build("F", "R", &group);
-    assert!(fork.agents.is_empty());
-    assert_eq!(fork.counts.unplaced, 7);
+    let root = build("R", &group);
+    assert_eq!(shape(&group, &root.agents), ["a<-"]);
+    assert_eq!((root.found(), root.counts.unreached), (1, 7));
 }
 
 #[test]
@@ -225,12 +196,10 @@ fn children_of_deleted_rows_take_the_nearest_living_ancestor() {
         agent("d", "c"),
         deleted(agent("e", "R")),
         agent("f", "e"),
-        deleted(agent("g", "gone")),
-        agent("h", "g"),
     ]);
-    let forest = build("R", "R", &group);
-    assert_eq!(shape(&group, &forest.agents), ["a<-", "f<-", "d<a", "h<-"]);
-    assert_eq!((forest.counts.deleted, forest.counts.orphans), (4, 1));
+    let forest = build("R", &group);
+    assert_eq!(shape(&group, &forest.agents), ["a<-", "f<-", "d<a"]);
+    assert_eq!(forest.counts.deleted, 3);
 }
 
 #[test]
@@ -247,7 +216,7 @@ fn the_latest_started_subagent_row_wins() {
     group.subs = vec![latest, old, tied];
     for _ in 0..3 {
         group.subs.rotate_left(1);
-        let forest = build("R", "R", &group);
+        let forest = build("R", &group);
         let [kept] = forest.agents.as_slice() else {
             panic!("one agent expected")
         };
@@ -262,38 +231,22 @@ fn the_latest_started_subagent_row_wins() {
 #[test]
 fn rows_without_a_child_thread_become_leaves() {
     let done = SourceStatus::Completed;
-    let mut group = root_with(vec![
-        agent("a", "R"),
-        thread("F", Some("R"), Relation::Fork),
-    ]);
+    let mut group = root_with(vec![agent("a", "R")]);
     group.subs = vec![
         sub("inner", "a", None, done),
         sub("a", "R", None, done),
         sub("unread", "a", Some("not-read"), done),
-        sub("stray", "gone", None, done),
-        sub("forked", "F", None, done),
-        sub("to-fork", "a", Some("F"), done),
     ];
-    let forest = build("R", "R", &group);
+    let forest = build("R", &group);
     assert_eq!(
         shape(&group, &forest.agents),
-        [
-            "sub:a<-",
-            "a<-",
-            "sub:inner<a",
-            "sub:unread<a",
-            "sub:stray<-"
-        ]
+        ["sub:a<-", "a<-", "sub:inner<a", "sub:unread<a"]
     );
     let expected = ForestCounts {
-        orphans: 1,
         missing_children: 1,
-        foreign_children: 1,
         ..ForestCounts::default()
     };
     assert_eq!(forest.counts, expected);
-    let fork = build("F", "R", &group);
-    assert_eq!(shape(&group, &fork.agents), ["sub:forked<-"]);
 }
 
 #[test]
@@ -301,7 +254,7 @@ fn a_row_read_twice_appears_once() {
     let mut group = root_with(vec![agent("a", "R"), agent("b", "a"), agent("a", "R")]);
     let leaf = sub("s", "a", None, SourceStatus::Idle);
     group.subs = vec![leaf.clone(), leaf];
-    let forest = build("R", "R", &group);
+    let forest = build("R", &group);
     assert_eq!(shape(&group, &forest.agents), ["a<-", "b<a", "sub:s<a"]);
 }
 
@@ -310,7 +263,7 @@ fn deep_agents_hang_on_their_depth_seven_ancestor() {
     let rows = (1..=12).map(|n| agent(&format!("d{n:02}"), &format!("d{:02}", n - 1)));
     let mut group = root_with(rows.collect());
     group.threads[0].parent = Some("R".into());
-    let forest = build("R", "R", &group);
+    let forest = build("R", &group);
     let shape = shape(&group, &forest.agents);
     assert_eq!(
         shape[7..],
@@ -331,7 +284,7 @@ fn cap_keeps_live_agents_with_their_ancestors_first() {
     group.threads[3].updated_at = "2026-02-01".into();
     group.threads[4].updated_at = "2026-03-01".into();
     group.subs = vec![sub("s", "mid", Some("deep"), SourceStatus::Pending)];
-    let forest = build("R", "R", &group);
+    let forest = build("R", &group);
     let kept = |limit| shape(&group, &cap(&forest, limit));
     assert!(kept(0).is_empty());
     assert_eq!(kept(1), ["newer<-"]);
@@ -347,13 +300,11 @@ fn random_groups_keep_every_invariant() {
     let mut random = Random(7);
     for _ in 0..500 {
         let mut group = random.group();
-        let trees = ["R", "F", "S"].map(|top| build(top, "R", &group));
-        let shapes = trees.each_ref().map(|tree| shape(&group, &tree.agents));
+        let tree = build("R", &group);
+        let before = shape(&group, &tree.agents);
+        assert_eq!(tree.counts.unreached, 0);
 
-        let placed: Vec<String> = trees
-            .iter()
-            .flat_map(|tree| tree.agents.iter().map(|agent| name(&group, agent.source)))
-            .collect();
+        let placed = tree.agents.iter().map(|agent| name(&group, agent.source));
         let living = group
             .threads
             .iter()
@@ -363,38 +314,30 @@ fn random_groups_keep_every_invariant() {
         let expected: BTreeSet<String> = living
             .chain(leaves.map(|row| format!("sub:{}", row.id)))
             .collect();
-        assert_eq!(placed.len(), expected.len());
-        assert_eq!(placed.into_iter().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(tree.agents.len(), expected.len());
+        assert_eq!(placed.collect::<BTreeSet<_>>(), expected);
 
         let caps = |forest: &Forest, group: &RawGroup| -> Vec<Vec<String>> {
             (0..=forest.agents.len())
                 .map(|limit| shape(group, &cap(forest, limit)))
                 .collect()
         };
-        let before = trees.each_ref().map(|tree| caps(tree, &group));
-        for (tree, kept) in trees.iter().zip(&before) {
-            assert!(depth(&tree.agents) <= MAX_DEPTH);
-            assert!(
-                kept.iter()
-                    .enumerate()
-                    .all(|(limit, kept)| kept.len() <= limit)
-            );
-            assert!(kept.is_sorted_by_key(Vec::len));
-            assert_eq!(kept.last().map(Vec::len), Some(tree.agents.len()));
-        }
+        let kept = caps(&tree, &group);
+        assert!(depth(&tree.agents) <= MAX_DEPTH);
+        assert!(
+            kept.iter()
+                .enumerate()
+                .all(|(limit, kept)| kept.len() <= limit)
+        );
+        assert!(kept.is_sorted_by_key(Vec::len));
+        assert_eq!(kept.last().map(Vec::len), Some(tree.agents.len()));
 
         random.shuffle(&mut group.threads);
         random.shuffle(&mut group.subs);
-        let again = ["R", "F", "S"].map(|top| build(top, "R", &group));
-        assert_eq!(
-            again.each_ref().map(|tree| shape(&group, &tree.agents)),
-            shapes
-        );
-        assert_eq!(again.each_ref().map(|tree| caps(tree, &group)), before);
-        assert_eq!(
-            again.each_ref().map(|tree| tree.counts),
-            trees.each_ref().map(|tree| tree.counts)
-        );
+        let again = build("R", &group);
+        assert_eq!(shape(&group, &again.agents), before);
+        assert_eq!(caps(&again, &group), kept);
+        assert_eq!(again.counts, tree.counts);
     }
 }
 
@@ -422,11 +365,15 @@ fn five_thousand_rows_finish_quickly() {
 
     for (label, group) in &groups {
         let start = Instant::now();
-        let forest = build("R", "R", group);
+        let forest = build("R", group);
         let kept = cap(&forest, 200);
         let spent = start.elapsed();
         assert!(spent < Duration::from_secs(2), "{label} took {spent:?}");
-        let found = if *label == "duplicates" { 1 } else { ROWS };
+        let found = match *label {
+            "duplicates" => 1,
+            "cycle" | "orphan" => 0,
+            _ => ROWS,
+        };
         assert_eq!(forest.agents.len(), found, "{label}");
         assert_eq!(kept.len(), found.min(200), "{label}");
         assert!(depth(&forest.agents) <= MAX_DEPTH, "{label}");

@@ -2,7 +2,7 @@
 
 mod commit_reads;
 pub(in crate::import) mod logs;
-mod read_bounds;
+pub(super) mod read_bounds;
 mod settings;
 mod sqlite;
 
@@ -16,6 +16,7 @@ use akort_daemon_kernel::test_support::TempDir;
 
 use self::logs::logged;
 use super::assemble::{Listing, Source, list};
+use super::family::Family;
 use super::reader::Reader;
 use super::schema::Schema;
 use super::threads::{Candidate, read_candidates};
@@ -32,9 +33,10 @@ pub(in crate::import) fn t3_db(path: &Path, sql: &str) {
 
 /// The real schema with threads given as (id, updated_at, payload).
 pub(super) fn umcode_db(threads: &[(&str, &str, &str)]) -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(UMCODE_MAIN_SQL).unwrap();
     add_threads(&conn, threads);
+    super::reader::meter(&mut conn).unwrap();
     conn
 }
 
@@ -72,9 +74,14 @@ pub(super) fn lineage(root: &str, parent: Option<&str>, relation: &str, extra: &
 
 fn candidates(conn: &Connection) -> Vec<Candidate> {
     let schema = Schema::load(conn).unwrap();
-    read_candidates(&Reader::new(conn), &schema, &HashMap::new())
-        .unwrap()
-        .threads
+    let main = Reader::new(conn);
+    let cx = Source {
+        main: &main,
+        schema: &schema,
+        fork: None,
+        family: &Family::read(&main, &schema, None),
+    };
+    read_candidates(&cx, &HashMap::new()).unwrap().threads
 }
 
 fn candidate_ids(conn: &Connection) -> Vec<String> {
@@ -89,8 +96,9 @@ pub(super) fn listing(conn: &Connection) -> Listing {
         main: &main,
         schema: &schema,
         fork: None,
+        family: &Family::read(&main, &schema, None),
     };
-    let candidates = read_candidates(&main, &schema, &HashMap::new()).unwrap();
+    let candidates = read_candidates(&cx, &HashMap::new()).unwrap();
     list(&cx, candidates).unwrap()
 }
 
@@ -278,26 +286,26 @@ fn forks_and_empty_roots_are_candidates_and_workflow_steps_come_last() {
         .iter()
         .map(|c| {
             let t = &c.thread;
-            (
-                t.thread_id.as_str(),
-                c.group_root.as_str(),
-                t.outline.fork,
-                t.message_count,
-            )
+            (t.thread_id.as_str(), t.outline.fork, t.message_count)
         })
         .collect();
     assert_eq!(
         rows,
         [
-            ("fork", "root", true, 0),
-            ("root", "root", false, 0),
-            ("model", "model", false, 0),
-            ("step", "step", false, 0),
+            ("fork", true, 0),
+            ("root", false, 0),
+            ("model", false, 0),
+            ("step", false, 0),
         ]
     );
     assert_eq!(found[2].thread.provider.as_deref(), Some("codex"));
     assert_eq!(found[2].thread.model.as_deref(), Some("gpt"));
     assert!(!log.contains("umcode_"), "{log}");
+
+    let schema = Schema::load(&conn).unwrap();
+    let family = Family::read(&Reader::new(&conn), &schema, None);
+    let owners = ["root", "fork", "step", "sub", "side"].map(|id| family.owner_of(id));
+    assert_eq!(owners, [None, None, None, Some("root"), Some("root")]);
 
     let listed = listing(&conn).threads;
     let ids: Vec<&str> = listed.iter().map(|t| t.thread_id.as_str()).collect();
@@ -309,12 +317,13 @@ fn forks_and_empty_roots_are_candidates_and_workflow_steps_come_last() {
 }
 
 #[test]
-fn lineage_decides_before_a_subagent_row_that_names_the_thread() {
+fn only_a_fork_stays_listed_when_a_subagent_row_names_it() {
     let named = [
-        ("top", lineage("top", None, "", ""), true),
+        ("top", lineage("top", None, "", ""), false),
         ("fork", lineage("r", Some("r"), "fork", ""), true),
         ("sub", lineage("r", Some("r"), "subagent", ""), false),
         ("parentless", lineage("r", None, "subagent", ""), false),
+        ("foreign", lineage("r", None, "", ""), false),
         ("odd", lineage("odd", None, "cousin", ""), false),
         ("rootless", r#"{"lineage":{}}"#.to_owned(), false),
         ("missing", "{}".to_owned(), false),
@@ -322,7 +331,7 @@ fn lineage_decides_before_a_subagent_row_that_names_the_thread() {
     ];
     for (id, payload, stays) in named {
         let conn = umcode_db(&[(id, "1", &payload)]);
-        let by_lineage = !matches!(id, "sub" | "parentless");
+        let by_lineage = !matches!(id, "sub" | "parentless" | "foreign" | "odd");
         assert_eq!(!candidate_ids(&conn).is_empty(), by_lineage, "{id} unnamed");
         add_sub(&conn, "s", "r", Some(id));
         assert_eq!(!candidate_ids(&conn).is_empty(), stays, "{id} named");

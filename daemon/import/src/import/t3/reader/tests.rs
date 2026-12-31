@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod family;
+
 use std::collections::HashMap;
 
 use rusqlite::Connection;
@@ -7,6 +9,7 @@ use rusqlite::Connection;
 use akort_daemon_kernel::test_support::TempDir;
 
 use super::super::assemble::{Source, list};
+use super::super::family::Family;
 use super::super::raw::TurnShare;
 use super::super::schema::Schema;
 use super::super::sqlite::open_sqlite_readonly;
@@ -61,13 +64,23 @@ fn listed(conn: &Connection) -> Result<Vec<String>, Rejection> {
         main: &main,
         schema: &schema,
         fork: None,
+        family: &Family::read(&main, &schema, None),
     };
-    let listing = list(&cx, read_candidates(&main, &schema, &HashMap::new())?)?;
+    let listing = list(&cx, read_candidates(&cx, &HashMap::new())?)?;
     Ok(listing.threads.into_iter().map(|t| t.thread_id).collect())
 }
 
 fn text(row: &Row<'_>) -> rusqlite::Result<String> {
     row.get(0)
+}
+
+fn list_ids(reader: &Reader<'_>, sql: &str) -> Result<Vec<String>, ReadError> {
+    let mut ids = Vec::new();
+    reader.list_threads_until(query(sql), &[], |row| {
+        ids.push(text(row)?);
+        Ok(true)
+    })?;
+    Ok(ids)
 }
 
 fn query<'a>(sql: &'a str) -> Query<'a> {
@@ -124,10 +137,7 @@ fn only_a_thread_list_scans_and_only_its_own_table_at_the_top_level() {
     add_v2_thread(&conn, "t");
     let reader = Reader::new(&conn);
     let list = "SELECT thread_id FROM orchestration_v2_projection_threads";
-    assert_eq!(
-        reader.list_threads(query(list), &[], text),
-        Ok(vec!["t".into()])
-    );
+    assert_eq!(list_ids(&reader, list), Ok(vec!["t".into()]));
     let refused = Err(ReadError::NoIndex("probe"));
     assert_eq!(reader.rows(query(list), &[], text), refused);
     for sql in [
@@ -141,11 +151,7 @@ fn only_a_thread_list_scans_and_only_its_own_table_at_the_top_level() {
         "SELECT v.thread_id FROM projection_threads, orchestration_v2_projection_threads v"
             .to_owned(),
     ] {
-        assert_eq!(
-            reader.list_threads(query(&sql), &[], text),
-            refused,
-            "{sql}"
-        );
+        assert_eq!(list_ids(&reader, &sql), refused, "{sql}");
     }
 }
 
@@ -288,9 +294,7 @@ fn a_missing_index_degrades_visibly_and_missing_message_indexes_reject() {
     .unwrap();
     let (ids, log) = logged(|| listed(&conn));
     assert_eq!(ids.unwrap(), ["t"]);
-    for name in ["threads_v2", "provider_session"] {
-        assert!(log.contains(&format!("query=\"{name}\"")), "{name}: {log}");
-    }
+    assert!(log.contains("query=\"provider_session\""), "{log}");
 
     conn.execute_batch(
         "DROP INDEX orchestration_v2_projection_messages_thread_created_idx;
@@ -468,19 +472,13 @@ fn step_limits_cover_the_outline_as_a_whole_and_leave_the_thread_list_its_own() 
     .unwrap();
     let list = "SELECT thread_id FROM orchestration_v2_projection_threads";
     let reader = Reader::with_limits(&conn, limits);
-    assert_eq!(
-        reader.list_threads(query(list), &[], text).unwrap().len(),
-        2_000
-    );
+    assert_eq!(list_ids(&reader, list).unwrap().len(), 2_000);
     let small = Limits {
         list_steps: 4_000,
         ..limits
     };
     let reader = Reader::with_limits(&conn, small);
-    assert_eq!(
-        reader.list_threads(query(list), &[], text),
-        Err(ReadError::Budget)
-    );
+    assert_eq!(list_ids(&reader, list), Err(ReadError::Budget));
 }
 
 #[test]

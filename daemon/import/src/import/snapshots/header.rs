@@ -225,6 +225,21 @@ impl Opening {
         }
     }
 
+    /// The blocks of a message with several: Umcode may add its note as the last one. Read with a blank
+    /// line between them, a quote ends with its block, while a code fence still goes on over the next.
+    pub(super) fn blocks(&mut self, content: Option<&Value>) {
+        let Some(blocks) = content.and_then(Value::as_array).filter(|_| !self.answered) else {
+            return;
+        };
+        let texts = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str));
+        let texts: Vec<&str> = texts.collect();
+        if texts.len() > 1 {
+            self.managed |= managed_signal(&texts.join("\n\n"), false) == Signal::Strong;
+        }
+    }
+
     /// An assistant message: later messages no longer tell who started the session.
     pub(super) fn assistant(&mut self) {
         self.answered = true;
@@ -239,9 +254,9 @@ impl Opening {
         self.managed
     }
 
-    /// Hints at Umcode that are no proof: a weak block, or a folder below `.t3/worktrees`.
-    pub(super) fn is_ownership_unknown(&self, folder: Option<&str>) -> bool {
-        !self.managed && (self.weak || folder.is_some_and(is_t3_worktree))
+    /// Hints at Umcode that are no proof: a weak block.
+    pub(super) fn is_ownership_unknown(&self) -> bool {
+        !self.managed && self.weak
     }
 
     pub(super) fn into_title(self) -> Option<String> {
@@ -249,9 +264,38 @@ impl Opening {
     }
 }
 
-fn is_t3_worktree(folder: &str) -> bool {
-    let parts = || folder.split(['/', '\\']);
-    parts()
-        .zip(parts().skip(1))
-        .any(|pair| pair == (".t3", "worktrees"))
+/// True when either the named or canonical folder lies inside `.t3/worktrees/` or `.t3/scratch/`.
+pub(super) fn is_managed_cwd(cwd: Option<&(String, String)>) -> bool {
+    cwd.is_some_and(|(named, canonical)| is_umcode_folder(named) || is_umcode_folder(canonical))
+}
+
+fn is_umcode_folder(folder: &str) -> bool {
+    let mut parts = folder
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".");
+    let mut stack: Vec<&str> = Vec::new();
+    let mut root_len = 0;
+    if let Some(first) = parts.next() {
+        let is_drive = first.len() == 2
+            && first.as_bytes()[0].is_ascii_alphabetic()
+            && first.as_bytes()[1] == b':';
+        if is_drive {
+            stack.push(first);
+            root_len = 1;
+        } else if first != ".." {
+            stack.push(first);
+        }
+    }
+    for part in parts {
+        if part == ".." {
+            if stack.len() > root_len {
+                stack.pop();
+            }
+        } else {
+            stack.push(part);
+        }
+    }
+    stack
+        .windows(3)
+        .any(|w| w[0] == ".t3" && matches!(w[1], "worktrees" | "scratch"))
 }

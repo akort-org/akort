@@ -160,11 +160,98 @@ fn only_messages_before_the_first_answer_tell_who_started_a_session() {
 
     let mut weak = Opening::default();
     weak.user("<runtime_info>x</runtime_info> Hello", true);
-    assert!(weak.is_ownership_unknown(None) && !weak.is_managed());
+    assert!(weak.is_ownership_unknown() && !weak.is_managed());
     let plain = Opening::default();
-    assert!(plain.is_ownership_unknown(Some("/home/u/.t3/worktrees/p/w")));
-    assert!(plain.is_ownership_unknown(Some("C:\\u\\.t3\\worktrees\\p")));
-    for own in [None, Some("/home/u/worktrees"), Some("/u/.t3/x/worktrees")] {
-        assert!(!plain.is_ownership_unknown(own), "{own:?}");
+    assert!(!plain.is_ownership_unknown());
+}
+
+#[test]
+fn umcode_folders_require_a_child_inside_worktrees_or_scratch() {
+    for managed in [
+        "/home/u/.t3/worktrees/p/w",
+        "C:\\u\\.t3\\worktrees\\p",
+        "/home/u/.t3/scratch/2026-12-28-plain",
+        "C:\\u\\.t3\\scratch\\2026-12-28-plain",
+        "C:\\u/.t3\\scratch/foo",
+        "/repo/.t3/worktrees/temp/../other",
+        "/repo/.t3/other/../worktrees/p",
+        "C:\\repo\\.t3\\worktrees\\temp\\..\\other",
+        "C:\\..\\..\\.t3\\worktrees\\p",
+        "/../../.t3/scratch/item",
+    ] {
+        assert!(is_umcode_folder(managed), "{managed}");
     }
+    for own in [
+        "/home/u/.t3/worktrees",
+        "/home/u/.t3/worktrees/",
+        "/home/u/.t3/worktrees/.",
+        "/home/u/.t3/worktrees/..",
+        "/repo/.t3/worktrees/temp/..",
+        "/repo/.t3/worktrees/temp/../../main",
+        "/repo/.t3/worktrees/temp/../../../main",
+        "C:\\repo\\.t3\\worktrees\\temp\\..\\..\\main",
+        "/home/u/.t3/scratch",
+        "/home/u/.t3/scratch/",
+        "C:\\u\\.t3\\worktrees\\",
+        "C:\\u\\.t3\\scratch",
+        "/home/u/worktrees/p",
+        "/u/.t3/x/worktrees/p",
+        "/home/u/.t3/worktrees_other/p",
+        "/home/u/.t3/scratch_other/p",
+    ] {
+        assert!(!is_umcode_folder(own), "{own}");
+    }
+    assert!(!is_managed_cwd(None));
+    let named_inside = (
+        "/home/u/.t3/scratch/link".to_owned(),
+        "/home/u/real".to_owned(),
+    );
+    let canonical_inside = (
+        "/home/u/alias/item".to_owned(),
+        "/home/u/.t3/scratch/item".to_owned(),
+    );
+    let both_outside = ("/home/u/a".to_owned(), "/home/u/b".to_owned());
+    assert!(is_managed_cwd(Some(&named_inside)));
+    assert!(is_managed_cwd(Some(&canonical_inside)));
+    assert!(!is_managed_cwd(Some(&both_outside)));
+}
+
+#[test]
+fn a_runtime_note_marks_the_session_only_as_the_last_block() {
+    let note = "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness. No need to mention this otherwise.</runtime_info>";
+    let quote = "> what I read:";
+    let opened = |content: serde_json::Value, is_answered: bool| {
+        let mut opening = Opening::default();
+        if is_answered {
+            opening.assistant();
+        }
+        opening.blocks(Some(&content));
+        opening.is_managed()
+    };
+    let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+    assert!(opened(serde_json::json!([text(quote), text(note)]), false));
+    assert!(!opened(serde_json::json!([text(quote), text(note)]), true));
+    let linking =
+        format!("{note}\n\n<pull_request_linking>\nLink each PR\n</pull_request_linking>");
+    assert!(opened(
+        serde_json::json!([text("Fix it"), text(&linking)]),
+        false
+    ));
+    for fence in ["```", "~~~"] {
+        let open = format!("Review this captured prompt:\n{fence}xml");
+        let captured = serde_json::json!([text(&open), text(note), text(fence)]);
+        assert!(!opened(captured, false), "{fence}");
+        let unclosed = serde_json::json!([text(&open), text(note)]);
+        assert!(!opened(unclosed, false), "{fence}");
+    }
+    assert!(!opened(
+        serde_json::json!([text("Explain:"), text(note), text("Why?")]),
+        false
+    ));
+    let joined = format!("{quote}\n{note}");
+    assert!(!opened(
+        serde_json::json!([text(&joined), text("more")]),
+        false
+    ));
+    assert!(!opened(serde_json::json!(joined), false));
 }

@@ -73,12 +73,13 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
     ("inference_slot_leases", History),
     ("lane_completion_witnesses", any(&["plan_id", "node_id"])),
     ("mesh_peer_pins", Unrelated),
-    // The docs index derives its own two prefixes from the repo and outlives the project.
+    // The docs index outlives the project; an Umcode session id is foreign and may equal ours by chance.
     (
         "meta",
         live(
             &["key"],
-            "key NOT GLOB 'docs_rev:*' AND key NOT GLOB 'docs_invalid:*'",
+            "key NOT GLOB 'docs_rev:*' AND key NOT GLOB 'docs_invalid:*'
+             AND key NOT GLOB 'import.umcode_session:*'",
         ),
     ),
     (
