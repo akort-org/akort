@@ -137,6 +137,7 @@ fn truncation_releases_the_charge_and_keeps_counting() {
     );
 }
 
+mod finished;
 mod strict;
 
 #[tokio::test]

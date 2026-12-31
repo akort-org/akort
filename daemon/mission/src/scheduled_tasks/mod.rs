@@ -177,13 +177,17 @@ fn has_route_pin(tx: &Tx<'_>, agent_id: &str) -> bool {
 fn ensure_route_pin(tx: &mut Tx<'_>, agent_id: &str) -> Result<(), DispatchErr> {
     if !has_route_pin(tx, agent_id) {
         crate::mission::pin_best_route(tx, agent_id, None, None).map_err(|rejection| {
-            DispatchErr::Failed(format!("pinning a route failed: {:?}", rejection.code()))
+            DispatchErr::Failed {
+                reason: format!("pinning a route failed: {:?}", rejection.code()),
+                detail: "no_route",
+            }
         })?;
     }
     if !has_route_pin(tx, agent_id) {
-        return Err(DispatchErr::Failed(
-            "no eligible route available to run scheduled task".to_owned(),
-        ));
+        return Err(DispatchErr::Failed {
+            reason: "no eligible route available to run scheduled task".to_owned(),
+            detail: "no_route",
+        });
     }
     Ok(())
 }
@@ -450,7 +454,10 @@ pub fn list_tasks(
 }
 
 enum DispatchErr {
-    Failed(String),
+    Failed {
+        reason: String,
+        detail: &'static str,
+    },
     Fatal(DaemonError),
 }
 
@@ -493,21 +500,28 @@ fn dispatch_prompt_in_savepoint(
             task.prompt.clone(),
             None,
         )
-        .map_err(|rej| {
-            DispatchErr::Failed(format!("wake bound mission failed: {:?}", rej.code()))
+        .map_err(|rej| DispatchErr::Failed {
+            reason: format!("wake bound mission failed: {:?}", rej.code()),
+            detail: "dispatch_failed",
         })?;
         return Ok(mission_id);
     }
 
     if tx.get::<v1::Project>(&task.project_id).is_none() {
-        return Err(DispatchErr::Failed("project not found".to_owned()));
+        return Err(DispatchErr::Failed {
+            reason: "project not found".to_owned(),
+            detail: "project_not_found",
+        });
     }
 
     let (mission_id, root_id) = create_mission_in_tx(tx, &task.project_id, &task.title, false);
     ensure_route_pin(tx, &root_id)?;
 
     crate::mission::waves::enqueue_system_wake(tx, &root_id, wake_key, task.prompt.clone(), None)
-        .map_err(|rej| DispatchErr::Failed(format!("wake new mission failed: {:?}", rej.code())))?;
+        .map_err(|rej| DispatchErr::Failed {
+        reason: format!("wake new mission failed: {:?}", rej.code()),
+        detail: "dispatch_failed",
+    })?;
     Ok(mission_id)
 }
 
@@ -564,17 +578,17 @@ pub fn fire_task_at_ms(
         .savepoint(|tx| dispatch_prompt_in_savepoint(tx, &task, &wake_key))
         .map_err(db_rejection)?;
 
-    let dispatched_mission_id = match dispatch_result {
+    let (dispatched_mission_id, failure_detail) = match dispatch_result {
         Ok(mission_id) => {
             task.last_run_mission_id = Some(mission_id.clone());
             task.last_run_status = Some(v1::ScheduledTaskRunStatus::Succeeded as i32);
             task.last_error = None;
-            Some(mission_id)
+            (Some(mission_id), None)
         }
         Err(err) => {
-            let reason = match err {
-                DispatchErr::Failed(msg) => msg,
-                DispatchErr::Fatal(e) => e.to_string(),
+            let (reason, detail) = match err {
+                DispatchErr::Failed { reason, detail } => (reason, detail),
+                DispatchErr::Fatal(e) => (e.to_string(), "storage_error"),
             };
             task.last_run_mission_id = None;
             task.last_run_status = Some(v1::ScheduledTaskRunStatus::Failed as i32);
@@ -582,7 +596,7 @@ pub fn fire_task_at_ms(
                 &reason,
                 akort_proto::MAX_SCHEDULE_ERROR_BYTES,
             ));
-            None
+            (None, Some(detail))
         }
     };
 
@@ -590,7 +604,31 @@ pub fn fire_task_at_ms(
     task.updated_at_ms = now_ms;
     task.revision = next_revision;
 
+    let (kind, severity, detail) = match failure_detail {
+        None => (
+            v1::ActivityKind::ScheduledRunStarted,
+            v1::ActivitySeverity::Info,
+            "started",
+        ),
+        Some(detail) => (
+            v1::ActivityKind::ScheduledRunFailed,
+            v1::ActivitySeverity::Error,
+            detail,
+        ),
+    };
+    let mut draft = akort_daemon_kernel::activity::ActivityDraft::new(kind, severity);
+    draft.mission_id = dispatched_mission_id.clone();
+    draft.project_id = Some(task.project_id.clone());
+    draft.subject = Some(tx.make_ref(
+        "schedule_run",
+        &format!("{}#{}", task.id, task.run_count),
+        0,
+    ));
+    draft.subject_title = task.title.clone();
+    draft.detail = detail;
+
     tx.put(task);
+    tx.record_activity(draft);
     if dispatched_mission_id.is_some() {
         tx.wake_outbox();
     }

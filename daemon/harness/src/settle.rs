@@ -197,6 +197,7 @@ struct Terminal {
     signal: Option<ProviderSignal>,
     /// Set when the turn failed and left nothing in the thread.
     unanswered: Option<Unanswered>,
+    completed: bool,
 }
 
 /// Why a failed turn left nothing; the provider's own words stay in the log.
@@ -388,6 +389,7 @@ fn terminal_of(entry: &Entry) -> Terminal {
         usage: entry.usage.clone(),
         watermark: entry.watermark.clone(),
         signal: entry.signal.clone(),
+        completed: matches!(entry.terminal, Some(TurnOutcome::Completed)),
         unanswered: match &entry.terminal {
             _ if entry.cursor.rows != 0 || !entry.pending.is_empty() => None,
             Some(TurnOutcome::Failed(_)) => Some(Unanswered::Failed {

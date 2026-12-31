@@ -257,6 +257,17 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
         Some(results_ref),
     )?;
     super::control::nudge_unmet(tx, &parent)?;
+    let severity = if outcome == "satisfied" {
+        v1::ActivitySeverity::Success
+    } else {
+        v1::ActivitySeverity::Warning
+    };
+    let mut draft =
+        akort_daemon_kernel::activity::ActivityDraft::new(v1::ActivityKind::WaveFinished, severity);
+    draft.agent_id = Some(parent);
+    draft.subject = wave.r#ref;
+    draft.detail = outcome;
+    tx.record_activity(draft);
     Ok(())
 }
 
@@ -711,3 +722,6 @@ const RETRY_CAP_MS: i64 = 10 * 60 * 1000;
 fn retry_backoff_ms(attempt: u32) -> i64 {
     (RETRY_BASE_MS << attempt.saturating_sub(1).min(16)).min(RETRY_CAP_MS)
 }
+
+#[cfg(test)]
+mod activity_tests;

@@ -143,6 +143,9 @@ pub(super) fn settle_in_tx(
             terminal.usage.last(),
         )?;
     }
+    if terminal.completed {
+        tx.note_turn_completed(agent_id, &attempt.turn_id);
+    }
     Ok(Settled::Settled)
 }
 
