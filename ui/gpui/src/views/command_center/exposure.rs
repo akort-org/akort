@@ -1,19 +1,18 @@
+//! Which rows a painted frame had on screen: probes in the list record geometry, a reporter outside its cached view reports it.
+
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, IntoElement, ParentElement, Pixels, Point, ScrollHandle, Styled,
-    Window, canvas, div, point, px, size,
+    Window, canvas, div, px,
 };
 
 use akort_ui_session::command_center::EventKey;
 use akort_ui_session::session::ExposedRows;
-
-pub(crate) type ExposureCallback = Rc<dyn Fn(ExposureReport, &mut Window, &mut App) + 'static>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct VisibleRange {
@@ -21,35 +20,70 @@ pub(crate) struct VisibleRange {
     pub bottom: f32,
 }
 
+/// Where the row at index 0 sits, derived from the first event row that was painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FirstEvent {
+    pub top: f32,
+    pub width: f32,
+    /// The part of `width` inside the scroll area and every clip around it.
+    pub visible_width: f32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ExposureReport {
     pub exposed: ExposedRows,
-    pub first_event_top: Option<f32>,
+    pub first_event: Option<FirstEvent>,
     pub visible_range: Option<VisibleRange>,
     pub window_active: bool,
     pub covered: bool,
 }
 
-#[derive(Clone)]
-struct PaintedSnapshot {
-    generation: u64,
-    scroll: Option<ScrollHandle>,
-    scroll_offset: Point<Pixels>,
-    viewport: Bounds<Pixels>,
+/// The scroll area as it was when rows were laid out in it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScrollLayout {
+    offset: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+}
+
+impl ScrollLayout {
+    fn of(scroll: &ScrollHandle) -> Self {
+        Self {
+            offset: scroll.offset(),
+            bounds: scroll.bounds(),
+        }
+    }
+}
+
+struct PaintedList {
+    scroll: ScrollHandle,
+    layout: ScrollLayout,
     visible_range: Option<VisibleRange>,
-    first_event_top: Option<f32>,
-    visible_requests: BTreeSet<String>,
-    visible_events: BTreeSet<EventKey>,
+    first_event: Option<(usize, FirstEvent)>,
+    rows: ExposedRows,
+}
+
+impl PaintedList {
+    fn still_fits(&self) -> bool {
+        ScrollLayout::of(&self.scroll) == self.layout
+    }
 }
 
 #[derive(Default)]
 struct TrackerState {
-    generation: u64,
-    last_emitted: Option<ExposureReport>,
-    snapshot: Option<PaintedSnapshot>,
+    /// Changes whenever earlier geometry stops being valid.
+    revision: u64,
+    painted: Option<PaintedList>,
+    last_delivered: Option<ExposureReport>,
 }
 
-#[derive(Default)]
+/// What one frame showed, on its way to the owner.
+struct Observation {
+    revision: u64,
+    report: ExposureReport,
+}
+
+/// A shared handle: the list's view calls `begin_frame`, its parent places `reporter`.
+#[derive(Clone, Default)]
 pub(crate) struct ExposureTracker {
     state: Rc<RefCell<TrackerState>>,
 }
@@ -59,99 +93,104 @@ impl ExposureTracker {
         Self::default()
     }
 
+    /// Forgets everything when the list closes, also a report still on its way.
     pub(crate) fn clear(&self) {
-        let mut state = self.state.borrow_mut();
-        state.generation = state.generation.wrapping_add(1);
-        state.last_emitted = None;
-        state.snapshot = None;
+        self.invalidate_geometry();
+        self.state.borrow_mut().last_delivered = None;
     }
 
-    /// Drops cached painted geometry after a list change, scroll, or resize.
+    /// Drops the painted geometry after a list change; nothing is reported until the list paints again.
     pub(crate) fn invalidate_geometry(&self) {
-        self.state.borrow_mut().snapshot = None;
-    }
-
-    pub(crate) fn begin_frame(
-        &self,
-        scroll: ScrollHandle,
-        event_stride: f32,
-        covered: bool,
-        on_report: ExposureCallback,
-    ) -> ExposureFrame {
-        let generation = {
-            let mut state = self.state.borrow_mut();
-            // New frame invalidates prior geometry until this frame paints.
-            state.snapshot = None;
-            state.generation
-        };
-        ExposureFrame {
-            state: Rc::new(RefCell::new(FrameState {
-                generation,
-                scroll,
-                event_stride,
-                covered,
-                window_active: false,
-                viewport: Bounds::default(),
-                visible_range: None,
-                first_event_top: None,
-                min_event_index: None,
-                visible_requests: BTreeSet::new(),
-                visible_events: BTreeSet::new(),
-                scheduled: false,
-                on_report,
-                tracker: Rc::clone(&self.state),
-            })),
-        }
-    }
-
-    /// Re-evaluates the last painted geometry when cover or window activity changes without a repaint.
-    pub(crate) fn update_visibility(
-        &self,
-        window_active: bool,
-        covered: bool,
-    ) -> Option<ExposureReport> {
         let mut state = self.state.borrow_mut();
-        let snapshot = state.snapshot.as_ref()?;
-        if snapshot.generation != state.generation || !snapshot_geometry_fresh(snapshot) {
-            state.snapshot = None;
+        state.revision = state.revision.wrapping_add(1);
+        state.painted = None;
+    }
+
+    /// Call in each render of the list.
+    pub(crate) fn begin_frame(&self, scroll: ScrollHandle, event_stride: f32) -> ExposureFrame {
+        self.invalidate_geometry();
+        ExposureFrame {
+            revision: self.state.borrow().revision,
+            tracker: self.clone(),
+            scroll,
+            event_stride,
+        }
+    }
+
+    /// Place after the list and outside every cached view, so that it paints in each frame that shows the list.
+    pub(crate) fn reporter(
+        &self,
+        covered: bool,
+        on_report: impl FnOnce(ExposureReport, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
+        let tracker = self.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let Some(seen) = tracker.observe(window.is_window_active(), covered) else {
+                    return;
+                };
+                // A notify during a draw schedules no frame, so the owner hears of it after the draw.
+                window.defer(cx, move |window, cx| {
+                    if let Some(report) = tracker.deliver(seen) {
+                        on_report(report, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.0))
+        .into_any_element()
+    }
+
+    fn observe(&self, window_active: bool, covered: bool) -> Option<Observation> {
+        let state = self.state.borrow();
+        let painted = state.painted.as_ref().filter(|list| list.still_fits())?;
+        let exposed = if window_active && !covered {
+            painted.rows.clone()
+        } else {
+            ExposedRows::default()
+        };
+        Some(Observation {
+            revision: state.revision,
+            report: ExposureReport {
+                exposed,
+                first_event: painted.first_event.map(|(_, event)| event),
+                visible_range: painted.visible_range,
+                window_active,
+                covered,
+            },
+        })
+    }
+
+    /// Returns the report unless the list has changed since that frame or the owner has it already.
+    fn deliver(&self, seen: Observation) -> Option<ExposureReport> {
+        let mut state = self.state.borrow_mut();
+        let is_current = seen.revision == state.revision
+            && state.painted.as_ref().is_some_and(PaintedList::still_fits);
+        if !is_current || state.last_delivered.as_ref() == Some(&seen.report) {
             return None;
         }
-        let report = report_from_snapshot(snapshot, window_active, covered);
-        if state.last_emitted.as_ref() == Some(&report) {
-            return None;
-        }
-        state.last_emitted = Some(report.clone());
-        Some(report)
+        state.last_delivered = Some(seen.report.clone());
+        Some(seen.report)
     }
 }
 
-struct FrameState {
-    generation: u64,
-    scroll: ScrollHandle,
-    event_stride: f32,
-    covered: bool,
-    window_active: bool,
-    viewport: Bounds<Pixels>,
-    visible_range: Option<VisibleRange>,
-    first_event_top: Option<f32>,
-    min_event_index: Option<usize>,
-    visible_requests: BTreeSet<String>,
-    visible_events: BTreeSet<EventKey>,
-    scheduled: bool,
-    on_report: ExposureCallback,
-    tracker: Rc<RefCell<TrackerState>>,
-}
-
+/// Collects the rows of one render of the list.
 #[derive(Clone)]
 pub(crate) struct ExposureFrame {
-    state: Rc<RefCell<FrameState>>,
+    tracker: ExposureTracker,
+    revision: u64,
+    scroll: ScrollHandle,
+    event_stride: f32,
 }
 
 impl ExposureFrame {
     pub(crate) fn track_request(&self, request_id: String, content: AnyElement) -> AnyElement {
-        let state = Rc::clone(&self.state);
-        wrap_with_probe(content, move |bounds, window, cx| {
-            record_row(&state, RowKind::Request(&request_id), bounds, window, cx);
+        self.probe_row(content, move |list, _, is_visible| {
+            if is_visible {
+                list.rows.requests.insert(request_id);
+            }
         })
     }
 
@@ -162,250 +201,129 @@ impl ExposureFrame {
         content: AnyElement,
     ) -> AnyElement {
         let keys = keys.to_vec();
-        let state = Rc::clone(&self.state);
-        wrap_with_probe(content, move |bounds, window, cx| {
-            record_row(
-                &state,
-                RowKind::Event { index, keys: &keys },
-                bounds,
-                window,
-                cx,
-            );
+        let stride = self.event_stride;
+        self.probe_row(content, move |list, row, is_visible| {
+            list.note_event(index, stride, row);
+            if is_visible {
+                list.rows.events.extend(keys);
+            }
         })
     }
 
+    /// Reports the scroll area of a list that draws no row.
     pub(crate) fn viewport_probe(&self) -> AnyElement {
-        let state = Rc::clone(&self.state);
+        let frame = self.clone();
         canvas(
             |_, _, _| {},
-            move |_, _, window, cx| {
-                record_viewport(&state, window, cx);
+            move |_, _, window, _| {
+                let mask = window.content_mask().bounds;
+                frame.record(|painted| {
+                    painted
+                        .get_or_insert_with(|| frame.list(ScrollLayout::of(&frame.scroll), mask));
+                });
             },
         )
         .absolute()
         .size(px(0.0))
         .into_any_element()
     }
-}
 
-enum RowKind<'a> {
-    Request(&'a str),
-    Event { index: usize, keys: &'a [EventKey] },
-}
-
-fn wrap_with_probe(
-    content: AnyElement,
-    on_paint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .relative()
-        .w_full()
-        .child(content)
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, cx| {
-                    on_paint(bounds, window, cx);
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
-        .into_any_element()
-}
-
-fn record_viewport(state: &Rc<RefCell<FrameState>>, window: &mut Window, cx: &mut App) {
-    let should_schedule = {
-        let mut frame = state.borrow_mut();
-        update_viewport(&mut frame, window);
-        let schedule = !frame.scheduled;
-        frame.scheduled = true;
-        schedule
-    };
-    if should_schedule {
-        schedule_flush(Rc::clone(state), window, cx);
+    fn probe_row(
+        &self,
+        content: AnyElement,
+        note: impl FnOnce(&mut PaintedList, PaintedRow, bool) + 'static,
+    ) -> AnyElement {
+        let frame = self.clone();
+        let scroll = self.scroll.clone();
+        let probe = canvas(
+            move |_, _, _| ScrollLayout::of(&scroll),
+            move |bounds, layout, window, _| {
+                let mask = window.content_mask().bounds;
+                frame.record_row(layout, mask, bounds, note);
+            },
+        );
+        div()
+            .relative()
+            .w_full()
+            .child(content)
+            .child(probe.absolute().inset_0())
+            .into_any_element()
     }
-}
 
-fn record_row(
-    state: &Rc<RefCell<FrameState>>,
-    kind: RowKind<'_>,
-    row_bounds: Bounds<Pixels>,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    let should_schedule = {
-        let mut frame = state.borrow_mut();
-        let (viewport, mask) = update_viewport(&mut frame, window);
-        if let RowKind::Event { index, .. } = kind
-            && f32::from(row_bounds.size.height) > 0.0
-            && frame.min_event_index.is_none_or(|prev| index < prev)
-        {
-            frame.min_event_index = Some(index);
-            frame.first_event_top = Some(row_zero_top(
-                f32::from(row_bounds.top()),
-                index,
-                frame.event_stride,
-            ));
-        }
-        if is_half_visible(viewport, mask, row_bounds) {
-            match kind {
-                RowKind::Request(id) => {
-                    frame.visible_requests.insert(id.to_owned());
-                }
-                RowKind::Event { keys, .. } => {
-                    for key in keys {
-                        frame.visible_events.insert(key.clone());
-                    }
-                }
-            }
-        }
-        let schedule = !frame.scheduled;
-        frame.scheduled = true;
-        schedule
-    };
-    if should_schedule {
-        schedule_flush(Rc::clone(state), window, cx);
-    }
-}
-
-fn update_viewport(frame: &mut FrameState, window: &Window) -> (Bounds<Pixels>, Bounds<Pixels>) {
-    let viewport = frame.scroll.bounds();
-    let mask = window.content_mask().bounds;
-    frame.window_active = window.is_window_active();
-    frame.viewport = viewport;
-    let clip = rect_intersection(viewport, mask);
-    if f32::from(clip.size.width) > 0.0 && f32::from(clip.size.height) > 0.0 {
-        frame.visible_range = Some(VisibleRange {
-            top: f32::from(clip.top()),
-            bottom: f32::from(clip.bottom()),
+    fn record_row(
+        &self,
+        layout: ScrollLayout,
+        mask: Bounds<Pixels>,
+        bounds: Bounds<Pixels>,
+        note: impl FnOnce(&mut PaintedList, PaintedRow, bool),
+    ) {
+        self.record(|painted| {
+            let list = painted.get_or_insert_with(|| self.list(layout, mask));
+            // What a row was laid out with wins over what the viewport probe read.
+            list.layout = layout;
+            let clip = layout.bounds.intersect(&mask);
+            list.visible_range = visible_range(clip);
+            let is_visible = is_half_visible(clip, bounds);
+            note(list, PaintedRow { bounds, clip }, is_visible);
         });
-    } else {
-        frame.visible_range = None;
     }
-    (viewport, mask)
+
+    /// Runs `write` unless a later change has superseded this frame.
+    fn record(&self, write: impl FnOnce(&mut Option<PaintedList>)) {
+        let mut state = self.tracker.state.borrow_mut();
+        if state.revision == self.revision {
+            write(&mut state.painted);
+        }
+    }
+
+    fn list(&self, layout: ScrollLayout, mask: Bounds<Pixels>) -> PaintedList {
+        PaintedList {
+            scroll: self.scroll.clone(),
+            layout,
+            visible_range: visible_range(layout.bounds.intersect(&mask)),
+            first_event: None,
+            rows: ExposedRows::default(),
+        }
+    }
 }
 
-fn schedule_flush(state: Rc<RefCell<FrameState>>, window: &mut Window, cx: &mut App) {
-    window.defer(cx, move |window, cx| {
-        let (snapshot, window_active, covered, callback, tracker) = {
-            let frame = state.borrow();
-            let snapshot = PaintedSnapshot {
-                generation: frame.generation,
-                scroll: Some(frame.scroll.clone()),
-                scroll_offset: frame.scroll.offset(),
-                viewport: frame.viewport,
-                visible_range: frame.visible_range,
-                first_event_top: frame.first_event_top,
-                visible_requests: frame.visible_requests.clone(),
-                visible_events: frame.visible_events.clone(),
-            };
-            (
-                snapshot,
-                frame.window_active,
-                frame.covered,
-                Rc::clone(&frame.on_report),
-                Rc::clone(&frame.tracker),
-            )
+struct PaintedRow {
+    bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+}
+
+impl PaintedList {
+    fn note_event(&mut self, index: usize, stride: f32, row: PaintedRow) {
+        let is_first = self.first_event.is_none_or(|(first, _)| index < first);
+        let size = row.bounds.size;
+        if !is_first || size.width <= Pixels::ZERO || size.height <= Pixels::ZERO {
+            return;
+        }
+        let event = FirstEvent {
+            top: row_zero_top(f32::from(row.bounds.top()), index, stride),
+            width: f32::from(size.width),
+            visible_width: f32::from(row.clip.intersect(&row.bounds).size.width),
         };
-        if let Some(report) = commit_snapshot(&tracker, snapshot, window_active, covered) {
-            callback(report, window, cx);
-        }
-    });
-}
-
-fn commit_snapshot(
-    tracker: &RefCell<TrackerState>,
-    snapshot: PaintedSnapshot,
-    window_active: bool,
-    covered: bool,
-) -> Option<ExposureReport> {
-    let mut state = tracker.borrow_mut();
-    if snapshot.generation != state.generation {
-        return None;
-    }
-    let report = report_from_snapshot(&snapshot, window_active, covered);
-    state.snapshot = Some(snapshot);
-    if state.last_emitted.as_ref() == Some(&report) {
-        return None;
-    }
-    state.last_emitted = Some(report.clone());
-    Some(report)
-}
-
-fn snapshot_geometry_fresh(snapshot: &PaintedSnapshot) -> bool {
-    let Some(scroll) = snapshot.scroll.as_ref() else {
-        return true;
-    };
-    scroll.offset() == snapshot.scroll_offset && scroll.bounds() == snapshot.viewport
-}
-
-fn report_from_snapshot(
-    snapshot: &PaintedSnapshot,
-    window_active: bool,
-    covered: bool,
-) -> ExposureReport {
-    let exposed = if window_active && !covered {
-        ExposedRows {
-            requests: snapshot.visible_requests.clone(),
-            events: snapshot.visible_events.clone(),
-        }
-    } else {
-        ExposedRows::default()
-    };
-    ExposureReport {
-        exposed,
-        first_event_top: snapshot.first_event_top,
-        visible_range: snapshot.visible_range,
-        window_active,
-        covered,
+        self.first_event = Some((index, event));
     }
 }
 
-fn rect_intersection(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Bounds<Pixels> {
-    let left = f32::from(a.left()).max(f32::from(b.left()));
-    let top = f32::from(a.top()).max(f32::from(b.top()));
-    let right = f32::from(a.right()).min(f32::from(b.right()));
-    let bottom = f32::from(a.bottom()).min(f32::from(b.bottom()));
-    Bounds::new(
-        point(px(left), px(top)),
-        size(px((right - left).max(0.0)), px((bottom - top).max(0.0))),
-    )
+fn visible_range(clip: Bounds<Pixels>) -> Option<VisibleRange> {
+    let has_area = clip.size.width > Pixels::ZERO && clip.size.height > Pixels::ZERO;
+    has_area.then(|| VisibleRange {
+        top: f32::from(clip.top()),
+        bottom: f32::from(clip.bottom()),
+    })
 }
 
-pub(crate) fn row_zero_top(row_top: f32, index: usize, row_stride: f32) -> f32 {
+fn row_zero_top(row_top: f32, index: usize, row_stride: f32) -> f32 {
     row_top - index as f32 * row_stride
 }
 
-pub(crate) fn is_half_visible(
-    viewport: Bounds<Pixels>,
-    mask: Bounds<Pixels>,
-    row: Bounds<Pixels>,
-) -> bool {
-    let row_w = f32::from(row.size.width);
-    let row_h = f32::from(row.size.height);
-    if row_w <= 0.0 || row_h <= 0.0 {
-        return false;
-    }
-    let clip = rect_intersection(viewport, mask);
-    let shown = rect_intersection(clip, row);
-    let shown_area = f32::from(shown.size.width) * f32::from(shown.size.height);
-    shown_area * 2.0 >= row_w * row_h
-}
-
-pub(crate) fn row_slot_visible(
-    first_event_top: f32,
-    index: usize,
-    row_stride: f32,
-    row_height: f32,
-    range: &VisibleRange,
-) -> bool {
-    let view_h = range.bottom - range.top;
-    if row_height <= 0.0 || view_h <= 0.0 {
-        return false;
-    }
-    let row_top = first_event_top + index as f32 * row_stride;
-    let row_bottom = row_top + row_height;
-    let shown = (row_bottom.min(range.bottom) - row_top.max(range.top)).max(0.0);
-    shown * 2.0 >= row_height
+fn is_half_visible(clip: Bounds<Pixels>, row: Bounds<Pixels>) -> bool {
+    let area = |bounds: Bounds<Pixels>| {
+        f32::from(bounds.size.width).max(0.0) * f32::from(bounds.size.height).max(0.0)
+    };
+    let row_area = area(row);
+    row_area > 0.0 && area(clip.intersect(&row)) * 2.0 >= row_area
 }
