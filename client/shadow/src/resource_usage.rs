@@ -34,6 +34,7 @@ impl Shared {
                         .to_owned(),
                 },
             ],
+            shared_error: None,
         })
     }
 }

@@ -553,4 +553,6 @@ message GetResourceUsageResponse {
   uint64 pool_bytes = 2;
   uint64 shared_max_bytes = 3;
   repeated ProjectMemory rows = 4;
+  // Set: the shared limit, or what projects without a limit use, is unknown and must not be shown as a number.
+  optional string shared_error = 5;
 }

@@ -527,6 +527,7 @@ fn memory_line_formats_limited_and_shared_projects_only_when_limited(cx: &mut Te
                     state: Some(v1::LimitState::None as i32),
                     detail: String::new(),
                 }],
+                shared_error: None,
             }),
             None,
             cx,
@@ -570,6 +571,7 @@ fn memory_line_formats_limited_and_shared_projects_only_when_limited(cx: &mut Te
                         detail: String::new(),
                     },
                 ],
+                shared_error: None,
             }),
             None,
             cx,
@@ -695,6 +697,7 @@ fn memory_line_for_project_filter_shows_only_when_that_project_has_a_limit(
                         detail: String::new(),
                     },
                 ],
+                shared_error: None,
             }),
             None,
             cx,
@@ -730,4 +733,49 @@ fn memory_line_for_project_filter_shows_only_when_that_project_has_a_limit(
         );
         assert_eq!(super::memory_line_for(s, Some("p-other")), None);
     });
+}
+
+#[gpui::test]
+fn memory_line_says_others_unknown_when_the_shared_use_cannot_be_read(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.publish_edit_for_test(
+            |snap| {
+                let projects = Arc::make_mut(&mut snap.projects);
+                projects.clear();
+                projects.insert(
+                    "p-larp".to_owned(),
+                    project_with_limit("p-larp", "gta-larp", 26 * 1024),
+                );
+            },
+            cx,
+        );
+    });
+    for shared_max_bytes in [0, gib_tenths(281)] {
+        session.update(cx, |s, cx| {
+            s.set_resource_usage_for_test(
+                Some(v1::GetResourceUsageResponse {
+                    shared_max_bytes,
+                    rows: vec![v1::ProjectMemory {
+                        project_id: "p-larp".to_owned(),
+                        used_bytes: gib_tenths(192),
+                        max_bytes: Some(gib_tenths(260)),
+                        state: Some(v1::LimitState::Applied as i32),
+                        ..Default::default()
+                    }],
+                    shared_error: Some("failed to read the shared slice".to_owned()),
+                    ..Default::default()
+                }),
+                None,
+                cx,
+            );
+        });
+        session.read_with(cx, |s, _| {
+            let line = super::memory_line(s).expect("memory line");
+            assert_eq!(
+                line.display_text(),
+                "gta-larp 19.2 of 26 GB · others unknown"
+            );
+        });
+    }
 }

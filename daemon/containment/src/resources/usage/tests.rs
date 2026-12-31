@@ -186,3 +186,74 @@ fn read_blocking_reports_read_back_limits_unlisted_absent_projects_and_read_erro
     assert_eq!(broken.state, Some(v1::LimitState::Failed as i32));
     assert!(broken.detail.contains("permission denied"), "{broken:?}");
 }
+
+fn usage(current: u64, max: Option<u64>) -> SliceUsage {
+    SliceUsage {
+        current: current << 30,
+        max: max.map(|max| max << 30),
+        ..SliceUsage::default()
+    }
+}
+
+fn failed(max: u64) -> ProjectState {
+    ProjectState {
+        limit: LimitState::Failed,
+        detail: "Restart Akort to continue.".into(),
+        max_bytes: Some(max << 30),
+        high_bytes: None,
+    }
+}
+
+#[test]
+fn a_failed_project_shows_the_slice_whose_limit_was_read_back() {
+    let names = Names::new(Path::new("/tmp/akort-usage-test"));
+    let mut slices = FakeSlices::default();
+    // The slice of an earlier limit is still there, but the project runs capped below `shared`.
+    slices.set_usage(names.own("p"), usage(0, None));
+    slices.set_usage(names.shared_child("p"), usage(4, Some(8)));
+    let states = BTreeMap::from([("p".to_owned(), failed(8))]);
+    let response = read_blocking(&slices, &names, 54 << 30, &states, Vec::new());
+    let row = &response.rows[0];
+    assert_eq!((row.used_bytes, row.max_bytes), (4 << 30, Some(8 << 30)));
+    assert_eq!(row.state, Some(v1::LimitState::Failed as i32));
+    assert_eq!(row.detail, "Restart Akort to continue.");
+}
+
+#[test]
+fn an_unreadable_shared_slice_is_an_error_and_a_missing_or_unlimited_one_is_not() {
+    let names = Names::new(Path::new("/tmp/akort-usage-test"));
+    let read =
+        |slices: &FakeSlices| read_blocking(slices, &names, 54 << 30, &BTreeMap::new(), Vec::new());
+    let mut slices = FakeSlices::default();
+    let missing = read(&slices);
+    assert_eq!((missing.shared_max_bytes, missing.shared_error), (0, None));
+    slices.set_usage(names.shared(), usage(3, None));
+    let unlimited = read(&slices);
+    assert_eq!(
+        (unlimited.shared_max_bytes, unlimited.shared_error),
+        (0, None)
+    );
+    slices.set_error(names.shared(), "permission denied");
+    let error = read(&slices).shared_error.unwrap();
+    assert!(
+        error.contains("permission denied") && error.contains(&names.shared()),
+        "{error}"
+    );
+}
+
+#[test]
+fn unreadable_use_of_a_project_without_a_limit_makes_the_shared_use_unknown() {
+    let names = Names::new(Path::new("/tmp/akort-usage-test"));
+    let mut slices = FakeSlices::default();
+    slices.set_usage(names.shared(), usage(3, Some(28)));
+    slices.set_error(names.own("limited"), "permission denied");
+    let states = BTreeMap::from([("limited".to_owned(), failed(8))]);
+    let read =
+        |slices: &FakeSlices| read_blocking(slices, &names, 54 << 30, &states, vec!["free".into()]);
+    assert_eq!(read(&slices).shared_error, None);
+    slices.set_error(names.shared_child("free"), "permission denied");
+    let response = read(&slices);
+    assert_eq!(response.shared_max_bytes, 28 << 30);
+    let error = response.shared_error.unwrap();
+    assert!(error.contains(&names.shared_child("free")), "{error}");
+}

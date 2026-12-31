@@ -261,6 +261,7 @@ fn ongoing_page_shows_memory_line_above_empty_state_and_follows_filter(cx: &mut 
                     state: Some(v1::LimitState::Applied as i32),
                     detail: String::new(),
                 }],
+                shared_error: None,
             }),
             None,
             cx,

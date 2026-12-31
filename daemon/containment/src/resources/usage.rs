@@ -22,6 +22,14 @@ fn proto_limit_state(state: LimitState) -> v1::LimitState {
     }
 }
 
+/// A failed project may live in either slice; its home is the one with the limit that was read back.
+fn failed_limit(state: Option<&ProjectState>) -> Option<(Option<u64>, Option<u64>)> {
+    state
+        .filter(|state| state.limit == LimitState::Failed)
+        .map(|state| (state.max_bytes, state.high_bytes))
+        .filter(|limit| *limit != (None, None))
+}
+
 fn read_project_slice(
     slices: &dyn SliceFs,
     names: &Names,
@@ -36,7 +44,17 @@ fn read_project_slice(
         (names.own(project_id), names.shared_child(project_id))
     };
     match slices.read(&primary) {
-        Ok(Some(usage)) => Ok(Some(usage)),
+        Ok(Some(usage)) => {
+            let Some(limit) = failed_limit(state).filter(|limit| *limit != (usage.max, usage.high))
+            else {
+                return Ok(Some(usage));
+            };
+            let other = slices
+                .read(&secondary)
+                .map_err(|error| (secondary, error))?;
+            let home = other.filter(|other| limit == (other.max, other.high));
+            Ok(Some(home.unwrap_or(usage)))
+        }
         Ok(None) => slices.read(&secondary).map_err(|error| (secondary, error)),
         Err(error) => Err((primary, error)),
     }
@@ -50,6 +68,7 @@ pub(crate) fn read_blocking(
     project_ids: Vec<String>,
 ) -> v1::GetResourceUsageResponse {
     let shared_slice = names.shared();
+    let mut shared_error = None;
     let shared_max_bytes = match slices.read(&shared_slice) {
         Ok(Some(usage)) => usage.max.unwrap_or(0),
         Ok(None) => 0,
@@ -60,6 +79,7 @@ pub(crate) fn read_blocking(
                 %error,
                 "failed to read shared slice memory limit"
             );
+            shared_error = Some(format!("failed to read {shared_slice}: {error}"));
             0
         }
     };
@@ -99,6 +119,10 @@ pub(crate) fn read_blocking(
                     %error,
                     "failed to read project slice memory usage"
                 );
+                let limited = state.is_some_and(|s| s.max_bytes.is_some());
+                if !limited && slice == names.shared_child(&project_id) {
+                    shared_error.get_or_insert_with(|| format!("failed to read {slice}: {error}"));
+                }
                 rows.push(v1::ProjectMemory {
                     project_id,
                     used_bytes: 0,
@@ -116,6 +140,7 @@ pub(crate) fn read_blocking(
         pool_bytes,
         shared_max_bytes,
         rows,
+        shared_error,
     }
 }
 
@@ -132,6 +157,7 @@ pub async fn read(
                 pool_bytes: 0,
                 shared_max_bytes: 0,
                 rows: Vec::new(),
+                shared_error: None,
             });
         }
     };

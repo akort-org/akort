@@ -18,6 +18,7 @@ fn sample_usage(used_bytes: u64) -> v1::GetResourceUsageResponse {
             state: Some(v1::LimitState::Applied as i32),
             detail: String::new(),
         }],
+        shared_error: None,
     }
 }
 

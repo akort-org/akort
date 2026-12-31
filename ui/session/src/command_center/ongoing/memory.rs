@@ -126,7 +126,9 @@ pub fn memory_line_for(session: &DesktopSession, project: Option<&str>) -> Optio
             )
         })
         .collect();
-    if resp.shared_max_bytes > 0 {
+    if resp.shared_error.is_some() {
+        parts.push("others unknown".to_owned());
+    } else if resp.shared_max_bytes > 0 {
         parts.push(format!(
             "others {} of {} GB",
             format_bytes_used_gb(others_used),
