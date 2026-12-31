@@ -169,6 +169,8 @@ fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
     let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
     let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
     assert!(!loaded.setup_skipped);
+    assert!(loaded.activity_marks.is_empty());
+    assert_eq!(loaded.activity_marks_refused, None);
     assert_eq!(loaded.cursors["env"].cursor, 7);
 
     let mut skip = LocalBatch::new(scope("e", "d"));
@@ -177,11 +179,17 @@ fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
     let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
     let loaded = block_on(reopened.load(scope("e", "d"))).unwrap();
     assert!(loaded.setup_skipped);
+    assert!(loaded.activity_marks.is_empty());
+    assert_eq!(loaded.activity_marks_refused, None);
     assert_eq!(loaded.cursors["env"].cursor, 7);
 }
 
+fn mark_id(cursor: u64, unique: u64) -> String {
+    format!("{cursor:020}-00000000000070008000{unique:012x}")
+}
+
 #[test]
-fn activity_marks_round_trip_per_environment_and_clear_cleanly() {
+fn activity_marks_round_trip_per_environment_and_stay_within_size_budget() {
     let dir = TempDir::new("storage-activity-marks");
     let open = |env: &str| {
         let connected = block_on(connect(BackendMode::Shadow)).unwrap();
@@ -196,10 +204,10 @@ fn activity_marks_round_trip_per_environment_and_clear_cleanly() {
     assert_eq!(local.activity_marks_refused(), None);
 
     let mut marks = ActivityMarks::default();
-    marks.read.insert("00000000000000000011-a".to_owned());
-    marks.dismissed.insert("00000000000000000012-b".to_owned());
+    marks.read.insert(mark_id(11, 1));
+    marks.dismissed.insert(mark_id(12, 2));
     block_on(local.save_activity_marks(&marks)).unwrap();
-    assert!(read_file().contains("\"activity_marks\""));
+    assert!(read_file().contains("\"activity_marks\":\""));
 
     let other = open("env-studio");
     block_on(other.load_activity_marks()).unwrap();
@@ -210,6 +218,20 @@ fn activity_marks_round_trip_per_environment_and_clear_cleanly() {
     assert_eq!(reopened.activity_marks(), marks);
     assert_eq!(reopened.activity_marks_refused(), None);
 
+    let mut full = ActivityMarks::default();
+    for i in 1..=1000u64 {
+        full.read.insert(mark_id(i, i));
+        full.dismissed.insert(mark_id(1000 + i, 1000 + i));
+    }
+    block_on(reopened.save_activity_marks(&full)).unwrap();
+    let encoded_len = std::fs::metadata(dir.path().join(DEVICE_STORAGE_FILE))
+        .unwrap()
+        .len();
+    assert!(
+        encoded_len < 110 * 1024,
+        "2,000 marks must stay below 110 KB, got {encoded_len}"
+    );
+
     block_on(reopened.save_activity_marks(&ActivityMarks::default())).unwrap();
     assert!(!read_file().contains("activity_marks"));
 
@@ -219,48 +241,54 @@ fn activity_marks_round_trip_per_environment_and_clear_cleanly() {
 }
 
 #[test]
-fn malformed_or_oversized_activity_marks_are_refused_without_losing_scope_state() {
-    let oversized_ids = (0..1001)
-        .map(|i| format!("\"0000000000000000{i:04}-u\""))
+fn malformed_or_oversized_activity_marks_are_refused_and_preserved_across_other_commits() {
+    let oversized_ids = (1..=1001u64)
+        .map(|i| mark_id(i, i))
         .collect::<Vec<_>>()
-        .join(",");
-    let oversized_read = format!(
-        "{{\"schema_version\":2,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[],\"identities\":[],\"setup_skipped\":true,\"activity_marks\":{{\"read\":[{oversized_ids}],\"dismissed\":[]}}}}]}}"
-    );
-    let oversized_dismissed = format!(
-        "{{\"schema_version\":2,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[],\"identities\":[],\"setup_skipped\":true,\"activity_marks\":{{\"read\":[],\"dismissed\":[{oversized_ids}]}}}}]}}"
-    );
-    let cases: Vec<(&str, Vec<u8>)> = vec![
+        .join(" ");
+    let oversized_read = format!("\"{oversized_ids}\\n\"");
+    let oversized_dismissed = format!("\"\\n{oversized_ids}\"");
+    let cases: Vec<(&str, String)> = vec![
+        ("wrong_type_number", "42".to_owned()),
+        ("wrong_type_object", "{\"read\":[123]}".to_owned()),
+        ("missing_newline", format!("\"{}\"", mark_id(1, 1))),
+        ("extra_newline", "\"\\n\\n\"".to_owned()),
+        ("bad_id_short", "\"00000000000000000001-abc\\n\"".to_owned()),
         (
-            "wrong_type",
-            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":42}]}"#.to_vec(),
+            "bad_id_uppercase",
+            "\"00000000000000000001-0000000000007000800000000000000A\\n\"".to_owned(),
         ),
         (
-            "missing_dismissed",
-            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":["a"]}}]}"#.to_vec(),
-        ),
-        (
-            "non_string_id",
-            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":[123],"dismissed":[]}}]}"#.to_vec(),
-        ),
-        (
-            "empty_id",
-            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":[""],"dismissed":[]}}]}"#.to_vec(),
+            "bad_id_hyphenated",
+            "\"00000000000000000001-00000000-0000-7000-8000-000000000001\\n\"".to_owned(),
         ),
         (
             "duplicate_id",
-            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":["dup","dup"],"dismissed":[]}}]}"#.to_vec(),
+            format!("\"{id} {id}\\n\"", id = mark_id(1, 1)),
         ),
-        ("oversized_read", oversized_read.into_bytes()),
-        ("oversized_dismissed", oversized_dismissed.into_bytes()),
+        ("oversized_read", oversized_read),
+        ("oversized_dismissed", oversized_dismissed),
     ];
 
-    for (name, raw) in cases {
+    for (name, marks_json) in cases {
+        let raw = format!(
+            "{{\"schema_version\":2,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[{{\"client_request_id\":\"req-1\",\"method\":\"send\",\"payload_hex\":\"0102\"}}],\"identities\":[{{\"client_request_id\":\"req-1\",\"identity\":\"first-use\"}}],\"setup_skipped\":true,\"activity_marks\":{marks_json}}}]}}"
+        );
         let dir = TempDir::new(&format!("storage-bad-marks-{name}"));
-        std::fs::write(dir.path().join(DEVICE_STORAGE_FILE), &raw).unwrap();
+        let path = dir.path().join(DEVICE_STORAGE_FILE);
+        std::fs::write(&path, raw.as_bytes()).unwrap();
         let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
         let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
         assert_eq!(loaded.cursors["env"].cursor, 9, "{name}: cursor preserved");
+        assert_eq!(
+            loaded.intents["req-1"].payload,
+            vec![1, 2],
+            "{name}: pending intent preserved"
+        );
+        assert_eq!(
+            loaded.identities["req-1"], "first-use",
+            "{name}: identity preserved"
+        );
         assert!(loaded.setup_skipped, "{name}: setup_skipped preserved");
         assert!(
             loaded.activity_marks.is_empty(),
@@ -271,6 +299,30 @@ fn malformed_or_oversized_activity_marks_are_refused_without_losing_scope_state(
             "{name}: refusal reason recorded"
         );
 
+        // An unrelated commit must keep the refused raw marks value intact on disk.
+        let mut cursor_update = LocalBatch::new(scope("e", "d"));
+        cursor_update.put_cursors.push(AppliedCursor {
+            interest_id: "env".to_owned(),
+            stream_epoch: "ep".to_owned(),
+            cursor: 10,
+        });
+        block_on(storage.commit(cursor_update)).unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains(&format!("\"activity_marks\":{marks_json}")),
+            "{name}: unrelated commit must not erase refused marks"
+        );
+        let reopened_before_fix = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+        let still_refused = block_on(reopened_before_fix.load(scope("e", "d"))).unwrap();
+        assert!(
+            still_refused.activity_marks_refused.is_some(),
+            "{name}: refusal survives unrelated commit"
+        );
+        assert_eq!(still_refused.cursors["env"].cursor, 10, "{name}");
+        assert_eq!(still_refused.intents["req-1"].payload, vec![1, 2], "{name}");
+        assert_eq!(still_refused.identities["req-1"], "first-use", "{name}");
+
+        // A marks save replaces the refused value and preserves intent + identity.
         let connected = block_on(connect(BackendMode::Shadow)).unwrap();
         let store = AkortStore::with_storage(connected.client, scope("e", "d"), storage.clone());
         block_on(store.load_activity_marks()).unwrap();
@@ -281,9 +333,7 @@ fn malformed_or_oversized_activity_marks_are_refused_without_losing_scope_state(
         );
 
         let mut replacement = ActivityMarks::default();
-        replacement
-            .read
-            .insert("00000000000000000001-ok".to_owned());
+        replacement.read.insert(mark_id(1, 99));
         block_on(store.save_activity_marks(&replacement)).unwrap();
         assert_eq!(store.activity_marks_refused(), None, "{name}: save clears");
 
@@ -291,8 +341,54 @@ fn malformed_or_oversized_activity_marks_are_refused_without_losing_scope_state(
         let after = block_on(reopened.load(scope("e", "d"))).unwrap();
         assert_eq!(after.activity_marks, replacement, "{name}");
         assert_eq!(after.activity_marks_refused, None, "{name}");
-        assert_eq!(after.cursors["env"].cursor, 9, "{name}");
+        assert_eq!(after.cursors["env"].cursor, 10, "{name}");
+        assert_eq!(after.intents["req-1"].payload, vec![1, 2], "{name}");
+        assert_eq!(after.identities["req-1"], "first-use", "{name}");
     }
+}
+
+#[test]
+fn older_marks_save_is_skipped_when_a_newer_save_already_landed() {
+    let dir = TempDir::new("storage-marks-order");
+    let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+    let mut newer = ActivityMarks::default();
+    newer.read.insert(mark_id(20, 2));
+    let mut older = ActivityMarks::default();
+    older.read.insert(mark_id(10, 1));
+
+    let mut b_new = LocalBatch::new(scope("e", "d"));
+    b_new.activity_marks = Some(newer.clone());
+    b_new.activity_marks_seq = 2;
+    block_on(storage.commit(b_new)).unwrap();
+
+    let mut b_old = LocalBatch::new(scope("e", "d"));
+    b_old.activity_marks = Some(older);
+    b_old.activity_marks_seq = 1;
+    block_on(storage.commit(b_old)).unwrap();
+
+    let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+    let loaded = block_on(reopened.load(scope("e", "d"))).unwrap();
+    assert_eq!(loaded.activity_marks, newer);
+}
+
+#[test]
+fn commit_refuses_to_write_a_file_larger_than_max_storage_bytes() {
+    let dir = TempDir::new("storage-max-bytes");
+    let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+    let mut seed = LocalBatch::new(scope("e", "d"));
+    seed.setup_skipped = Some(true);
+    block_on(storage.commit(seed)).unwrap();
+    let before = std::fs::read(storage.path()).unwrap();
+
+    let mut huge = LocalBatch::new(scope("e", "d"));
+    huge.put_intents.push(PendingIntent {
+        client_request_id: "huge-intent".to_owned(),
+        method: "send".to_owned(),
+        payload: vec![0xab; (MAX_STORAGE_BYTES as usize / 2) + 1024],
+    });
+    let err = block_on(storage.commit(huge)).unwrap_err();
+    assert!(matches!(err, ClientError::DeviceStorage(_)));
+    assert_eq!(std::fs::read(storage.path()).unwrap(), before);
 }
 
 #[test]

@@ -55,26 +55,35 @@ impl World {
             (1..=MAX_ACTIVITY_ROWS).contains(&keep),
             "a journal keeps 1 to {MAX_ACTIVITY_ROWS} rows, not {keep}"
         );
-        self.seq += 1;
-        let id = format!("{:020}-{}", self.head + 1, Uuid::from_u128(self.seq.into()));
+        let next_seq = self.seq + 1;
+        let id = format!(
+            "{:020}-{}",
+            self.head + 1,
+            Uuid::from_u128(next_seq.into()).simple()
+        );
         let excess = (self.journal.rows.len() + 1).saturating_sub(keep);
         let evicted: Vec<String> = self.journal.rows.keys().take(excess).cloned().collect();
-        if let Some(newest) = evicted.last() {
-            self.journal.evicted_through = newest
-                .split('-')
-                .next()
-                .and_then(|cursor| cursor.parse().ok())
-                .expect("the journal writes every id itself");
-        }
+        let next_floor = evicted
+            .last()
+            .map(|newest| {
+                newest
+                    .split('-')
+                    .next()
+                    .and_then(|cursor| cursor.parse().ok())
+                    .expect("the journal writes every id itself")
+            })
+            .unwrap_or(self.journal.evicted_through);
         row.r#ref = Some(self.r(ACTIVITY_KIND, &id, 1));
         row.occurred_at = row.occurred_at.or_else(|| ts(self.now));
         row.count = row.count.max(1);
-        row.evicted_through = self.journal.evicted_through;
+        row.evicted_through = next_floor;
         let bytes = row.encoded_len();
         assert!(
             bytes <= MAX_ACTIVITY_ROW_BYTES,
             "an activity row has at most {MAX_ACTIVITY_ROW_BYTES} bytes, not {bytes}"
         );
+        self.seq = next_seq;
+        self.journal.evicted_through = next_floor;
         self.journal.rows.insert(id.clone(), row.clone());
         self.emit(Change::Activity(row));
         for old in evicted {

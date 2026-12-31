@@ -26,7 +26,15 @@ const MAX_SETTLED_IDENTITIES: usize = 1024;
 const MAX_STORAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BRIDGE_TOKEN_BYTES: u64 = 4096;
 
-type PersistedScopes = BTreeMap<DeviceScope, LocalState>;
+#[derive(Debug, Clone, Default)]
+struct PersistedScope {
+    state: LocalState,
+    /// Original refused `activity_marks` JSON value, written back verbatim until a marks save succeeds.
+    raw_activity_marks: Option<Value>,
+    last_marks_seq: u64,
+}
+
+type PersistedScopes = BTreeMap<DeviceScope, PersistedScope>;
 
 /// Ensures `dir` exists as a real non-symlink directory, using mode `0700` on Unix when creating it.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -218,7 +226,7 @@ impl FileDeviceStorage {
         Ok(guard
             .as_ref()
             .and_then(|scopes| scopes.get(scope))
-            .cloned()
+            .map(|entry| entry.state.clone())
             .unwrap_or_default())
     }
 
@@ -239,6 +247,12 @@ impl FileDeviceStorage {
         let changed = apply_batch(&mut next, batch);
         if changed {
             let encoded = encode_scopes(&next);
+            if encoded.len() as u64 > MAX_STORAGE_BYTES {
+                return Err(ClientError::DeviceStorage(format!(
+                    "encoded device storage is {} bytes (max {MAX_STORAGE_BYTES})",
+                    encoded.len()
+                )));
+            }
             write_private_atomic(&self.path, &encoded).map_err(ClientError::DeviceStorage)?;
         }
         *guard = Some(next);
@@ -275,41 +289,55 @@ fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
     let scope = batch.scope;
     let entry = scopes.entry(scope.clone()).or_default();
     for cursor in batch.put_cursors {
-        if entry.cursors.get(&cursor.interest_id) != Some(&cursor) {
-            entry.cursors.insert(cursor.interest_id.clone(), cursor);
+        if entry.state.cursors.get(&cursor.interest_id) != Some(&cursor) {
+            entry
+                .state
+                .cursors
+                .insert(cursor.interest_id.clone(), cursor);
             changed = true;
         }
     }
     for intent in batch.put_intents {
-        if entry.intents.get(&intent.client_request_id) != Some(&intent) {
+        if entry.state.intents.get(&intent.client_request_id) != Some(&intent) {
             entry
+                .state
                 .intents
                 .insert(intent.client_request_id.clone(), intent);
             changed = true;
         }
     }
     for (id, identity) in batch.put_identities {
-        changed |= entry.identities.get(&id) != Some(&identity);
-        entry.identities.insert(id, identity);
+        changed |= entry.state.identities.get(&id) != Some(&identity);
+        entry.state.identities.insert(id, identity);
     }
     for id in batch.remove_intents {
-        changed |= entry.intents.remove(&id).is_some();
+        changed |= entry.state.intents.remove(&id).is_some();
         // Without a receipt the host never took it, so the id is free again.
         if !batch.settled.iter().any(|r| r.client_request_id == id) {
-            changed |= entry.identities.remove(&id).is_some();
+            changed |= entry.state.identities.remove(&id).is_some();
         }
     }
-    changed |= drop_oldest_identities(entry);
+    changed |= drop_oldest_identities(&mut entry.state);
     if let Some(skipped) = batch.setup_skipped {
-        changed |= entry.setup_skipped != skipped;
-        entry.setup_skipped = skipped;
+        changed |= entry.state.setup_skipped != skipped;
+        entry.state.setup_skipped = skipped;
     }
     if let Some(marks) = batch.activity_marks {
-        changed |= entry.activity_marks != marks || entry.activity_marks_refused.is_some();
-        entry.activity_marks = marks;
-        entry.activity_marks_refused = None;
+        let stale =
+            batch.activity_marks_seq != 0 && batch.activity_marks_seq < entry.last_marks_seq;
+        if !stale {
+            if batch.activity_marks_seq > entry.last_marks_seq {
+                entry.last_marks_seq = batch.activity_marks_seq;
+            }
+            changed |= entry.state.activity_marks != marks
+                || entry.raw_activity_marks.is_some()
+                || entry.state.activity_marks_refused.is_some();
+            entry.state.activity_marks = marks;
+            entry.state.activity_marks_refused = None;
+            entry.raw_activity_marks = None;
+        }
     }
-    if *entry == LocalState::default() {
+    if entry.state == LocalState::default() && entry.raw_activity_marks.is_none() {
         scopes.remove(&scope);
     }
     changed
@@ -333,7 +361,8 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
     let mut out = String::from("{\"schema_version\":");
     out.push_str(&STORAGE_SCHEMA_VERSION.to_string());
     out.push_str(",\"scopes\":[");
-    for (scope_idx, (scope, state)) in scopes.iter().enumerate() {
+    for (scope_idx, (scope, entry)) in scopes.iter().enumerate() {
+        let state = &entry.state;
         if scope_idx > 0 {
             out.push(',');
         }
@@ -384,22 +413,12 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
         if state.setup_skipped {
             out.push_str(",\"setup_skipped\":true");
         }
-        if !state.activity_marks.is_empty() {
-            out.push_str(",\"activity_marks\":{\"read\":[");
-            for (idx, id) in state.activity_marks.read.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&escape_string(id));
-            }
-            out.push_str("],\"dismissed\":[");
-            for (idx, id) in state.activity_marks.dismissed.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(&escape_string(id));
-            }
-            out.push_str("]}");
+        if let Some(raw) = &entry.raw_activity_marks {
+            out.push_str(",\"activity_marks\":");
+            encode_json_value(&mut out, raw);
+        } else if !state.activity_marks.is_empty() {
+            out.push_str(",\"activity_marks\":");
+            out.push_str(&escape_string(&state.activity_marks.to_storage_string()));
         }
         out.push('}');
     }
@@ -422,7 +441,8 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
             principal_id: take_string(&mut obj, "principal_id")?,
             device_id: take_string(&mut obj, "device_id")?,
         };
-        let (activity_marks, activity_marks_refused) = take_optional_activity_marks(&mut obj);
+        let (activity_marks, activity_marks_refused, raw_activity_marks) =
+            take_optional_activity_marks(&mut obj);
         let mut state = LocalState {
             setup_skipped: take_optional_bool(&mut obj, "setup_skipped")?,
             activity_marks,
@@ -482,7 +502,12 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
                 return Err(format!("duplicate identity `{client_request_id}`"));
             }
         }
-        if scopes.insert(scope, state).is_some() {
+        let entry = PersistedScope {
+            state,
+            raw_activity_marks,
+            last_marks_seq: 0,
+        };
+        if scopes.insert(scope, entry).is_some() {
             return Err("duplicate scope entry".to_owned());
         }
     }
@@ -537,46 +562,61 @@ fn take_optional_bool(fields: &mut Vec<(String, Value)>, key: &str) -> Result<bo
     }
 }
 
-/// Absent marks load empty; malformed or oversized marks are refused without failing the rest of the scope.
+/// Absent marks load empty; malformed or oversized marks are refused while preserving the raw value.
 fn take_optional_activity_marks(
     fields: &mut Vec<(String, Value)>,
-) -> (ActivityMarks, Option<String>) {
+) -> (ActivityMarks, Option<String>, Option<Value>) {
     let Some(at) = fields.iter().position(|(k, _)| k == "activity_marks") else {
-        return (ActivityMarks::default(), None);
+        return (ActivityMarks::default(), None, None);
     };
-    match decode_activity_marks(fields.remove(at).1) {
-        Ok(marks) => (marks, None),
-        Err(reason) => (ActivityMarks::default(), Some(reason)),
+    let value = fields.remove(at).1;
+    match value {
+        Value::String(raw) => match ActivityMarks::from_storage_string(&raw) {
+            Ok(marks) => (marks, None, None),
+            Err(reason) => (
+                ActivityMarks::default(),
+                Some(reason),
+                Some(Value::String(raw)),
+            ),
+        },
+        other => (
+            ActivityMarks::default(),
+            Some("field `activity_marks` is not a string".to_owned()),
+            Some(other),
+        ),
     }
 }
 
-fn decode_activity_marks(value: Value) -> Result<ActivityMarks, String> {
-    let mut obj = take_object(value, "activity_marks")?;
-    let read = decode_mark_set(&mut obj, "read")?;
-    let dismissed = decode_mark_set(&mut obj, "dismissed")?;
-    let marks = ActivityMarks { read, dismissed };
-    marks.validate()?;
-    Ok(marks)
-}
-
-fn decode_mark_set(
-    fields: &mut Vec<(String, Value)>,
-    key: &str,
-) -> Result<std::collections::BTreeSet<String>, String> {
-    let items = take_array(fields, key)?;
-    let mut set = std::collections::BTreeSet::new();
-    for item in items {
-        let Value::String(id) = item else {
-            return Err(format!("activity_marks.{key} entry is not a string"));
-        };
-        if id.is_empty() {
-            return Err(format!("activity_marks.{key} contains an empty id"));
+fn encode_json_value(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(n),
+        Value::String(s) => out.push_str(&escape_string(s)),
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                encode_json_value(out, item);
+            }
+            out.push(']');
         }
-        if !set.insert(id.clone()) {
-            return Err(format!("activity_marks.{key} contains duplicate id `{id}`"));
+        Value::Object(fields) => {
+            out.push('{');
+            for (idx, (k, v)) in fields.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&escape_string(k));
+                out.push(':');
+                encode_json_value(out, v);
+            }
+            out.push('}');
         }
     }
-    Ok(set)
 }
 
 fn take_u32(fields: &mut Vec<(String, Value)>, key: &str) -> Result<u32, String> {

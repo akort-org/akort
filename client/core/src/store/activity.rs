@@ -16,6 +16,7 @@ mod tests;
 /// The kind of a journal row in `Ref.kind`, also on its deletion.
 pub(super) const ACTIVITY_KIND: &str = "activity";
 const CURSOR_DIGITS: usize = 20;
+const UUID_HEX_DIGITS: usize = 32;
 
 /// Every journal row this viewer may see, as the host had them at the last applied event.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -34,13 +35,21 @@ pub struct ActivityFeed {
     head: u64,
 }
 
-/// The cursor an activity row id starts with: 20 digits, then `-` and a unique part.
-fn activity_cursor(id: &str) -> Option<u64> {
+/// The cursor an activity row id starts with: 20 digits, `-`, and 32 lowercase hex digits.
+pub(super) fn activity_cursor(id: &str) -> Option<u64> {
     let (cursor, unique) = id.split_once('-')?;
     let is_canonical = cursor.len() == CURSOR_DIGITS
         && cursor.bytes().all(|b| b.is_ascii_digit())
-        && !unique.is_empty();
+        && unique.len() == UUID_HEX_DIGITS
+        && unique
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     is_canonical.then(|| cursor.parse().ok()).flatten()
+}
+
+/// True iff `id` has the canonical 53-byte journal row form (`{20 digits}-{32 lowercase hex}`).
+pub(super) fn is_activity_row_id(id: &str) -> bool {
+    activity_cursor(id).is_some()
 }
 
 impl BoundedRow for v1::ActivityEvent {

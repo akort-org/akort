@@ -79,7 +79,7 @@ pub(super) fn event(cursor: u64, unique: u64, evicted_through: u64) -> v1::Activ
     v1::ActivityEvent {
         r#ref: Some(v1::Ref {
             kind: ACTIVITY.into(),
-            id: format!("{cursor:020}-00000000-0000-7000-8000-{unique:012}"),
+            id: format!("{cursor:020}-00000000000070008000{unique:012x}"),
             revision: 1,
             environment_id: "env-local".into(),
         }),

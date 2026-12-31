@@ -1,4 +1,4 @@
-//! Tests for activity marks persistence, refusal, write failure, and host restore semantics.
+//! Tests for activity marks persistence, refusal, size budget, save ordering, and restore semantics.
 
 #[allow(dead_code)]
 #[path = "../../activity/tests/host.rs"]
@@ -26,15 +26,15 @@ fn scope(env: &str) -> DeviceScope {
     }
 }
 
+fn mark_id(cursor: u64, unique: u64) -> String {
+    format!("{cursor:020}-00000000000070008000{unique:012x}")
+}
+
 fn open_with_storage(host: &Host, storage: Arc<dyn DeviceStorage>) -> AkortStore {
     let store = AkortStore::with_storage(Arc::new(host.clone()), scope("env-local"), storage);
     store.open_interest(journal_interest());
     store.start();
     store
-}
-
-fn is_unread(id: &str, marks: &ActivityMarks) -> bool {
-    !marks.read.contains(id) && !marks.dismissed.contains(id)
 }
 
 #[derive(Clone, Default)]
@@ -77,8 +77,8 @@ async fn marks_round_trip_and_empty_store_loads_empty() {
     assert_eq!(first.activity_marks_refused(), None);
 
     let mut marks = ActivityMarks::default();
-    marks.read.insert("00000000000000000011-a".into());
-    marks.dismissed.insert("00000000000000000012-b".into());
+    marks.read.insert(mark_id(11, 1));
+    marks.dismissed.insert(mark_id(12, 2));
     first.save_activity_marks(&marks).await.unwrap();
     assert_eq!(first.activity_marks(), marks);
 
@@ -97,37 +97,52 @@ async fn marks_round_trip_and_empty_store_loads_empty() {
 async fn malformed_and_oversized_marks_are_refused_and_write_errors_surface() {
     let host = Host::with_rows(0);
     let storage = Arc::new(ScriptedStorage::default());
-    *storage.refused_reason.lock() = Some("activity_marks is not a JSON object".into());
+    *storage.refused_reason.lock() = Some("field `activity_marks` is not a string".into());
 
     let store = AkortStore::with_storage(Arc::new(host.clone()), scope("env-a"), storage.clone());
     store.load_activity_marks().await.unwrap();
     assert!(store.activity_marks().is_empty());
     assert_eq!(
         store.activity_marks_refused().as_deref(),
-        Some("activity_marks is not a JSON object")
+        Some("field `activity_marks` is not a string")
     );
 
-    // A second load keeps the refusal visible without overwriting in-memory state.
     store.load_activity_marks().await.unwrap();
     assert!(store.activity_marks_refused().is_some());
 
-    // A failed write returns the storage error and keeps the refusal visible.
     storage.fail_commits.store(true, Ordering::SeqCst);
     let mut next = ActivityMarks::default();
-    next.read.insert("00000000000000000011-a".into());
+    next.read.insert(mark_id(11, 1));
     let err = store.save_activity_marks(&next).await.unwrap_err();
     assert!(matches!(err, ClientError::DeviceStorage(_)));
     assert!(store.activity_marks_refused().is_some());
 
-    // The next successful write clears the refusal.
     storage.fail_commits.store(false, Ordering::SeqCst);
     store.save_activity_marks(&next).await.unwrap();
     assert_eq!(store.activity_marks_refused(), None);
     assert_eq!(store.activity_marks(), next);
 
-    // Over 1,000 ids in a set is refused both on save and on load.
-    let too_many: BTreeSet<String> = (0..=MAX_ACTIVITY_ROWS)
-        .map(|i| format!("{i:020}-u"))
+    for bad_id in [
+        "",
+        "short",
+        "00000000000000000001-abc",
+        "00000000000000000001-0000000000007000800000000000000A",
+        "00000000000000000001-00000000-0000-7000-8000-000000000001",
+    ] {
+        let mut bad = ActivityMarks::default();
+        bad.read.insert(bad_id.to_owned());
+        assert!(
+            matches!(
+                store.save_activity_marks(&bad).await,
+                Err(ClientError::InvalidArgument(_))
+            ),
+            "bad id `{bad_id}` must be refused"
+        );
+        assert!(ActivityMarks::from_storage_string(&format!("{bad_id}\n")).is_err());
+    }
+
+    let too_many: BTreeSet<String> = (1..=(MAX_ACTIVITY_ROWS as u64 + 1))
+        .map(|i| mark_id(i, i))
         .collect();
     let oversized = ActivityMarks {
         read: too_many.clone(),
@@ -152,6 +167,47 @@ async fn malformed_and_oversized_marks_are_refused_and_write_errors_surface() {
     assert!(loader.activity_marks_refused().is_some());
 }
 
+#[test]
+fn two_thousand_marks_encode_below_110_kb_and_round_trip() {
+    let mut marks = ActivityMarks::default();
+    for i in 1..=(MAX_ACTIVITY_ROWS as u64) {
+        marks.read.insert(mark_id(i, i));
+        marks
+            .dismissed
+            .insert(mark_id(MAX_ACTIVITY_ROWS as u64 + i, i));
+    }
+    assert_eq!(marks.read.len() + marks.dismissed.len(), 2_000);
+    let encoded = marks.to_storage_string();
+    assert!(
+        encoded.len() < 110 * 1024,
+        "2,000 encoded marks must stay below 110 KB, got {}",
+        encoded.len()
+    );
+    let decoded = ActivityMarks::from_storage_string(&encoded).unwrap();
+    assert_eq!(decoded, marks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_older_save_cannot_overwrite_a_newer_save() {
+    let host = Host::with_rows(0);
+    let storage = Arc::new(MemoryDeviceStorage::new());
+    let store = AkortStore::with_storage(Arc::new(host), scope("env-order"), storage.clone());
+
+    let mut older = ActivityMarks::default();
+    older.read.insert(mark_id(10, 1));
+    let mut newer = ActivityMarks::default();
+    newer.read.insert(mark_id(20, 2));
+
+    let older_fut = store.save_activity_marks(&older);
+    let newer_fut = store.save_activity_marks(&newer);
+
+    newer_fut.await.unwrap();
+    older_fut.await.unwrap();
+
+    assert_eq!(store.activity_marks(), newer);
+    assert_eq!(storage.state(&scope("env-order")).activity_marks, newer);
+}
+
 #[tokio::test(start_paused = true)]
 async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unread() {
     let host = Host::with_rows(3);
@@ -168,8 +224,11 @@ async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unre
     quiet().await;
 
     let mut marks = ActivityMarks::default();
+    marks.dismissed.insert(pre_backup_ids[0].clone());
     for id in store.snapshot().activity.rows.keys() {
-        marks.read.insert(id.clone());
+        if id != &pre_backup_ids[0] {
+            marks.read.insert(id.clone());
+        }
     }
     store.save_activity_marks(&marks).await.unwrap();
     let old_post_backup_cursors: BTreeSet<String> = marks
@@ -196,15 +255,16 @@ async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unre
         host.state().rows.values().collect::<Vec<_>>()
     );
     let current_marks = store.activity_marks();
-    for id in &pre_backup_ids {
+    assert!(current_marks.is_dismissed(&pre_backup_ids[0]));
+    for id in &pre_backup_ids[1..] {
         assert!(snapshot.activity.rows.contains_key(id));
-        assert!(!is_unread(id, &current_marks), "pre-backup row stays read");
+        assert!(current_marks.is_read(id), "pre-backup row stays read");
     }
     let mut reused_cursor_hits = 0;
     for id in snapshot.activity.rows.keys() {
         if !pre_backup_ids.contains(id) {
             assert!(
-                is_unread(id, &current_marks),
+                !current_marks.is_read(id) && !current_marks.is_dismissed(id),
                 "post-restore row {id} must be unread"
             );
             if old_post_backup_cursors.contains(&id[..20]) {
@@ -232,8 +292,11 @@ async fn restored_host_while_client_was_closed_keeps_stored_marks_exact() {
         let store = open_with_storage(&host, storage.clone());
         quiet().await;
         let mut marks = ActivityMarks::default();
+        marks.dismissed.insert(pre_backup_ids[0].clone());
         for id in store.snapshot().activity.rows.keys() {
-            marks.read.insert(id.clone());
+            if id != &pre_backup_ids[0] {
+                marks.read.insert(id.clone());
+            }
         }
         store.save_activity_marks(&marks).await.unwrap();
         old_post_backup_cursors = marks
@@ -265,15 +328,16 @@ async fn restored_host_while_client_was_closed_keeps_stored_marks_exact() {
         host.state().rows.values().collect::<Vec<_>>()
     );
     let loaded_marks = reopened.activity_marks();
-    for id in &pre_backup_ids {
+    assert!(loaded_marks.is_dismissed(&pre_backup_ids[0]));
+    for id in &pre_backup_ids[1..] {
         assert!(snapshot.activity.rows.contains_key(id));
-        assert!(!is_unread(id, &loaded_marks), "pre-backup row stays read");
+        assert!(loaded_marks.is_read(id), "pre-backup row stays read");
     }
     let mut reused_cursor_hits = 0;
     for id in snapshot.activity.rows.keys() {
         if !pre_backup_ids.contains(id) {
             assert!(
-                is_unread(id, &loaded_marks),
+                !loaded_marks.is_read(id) && !loaded_marks.is_dismissed(id),
                 "post-restore row {id} must be unread"
             );
             if old_post_backup_cursors.contains(&id[..20]) {
