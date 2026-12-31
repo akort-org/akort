@@ -297,7 +297,8 @@ impl DesktopSession {
                 tracing::warn!(%error, skipped, "the setup choice was not saved");
                 this.update(cx, |session, cx| {
                     session.report_failure(
-                        Failure::action(format!("Couldn't save your setup choice: {error}"), None),
+                        Failure::action(format!("Couldn't save your setup choice: {error}"), None)
+                            .keep_status_notice(),
                         cx,
                     );
                 })
@@ -319,7 +320,8 @@ impl DesktopSession {
                 if let Err(error) = outcome {
                     tracing::warn!(%error, "the setup choice is unreadable; setup stays closed");
                     session.report_failure(
-                        Failure::action(format!("Couldn't read your setup choice: {error}"), None),
+                        Failure::action(format!("Couldn't read your setup choice: {error}"), None)
+                            .keep_status_notice(),
                         cx,
                     );
                 } else {

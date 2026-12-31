@@ -14,7 +14,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let Some(turn) = self.current_turn(&target.thread_id) else {
-            self.report_failure(Failure::action("steer: no active turn", None), cx);
+            self.report_failure(Failure::input("steer: no active turn").with_toast(), cx);
             return;
         };
         let method = if self.composer_steer_native {

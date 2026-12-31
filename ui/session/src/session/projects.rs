@@ -72,7 +72,7 @@ impl DesktopSession {
         expected_revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        self.update_project_settings_with_callback(
+        self.submit_project_settings(
             project_id,
             name,
             archived,
@@ -82,6 +82,7 @@ impl DesktopSession {
             set_tracked_folders,
             tracked_folders,
             expected_revision,
+            |message| Failure::action(message, None),
             cx,
             |_, _, _| {},
         );
@@ -103,6 +104,38 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
     ) {
+        self.submit_project_settings(
+            project_id,
+            name,
+            archived,
+            set_icon,
+            icon,
+            favicon_path,
+            set_tracked_folders,
+            tracked_folders,
+            expected_revision,
+            Failure::shown,
+            cx,
+            on_done,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_project_settings(
+        &mut self,
+        project_id: String,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+        expected_revision: Option<u64>,
+        make_failure: impl FnOnce(String) -> Failure + 'static,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
+    ) {
         let rpc = self.store.update_project(
             &project_id,
             name,
@@ -117,7 +150,7 @@ impl DesktopSession {
         self.run_receipt_with_result(
             "update project",
             rpc,
-            |message| Failure::action(message, None),
+            make_failure,
             cx,
             move |session, result, cx| {
                 let outcome = match result {

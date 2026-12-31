@@ -1,5 +1,6 @@
 //! Failure values describing inline error, toast, and device-log behaviour for `report_failure`.
 
+use akort_client::ClientError;
 use gpui::Context;
 
 use super::DesktopSession;
@@ -20,6 +21,7 @@ pub struct Failure {
     pub title: String,
     pub detail: Option<String>,
     pub inline_error: bool,
+    pub clear_status_notice: bool,
     pub toast: FailureToast,
     pub log: bool,
     pub manifest_id: Option<String>,
@@ -32,6 +34,7 @@ impl Failure {
             title: title.into(),
             detail,
             inline_error: true,
+            clear_status_notice: true,
             toast: FailureToast::UnlessPainted,
             log: true,
             manifest_id: None,
@@ -44,6 +47,7 @@ impl Failure {
             title: text.into(),
             detail: None,
             inline_error: true,
+            clear_status_notice: true,
             toast: FailureToast::None,
             log: true,
             manifest_id: None,
@@ -56,6 +60,7 @@ impl Failure {
             title: text.into(),
             detail: None,
             inline_error: true,
+            clear_status_notice: true,
             toast: FailureToast::None,
             log: true,
             manifest_id: None,
@@ -68,11 +73,17 @@ impl Failure {
             title: text.into(),
             detail: None,
             inline_error: true,
+            clear_status_notice: true,
             toast: FailureToast::None,
             log: false,
             manifest_id: None,
             action: None,
         }
+    }
+
+    pub fn keep_status_notice(mut self) -> Self {
+        self.clear_status_notice = false;
+        self
     }
 
     pub fn with_toast(mut self) -> Self {
@@ -98,6 +109,19 @@ impl Failure {
     }
 }
 
+/// Classifies a `ClientError` before turning it into text: `OwnerOnly` on a read is neither logged nor toasted.
+pub(super) fn client_error_failure(
+    label: &str,
+    error: &ClientError,
+    make_failure: impl FnOnce(String) -> Failure,
+) -> Failure {
+    let mut failure = make_failure(format!("{label}: {error}"));
+    if matches!(error, ClientError::OwnerOnly(_)) && failure.toast == FailureToast::None {
+        failure.log = false;
+    }
+    failure
+}
+
 impl DesktopSession {
     /// The one entry point for failures: sets the inline error, writes the log and decides on the toast.
     pub fn report_failure(&mut self, failure: Failure, cx: &mut Context<Self>) {
@@ -111,7 +135,9 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         if failure.inline_error {
-            self.status_notice = None;
+            if failure.clear_status_notice {
+                self.status_notice = None;
+            }
             self.last_error = Some(failure.inline_text());
         }
         let row = failure.log.then(|| {

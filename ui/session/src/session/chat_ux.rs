@@ -10,7 +10,7 @@ pub(crate) mod turns;
 
 use std::sync::Arc;
 
-use akort_client::{ClientError, QueueEdit, Rpc, StoreSnapshot};
+use akort_client::{QueueEdit, StoreSnapshot};
 use gpui::{App, Context};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -238,17 +238,17 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Option<v1::Receipt>, &mut Context<Self>) + 'static,
     ) {
-        let store = self.store.clone();
-        let rpc: Rpc<v1::Receipt> = Box::pin(async move {
-            if base.is_superseded(&store.snapshot()) {
-                return Err(ClientError::Conflict(
-                    "this prompt changed; nothing was saved".to_owned(),
-                ));
-            }
-            store
-                .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
-                .await
-        });
+        if base.is_superseded(&self.store.snapshot()) {
+            self.report_failure(
+                Failure::input("edit queue: conflict: this prompt changed; nothing was saved"),
+                cx,
+            );
+            on_done(self, None, cx);
+            return;
+        }
+        let rpc = self
+            .store
+            .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text));
         self.run_receipt_with_result(
             "edit queue",
             rpc,

@@ -157,6 +157,26 @@ fn delivery_for(turn: &TurnState, mut options: SendOptions) -> Delivery {
     }
 }
 
+/// Classifies a settled submission; stale-turn refusals are expected and not logged.
+fn classify_submission_outcome(
+    step: &'static str,
+    outcome: Outcome,
+) -> (Result<v1::Receipt, String>, bool) {
+    match outcome {
+        Outcome::Answered(receipt) if is_stale_turn(&receipt) => (
+            Err("The turn changed, so your message was not sent".to_owned()),
+            false,
+        ),
+        Outcome::Answered(receipt) => match classify_receipt(step, &receipt) {
+            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => (Ok(*receipt), true),
+            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                (Err(message), true)
+            }
+        },
+        Outcome::NotSent(error) => (Err(format!("{step}: {error}")), true),
+    }
+}
+
 /// The host refused the message because its turn was over; it did nothing, so a new send is safe.
 fn is_stale_turn(receipt: &v1::Receipt) -> bool {
     receipt.phase == Some(v1::ReceiptPhase::Rejected as i32)
@@ -237,11 +257,10 @@ impl DesktopSession {
     }
 
     fn refuse_steer(&mut self, reason: &'static str, cx: &mut Context<Self>) {
-        self.report_failure(
-            Failure::action(
-                reason,
-                Some("Your message is still in the composer".to_owned()),
-            ),
+        self.report_failure(Failure::input(reason), cx);
+        self.push_info_toast(
+            reason,
+            Some("Your message is still in the composer".into()),
             cx,
         );
     }
@@ -467,7 +486,7 @@ impl DesktopSession {
                 mark_awaiting_reply(submission.thread_id(), &submission.request_id, cx);
                 std::mem::forget(submission);
                 tracing::error!(%join, action = label, "submission stopped without an outcome");
-                self.report_unsent(format!("{label}: {join}"), None, cx);
+                self.report_unsent(format!("{label}: {join}"), None, true, cx);
                 return false;
             }
         };
@@ -476,16 +495,7 @@ impl DesktopSession {
         } else {
             label
         };
-        let outcome = match outcome {
-            Outcome::Answered(receipt) if is_stale_turn(&receipt) => {
-                Err("The turn changed, so your message was not sent".to_owned())
-            }
-            Outcome::Answered(receipt) => match classify_receipt(step, &receipt) {
-                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => Ok(receipt),
-                ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
-            },
-            Outcome::NotSent(error) => Err(format!("{step}: {error}")),
-        };
+        let (outcome, log_failure) = classify_submission_outcome(step, outcome);
         match outcome {
             Ok(receipt) => {
                 self.last_error = None;
@@ -514,14 +524,36 @@ impl DesktopSession {
                     }
                     None => None,
                 };
-                self.report_unsent(message, detail, cx);
+                self.report_unsent(message, detail, log_failure, cx);
                 false
             }
         }
     }
 
-    fn report_unsent(&mut self, message: String, detail: Option<String>, cx: &mut Context<Self>) {
-        self.report_failure(Failure::action(message, detail), cx);
+    fn report_unsent(
+        &mut self,
+        message: String,
+        detail: Option<String>,
+        log: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut failure = Failure::action(message, detail);
+        failure.log = log;
+        self.report_failure(failure, cx);
+    }
+
+    #[cfg(test)]
+    pub(in crate::session) fn report_submission_receipt(
+        &mut self,
+        step: &'static str,
+        receipt: v1::Receipt,
+        cx: &mut Context<Self>,
+    ) {
+        let (outcome, log) =
+            classify_submission_outcome(step, Outcome::Answered(Box::new(receipt)));
+        if let Err(message) = outcome {
+            self.report_unsent(message, None, log, cx);
+        }
     }
 
     fn accept_submission(

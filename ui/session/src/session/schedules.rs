@@ -5,7 +5,8 @@ use gpui::Context;
 
 use super::{
     DesktopSession, ManagementView, ReceiptOutcome, SCHEDULE_CREATE_BUSY_KEY, classify_receipt,
-    failures::Failure, settled,
+    failures::{Failure, client_error_failure},
+    settled,
 };
 use crate::v1;
 
@@ -24,22 +25,30 @@ pub struct SchedulesUi {
     pub is_listed: bool,
 }
 
-fn recorded_run(task: Option<&v1::ScheduledTask>) -> Result<String, String> {
+enum RunCheck {
+    Started(String),
+    HostFailed(String),
+    Unconfirmed(String),
+}
+
+fn recorded_run(task: Option<&v1::ScheduledTask>) -> RunCheck {
     use v1::ScheduledTaskRunStatus as Run;
     let Some(task) = task else {
-        return Err("The run was requested, but this schedule no longer exists".to_owned());
+        return RunCheck::Unconfirmed(
+            "The run was requested, but this schedule no longer exists".to_owned(),
+        );
     };
     let status = task.last_run_status.and_then(|raw| Run::try_from(raw).ok());
     match status {
-        Some(Run::Succeeded | Run::Running) => Ok("Schedule run started".to_owned()),
-        Some(Run::Failed) => Err(format!(
+        Some(Run::Succeeded | Run::Running) => RunCheck::Started("Schedule run started".to_owned()),
+        Some(Run::Failed) => RunCheck::HostFailed(format!(
             "“{}” did not start: {}",
             task.title,
             task.last_error
                 .as_deref()
                 .unwrap_or("no reason was recorded")
         )),
-        Some(Run::Never) | None => Err(format!(
+        Some(Run::Never) | None => RunCheck::Unconfirmed(format!(
             "“{}” was asked to run, but no run is recorded",
             task.title
         )),
@@ -201,12 +210,13 @@ impl DesktopSession {
                         }
                     },
                     Ok(Err(error)) => {
-                        let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
+                        let failure =
+                            client_error_failure(label, &error, |m| Failure::action(m, None));
                         if surface_form_error {
-                            session.schedule_form_error = Some(message.clone());
+                            session.schedule_form_error = Some(failure.inline_text());
                         }
-                        session.report_failure(Failure::action(message, None), cx);
+                        session.report_failure(failure, cx);
                     }
                     Err(join) => {
                         let message = format!("{label}: {join}");
@@ -311,25 +321,49 @@ impl DesktopSession {
         cx.spawn(async move |this, cx| {
             let outcome = match handle.await {
                 Ok(Ok(listed)) => recorded_run(listed.rows.iter().find(|t| t.id == task_id)),
-                Ok(Err(error)) => Err(format!("Could not confirm that the run started: {error}")),
-                Err(join) => Err(format!("Could not confirm that the run started: {join}")),
+                Ok(Err(error)) => RunCheck::Unconfirmed(format!(
+                    "Could not confirm that the run started: {error}"
+                )),
+                Err(join) => {
+                    RunCheck::Unconfirmed(format!("Could not confirm that the run started: {join}"))
+                }
             };
             this.update(cx, |session, cx| {
                 session.schedule_busy_ids.remove(&task_id);
-                match outcome {
-                    Ok(message) => {
-                        session.push_info_toast(message, None, cx);
-                    }
-                    Err(message) => {
-                        tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
-                        session.report_failure(Failure::action(message, None), cx);
-                    }
-                }
+                session.apply_run_check(outcome, cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn apply_run_check(&mut self, outcome: RunCheck, cx: &mut Context<Self>) {
+        match outcome {
+            RunCheck::Started(message) => {
+                self.push_info_toast(message, None, cx);
+            }
+            RunCheck::HostFailed(message) => {
+                tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
+                // The host already wrote a ScheduledRunFailed journal row.
+                let mut failure = Failure::action(message, None);
+                failure.log = false;
+                self.report_failure(failure, cx);
+            }
+            RunCheck::Unconfirmed(message) => {
+                tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
+                self.report_failure(Failure::action(message, None), cx);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn report_recorded_run(
+        &mut self,
+        task: Option<&v1::ScheduledTask>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_run_check(recorded_run(task), cx);
     }
 
     pub fn delete_scheduled_task(&mut self, task_id: String, cx: &mut Context<Self>) {

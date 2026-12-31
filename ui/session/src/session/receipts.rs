@@ -6,7 +6,10 @@ use akort_client::{ClientError, Rpc};
 use gpui::{Context, FutureExt as _};
 use tokio::task::JoinError;
 
-use super::{DesktopSession, ReceiptOutcome, classify_receipt, failures::Failure};
+use super::{
+    DesktopSession, ReceiptOutcome, classify_receipt,
+    failures::{Failure, client_error_failure},
+};
 use crate::v1;
 
 /// Longest one background read may take; a large T3 Code import is legitimately slow.
@@ -62,7 +65,8 @@ impl DesktopSession {
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.report_failure(Failure::read(format!("{label}: {error}")), cx);
+                        let failure = client_error_failure(label, &error, Failure::read);
+                        session.report_failure(failure, cx);
                     }
                     Err(join) => {
                         session.report_failure(Failure::read(format!("{label}: {join}")), cx);
@@ -206,9 +210,10 @@ impl DesktopSession {
                         }
                     },
                     Ok(Err(error)) => {
-                        let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.report_failure(make_failure(message.clone()), cx);
+                        let failure = client_error_failure(label, &error, make_failure);
+                        let message = failure.inline_text();
+                        session.report_failure(failure, cx);
                         Err(message)
                     }
                     Err(join) => {
@@ -273,9 +278,10 @@ impl DesktopSession {
                         }
                     },
                     Ok(Err(error)) => {
-                        let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.report_failure(Failure::action(message, None), cx);
+                        let failure =
+                            client_error_failure(label, &error, |m| Failure::action(m, None));
+                        session.report_failure(failure, cx);
                     }
                     Err(join) => {
                         let message = format!("{label}: {join}");

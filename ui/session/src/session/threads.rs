@@ -2,7 +2,10 @@
 
 use gpui::Context;
 
-use super::{DesktopSession, ReceiptOutcome, ThreadLaunch, classify_receipt, failures::Failure};
+use super::{
+    DesktopSession, ReceiptOutcome, ThreadLaunch, classify_receipt,
+    failures::{Failure, client_error_failure},
+};
 use crate::v1;
 
 impl DesktopSession {
@@ -149,10 +152,12 @@ impl DesktopSession {
                         }
                     },
                     Ok(Err(error)) => {
-                        let message = format!("create thread: {error}");
                         tracing::warn!(%error, action = "create thread", "mutation failed");
-                        let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
-                        session.report_failure(Failure::action(message, None), cx);
+                        let failure = client_error_failure("create thread", &error, |m| {
+                            Failure::action(m, None)
+                        });
+                        let _ = on_done(ThreadLaunch::failed(&failure.inline_text(), form_open), cx);
+                        session.report_failure(failure, cx);
                     }
                     Err(join) => {
                         let message = format!("create thread: {join}");

@@ -1,12 +1,14 @@
 //! Real failing calls across the session's error sites: each reports once and shows at most one toast.
 
-use akort_client::ClientError;
+use akort_client::{ClientError, QueueEdit};
 use gpui::TestAppContext;
 
 use super::quiet_session;
+use crate::composer::delivery::NO_TURN;
 use crate::session::failures::Failure;
 use crate::session::{AgentTarget, QueueItemBase, ToastKind};
 use crate::test_support::{shadow_session, wait_until};
+use crate::v1;
 
 #[gpui::test]
 fn run_receipt_with_toast_logs_once_with_one_toast(cx: &mut TestAppContext) {
@@ -24,6 +26,7 @@ fn run_receipt_with_toast_logs_once_with_one_toast(cx: &mut TestAppContext) {
     wait_until(cx, &rt, &session, |s| s.last_error.is_some());
     session.read_with(cx, |s, _| {
         assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(s.toasts[0].kind, ToastKind::Error);
     });
@@ -36,7 +39,7 @@ fn run_read_failure_logs_once_without_toast(cx: &mut TestAppContext) {
         s.detach_store_feed();
         s.run(
             "refresh imports",
-            Box::pin(async { Err::<(), _>(ClientError::Transport("offline".into())) }),
+            Box::pin(async { Err::<(), _>(ClientError::Unauthorized("denied".into())) }),
             cx,
             |_, _, _| {},
         );
@@ -44,27 +47,59 @@ fn run_read_failure_logs_once_without_toast(cx: &mut TestAppContext) {
     wait_until(cx, &rt, &session, |s| s.last_error.is_some());
     session.read_with(cx, |s, _| {
         assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
         assert!(s.toasts.is_empty());
     });
 }
 
 #[gpui::test]
-fn replace_queue_item_logs_once_with_one_toast(cx: &mut TestAppContext) {
+fn run_owner_only_read_is_neither_logged_nor_toasted(cx: &mut TestAppContext) {
     let (rt, _store, session) = shadow_session(cx);
     session.update(cx, |s, cx| {
         s.detach_store_feed();
+        s.run(
+            "refresh accounts",
+            Box::pin(async { Err::<(), _>(ClientError::OwnerOnly("owner only".into())) }),
+            cx,
+            |_, _, _| {},
+        );
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
+        assert!(s.center.log.is_empty());
+        assert!(s.toasts.is_empty());
+    });
+}
+
+#[gpui::test]
+fn queue_change_real_failure_logs_once_with_one_toast(cx: &mut TestAppContext) {
+    let (rt, _store, session) = shadow_session(cx);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        s.edit_queue_item("missing-item", QueueEdit::Remove, cx, |_, _| {});
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(s.toasts[0].kind, ToastKind::Error);
+    });
+}
+
+#[gpui::test]
+fn replace_queue_item_superseded_guard_neither_logs_nor_toasts(cx: &mut TestAppContext) {
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
         let base = QueueItemBase {
             item_id: "missing-item".into(),
             revision: 1,
             preview: "old".into(),
         };
         s.replace_queue_item(base, "new".into(), cx, |_, _, _| {});
-    });
-    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
-    session.read_with(cx, |s, _| {
-        assert_eq!(s.center.log.len(), 1);
-        assert_eq!(s.toasts.len(), 1);
-        assert_eq!(s.toasts[0].kind, ToastKind::Error);
+        assert!(s.last_error.is_some());
+        assert!(s.center.log.is_empty());
+        assert!(s.toasts.is_empty());
     });
 }
 
@@ -85,24 +120,107 @@ fn run_receipt_with_result_carries_manifest_id(cx: &mut TestAppContext) {
     wait_until(cx, &rt, &session, |s| s.last_error.is_some());
     session.read_with(cx, |s, _| {
         assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
         assert_eq!(s.center.log[0].manifest_id.as_deref(), Some("manifest-42"));
         assert_eq!(s.toasts.len(), 1);
     });
 }
 
 #[gpui::test]
-fn shown_error_site_logs_once_without_toast(cx: &mut TestAppContext) {
-    let session = quiet_session(cx);
+fn pr_guide_failure_logs_once_without_toast(cx: &mut TestAppContext) {
+    let (rt, _store, session) = shadow_session(cx);
     session.update(cx, |s, cx| {
-        s.start_named_sign_in("claude", "", cx);
-        assert!(s.last_error.is_some());
+        s.detach_store_feed();
+        s.refresh_pr_guide("", cx);
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
         assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
         assert!(s.toasts.is_empty());
     });
 }
 
 #[gpui::test]
-fn steer_without_active_turn_logs_once_with_one_toast(cx: &mut TestAppContext) {
+fn project_and_doc_forms_use_shown_while_direct_actions_toast(cx: &mut TestAppContext) {
+    let (rt, _store, session) = shadow_session(cx);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        s.docs_mark_verified_then(
+            "missing-proj",
+            "missing-doc",
+            "deadbeef",
+            Failure::shown,
+            cx,
+            |_, _, _| {},
+        );
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert!(s.toasts.is_empty());
+    });
+
+    let (rt, _store, session) = shadow_session(cx);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        s.docs_mark_verified("missing-proj", "missing-doc", "deadbeef", cx);
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert_eq!(s.toasts.len(), 1);
+    });
+
+    let (rt, _store, session) = shadow_session(cx);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        s.update_project_settings_with_callback(
+            "missing-proj".into(),
+            Some("New".into()),
+            None,
+            false,
+            None,
+            None,
+            false,
+            Vec::new(),
+            None,
+            cx,
+            |_, _, _| {},
+        );
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert!(s.toasts.is_empty());
+    });
+
+    let (rt, _store, session) = shadow_session(cx);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        s.toggle_project_archived("missing-proj".into(), true, cx);
+    });
+    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
+    session.read_with(cx, |s, _| {
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert_eq!(s.toasts.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn refused_before_sending_sites_are_not_logged(cx: &mut TestAppContext) {
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
+        s.start_named_sign_in("claude", "", cx);
+        assert!(s.last_error.is_some());
+        assert!(s.center.log.is_empty());
+        assert!(s.toasts.is_empty());
+    });
+
     let session = quiet_session(cx);
     session.update(cx, |s, cx| {
         let target = AgentTarget {
@@ -112,14 +230,29 @@ fn steer_without_active_turn_logs_once_with_one_toast(cx: &mut TestAppContext) {
         };
         s.steer_queue_item(&target, "item-1", cx);
         assert_eq!(s.last_error.as_deref(), Some("steer: no active turn"));
-        assert_eq!(s.center.log.len(), 1);
+        assert!(s.center.log.is_empty());
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(s.toasts[0].kind, ToastKind::Error);
     });
-}
 
-#[gpui::test]
-fn rename_mission_empty_title_shows_toast_without_logging(cx: &mut TestAppContext) {
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
+        let target = AgentTarget {
+            mission_id: "m-1".into(),
+            agent_id: "a-1".into(),
+            thread_id: "idle-thread".into(),
+        };
+        s.submit_pane_draft(&target, "hello", true, cx);
+        assert_eq!(s.last_error.as_deref(), Some(NO_TURN));
+        assert!(s.center.log.is_empty());
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(s.toasts[0].kind, ToastKind::Info);
+        assert_eq!(
+            s.toasts[0].detail.as_deref(),
+            Some("Your message is still in the composer")
+        );
+    });
+
     let session = quiet_session(cx);
     session.update(cx, |s, cx| {
         s.rename_mission("mission-1".into(), "   ".into(), cx);
@@ -130,23 +263,97 @@ fn rename_mission_empty_title_shows_toast_without_logging(cx: &mut TestAppContex
         assert!(s.center.log.is_empty());
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(s.toasts[0].title, "Thread title cannot be empty");
-        assert_eq!(s.toasts[0].kind, ToastKind::Error);
     });
 }
 
 #[gpui::test]
-fn refuse_steer_in_pane_logs_once_with_one_toast(cx: &mut TestAppContext) {
+fn answer_builder_error_and_stale_turn_are_not_logged_but_real_refusal_is(cx: &mut TestAppContext) {
     let session = quiet_session(cx);
     session.update(cx, |s, cx| {
-        let target = AgentTarget {
-            mission_id: "m-1".into(),
-            agent_id: "a-1".into(),
-            thread_id: "idle-thread".into(),
-        };
-        s.submit_pane_draft(&target, "hello", true, cx);
+        s.approve_model("", v1::ModelApprovalBinding::default(), cx);
         assert!(s.last_error.is_some());
-        assert_eq!(s.center.log.len(), 1);
+        assert!(s.center.log.is_empty());
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(s.toasts[0].kind, ToastKind::Error);
+    });
+
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
+        let stale = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::StaleTurn as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.report_submission_receipt("steer", stale, cx);
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("The turn changed, so your message was not sent")
+        );
+        assert!(s.center.log.is_empty());
+        assert_eq!(s.toasts.len(), 1);
+
+        let real = v1::Receipt {
+            phase: Some(v1::ReceiptPhase::Failed as i32),
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::InvalidArgument as i32),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.report_submission_receipt("send", real, cx);
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert_eq!(s.toasts.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn schedule_run_host_failure_is_not_logged_while_unconfirmed_is(cx: &mut TestAppContext) {
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
+        let failed = v1::ScheduledTask {
+            title: "Nightly".into(),
+            last_run_status: Some(v1::ScheduledTaskRunStatus::Failed as i32),
+            last_error: Some("branch missing".into()),
+            ..Default::default()
+        };
+        s.report_recorded_run(Some(&failed), cx);
+        assert!(
+            s.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Nightly"))
+        );
+        assert!(s.center.log.is_empty());
+        assert_eq!(s.toasts.len(), 1);
+    });
+
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
+        s.report_recorded_run(None, cx);
+        assert!(s.last_error.is_some());
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert_eq!(s.toasts.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn setup_choice_failure_keeps_status_notice(cx: &mut TestAppContext) {
+    let session = quiet_session(cx);
+    session.update(cx, |s, cx| {
+        s.status_notice = Some("Connecting…".into());
+        s.report_failure(
+            Failure::action("Couldn't save your setup choice: disk full", None)
+                .keep_status_notice(),
+            cx,
+        );
+        assert_eq!(s.status_notice.as_deref(), Some("Connecting…"));
+        assert!(s.last_error.is_some());
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert_eq!(s.toasts.len(), 1);
     });
 }

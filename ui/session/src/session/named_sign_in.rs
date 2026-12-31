@@ -233,7 +233,7 @@ impl DesktopSession {
             Ok(account) => account,
             Err(reason) => {
                 tracing::warn!(provider, reason, "no sign-in can start for this name");
-                self.report_failure(super::failures::Failure::shown(reason), cx);
+                self.report_failure(super::failures::Failure::input(reason), cx);
                 return;
             }
         };

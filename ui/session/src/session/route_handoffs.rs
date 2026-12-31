@@ -4,8 +4,9 @@ use gpui::Context;
 
 use super::{
     DesktopSession, HandoffTiming, ReceiptOutcome, StagedHandoff, ToastUndoAction,
-    classify_receipt, failures::Failure, format_receipt_issue, to_proto_apply_timing,
-    to_proto_context_policy,
+    classify_receipt,
+    failures::{Failure, client_error_failure},
+    format_receipt_issue, to_proto_apply_timing, to_proto_context_policy,
 };
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
@@ -162,12 +163,14 @@ impl DesktopSession {
                         }
                     }
                     Ok(Err(error)) => {
-                        let message = format!("switch route: {error}");
                         tracing::warn!(%error, action = "switch route", "mutation failed");
                         if !session.backend_queued_handoffs.contains_key(&agent_key) {
                             session.staged_handoffs.remove(&agent_key);
                         }
-                        session.report_failure(Failure::action(message, None), cx);
+                        let failure = client_error_failure("switch route", &error, |m| {
+                            Failure::action(m, None)
+                        });
+                        session.report_failure(failure, cx);
                     }
                     Err(join) => {
                         let message = format!("switch route: {join}");

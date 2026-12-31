@@ -297,7 +297,7 @@ impl DesktopSession {
             Ok(command) => command,
             Err(error) => {
                 let reason = format!("{}: {error}", sent.label());
-                self.report_failure(Failure::action(reason, None), cx);
+                self.report_failure(Failure::input(reason).with_toast(), cx);
                 return;
             }
         };
