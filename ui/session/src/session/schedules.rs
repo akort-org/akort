@@ -144,6 +144,7 @@ impl DesktopSession {
                 self.refresh_projects(cx);
             }
         } else {
+            self.note_navigation();
             cx.notify();
         }
     }

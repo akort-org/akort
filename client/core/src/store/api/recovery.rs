@@ -96,6 +96,21 @@ impl AkortStore {
         let store = self.clone();
         let recovery_id = recovery_id.to_owned();
         Box::pin(async move {
+            let batches = store
+                .inner
+                .client
+                .list_recovery_batches(v1::ListRecoveryBatchesRequest {
+                    window: Some(v1::Window {
+                        target: Some(store.target()),
+                        ..Default::default()
+                    }),
+                })
+                .await?;
+            if !batches.rows.iter().any(|b| b.recovery_id == recovery_id) {
+                return Err(crate::ClientError::NotFound(format!(
+                    "recovery {recovery_id}"
+                )));
+            }
             let mut unresolved = Vec::new();
             let mut token = String::new();
             loop {

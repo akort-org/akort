@@ -45,18 +45,23 @@ pub(super) fn render_recovery_banner(
         .filter(|((rid, _), _)| rid == &banner.recovery_id)
         .map(|(_, o)| o)
         .collect();
-    let drawer_open = session.recovery_drawer_open;
+    let drawer_open = session.open_recovery_drawer_id() == Some(banner.recovery_id.as_str());
     // Buttons belong to the batch they were painted for, so a click never reaches a newer one.
     let button_id = |name: &str| SharedString::from(format!("{name}-{}", banner.recovery_id));
+    let toggle_id = banner.recovery_id.clone();
     let resume_id = banner.recovery_id.clone();
     let dismiss_id = banner.recovery_id.clone();
     let banner_w = 560.0_f32.min((layout.window.w - 24.0).max(320.0));
     let x = (layout.window.w - banner_w - 16.0).max(8.0).round();
     let y = (layout.chrome.bottom() + 8.0).round();
-    let headline = format!(
-        "Connection restored · {} leads paused",
-        banner.unresolved_count
-    );
+    let headline = if banner.unresolved_count == 0 {
+        "Connection restored · all leads resumed".to_owned()
+    } else {
+        format!(
+            "Connection restored · {} leads paused",
+            banner.unresolved_count
+        )
+    };
 
     let mut card = div()
         .flex()
@@ -110,9 +115,12 @@ pub(super) fn render_recovery_banner(
                             .h(px(24.0))
                             .px(px(8.0))
                             .on_click(cx.listener(
-                                |s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = !s.recovery_drawer_open;
-                                    cx.notify();
+                                move |s, _: &ClickEvent, _, cx| {
+                                    if s.open_recovery_drawer_id() == Some(toggle_id.as_str()) {
+                                        s.close_recovery_drawer(cx);
+                                    } else {
+                                        s.open_recovery_drawer(toggle_id.clone(), cx);
+                                    }
                                 },
                             )),
                         )
@@ -126,7 +134,7 @@ pub(super) fn render_recovery_banner(
                             .text_color(theme::RECONNECT)
                             .on_click(cx.listener(
                                 move |s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = true;
+                                    s.open_recovery_drawer(resume_id.clone(), cx);
                                     s.resume_all_recovery(&resume_id, cx);
                                 },
                             )),
@@ -136,7 +144,7 @@ pub(super) fn render_recovery_banner(
                                 .h(px(24.0))
                                 .px(px(8.0))
                                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = false;
+                                    s.close_recovery_drawer(cx);
                                     s.dismiss_recovery_banner(&dismiss_id, cx);
                                 })),
                         ),

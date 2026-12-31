@@ -4,11 +4,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub use akort_client::ActivityMarks;
+use akort_client::InterestPhase;
 use gpui::Context;
 
 use super::exposure::ExposureState;
 use super::updates::UpdateRefreshState;
-use super::{DesktopSession, Failure, ManagementView, PanelTab, SettingsAnchor, SettingsPage};
+use super::{
+    DesktopSession, Failure, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
+    interest_live_at_least,
+};
 use crate::command_center::{Action, EventKey, Jump};
 
 #[cfg(test)]
@@ -42,12 +46,23 @@ pub struct ExposedRows {
     pub events: BTreeSet<EventKey>,
 }
 
+/// An agent jump waiting for its thread's tree interest to finish loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAgentJump {
+    pub mission_id: String,
+    pub agent_id: String,
+    pub navigation_gen: u64,
+    pub min_tree_gen: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandCenter {
     pub drawer_open: bool,
     pub view: CommandCenterView,
     pub project: Option<String>,
     pub reveal_request: Option<String>,
+    pub pending_agent_jump: Option<PendingAgentJump>,
+    pub recovery_drawer_batch: Option<String>,
     /// Replaced only when an entry changes, so that caches can compare the pointer; `marks` too.
     pub log: Arc<Vec<DeviceLogEntry>>,
     pub next_log_id: u64,
@@ -97,10 +112,20 @@ impl DesktopSession {
     pub fn run_action(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
             Action::CancelImport(id) => {
-                let _ = self.cancel_history_import(&id, cx);
+                if !self.cancel_history_import(&id, cx) {
+                    self.report_failure(
+                        Failure::action("Import can no longer be cancelled", None),
+                        cx,
+                    );
+                }
             }
             Action::RetryImport(id) => {
-                let _ = self.retry_history_import(&id, cx);
+                if !self.retry_history_import(&id, cx) {
+                    self.report_failure(
+                        Failure::action("Import can no longer be retried", None),
+                        cx,
+                    );
+                }
             }
             Action::StageUpdate(version) => self.stage_update(&version, cx),
             Action::CancelUpdate => self.cancel_update(None, cx),
@@ -116,6 +141,7 @@ impl DesktopSession {
     }
 
     pub fn jump(&mut self, target: Jump, cx: &mut Context<Self>) {
+        self.center.pending_agent_jump = None;
         match target {
             Jump::Thread(mission_id) => {
                 if !self.snapshot.missions.contains_key(&mission_id) {
@@ -132,14 +158,34 @@ impl DesktopSession {
                     self.report_failure(Failure::action("Agent is no longer available", None), cx);
                     return;
                 }
-                if let Some(resolved) = self.resolve_agent_target(&agent_id) {
-                    self.open_agent_inline(resolved, cx);
-                } else if self.active_mission_id != mission_id {
-                    self.select_mission(mission_id, cx);
-                    self.request_reveal_agent(agent_id, cx);
-                } else {
-                    self.report_failure(Failure::action("Agent is no longer available", None), cx);
+                let prev_tree_gen = self.snapshot.interest("tree").map_or(0, |i| i.generation);
+                let switched = self.active_mission_id != mission_id;
+                if switched {
+                    self.select_mission(mission_id.clone(), cx);
                 }
+                if let Some(resolved) = self
+                    .resolve_agent_target(&agent_id)
+                    .filter(|target| target.mission_id == mission_id)
+                {
+                    self.open_agent_inline(resolved, cx);
+                    return;
+                }
+                if !switched && self.mission_tree_loaded(&mission_id, 0) {
+                    self.report_failure(Failure::action("Agent is no longer available", None), cx);
+                    return;
+                }
+                let min_tree_gen = if switched {
+                    prev_tree_gen.saturating_add(1)
+                } else {
+                    prev_tree_gen
+                };
+                self.center.pending_agent_jump = Some(PendingAgentJump {
+                    mission_id,
+                    agent_id,
+                    navigation_gen: self.navigation_gen,
+                    min_tree_gen,
+                });
+                self.watch_pending_agent_jump(min_tree_gen, cx);
             }
             Jump::Pr { mission_id, pr_id } => {
                 let mission_ok =
@@ -183,21 +229,14 @@ impl DesktopSession {
                 self.open_request(&request_id, cx);
             }
             Jump::Recovery(recovery_id) => {
-                let open = self
-                    .snapshot
-                    .recovery_batches
-                    .get(&recovery_id)
-                    .is_some_and(|batch| batch.unresolved_count > 0);
-                if !open {
+                if !self.snapshot.recovery_batches.contains_key(&recovery_id) {
                     self.report_failure(
                         Failure::action("Recovery batch is no longer available", None),
                         cx,
                     );
                     return;
                 }
-                self.center.drawer_open = false;
-                self.recovery_drawer_open = true;
-                cx.notify();
+                self.open_recovery_drawer(recovery_id, cx);
             }
             Jump::Imports => self.open_import_modal(cx),
             Jump::Updates => {
@@ -205,5 +244,76 @@ impl DesktopSession {
             }
             Jump::Accounts => self.open_settings(SettingsPage::Accounts, cx),
         }
+    }
+
+    fn mission_tree_loaded(&self, mission_id: &str, min_tree_gen: u64) -> bool {
+        let Some(mission) = self.snapshot.missions.get(mission_id) else {
+            return false;
+        };
+        interest_live_at_least(&self.snapshot, "tree", min_tree_gen)
+            && (mission.root_id.is_empty() || self.snapshot.agents.contains_key(&mission.root_id))
+    }
+
+    fn tree_interest_failed(&self, min_tree_gen: u64) -> bool {
+        self.snapshot.interest("tree").is_some_and(|i| {
+            i.generation >= min_tree_gen && matches!(i.phase, InterestPhase::Failed(_))
+        })
+    }
+
+    fn watch_pending_agent_jump(&mut self, min_tree_gen: u64, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let handle = self.rt.spawn(async move {
+            let _ = store
+                .wait_for(move |s| {
+                    interest_live_at_least(s, "tree", min_tree_gen)
+                        || s.interest("tree").is_some_and(|i| {
+                            i.generation >= min_tree_gen
+                                && matches!(i.phase, InterestPhase::Failed(_))
+                        })
+                })
+                .await;
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = handle.await;
+            this.update(cx, |session, cx| {
+                session.receive_store_snapshot(session.store.snapshot(), cx);
+                session.settle_pending_agent_jump(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Resolves a queued agent jump once its thread's tree has loaded; returns true if handled or cancelled.
+    pub fn settle_pending_agent_jump(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pending) = self.center.pending_agent_jump.clone() else {
+            return false;
+        };
+        if pending.navigation_gen != self.navigation_gen
+            || pending.mission_id != self.active_mission_id
+        {
+            self.center.pending_agent_jump = None;
+            return true;
+        }
+        if !self.snapshot.missions.contains_key(&pending.mission_id)
+            || self.tree_interest_failed(pending.min_tree_gen)
+        {
+            self.center.pending_agent_jump = None;
+            self.report_failure(Failure::action("Agent is no longer available", None), cx);
+            return true;
+        }
+        if !self.mission_tree_loaded(&pending.mission_id, pending.min_tree_gen) {
+            return false;
+        }
+        self.center.pending_agent_jump = None;
+        if let Some(resolved) = self
+            .resolve_agent_target(&pending.agent_id)
+            .filter(|target| target.mission_id == pending.mission_id)
+        {
+            self.open_agent_inline(resolved, cx);
+        } else {
+            self.report_failure(Failure::action("Agent is no longer available", None), cx);
+        }
+        true
     }
 }
