@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use gpui::Context;
 
-use super::{DesktopSession, failures::Failure};
+use super::{
+    DesktopSession,
+    failures::{ErrorOwner, Failure},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuideLoad {
@@ -43,22 +46,20 @@ impl DesktopSession {
         {
             return;
         }
-        let previous_error = self
-            .pr_guide_fetches
-            .insert(
-                key.clone(),
-                GuideFetch {
-                    load: GuideLoad::Loading,
-                    refetch: false,
-                },
-            )
-            .and_then(|fetch| match fetch.load {
-                GuideLoad::Failed(reason) => Some(format!("refresh PR guide: {reason}")),
-                GuideLoad::Loading | GuideLoad::Loaded => None,
-            });
+        self.pr_guide_fetches.insert(
+            key.clone(),
+            GuideFetch {
+                load: GuideLoad::Loading,
+                refetch: false,
+            },
+        );
         cx.notify();
         let handle = self.rt.spawn(self.store.review_guide(pr_id));
         let pr_id = pr_id.to_owned();
+        let owner = ErrorOwner::PrGuide {
+            environment_id: key.0.clone(),
+            pr_id: pr_id.clone(),
+        };
         cx.spawn(async move |this, cx| {
             let load = match handle.await {
                 Ok(Ok(listed)) if listed.rows.is_empty() && !listed.complete => {
@@ -73,14 +74,11 @@ impl DesktopSession {
                     GuideLoad::Failed(reason) => {
                         tracing::warn!(%reason, %pr_id, "PR guide request failed");
                         session.report_failure(
-                            Failure::shown(format!("refresh PR guide: {reason}")),
+                            Failure::shown(format!("refresh PR guide: {reason}")).with_owner(owner),
                             cx,
                         );
                     }
-                    _ if previous_error.is_some() && session.last_error == previous_error => {
-                        session.clear_last_error();
-                    }
-                    _ => {}
+                    _ => session.clear_error_of(&owner),
                 }
                 session.apply_store_snapshot(session.store.snapshot(), cx);
                 let refetch = session

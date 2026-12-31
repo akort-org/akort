@@ -1,5 +1,6 @@
 //! Intercepting client for `sites.rs` so tests prove calls reached the client and can inject host failures.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -9,12 +10,17 @@ use akort_client::{
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use gpui::{AppContext as _, Entity, TestAppContext};
+use parking_lot::Mutex;
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::session::{DesktopSession, bootstrap_store};
 use crate::test_support::test_runtime;
 use crate::v1;
+
+pub(super) type ScheduleReply =
+    oneshot::Receiver<Result<v1::ListScheduledTasksResponse, ClientError>>;
 
 #[derive(Default)]
 pub(super) struct SiteFaults {
@@ -23,6 +29,7 @@ pub(super) struct SiteFaults {
     pub(super) guide_calls: AtomicUsize,
     pub(super) refuse_edit_queue: AtomicBool,
     pub(super) fail_guide: AtomicBool,
+    pub(super) schedule_replies: Mutex<VecDeque<ScheduleReply>>,
 }
 
 struct InterceptingClient {
@@ -76,6 +83,17 @@ macro_rules! forward {
                 return Box::pin(async { Err(ClientError::Transport("offline".into())) });
             }
             self.inner.list_review_guide(request)
+        }
+    };
+    (list_scheduled_tasks, $req:ident, $resp:ident) => {
+        fn list_scheduled_tasks(&self, request: v1::$req) -> Rpc<v1::$resp> {
+            if let Some(rx) = self.faults.schedule_replies.lock().pop_front() {
+                return Box::pin(async move {
+                    rx.await
+                        .unwrap_or_else(|_| Err(ClientError::Transport("dropped".into())))
+                });
+            }
+            self.inner.list_scheduled_tasks(request)
         }
     };
     ($method:ident, $req:ident, $resp:ident) => {

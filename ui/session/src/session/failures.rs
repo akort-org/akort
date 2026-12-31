@@ -11,18 +11,44 @@ use crate::command_center::Action;
 #[cfg(test)]
 mod tests;
 
+/// Identifies the operation and target that produced a `last_error`, so only a later success or dismissal of the same operation clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorOwner {
+    ScheduledTaskList,
+    PrGuide {
+        environment_id: String,
+        pr_id: String,
+    },
+    DetailsAction {
+        mission_id: String,
+        tab: &'static str,
+        key: String,
+    },
+    PlanReconcile {
+        mission_id: String,
+        node_id: String,
+    },
+}
+
 /// Readable everywhere, writable only in this module.
 #[derive(Debug)]
-pub struct LastError(Option<String>);
+pub struct LastError {
+    text: Option<String>,
+    owner: Option<ErrorOwner>,
+}
 
 impl LastError {
     pub(super) fn none() -> Self {
-        Self(None)
+        Self {
+            text: None,
+            owner: None,
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_for_test(&mut self, error: Option<String>) {
-        self.0 = error;
+        self.text = error;
+        self.owner = None;
     }
 }
 
@@ -30,13 +56,13 @@ impl Deref for LastError {
     type Target = Option<String>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.text
     }
 }
 
 impl PartialEq<Option<String>> for LastError {
     fn eq(&self, other: &Option<String>) -> bool {
-        self.0 == *other
+        self.text == *other
     }
 }
 
@@ -57,6 +83,7 @@ pub struct Failure {
     pub log: bool,
     pub manifest_id: Option<String>,
     pub action: Option<Action>,
+    pub owner: Option<ErrorOwner>,
 }
 
 impl Failure {
@@ -70,6 +97,7 @@ impl Failure {
             log: true,
             manifest_id: None,
             action: None,
+            owner: None,
         }
     }
 
@@ -83,6 +111,7 @@ impl Failure {
             log: true,
             manifest_id: None,
             action: None,
+            owner: None,
         }
     }
 
@@ -96,6 +125,7 @@ impl Failure {
             log: true,
             manifest_id: None,
             action: None,
+            owner: None,
         }
     }
 
@@ -109,6 +139,7 @@ impl Failure {
             log: false,
             manifest_id: None,
             action: None,
+            owner: None,
         }
     }
 
@@ -129,6 +160,11 @@ impl Failure {
 
     pub fn with_action(mut self, action: Action) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    pub fn with_owner(mut self, owner: ErrorOwner) -> Self {
+        self.owner = Some(owner);
         self
     }
 
@@ -160,7 +196,15 @@ pub(super) fn client_error_failure(
 
 impl DesktopSession {
     pub fn clear_last_error(&mut self) {
-        self.last_error.0 = None;
+        self.last_error.text = None;
+        self.last_error.owner = None;
+    }
+
+    /// Clears `last_error` only when it belongs to `owner`.
+    pub fn clear_error_of(&mut self, owner: &ErrorOwner) {
+        if self.last_error.owner.as_ref() == Some(owner) {
+            self.clear_last_error();
+        }
     }
 
     /// The one entry point for failures: sets the inline error, writes the log and decides on the toast.
@@ -178,7 +222,8 @@ impl DesktopSession {
             if failure.clear_status_notice {
                 self.status_notice = None;
             }
-            self.last_error.0 = Some(failure.inline_text());
+            self.last_error.text = Some(failure.inline_text());
+            self.last_error.owner = failure.owner.clone();
         }
         let row = failure.log.then(|| {
             let logged = self.center.log_failure(&failure, at_ms);

@@ -5,7 +5,7 @@ use gpui::Context;
 
 use super::{
     DesktopSession, ManagementView, ReceiptOutcome, SCHEDULE_CREATE_BUSY_KEY, classify_receipt,
-    failures::{Failure, client_error_failure},
+    failures::{ErrorOwner, Failure, client_error_failure},
     settled,
 };
 use crate::v1;
@@ -68,11 +68,7 @@ impl DesktopSession {
 
     pub fn refresh_scheduled_tasks(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         const LABEL: &str = "refresh scheduled tasks";
-        let previous_error = self
-            .schedules_ui
-            .list_error
-            .take()
-            .map(|reason| format!("{LABEL}: {reason}"));
+        self.schedules_ui.list_error = None;
         cx.notify();
         let is_full_list = project_id.is_none();
         let handle = self
@@ -86,13 +82,14 @@ impl DesktopSession {
             };
             this.update(cx, |session, cx| {
                 match &failure {
-                    None if previous_error.is_some() && session.last_error == previous_error => {
-                        session.clear_last_error();
-                    }
-                    None => {}
+                    None => session.clear_error_of(&ErrorOwner::ScheduledTaskList),
                     Some(reason) => {
                         tracing::warn!(%reason, action = LABEL, "schedule list request failed");
-                        session.report_failure(Failure::shown(format!("{LABEL}: {reason}")), cx);
+                        session.report_failure(
+                            Failure::shown(format!("{LABEL}: {reason}"))
+                                .with_owner(ErrorOwner::ScheduledTaskList),
+                            cx,
+                        );
                     }
                 }
                 session.schedules_ui.is_listed |= is_full_list && failure.is_none();

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gpui::{Entity, TestAppContext};
 
-use super::{Failure, FailureToast};
+use super::{ErrorOwner, Failure, FailureToast};
 use crate::command_center::Jump;
 use crate::session::notice_log::MAX_LOG_ENTRIES;
 use crate::session::{DesktopSession, ToastKind};
@@ -159,4 +159,34 @@ fn an_error_toast_leaves_after_eight_seconds_but_not_while_hovered(cx: &mut Test
     assert_eq!(shown(cx), 1, "three of its eight seconds were left");
     wait(cx, Duration::from_millis(200));
     assert_eq!(shown(cx), 0);
+}
+
+#[gpui::test]
+fn clear_error_of_clears_only_the_matching_owner(cx: &mut TestAppContext) {
+    let session = quiet_session(cx);
+    let a = ErrorOwner::PrGuide {
+        environment_id: "local".into(),
+        pr_id: "pr-a".into(),
+    };
+    let b = ErrorOwner::PrGuide {
+        environment_id: "local".into(),
+        pr_id: "pr-b".into(),
+    };
+    session.update(cx, |s, cx| {
+        s.report_failure(Failure::shown("offline").with_owner(a.clone()), cx);
+        s.report_failure(Failure::shown("offline").with_owner(b.clone()), cx);
+        s.clear_error_of(&a);
+        assert_eq!(s.last_error.as_deref(), Some("offline"));
+        s.clear_error_of(&b);
+        assert_eq!(s.last_error, None);
+
+        s.report_failure(Failure::shown("offline").with_owner(a.clone()), cx);
+        s.report_failure(Failure::shown("offline"), cx);
+        s.clear_error_of(&a);
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("offline"),
+            "an unowned failure replaces the previous owner"
+        );
+    });
 }

@@ -147,3 +147,31 @@ fn a_cut_node_list_says_so_in_both_tabs() {
     }
     h.close();
 }
+
+#[test]
+fn details_action_retry_clears_last_error_after_visiting_another_mission() {
+    let mut h = open(true);
+    show(&mut h, "details-tab-Ownership");
+    h.scripts.release_files.fail("blocked");
+    h.click(RELEASE);
+    h.redraw();
+    let error = h.session.read_with(&h.vcx, |s, _| s.last_error.clone());
+    assert!(error.as_deref().is_some_and(|e| e.contains("blocked")));
+
+    // Visiting another mission drops `slot.action_error` for MISSION_LIVE.
+    h.change(|s| s.active_mission_id = "mission-other".to_owned());
+    h.redraw();
+    h.change(|s| s.active_mission_id = MISSION_LIVE.to_owned());
+    h.redraw();
+
+    h.scripts.release_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Accepted as i32),
+        ..Default::default()
+    });
+    h.click(RELEASE);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+    });
+    h.close();
+}

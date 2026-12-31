@@ -18,7 +18,9 @@ use slot::{Due, Slot};
 
 use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::form::notice;
-use akort_ui_session::session::{DesktopSession, Failure, ReceiptOutcome, classify_receipt};
+use akort_ui_session::session::{
+    DesktopSession, ErrorOwner, Failure, ReceiptOutcome, classify_receipt,
+};
 
 /// One tab's data: what to fetch and where it is kept.
 pub(super) trait Feed: Sized + Send + Sync + 'static {
@@ -140,9 +142,15 @@ pub(super) fn act<F: Feed>(
     if slot.busy.is_some() {
         return;
     }
-    slot.busy = Some(key.into());
-    let previous_error = slot.action_error.take();
+    let key = key.into();
+    slot.busy = Some(key.clone());
+    slot.action_error = None;
     let mission_id = slot.mission_id.clone();
+    let owner = ErrorOwner::DetailsAction {
+        mission_id: mission_id.clone(),
+        tab: F::NOUN,
+        key,
+    };
     let task = session.rt.spawn(session.store.submit(command));
     cx.notify();
     cx.spawn(async move |this, cx| {
@@ -159,9 +167,9 @@ pub(super) fn act<F: Feed>(
         this.update(cx, |session, cx| {
             if let Some(reason) = &error {
                 tracing::warn!(%reason, action = label, "details action failed");
-                session.report_failure(Failure::shown(reason.clone()), cx);
-            } else if previous_error.is_some() && session.last_error == previous_error {
-                session.clear_last_error();
+                session.report_failure(Failure::shown(reason.clone()).with_owner(owner), cx);
+            } else {
+                session.clear_error_of(&owner);
             }
             let slot = self::slot::<F>(cx);
             slot.busy = None;

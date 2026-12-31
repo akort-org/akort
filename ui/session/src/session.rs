@@ -102,7 +102,7 @@ pub use events::SessionEvent;
 pub use exposure::{
     ExposureState, RecentOnScreen, RecentSurface, UnseenFailures, is_row_on_screen,
 };
-pub use failures::{Failure, FailureToast, LastError};
+pub use failures::{ErrorOwner, Failure, FailureToast, LastError};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
     WorkspaceImportPlan,

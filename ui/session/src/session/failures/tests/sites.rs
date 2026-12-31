@@ -12,7 +12,7 @@ use gpui::TestAppContext;
 use super::quiet_session;
 use crate::composer::delivery::NO_TURN;
 use crate::session::failures::Failure;
-use crate::session::{AgentTarget, QueueItemBase, ToastKind};
+use crate::session::{AgentTarget, GuideLoad, QueueItemBase, ToastKind};
 use crate::test_support::{shadow_session, wait_until};
 use crate::v1;
 use client::intercepted_session;
@@ -220,6 +220,82 @@ fn pr_guide_failure_logs_once_without_toast(cx: &mut TestAppContext) {
         assert_eq!(s.center.log.len(), 1);
         assert_eq!(s.center.log[0].times, 1);
         assert!(s.toasts.is_empty());
+    });
+}
+
+#[gpui::test]
+fn overlapping_schedule_list_refresh_clears_earlier_failure(cx: &mut TestAppContext) {
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    let (tx1, rx1) = tokio::sync::oneshot::channel();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    {
+        let mut replies = env.faults.schedule_replies.lock();
+        replies.push_back(rx1);
+        replies.push_back(rx2);
+    }
+
+    env.session.update(cx, |s, cx| {
+        s.refresh_scheduled_tasks(None, cx);
+        s.refresh_scheduled_tasks(None, cx);
+    });
+    tx1.send(Err(ClientError::Transport("offline".into())))
+        .expect("fail first refresh");
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.last_error.is_some()
+    });
+
+    tx2.send(Ok(v1::ListScheduledTasksResponse::default()))
+        .expect("succeed second refresh");
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.schedules_ui.is_listed && s.schedules_ui.list_error.is_none()
+    });
+    env.session.read_with(cx, |s, _| {
+        assert_eq!(s.last_error, None);
+    });
+}
+
+#[gpui::test]
+fn pr_guide_success_does_not_clear_another_pr_guides_same_text_error(cx: &mut TestAppContext) {
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    env.faults.fail_guide.store(true, Ordering::SeqCst);
+
+    env.session
+        .update(cx, |s, cx| s.refresh_pr_guide("pr-a", cx));
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        matches!(s.pr_guide_load("pr-a"), Some(GuideLoad::Failed(_)))
+    });
+    env.session
+        .update(cx, |s, cx| s.refresh_pr_guide("pr-b", cx));
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        matches!(s.pr_guide_load("pr-b"), Some(GuideLoad::Failed(_)))
+    });
+    let expected = env
+        .session
+        .read_with(cx, |s, _| s.last_error.clone().expect("pr-b error shown"));
+
+    env.faults.fail_guide.store(false, Ordering::SeqCst);
+    env.session
+        .update(cx, |s, cx| s.refresh_pr_guide("pr-a", cx));
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.pr_guide_load("pr-a") == Some(&GuideLoad::Loaded)
+    });
+    env.session.read_with(cx, |s, _| {
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some(expected.as_str()),
+            "pr-a's success must not clear pr-b's error"
+        );
+    });
+
+    env.session
+        .update(cx, |s, cx| s.refresh_pr_guide("pr-b", cx));
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.pr_guide_load("pr-b") == Some(&GuideLoad::Loaded)
+    });
+    env.session.read_with(cx, |s, _| {
+        assert_eq!(s.last_error, None);
     });
 }
 

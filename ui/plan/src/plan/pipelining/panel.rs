@@ -107,11 +107,13 @@ fn notices(
     if let Some((node_id, message)) = refused {
         let title = plan_node_title_by_id(session, &node_id);
         let mission_id = mission_id.to_owned();
+        let owner = super::reconcile_error_owner(&mission_id, &node_id);
         let dismiss = components::ghost_button("plan-reconcile-dismiss", "Dismiss").on_click(
-            cx.listener(move |_, _: &ClickEvent, _, cx| {
+            cx.listener(move |session, _: &ClickEvent, _, cx| {
                 if let Some(state) = self::state(&mission_id, cx) {
                     state.refused = None;
                 }
+                session.clear_error_of(&owner);
                 cx.notify();
             }),
         );
