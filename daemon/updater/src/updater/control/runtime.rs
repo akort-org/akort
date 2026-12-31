@@ -30,9 +30,8 @@ pub struct ActiveStageHandle {
     pub by: DownloadBy,
     #[doc(hidden)]
     pub identity: CandidateIdentity,
-    /// Set by the transaction of the cancel that ends it, and taken back if that rolls back.
-    #[doc(hidden)]
-    pub is_cancelled: bool,
+    /// The last cancel meant for it, which may still roll back; ask the proof.
+    pub(super) cancel: Option<CommitProof>,
     /// Set by its begin transaction, before which it may not touch a file.
     pub(super) has_begun: bool,
     #[doc(hidden)]
@@ -96,6 +95,14 @@ impl RuntimeInner {
     #[doc(hidden)]
     pub fn is_live(&self, attempt: &StageAttempt) -> bool {
         self.live_attempts.contains_key(&attempt.attempt_id)
+    }
+}
+
+impl ActiveStageHandle {
+    /// Under the projection's lock no transaction is open, so every cancel it can meet has ended.
+    #[doc(hidden)]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CommitProof::has_committed)
     }
 }
 
@@ -307,9 +314,9 @@ type StageLease = (
 pub struct SlotTaken {
     #[doc(hidden)]
     pub is_same_download: bool,
-    /// It was cancelled and is about to stop.
+    /// The last cancel meant for it; if that committed, it is about to stop.
     #[doc(hidden)]
-    pub is_cancelled: bool,
+    pub cancel: Option<CommitProof>,
     #[doc(hidden)]
     pub done_rx: watch::Receiver<bool>,
 }
@@ -325,8 +332,8 @@ pub fn try_begin_stage(
     let mut guard = rt.inner.lock();
     if let Some(existing) = guard.active_stage.as_ref() {
         return Err(SlotTaken {
-            is_same_download: existing.identity == identity && !existing.is_cancelled,
-            is_cancelled: existing.is_cancelled,
+            is_same_download: existing.identity == identity,
+            cancel: existing.cancel.clone(),
             done_rx: existing.done_rx.clone(),
         });
     }
@@ -342,7 +349,7 @@ pub fn try_begin_stage(
         id,
         by,
         identity,
-        is_cancelled: false,
+        cancel: None,
         has_begun: false,
         progress_rx,
         cancel_tx,
@@ -395,23 +402,32 @@ pub async fn cancel_active_stage(state_dir: &Path, cancelled: &CancelledDownload
 }
 
 /// Tells whether the transaction it was made in was committed, whatever is written later.
+#[derive(Clone)]
 #[doc(hidden)]
-pub struct CommitProof(oneshot::Receiver<()>);
+pub struct CommitProof(watch::Receiver<bool>);
 
 impl CommitProof {
-    /// A rollback runs the hook, which sends; only a commit drops it unrun.
-    fn of(tx: &mut Tx) -> Self {
-        let (rolled_back, proof) = oneshot::channel();
+    /// A rollback runs the hook, which says so; only a commit drops it unrun.
+    pub(super) fn of(tx: &mut Tx) -> Self {
+        let (is_rolled_back, proof) = watch::channel(false);
         tx.on_rollback(move || {
-            let _ = rolled_back.send(());
+            is_rolled_back.send_replace(true);
         });
         Self(proof)
     }
 
-    /// Resolves once that transaction has ended.
+    /// False while the transaction is open. The end of the channel is read first, because the verdict comes before it.
+    pub(super) fn has_committed(&self) -> bool {
+        self.0.has_changed().is_err() && !*self.0.borrow()
+    }
+
+    /// Resolves once that transaction has ended; never wait for it with a lock or in a transaction.
     #[doc(hidden)]
-    pub async fn is_committed(self) -> bool {
-        self.0.await.is_err()
+    pub async fn is_committed(mut self) -> bool {
+        self.0
+            .wait_for(|is_rolled_back| *is_rolled_back)
+            .await
+            .is_err()
     }
 }
 

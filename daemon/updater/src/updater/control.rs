@@ -107,6 +107,10 @@ pub struct UpdaterRuntimeOverrides {
     pub activation_hook: Option<ActivationHook>,
     /// Notified once a concurrent `StageUpdate` has joined the active stage's completion watch.
     pub stage_join_probe: Option<Arc<tokio::sync::Notify>>,
+    /// Holds a manual download that has read the state, before it looks for a cancel or the slot.
+    pub manual_admitted_gate: Option<Arc<UpdaterGate>>,
+    /// Runs in the transaction of a cancel once it has marked its downloads.
+    pub cancel_marked_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Holds a manual download that has the slot, before its begin transaction.
     pub slot_taken_gate: Option<Arc<UpdaterGate>>,
     /// Holds a manual download after its begin transaction, before it touches a file.
@@ -284,16 +288,16 @@ pub fn record_daemon_activation_outcome(
         .or(state.staged.as_ref().map(|staged| staged.version.as_str()));
     let now_ms = chrono::Utc::now().timestamp_millis();
     UpdateOutcome::of_update(update_id, kind, version, now_ms).save(sql)?;
-    state.phase = phase as i32;
-    if outcome == DaemonActivationOutcome::Completed {
+    let is_completed = outcome == DaemonActivationOutcome::Completed;
+    let version = version.map(str::to_owned).filter(|_| !is_completed);
+    if is_completed {
         state.available = None;
         state.staged = None;
     }
-    state.progress = None;
+    state.claim(phase, version.as_deref(), None, error.map(str::to_owned));
     state.active_update_id = None;
     state.pending_target = None;
     state.pending_daemon_activation = None;
-    state.last_error = error.map(str::to_owned);
     state.revision += 1;
     let encoded = serde_json::to_string(&state)?;
     storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)?;
@@ -507,6 +511,9 @@ pub use saved_state::{check_saved_state, read_committed_state_from_path};
 pub mod test_support;
 
 mod attempt;
+#[cfg(test)]
+mod cancel_tests;
+mod claim;
 mod commands;
 mod gate;
 mod handoff;
@@ -521,6 +528,7 @@ mod tests;
 pub use attempt::{
     LiveAttempt, StageAttempt, StageEnd, begin_stage_attempt, end_stage_attempt, read_stage_attempt,
 };
+pub use claim::PhaseClaim;
 pub use commands::{
     apply_update, cancel_update, check_for_update, set_update_policy, stage_update,
 };

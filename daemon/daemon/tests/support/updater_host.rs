@@ -128,7 +128,11 @@ impl ReleaseServer {
         let served = Arc::clone(&published);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(answer(stream, Arc::clone(&served)));
+                // Longer than any wait of a test; a test that gave up leaves no connection behind.
+                tokio::spawn(tokio::time::timeout(
+                    3 * LIMIT,
+                    answer(stream, Arc::clone(&served)),
+                ));
             }
         });
         Self {
@@ -251,9 +255,8 @@ async fn answer(mut stream: TcpStream, published: Arc<Mutex<Published>>) -> std:
     stream.write_all(first).await?;
     stream.flush().await?;
     if let Serve::HalfUntil(mut open) | Serve::HalfThenHangUp(mut open) = serve.clone() {
-        // Longer than any wait of a test; a test that gave up leaves nobody behind.
-        let opened = tokio::time::timeout(3 * LIMIT, open.wait_for(|open| *open)).await;
-        if !matches!(opened, Ok(Ok(_))) || matches!(serve, Serve::HalfThenHangUp(_)) {
+        let opened = open.wait_for(|open| *open).await.is_ok();
+        if !opened || matches!(serve, Serve::HalfThenHangUp(_)) {
             return Ok(());
         }
     }

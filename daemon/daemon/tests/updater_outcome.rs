@@ -259,7 +259,10 @@ async fn every_write_of_updater_state_is_one_signal_for_the_owner() {
 fn saved_outcome(state_dir: &Path) -> (Option<String>, Option<String>) {
     let conn = Connection::open(state_dir.join(DATABASE_FILE)).expect("open db");
     let read = |key| read_meta(&conn, key).expect("meta");
-    (read("updater.outcome"), read("updater.journaled_outcome"))
+    (
+        read("updater.unjournaled_outcomes"),
+        read("updater.journaled_outcome"),
+    )
 }
 
 #[tokio::test]
@@ -298,6 +301,50 @@ async fn a_restored_backup_takes_outcome_key_and_row_back_together() {
     daemon.shutdown();
 }
 
+async fn set_floor(daemon: &AkortDaemon, value: &'static str) {
+    let set = daemon.host(move |tx| {
+        set_meta(tx.sql, "activity.evicted_through", value).expect("floor");
+        Ok(())
+    });
+    set.await.expect("host").expect("set");
+}
+
+#[tokio::test]
+async fn a_restored_backup_takes_the_waiting_outcomes_and_their_rows_back_together() {
+    let dir = TempDir::new("backup-waiting");
+    let (db, backup) = (dir.0.join(DATABASE_FILE), dir.0.join("backup.sqlite3"));
+    let daemon = open_daemon(&dir.0);
+    set_floor(&daemon, "forty").await;
+    let ends = [
+        ("upd-1", DaemonActivationOutcome::Failed),
+        ("upd-2", DaemonActivationOutcome::RolledBack),
+    ];
+    for (id, outcome) in ends {
+        seed(&daemon, draining(id)).await;
+        assert!(End::Daemon(outcome).run(&daemon, id).await);
+    }
+    assert_eq!(rows_of(&daemon), []);
+    daemon.shutdown();
+    checkpoint_and_snapshot_db(&db, &backup).expect("back up");
+    let waiting = saved_outcome(&dir.0);
+
+    let both = [failed(VERSION), (UpdateRolledBack, VERSION.to_owned())];
+    for round in 0..2 {
+        let daemon = open_daemon(&dir.0);
+        set_floor(&daemon, "0").await;
+        daemon.shutdown();
+        let daemon = open_daemon(&dir.0);
+        assert_eq!(rows_of(&daemon), both, "round {round}");
+        daemon.shutdown();
+        assert_eq!(saved_outcome(&dir.0).0.as_deref(), Some("[]"));
+        for sidecar in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.0.join(format!("{DATABASE_FILE}{sidecar}")));
+        }
+        std::fs::copy(&backup, &db).expect("restore");
+        assert_eq!(saved_outcome(&dir.0), waiting);
+    }
+}
+
 #[tokio::test]
 async fn an_end_that_cannot_be_journaled_for_a_storage_error_changes_nothing() {
     const REFUSE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON meta WHEN NEW.key = 'updater.journaled_outcome' BEGIN SELECT RAISE(ABORT, 'refused'); END;";
@@ -316,7 +363,7 @@ async fn an_end_that_cannot_be_journaled_for_a_storage_error_changes_nothing() {
     within("a refused end", ended).await.expect_err("refused");
     let read = internal::read_sql(&daemon, |sql| {
         let state = akort_daemon_updater::updater::control::read_persisted_state(sql)?;
-        Ok((state, read_meta(sql, "updater.outcome")?))
+        Ok((state, read_meta(sql, "updater.unjournaled_outcomes")?))
     });
     let (state, saved) = within("the state", read).await.expect("state");
     assert_eq!(phase_of(&state), v1::UpdatePhase::Draining);

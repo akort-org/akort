@@ -110,10 +110,18 @@ impl<'a> Owners<'a> {
             .any(|owned| is_same_folder(owned, version))
     }
 
-    fn save(&self, identity: &CandidateIdentity) -> bool {
+    /// Whether the candidate of a manual download is still wanted: it is saved, or was until its own repair began.
+    fn name(&self, party: &Party<'_>, identity: &CandidateIdentity) -> bool {
         let saved = [&self.state.available, &self.state.staged];
         let mut saved = saved.into_iter().flatten();
-        saved.any(|candidate| candidate.identity() == *identity)
+        if saved
+            .clone()
+            .any(|candidate| candidate.identity() == *identity)
+        {
+            return true;
+        }
+        let is_superseded = saved.any(|c| is_same_folder(&c.version, &identity.version));
+        matches!(party, Party::Manual(download, _) if download.keeps_reference()) && !is_superseded
     }
 }
 
@@ -132,7 +140,7 @@ pub(super) enum Refusal {
 /// | --- | --- | --- |
 /// | check | state | unless an Install is pending or a live attempt runs; `Staging` without an attempt counts as one |
 /// | background download | state, own files | while its attempt is saved, in phase `Staging`, epoch and candidate unchanged |
-/// | manual download | state, own files | unless it was cancelled or an Install is pending, while its candidate is saved |
+/// | manual download | state, own files | unless it was cancelled or an Install is pending, while its candidate is saved or was the `staged` it repairs |
 /// | manual download | a saved attempt | only one for its own candidate; another one keeps its phase |
 /// | check, manual download, Install | complete files | unless another candidate of that version has the slot |
 /// | cancel | a download | of the version it names, or any if it names none |
@@ -160,7 +168,7 @@ pub(super) fn may_touch(party: &Party<'_>, subject: &Subject<'_>) -> Result<(), 
                 && available.is_some_and(|a| a.identity() == attempt.candidate)
         }
         (Party::Manual(_, identity), Subject::State(owners)) => {
-            !party.is_cancelled() && owners.save(identity)
+            !party.is_cancelled() && owners.name(party, identity)
         }
         (Party::Manual(_, identity), Subject::Download(other)) => other.identity == Some(*identity),
         (Party::Reader(identity), Subject::Download(other)) => {

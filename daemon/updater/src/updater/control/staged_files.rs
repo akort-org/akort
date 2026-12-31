@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
+use super::claim::InPlace;
 use super::ownership::{Download, Owners, Party, Refusal, Subject, may_touch};
 use super::runtime::mark_begun;
 use super::{
     CancelledDownload, CandidateIdentity, ManualDownload, PersistedCandidate, PersistedProgress,
     PersistedUpdateState, check_expected_revision, is_install_pending, read_persisted_state,
-    record_runtime_error, runtime_for,
+    record_runtime_error, runtime_for, settle_dropped_desktop_receipt,
 };
 use crate::error::{DaemonError, Rejection, issue, not_found};
 use crate::storage::Tx;
@@ -114,24 +115,21 @@ fn refuse_visibly(state_dir: &Path, revision: u64, reason: &str) -> Rejection {
 
 /// Settles a `Staging` that no task will end: `Staged` if the files are there, else `Available`; this is no failure.
 pub(super) fn settle_interrupted_stage(state_dir: &Path, state: &mut PersistedUpdateState) {
-    let available = state.available.clone();
-    let is_staged = available
-        .as_ref()
-        .is_some_and(|candidate| staged_files_are(state_dir, &candidate.identity()));
-    let progress = |candidate: &PersistedCandidate, downloaded_bytes| PersistedProgress {
-        downloaded_bytes,
-        total_bytes: candidate.size_bytes,
+    let Some(available) = state.available.clone() else {
+        state.claim(v1::UpdatePhase::Idle, None, None, None);
+        return;
     };
-    if is_staged {
-        state.phase = v1::UpdatePhase::Staged as i32;
-        state.progress = available.as_ref().map(|c| progress(c, c.size_bytes));
-        state.staged = available;
-    } else {
-        state.phase = v1::UpdatePhase::Available as i32;
-        state.progress = available.as_ref().and_then(|candidate| {
-            Some(progress(candidate, resumable_bytes(state_dir, candidate)?))
-        });
+    if let Some(in_place) = InPlace::of(state_dir, &available) {
+        state.claim_staged(in_place);
+        return;
     }
+    let progress =
+        resumable_bytes(state_dir, &available).map(|downloaded_bytes| PersistedProgress {
+            downloaded_bytes,
+            total_bytes: available.size_bytes,
+        });
+    let version = Some(available.version.as_str());
+    state.claim(v1::UpdatePhase::Available, version, progress, None);
 }
 
 /// How much of an interrupted download the next one can resume.
@@ -171,6 +169,10 @@ pub fn settle_stage_at_boot(tx: &mut Tx, state_dir: &Path) -> Result<(), Rejecti
         }
         Err(error) => return Err(refuse_unsaved("read the updater state at boot", error)),
     };
+    // An active Install names itself, and its end saves the new format; without this its outcome would be lost.
+    if state.claim.is_none() && state.active_update_id.is_none() {
+        return replace_old_state(tx, state);
+    }
     let is_interrupted = state.phase == v1::UpdatePhase::Staging as i32;
     if is_interrupted {
         settle_interrupted_stage(state_dir, &mut state);
@@ -181,6 +183,7 @@ pub fn settle_stage_at_boot(tx: &mut Tx, state_dir: &Path) -> Result<(), Rejecti
     let is_lost = !is_install_pending(&state)
         && lost.is_some_and(|staged| let_go_of_replaced(&mut state, &staged, false));
     if is_lost {
+        state.settle_claim(state_dir);
         tracing::warn!("the files of a staged update are gone; it has to be downloaded again");
     }
     if !is_interrupted && !is_lost {
@@ -190,8 +193,26 @@ pub fn settle_stage_at_boot(tx: &mut Tx, state_dir: &Path) -> Result<(), Rejecti
     store_update_state(tx, &state)
 }
 
+/// Replaces a state whose phase does not say which version it is about. Only the user's settings stay.
+fn replace_old_state(tx: &mut Tx, old: PersistedUpdateState) -> Result<(), Rejection> {
+    tracing::error!(
+        phase = old.phase,
+        "the saved updater state has an old format; it is replaced by an empty one, so check for updates again"
+    );
+    let mut state = PersistedUpdateState {
+        revision: old.revision + 1,
+        cancel_epoch: old.cancel_epoch + 1,
+        policy: old.policy,
+        last_checked_at_ms: old.last_checked_at_ms,
+        pending_desktop_receipt: old.pending_desktop_receipt,
+        ..Default::default()
+    };
+    settle_dropped_desktop_receipt(tx, &mut state);
+    store_update_state(tx, &state)
+}
+
 /// Forgets a saved `staged` whose files a download of `identity` replaces; true when there was one.
-/// With `is_intact` the files of `identity` itself are complete and stay.
+/// With `is_intact` the files of `identity` itself are complete and stay. The caller settles the phase.
 pub(super) fn let_go_of_replaced(
     state: &mut PersistedUpdateState,
     identity: &CandidateIdentity,
@@ -205,10 +226,6 @@ pub(super) fn let_go_of_replaced(
         return false;
     };
     state.available.get_or_insert(replaced);
-    if state.phase == v1::UpdatePhase::Staged as i32 {
-        state.phase = v1::UpdatePhase::Available as i32;
-        state.progress = None;
-    }
     true
 }
 
@@ -230,9 +247,17 @@ pub fn begin_manual_stage(
     permit_manual(state_dir, &owners, state.revision, download, &identity)?;
     check_expected_revision(meta, state.revision)?;
     mark_begun(state_dir, &identity);
+    let had_staged = state
+        .staged
+        .as_ref()
+        .is_some_and(|staged| staged.identity() == identity);
     if !let_go_of_replaced(&mut state, &identity, is_intact) {
         return Ok((state.revision, false));
     }
+    if had_staged {
+        download.keep_reference();
+    }
+    state.settle_claim(state_dir);
     state.revision += 1;
     store_update_state(tx, &state)?;
     Ok((state.revision, true))

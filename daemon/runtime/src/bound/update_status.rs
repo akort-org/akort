@@ -90,23 +90,19 @@ async fn settle_desktop_apply(
             {
                 return Ok(false);
             }
-            state.phase = if failure.is_some() {
-                v1::UpdatePhase::Failed as i32
-            } else {
-                v1::UpdatePhase::Idle as i32
-            };
-            let kind = match failure {
-                Some(_) => OutcomeKind::Failed,
-                None => OutcomeKind::Installed,
+            let (phase, kind) = match failure {
+                Some(_) => (v1::UpdatePhase::Failed, OutcomeKind::Failed),
+                None => (v1::UpdatePhase::Idle, OutcomeKind::Installed),
             };
             let handoff = state.pending_desktop_handoff.take();
             let version = handoff.as_ref().map(|handoff| handoff.version.as_str());
             UpdateOutcome::of_update(&update_id, kind, version, tx.now.timestamp_millis())
                 .save(tx.sql)
                 .map_err(|error| refuse_unsaved("save the outcome of a desktop update", error))?;
+            let version = version.filter(|_| failure.is_some());
+            state.claim(phase, version, None, failure.clone());
             state.active_update_id = None;
             state.pending_target = None;
-            state.last_error = failure.clone();
             state.revision += 1;
             if let Some(receipt) = state.pending_desktop_receipt.take() {
                 let outcome = match failure {
@@ -406,12 +402,23 @@ async fn observe(daemon: &AkortDaemon, actor: &Actor) -> Result<Observed, Status
     let runtime = runtime_for(daemon.state_dir());
     let probe = effective_overrides(daemon.state_dir()).status_probe;
     let read = move |sql: &rusqlite::Connection| {
-        let persisted = read_persisted_state(sql)?;
+        let mut persisted = read_persisted_state(sql)?;
         let attempt = read_stage_attempt(sql)?;
         if let Some(probe) = &probe {
             probe();
         }
         let inner = runtime.inner.lock();
+        // An attempt whose end could not be saved has no download any more; the next check or start settles it.
+        let has_task = attempt
+            .as_ref()
+            .is_some_and(|attempt| inner.is_live(attempt));
+        if persisted.phase == v1::UpdatePhase::Staging as i32 && !has_task {
+            persisted.phase = match persisted.available {
+                Some(_) => v1::UpdatePhase::Available as i32,
+                None => v1::UpdatePhase::Idle as i32,
+            };
+            persisted.progress = None;
+        }
         let available = persisted
             .available
             .as_ref()
@@ -421,7 +428,7 @@ async fn observe(daemon: &AkortDaemon, actor: &Actor) -> Result<Observed, Status
             DownloadBy::Attempt(id) => attempt.as_ref().is_some_and(|a| a.attempt_id == *id),
             // It has no phase of its own, so it never hides that of a pending Install.
             DownloadBy::Manual => {
-                !holder.is_cancelled
+                !holder.is_cancelled()
                     && !is_install_pending(&persisted)
                     && available.as_ref().is_none_or(|id| *id == holder.identity)
             }

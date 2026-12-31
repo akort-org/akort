@@ -25,6 +25,9 @@ async fn left_behind(label: &str, serve: Serve) -> Host {
     assert_eq!(host.phase().await, UpdatePhase::Staging);
     assert!(host.attempt().await.is_some());
     assert_eq!(host.rows(), []);
+    let status = host.status().await;
+    assert_eq!(status.phase, Some(UpdatePhase::Available as i32));
+    assert_eq!(status.progress, None, "nothing is downloading any more");
     host
 }
 
@@ -127,7 +130,7 @@ async fn staging_without_an_attempt_is_busy_until_the_next_start() {
     assert_eq!(host.phase().await, UpdatePhase::Staging);
     assert!(host.state().await.available.is_none());
     host.restart();
-    assert_eq!(host.phase().await, UpdatePhase::Available);
+    assert_eq!(host.phase().await, UpdatePhase::Idle);
     host.check("a").await;
     host.settled().await;
     assert_eq!(host.phase().await, UpdatePhase::Staged);

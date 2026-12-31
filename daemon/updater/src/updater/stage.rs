@@ -186,7 +186,7 @@ pub async fn stage_candidate(
 
     // Another candidate's half would only fail this one's hash at the end; the digest is on disk before any byte is.
     if !is_part_of(&version_dir, &verified.artifact.sha256) {
-        remove_if_present(&part_path)?;
+        discard_part(&part_path, "it was begun for another artifact")?;
         let digest_path = version_dir.join(PARTIAL_DIGEST_FILE_NAME);
         atomic_write_secure_file(&digest_path, verified.artifact.sha256.as_bytes())?;
     }
@@ -207,7 +207,7 @@ pub async fn stage_candidate(
             )
             .await;
         }
-        let _ = tokio::fs::remove_file(&part_path).await;
+        discard_part(&part_path, "it is complete, but its hash is wrong")?;
         offset = 0;
         hasher = Sha256::new();
     }
@@ -232,7 +232,7 @@ pub async fn stage_candidate(
             )
             .await?;
             if written > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-                let _ = tokio::fs::remove_file(&part_path).await;
+                discard_part(&part_path, "the server refused to continue it")?;
                 written = 0;
                 hasher = Sha256::new();
                 emit_progress(progress, 0, expected_size);
@@ -477,6 +477,18 @@ pub fn remove_staged_version(state_dir: &Path, version: &str) -> Result<(), Daem
     Ok(())
 }
 
+/// Removes a partial download that cannot be resumed, and says why if there was one.
+fn discard_part(path: &Path, reason: &'static str) -> Result<(), DaemonError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            tracing::warn!(path = %path.display(), reason, "a partial update download is thrown away");
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn remove_if_present(path: &Path) -> Result<(), DaemonError> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
@@ -558,7 +570,7 @@ async fn inspect_partial_file(
         return Ok((0, Sha256::new()));
     }
     if len > expected_size || len > max_bytes {
-        let _ = tokio::fs::remove_file(part_path).await;
+        discard_part(part_path, "it is longer than the artifact")?;
         return Ok((0, Sha256::new()));
     }
     let mut file = open_readonly_nofollow(part_path).await?;
@@ -573,7 +585,7 @@ async fn inspect_partial_file(
         hashed = hashed.saturating_add(n as u64);
         if hashed > expected_size || hashed > max_bytes {
             drop(file);
-            let _ = tokio::fs::remove_file(part_path).await;
+            discard_part(part_path, "it grew longer than the artifact")?;
             return Ok((0, Sha256::new()));
         }
         hasher.update(&buf[..n]);

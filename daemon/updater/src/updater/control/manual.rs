@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use super::ownership::{Download, Party, Subject, may_touch};
-use super::{CancelledDownload, StageAttempt, UpdaterRuntime, runtime_for};
+use super::{CancelledDownload, CommitProof, StageAttempt, UpdaterRuntime, runtime_for};
 use crate::storage::Tx;
 
 /// One `StageUpdate` command that is under way; a cancel can end it in every stage of its work.
@@ -16,7 +16,9 @@ pub struct ManualDownload {
 
 pub(super) struct ManualEntry {
     version: String,
-    is_cancelled: bool,
+    cancel: Option<CommitProof>,
+    /// It took back the saved `staged` it repairs, which was the only thing that named its candidate.
+    keeps_reference: bool,
 }
 
 impl ManualDownload {
@@ -29,18 +31,38 @@ impl ManualDownload {
         let id = inner.next_manual_id;
         let entry = ManualEntry {
             version: version.to_owned(),
-            is_cancelled: false,
+            cancel: None,
+            keeps_reference: false,
         };
         inner.manual_downloads.insert(id, entry);
         drop(inner);
         Arc::new(Self { runtime, id })
     }
 
+    /// The last cancel meant for it, which may still roll back; ask the proof.
     #[doc(hidden)]
-    pub fn is_cancelled(&self) -> bool {
+    pub fn cancel(&self) -> Option<CommitProof> {
         let inner = self.runtime.inner.lock();
         let entry = inner.manual_downloads.get(&self.id);
-        entry.is_none_or(|entry| entry.is_cancelled)
+        entry.and_then(|entry| entry.cancel.clone())
+    }
+
+    /// In a host transaction no other one is open, so every cancel it can meet has ended.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel().is_some_and(|cancel| cancel.has_committed())
+    }
+
+    pub(super) fn keep_reference(&self) {
+        let mut inner = self.runtime.inner.lock();
+        if let Some(entry) = inner.manual_downloads.get_mut(&self.id) {
+            entry.keeps_reference = true;
+        }
+    }
+
+    pub(super) fn keeps_reference(&self) -> bool {
+        let inner = self.runtime.inner.lock();
+        let entry = inner.manual_downloads.get(&self.id);
+        entry.is_some_and(|entry| entry.keeps_reference)
     }
 }
 
@@ -60,7 +82,7 @@ pub(super) struct Ended {
     pub(super) spares_holder: bool,
 }
 
-/// Marks every download that a cancel of `requested` ends; a rollback of its transaction takes the marks back.
+/// Marks every download that a cancel of `requested` ends, with a proof that counts only once its transaction commits.
 pub(super) fn end_downloads(
     tx: &mut Tx,
     state_dir: &Path,
@@ -71,50 +93,41 @@ pub(super) fn end_downloads(
     let is_ended =
         |download: Download<'_>| may_touch(&cancel, &Subject::Download(download)).is_ok();
     let attempt = attempt.filter(|attempt| is_ended(Download::of_attempt(attempt)));
+    let proof = CommitProof::of(tx);
+    let is_free =
+        |cancel: &Option<CommitProof>| !cancel.as_ref().is_some_and(|c| c.has_committed());
     let rt = runtime_for(state_dir);
     let mut guard = rt.inner.lock();
     let inner = &mut *guard;
-    let mut manual_ids = Vec::new();
-    for (id, entry) in &mut inner.manual_downloads {
+    let mut ends_manual = false;
+    for entry in inner.manual_downloads.values_mut() {
         let download = Download {
             version: &entry.version,
             ..Default::default()
         };
-        if !entry.is_cancelled && is_ended(download) {
-            entry.is_cancelled = true;
-            manual_ids.push(*id);
+        if is_free(&entry.cancel) && is_ended(download) {
+            entry.cancel = Some(proof.clone());
+            ends_manual = true;
         }
     }
     let has_holder = inner.active_stage.is_some();
     let holder = inner.active_stage.as_mut();
     let holder = holder.filter(|h| is_ended(Download::of_holder(h.id, &h.by, &h.identity)));
-    let was_cancelled = holder.as_ref().is_some_and(|holder| holder.is_cancelled);
     let holder = holder.map(|holder| {
-        holder.is_cancelled = true;
+        if is_free(&holder.cancel) {
+            holder.cancel = Some(proof);
+        }
         (holder.id, holder.identity.version.clone())
     });
     drop(guard);
     let (holder_id, holder_version) = holder.unzip();
-    let ended = Ended {
+    Ended {
         download: CancelledDownload {
             attempt_id: attempt.map(|attempt| attempt.attempt_id.clone()),
             holder_id,
         },
-        is_any: holder_id.is_some() || attempt.is_some() || !manual_ids.is_empty(),
+        is_any: holder_id.is_some() || attempt.is_some() || ends_manual,
         spares_holder: has_holder && holder_id.is_none(),
         holder_version,
-    };
-    tx.on_rollback(move || {
-        let mut inner = rt.inner.lock();
-        for id in manual_ids {
-            if let Some(entry) = inner.manual_downloads.get_mut(&id) {
-                entry.is_cancelled = false;
-            }
-        }
-        let holder = inner.active_stage.as_mut();
-        if let Some(holder) = holder.filter(|holder| Some(holder.id) == holder_id) {
-            holder.is_cancelled = was_cancelled;
-        }
-    });
-    ended
+    }
 }

@@ -1,25 +1,10 @@
-use std::sync::Arc;
-
-use akort_daemon_kernel::clock::SystemClock;
 use akort_daemon_kernel::event_scope::ACTIVITY_FLOOR_KEY;
-use akort_daemon_kernel::storage::{OpenOptions, Store};
+use akort_daemon_kernel::storage::Store;
 use akort_proto::v1;
-use tokio::sync::Notify;
 
 use super::*;
-use crate::updater::control::test_support::{TempDir, draining_state};
+use crate::updater::control::test_support::{TempDir, draining_state, open_store};
 use crate::updater::control::{DaemonActivationOutcome, record_daemon_activation_outcome};
-
-fn open_store(dir: &TempDir) -> Store {
-    let options = OpenOptions {
-        state_dir: &dir.0,
-        environment_id: Some("env"),
-        clock: Arc::new(SystemClock),
-        outbox_notify: Arc::new(Notify::new()),
-        mesh: Default::default(),
-    };
-    Store::open(options, |_| Ok(())).expect("open store")
-}
 
 async fn write(
     store: &Store,
@@ -73,7 +58,7 @@ async fn an_unreadable_outcome_is_skipped_and_the_next_one_is_journaled() {
     let dir = TempDir::new("outcome-unreadable");
     let store = open_store(&dir);
     write(&store, |tx| {
-        storage::set_meta(tx.sql, OUTCOME_META_KEY, "{not json")
+        storage::set_meta(tx.sql, OUTCOMES_META_KEY, "{not json")
     })
     .await;
     write(&store, journal_update_outcome).await;
@@ -151,9 +136,9 @@ async fn a_damaged_journal_blocks_no_update_and_gets_the_outcome_once_it_is_repa
     write(&store, |tx| {
         let state = crate::updater::control::read_persisted_state(tx.sql)?;
         assert_eq!(state.phase, v1::UpdatePhase::Failed as i32, "it commits");
-        assert_eq!(storage::read_meta(tx.sql, JOURNALED_META_KEY)?, None);
+        assert_eq!(read_unjournaled(tx.sql)?.len(), 1);
         journal_update_outcome(tx)?;
-        assert_eq!(storage::read_meta(tx.sql, JOURNALED_META_KEY)?, None);
+        assert_eq!(read_unjournaled(tx.sql)?.len(), 1);
         storage::set_meta(tx.sql, ACTIVITY_FLOOR_KEY, "0")
     })
     .await;
@@ -176,4 +161,44 @@ async fn an_outcome_that_is_journaled_later_keeps_its_own_time() {
     let state = store.state.read();
     let row = state.tables.activity.values().next().expect("a row");
     assert_eq!(row.occurred_at, Some(ms_to_timestamp(86_400_250)));
+}
+
+#[tokio::test]
+async fn outcomes_wait_in_order_for_a_damaged_journal_and_only_the_oldest_are_lost() {
+    let dir = TempDir::new("outcome-list");
+    let store = open_store(&dir);
+    write(&store, |tx| {
+        storage::set_meta(tx.sql, ACTIVITY_FLOOR_KEY, "forty")
+    })
+    .await;
+    for n in 0..MAX_UNJOURNALED + 2 {
+        write(&store, move |tx| {
+            let (id, version) = (format!("upd-{n}"), format!("9.0.{n}"));
+            for _ in 0..2 {
+                UpdateOutcome::of_update(&id, OutcomeKind::Failed, Some(&version), 1)
+                    .save(tx.sql)?;
+            }
+            journal_update_outcome(tx)
+        })
+        .await;
+    }
+    assert_eq!(rows(&store), []);
+    write(&store, |tx| {
+        storage::set_meta(tx.sql, ACTIVITY_FLOOR_KEY, "0")
+    })
+    .await;
+    for _ in 0..2 {
+        write(&store, |tx| {
+            journal_update_outcome(tx)?;
+            assert_eq!(read_unjournaled(tx.sql)?, []);
+            Ok(())
+        })
+        .await;
+    }
+    let expected: Vec<_> = (2..MAX_UNJOURNALED + 2)
+        .map(|n| (ActivityKind::UpdateFailed, format!("9.0.{n}")))
+        .collect();
+    assert_eq!(rows(&store), expected);
+    let state = store.state.read();
+    assert!(state.tables.activity.values().all(|row| row.count == 1));
 }

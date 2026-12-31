@@ -2,13 +2,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use akort_daemon_updater::updater::control::{
-    AdmittedUpdateOp, AdmittedUpdateOpKind, CANCEL_WAIT_TIMEOUT, DEFAULT_BETA_MANIFEST_URL,
-    DEFAULT_STABLE_MANIFEST_URL, DownloadBy, MAX_DRAIN_GRACE_SECS, ManualDownload,
-    PersistedCandidate, PersistedPolicy, SlotTaken, UpdaterGate, begin_manual_stage,
-    check_expected_revision, current_target_for, current_version_for, effective_overrides,
-    read_current_schema_version, read_persisted_state, recheck_candidate_policy,
-    record_runtime_error, stage_policy_for, staged_files_are, try_begin_stage,
-    wait_for_prior_commands, wait_for_shutdown,
+    AdmittedUpdateOp, AdmittedUpdateOpKind, CANCEL_WAIT_TIMEOUT, CommitProof,
+    DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL, DownloadBy, MAX_DRAIN_GRACE_SECS,
+    ManualDownload, PersistedCandidate, PersistedPolicy, SlotTaken, UpdaterGate,
+    begin_manual_stage, check_expected_revision, current_target_for, current_version_for,
+    effective_overrides, read_current_schema_version, read_persisted_state,
+    recheck_candidate_policy, record_runtime_error, stage_policy_for, staged_files_are,
+    try_begin_stage, wait_for_prior_commands, wait_for_shutdown,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
@@ -245,19 +245,27 @@ pub(crate) async fn admit_stage_update(
     let identity = candidate.identity();
 
     // Joins a running download of this exact candidate rather than duplicating it, and waits for a cancelled one to stop.
+    UpdaterGate::pass(overrides.manual_admitted_gate.as_ref()).await;
     let (stage_guard, progress_tx, mut cancel_rx) = loop {
-        if download.is_cancelled() {
-            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
+        match is_ended_by(download.cancel()).await {
+            Some(false) => {}
+            Some(true) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found())),
+            None => {
+                return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                    IssueCode::GateBlocked,
+                )));
+            }
         }
         let SlotTaken {
             is_same_download,
-            is_cancelled,
+            cancel,
             mut done_rx,
         } = match try_begin_stage(&state_dir, identity.clone(), DownloadBy::Manual) {
             Ok(lease) => break lease,
             Err(taken) => taken,
         };
-        if is_same_download {
+        let is_stopping = is_ended_by(cancel).await;
+        if is_same_download && is_stopping == Some(false) {
             if let Some(probe) = overrides.stage_join_probe.as_ref() {
                 probe.notify_one();
             }
@@ -274,7 +282,7 @@ pub(crate) async fn admit_stage_update(
             continue;
         }
         let stopped = done_rx.wait_for(|done| *done);
-        if !is_cancelled
+        if is_stopping != Some(true)
             || tokio::time::timeout(CANCEL_WAIT_TIMEOUT, stopped)
                 .await
                 .is_err()
@@ -349,6 +357,17 @@ pub(crate) async fn admit_stage_update(
         download,
         own_revision: is_own.then_some(begun_revision),
     })
+}
+
+/// Whether a cancel that marked a download has ended it; `None` when that cancel was still open after the limit.
+async fn is_ended_by(cancel: Option<CommitProof>) -> Option<bool> {
+    let Some(cancel) = cancel else {
+        return Some(false);
+    };
+    let ended = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, cancel.is_committed()).await;
+    ended
+        .inspect_err(|_| tracing::warn!("a cancel is still being saved; a download is refused"))
+        .ok()
 }
 
 /// Whether the files of exactly this candidate are in place and their hash is right.

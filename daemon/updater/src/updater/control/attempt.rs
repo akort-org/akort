@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use super::{
     CandidateIdentity, PersistedCandidate, PersistedProgress, PersistedUpdateState, UpdaterRuntime,
+    claim::InPlace,
     ownership::{Owners, Party, Subject, may_touch},
     read_persisted_state,
     runtime::mark_begun,
@@ -81,11 +82,12 @@ pub(super) fn arm_stage_attempt(
     candidate: &PersistedCandidate,
 ) -> Result<(StageAttempt, LiveAttempt), Rejection> {
     let_go_of_replaced(state, &candidate.identity(), false);
-    state.phase = v1::UpdatePhase::Staging as i32;
-    state.progress = Some(PersistedProgress {
+    let progress = PersistedProgress {
         downloaded_bytes: 0,
         total_bytes: candidate.size_bytes,
-    });
+    };
+    let version = Some(candidate.version.as_str());
+    state.claim(v1::UpdatePhase::Staging, version, Some(progress), None);
     let attempt = StageAttempt {
         attempt_id: uuid::Uuid::now_v7().to_string(),
         candidate: candidate.identity(),
@@ -143,26 +145,25 @@ pub fn end_stage_attempt(
     let Some(mut state) = state_of_current(tx, state_dir, attempt)? else {
         return Ok(false);
     };
-    state.progress = None;
-    state.last_error = None;
+    let (id, version) = (&attempt.attempt_id, &attempt.candidate.version);
     match end {
         StageEnd::Staged => {
-            state.phase = v1::UpdatePhase::Staged as i32;
-            state.staged = state.available.clone();
-            state.progress = Some(PersistedProgress {
-                downloaded_bytes: attempt.candidate.size_bytes,
-                total_bytes: attempt.candidate.size_bytes,
-            });
+            let candidate = state.available.as_ref();
+            match candidate.and_then(|candidate| InPlace::of(state_dir, candidate)) {
+                Some(in_place) => state.claim_staged(in_place),
+                None => {
+                    tracing::error!(attempt_id = %id, %version, "the files of a finished download are gone");
+                    state.claim(v1::UpdatePhase::Available, Some(version), None, None);
+                }
+            }
         }
         StageEnd::Failed(error) => {
-            state.phase = v1::UpdatePhase::Failed as i32;
-            state.last_error = Some(error);
-            let (id, version) = (&attempt.attempt_id, &attempt.candidate.version);
+            state.claim(v1::UpdatePhase::Failed, Some(version), None, Some(error));
             UpdateOutcome::of_failed_download(id, version, tx.now.timestamp_millis())
                 .save(tx.sql)
                 .map_err(|error| refuse_unsaved("save the outcome of a download", error))?;
         }
-        StageEnd::GivenUp => state.phase = v1::UpdatePhase::Available as i32,
+        StageEnd::GivenUp => state.claim(v1::UpdatePhase::Available, Some(version), None, None),
     }
     state.revision += 1;
     store_update_state(tx, &state)?;

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_DRAIN_GRACE_SECS, DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_SCHEMA_VERSION,
-    DesktopHandoffRecord, DesktopHandoffVerifyOptions, PendingDaemonActivation, runtime_for,
+    DesktopHandoffRecord, DesktopHandoffVerifyOptions, PendingDaemonActivation, PhaseClaim,
+    runtime_for,
 };
 use crate::error::DaemonError;
 use crate::storage::Tx;
@@ -411,6 +412,10 @@ pub struct PersistedUpdateState {
     #[doc(hidden)]
     #[serde(deserialize_with = "Option::deserialize")]
     pub pending_desktop_receipt: Option<PendingUpdateReceipt>,
+    /// `None` only in a state saved before phases named their version; a start replaces it unless an Install is active.
+    #[doc(hidden)]
+    #[serde(default)]
+    pub claim: Option<PhaseClaim>,
 }
 
 impl Default for PersistedUpdateState {
@@ -430,6 +435,7 @@ impl Default for PersistedUpdateState {
             pending_desktop_handoff: None,
             pending_daemon_activation: None,
             pending_desktop_receipt: None,
+            claim: Some(PhaseClaim::default()),
         }
     }
 }

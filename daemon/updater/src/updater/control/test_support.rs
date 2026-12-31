@@ -1,8 +1,12 @@
 //! Update records and handoff files as a daemon would leave them.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use akort_daemon_kernel::clock::SystemClock;
+use akort_daemon_kernel::storage::{OpenOptions, Store};
 use akort_proto::v1;
+use tokio::sync::Notify;
 
 use super::{
     DESKTOP_HANDOFF_SCHEMA_VERSION, DesktopHandoffFailure, DesktopHandoffRecord,
@@ -33,6 +37,18 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[doc(hidden)]
+pub fn open_store(dir: &TempDir) -> Store {
+    let options = OpenOptions {
+        state_dir: &dir.0,
+        environment_id: Some("env"),
+        clock: Arc::new(SystemClock),
+        outbox_notify: Arc::new(Notify::new()),
+        mesh: Default::default(),
+    };
+    Store::open(options, |_| Ok(())).expect("open store")
 }
 
 #[doc(hidden)]

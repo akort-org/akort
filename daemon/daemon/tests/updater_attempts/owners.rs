@@ -1,15 +1,17 @@
 //! Commands and cleanups that meet a download of somebody else: they never stop it, delete it or take over its state.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::storage::set_meta;
 use akort_daemon_updater::updater::control::{
-    UpdaterGate, UpdaterRuntimeOverrides, acquire_desktop_handoff_lock,
+    DaemonActivationOutcome, UpdaterGate, UpdaterRuntimeOverrides, acquire_desktop_handoff_lock,
 };
 use akort_proto::v1;
 use akort_proto::v1::{IssueCode, UpdateApplyTarget, UpdatePhase};
+use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 
 use super::files::{hold_verified, others, release_others};
@@ -17,6 +19,9 @@ use super::updater_host::*;
 
 const OLD: &str = "1.9.0";
 const VERSION: &str = "2.0.0";
+/// Makes every command fail when it is saved, after it has decided.
+pub const REFUSE_RECEIPTS: &str =
+    "CREATE TRIGGER refuse BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'refused'); END;";
 
 /// A host without auto-stage that has release `a` of [`OLD`] staged.
 async fn with_old_staged(label: &str) -> (Host, Release) {
@@ -30,7 +35,7 @@ async fn with_old_staged(label: &str) -> (Host, Release) {
 }
 
 /// Starts a download of `release` that stops at one half until the switch is on; a manual one also gives its command.
-async fn start_half(
+pub async fn start_half(
     host: &Host,
     release: &Release,
     is_manual: bool,
@@ -189,7 +194,6 @@ async fn a_late_cleanup_spares_the_folder_of_a_manual_download_that_nothing_save
 
 #[tokio::test]
 async fn a_cancel_that_rolled_back_stops_nothing_also_after_later_writes() {
-    const REFUSE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON receipts BEGIN SELECT RAISE(ABORT, 'refused'); END;";
     for is_manual in [false, true] {
         let mut host = Host::open("owners-rollback").await;
         let b = Release::new("b", VERSION);
@@ -199,7 +203,7 @@ async fn a_cancel_that_rolled_back_stops_nothing_also_after_later_writes() {
             cancel_cleanup_gate: Some(Arc::clone(&cleanup)),
             ..Default::default()
         });
-        host.sql(REFUSE).await;
+        host.sql(REFUSE_RECEIPTS).await;
         let request = v1::CancelUpdateRequest {
             meta: host.meta(),
             version: None,
@@ -265,24 +269,95 @@ async fn a_pending_install_shows_its_own_phase_while_another_version_downloads()
 
 #[tokio::test]
 async fn a_status_never_pairs_a_saved_download_with_a_slot_it_has_left() {
-    let mut host = Host::open("owners-snapshot").await;
+    let ended = UpdaterGate::closed();
+    let mut host = Host::open_with(
+        "owners-snapshot",
+        UpdaterRuntimeOverrides {
+            stage_ended_gate: Some(Arc::clone(&ended)),
+            ..Default::default()
+        },
+    )
+    .await;
     let b = Release::new("b", VERSION);
     let (open, _) = start_half(&host, &b, false).await;
-    let is_first = AtomicBool::new(true);
+    let (tell, is_saved) = mpsc::channel();
+    let gate = Arc::clone(&ended);
+    let watcher = tokio::spawn(async move {
+        gate.arrived(1).await;
+        let _ = tell.send(());
+        gate.open();
+    });
+    let is_saved = Mutex::new(Some(is_saved));
     host.set_overrides(UpdaterRuntimeOverrides {
         status_probe: Some(Arc::new(move || {
-            if is_first.swap(false, Ordering::SeqCst) {
+            if let Some(is_saved) = is_saved.lock().take() {
                 open.send_replace(true);
-                // The download ends meanwhile, unless this read keeps its end from being saved.
-                std::thread::sleep(Duration::from_millis(300));
+                // Ends at once if this read lets the end be saved; it must not, so here the wait runs out.
+                let saved = is_saved.recv_timeout(Duration::from_secs(1));
+                assert!(saved.is_err(), "saved during a read of the state");
             }
         })),
         ..Default::default()
     });
     let status = host.status().await;
     assert_eq!(status.phase, Some(UpdatePhase::Staging as i32));
-    let progress = status.progress.expect("progress");
-    assert_eq!(progress.downloaded_bytes, b.payload.len() as u64);
+    assert!(status.progress.is_some());
     host.settled().await;
+    within("the end", watcher).await.expect("no panic");
+    assert_eq!(host.phase().await, UpdatePhase::Staged);
+}
+
+#[tokio::test]
+async fn cancelling_an_install_that_failed_shows_the_other_version_without_its_error() {
+    let (host, _) = with_old_staged("owners-failed").await;
+    let b = Release::new("b", VERSION);
+    host.server.publish(&b, Serve::Full);
+    host.check("b").await;
+    let request = host.apply_request(OLD, UpdateApplyTarget::Daemon);
+    let receipt = accepted(host.daemon.submit(&Actor::owner(), request)).await;
+    let id = receipt.result.expect("update ref").id;
+    let failed = DaemonActivationOutcome::Failed;
+    let error = Some("no space left".to_owned());
+    let ended = host
+        .daemon
+        .record_daemon_activation_outcome(&id, failed, error);
+    assert!(within("the outcome", ended).await.expect("recorded"));
+    let status = host.status().await;
+    assert_eq!(status.phase, Some(UpdatePhase::Failed as i32));
+    assert_eq!(status.last_error.as_deref(), Some("no space left"));
+    host.cancel(Some(OLD)).await;
+    let status = host.status().await;
+    assert_eq!(status.phase, Some(UpdatePhase::Available as i32));
+    assert_eq!((status.last_error, status.progress), (None, None));
+    assert_eq!(status.available.expect("available").version, VERSION);
+}
+
+#[tokio::test]
+async fn a_start_replaces_a_state_of_the_old_format_and_keeps_only_the_settings() {
+    const KEY: &str = "updater.state.v1";
+    let mut host = with_old_staged("owners-old-format").await.0;
+    let old = host.state().await;
+    let mut json = serde_json::to_value(&old).expect("json");
+    json.as_object_mut().expect("object").remove("claim");
+    json["phase"] = (UpdatePhase::RolledBack as i32).into();
+    json["last_error"] = "of nobody knows which version".into();
+    let write = host.daemon.host(move |tx| {
+        set_meta(tx.sql, KEY, &json.to_string()).expect("old state");
+        Ok(())
+    });
+    within("the old state", write)
+        .await
+        .expect("host")
+        .expect("saved");
+    for _ in 0..2 {
+        host.restart();
+        let state = host.state().await;
+        assert_eq!(phase_of(&state), UpdatePhase::Idle);
+        assert!(state.available.is_none() && state.staged.is_none());
+        assert_eq!(state.last_error, None);
+        assert_eq!(state.revision, old.revision + 1, "replaced once");
+        assert!(!state.policy.auto_stage, "the settings stay");
+    }
+    host.check("a").await;
     assert_eq!(host.phase().await, UpdatePhase::Staged);
 }

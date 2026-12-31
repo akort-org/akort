@@ -1,5 +1,6 @@
-//! How the last update ended: saved with the state it ends, and told to the activity journal exactly once.
+//! How updates ended: saved with the state they end, and told to the activity journal exactly once.
 
+use akort_proto::MAX_ACTIVITY_DRAFTS_PER_BUCKET;
 use akort_proto::v1::event::Change;
 use akort_proto::v1::{ActivityKind, ActivitySeverity, IssueCode};
 use rusqlite::Connection;
@@ -13,8 +14,10 @@ use crate::updater::control::{
 use akort_daemon_kernel::activity::{ActivityDraft, DraftAudience};
 use akort_daemon_kernel::event_scope::UPDATE_STATUS_KIND;
 
-const OUTCOME_META_KEY: &str = "updater.outcome";
+const OUTCOMES_META_KEY: &str = "updater.unjournaled_outcomes";
 const JOURNALED_META_KEY: &str = "updater.journaled_outcome";
+/// As many as one transaction can write as rows of their own, even if all are of one kind.
+const MAX_UNJOURNALED: usize = MAX_ACTIVITY_DRAFTS_PER_BUCKET;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,10 +37,10 @@ impl OutcomeKind {
     }
 }
 
-/// The last way an update ended. It is a `meta` entry of its own, so older binaries still read the saved state.
+/// One way an update ended, saved in a `meta` entry of its own until the journal has a row for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateOutcome {
-    /// Names this one end; the journal has a row for it once `updater.journaled_outcome` equals it.
+    /// Names this one end, so saving it again adds nothing.
     key: String,
     kind: OutcomeKind,
     version: String,
@@ -77,9 +80,21 @@ impl UpdateOutcome {
         }
     }
 
-    /// Saves this as the last outcome; call it in the SQL transaction that writes the state it ends.
+    /// Adds this to the outcomes the journal still has to take; call it in the transaction that writes the state it ends.
     pub fn save(&self, sql: &Connection) -> Result<(), DaemonError> {
-        storage::set_meta(sql, OUTCOME_META_KEY, &serde_json::to_string(self)?)
+        if storage::read_meta(sql, JOURNALED_META_KEY)?.as_deref() == Some(self.key.as_str()) {
+            return Ok(());
+        }
+        let mut waiting = read_unjournaled(sql)?;
+        if waiting.iter().any(|outcome| outcome.key == self.key) {
+            return Ok(());
+        }
+        while waiting.len() >= MAX_UNJOURNALED {
+            let lost = waiting.remove(0);
+            tracing::error!(key = %lost.key, version = %lost.version, "too many update outcomes wait for the journal; the oldest is lost");
+        }
+        waiting.push(self.clone());
+        write_unjournaled(sql, &waiting)
     }
 
     fn draft(&self, env: &str) -> ActivityDraft {
@@ -94,6 +109,21 @@ impl UpdateOutcome {
         draft.subject_title = self.version.clone();
         draft
     }
+}
+
+/// Oldest first. A list that does not decode is logged and counts as empty, for no update may fail because of it.
+fn read_unjournaled(sql: &Connection) -> Result<Vec<UpdateOutcome>, DaemonError> {
+    let Some(raw) = storage::read_meta(sql, OUTCOMES_META_KEY)? else {
+        return Ok(Vec::new());
+    };
+    Ok(serde_json::from_str(&raw).unwrap_or_else(|error| {
+        tracing::error!(%error, "{OUTCOMES_META_KEY} does not decode; its outcomes are not journaled");
+        Vec::new()
+    }))
+}
+
+fn write_unjournaled(sql: &Connection, waiting: &[UpdateOutcome]) -> Result<(), DaemonError> {
+    storage::set_meta(sql, OUTCOMES_META_KEY, &serde_json::to_string(waiting)?)
 }
 
 /// Saves the updater state from a host transaction, journals an outcome saved before it, and signals the change once.
@@ -115,7 +145,7 @@ pub fn announce_update_state(tx: &mut Tx) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Journals an outcome saved where no event could be written, and signals it; a no-op once it is journaled.
+/// Journals outcomes saved where no event could be written, and signals them; a no-op once all are journaled.
 pub fn journal_update_outcome(tx: &mut Tx) -> Result<(), DaemonError> {
     if record_unjournaled_outcome(tx)? {
         signal_update_status(tx);
@@ -123,27 +153,25 @@ pub fn journal_update_outcome(tx: &mut Tx) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// The outcome key and its mark share the journal's database, so a restored backup takes all three back together.
+/// Takes every outcome off the list in the transaction that writes its row. List and journal share one database, so a
+/// restored backup takes both back together.
 fn record_unjournaled_outcome(tx: &mut Tx) -> Result<bool, DaemonError> {
-    let Some(raw) = storage::read_meta(tx.sql, OUTCOME_META_KEY)? else {
-        return Ok(false);
-    };
-    let outcome: UpdateOutcome = match serde_json::from_str(&raw) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            tracing::error!(%error, "{OUTCOME_META_KEY} does not decode; that outcome is not journaled");
-            return Ok(false);
+    let waiting = read_unjournaled(tx.sql)?;
+    let count = waiting.len();
+    let mut kept = Vec::new();
+    for outcome in waiting {
+        // A journal that cannot take the row must not block the update; the next write or boot tries again.
+        if tx.record_saved_activity(outcome.draft(tx.env), ms_to_timestamp(outcome.at_ms)) {
+            storage::set_meta(tx.sql, JOURNALED_META_KEY, &outcome.key)?;
+        } else {
+            kept.push(outcome);
         }
-    };
-    if storage::read_meta(tx.sql, JOURNALED_META_KEY)?.as_deref() == Some(outcome.key.as_str()) {
-        return Ok(false);
     }
-    // A journal that cannot take the row must not block the update; the key stays, so the next write or boot tries again.
-    if !tx.record_saved_activity(outcome.draft(tx.env), ms_to_timestamp(outcome.at_ms)) {
-        return Ok(false);
+    let is_any = kept.len() < count;
+    if is_any {
+        write_unjournaled(tx.sql, &kept)?;
     }
-    storage::set_meta(tx.sql, JOURNALED_META_KEY, &outcome.key)?;
-    Ok(true)
+    Ok(is_any)
 }
 
 fn signal_update_status(tx: &mut Tx) {

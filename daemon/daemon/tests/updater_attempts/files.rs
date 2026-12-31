@@ -356,8 +356,10 @@ async fn a_repair_that_does_not_finish_leaves_no_staged_update_behind() {
         host.server.downloads_reach("a", 2).await;
         if restarts {
             host.restart();
+        } else {
+            hang_up.send_replace(true);
         }
-        hang_up.send_replace(true);
+        // After a stop of the daemon the server still holds the other half, so only that stop can end the command.
         let _ = within("the repair", repair).await.expect("no panic");
         let state = host.state().await;
         assert_eq!(phase_of(&state), UpdatePhase::Available, "{restarts}");
@@ -378,4 +380,24 @@ async fn a_start_forgets_a_staged_update_whose_files_are_gone() {
     assert_eq!(phase_of(&state), UpdatePhase::Available);
     assert!(state.staged.is_none() && state.available.is_some());
     assert_eq!(host.rows(), []);
+}
+
+#[tokio::test]
+async fn a_repair_of_a_staged_update_counts_also_when_a_newer_one_is_available() {
+    let (a, c) = (Release::new("a", VERSION), Release::new("c", "2.1.0"));
+    let host = Host::open("files-repair-older").await;
+    host.server.publish(&a, Serve::Full);
+    host.server.publish(&c, Serve::Full);
+    host.set_auto_stage(false).await;
+    host.check("a").await;
+    host.stage(VERSION).await;
+    host.check("c").await;
+    let artifact = host.version_dir(VERSION).join("artifact.bin");
+    std::fs::write(&artifact, vec![0; a.payload.len()]).expect("damage the file");
+    host.stage(VERSION).await;
+    let state = host.state().await;
+    assert_eq!(phase_of(&state), UpdatePhase::Staged);
+    assert_eq!(state.staged.expect("staged").version, VERSION);
+    assert_eq!(state.available.expect("available").version, "2.1.0");
+    host.assert_files_of(&a).await;
 }

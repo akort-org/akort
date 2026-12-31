@@ -12,6 +12,8 @@ mod files;
 mod install;
 #[path = "updater_attempts/left_behind.rs"]
 mod left_behind;
+#[path = "updater_attempts/open_cancel.rs"]
+mod open_cancel;
 #[path = "updater_attempts/owners.rs"]
 mod owners;
 #[path = "updater_attempts/slot.rs"]
