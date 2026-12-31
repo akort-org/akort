@@ -265,10 +265,7 @@ pub fn render_overlays_for_window(
         route_picker::sync_route_picker_lifecycle(session, cx);
         let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
-        let recovery = session.active_recovery_banner().filter(|banner| {
-            session.open_recovery_drawer_id() == Some(banner.recovery_id.as_str())
-                || !session.request_is_listed(&banner.recovery_id)
-        });
+        let recovery = session.shown_recovery_banner();
         if let Some(banner) = &recovery {
             any = true;
             layers = layers.child(recovery_banner::render_recovery_banner(

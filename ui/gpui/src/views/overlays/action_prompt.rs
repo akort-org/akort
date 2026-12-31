@@ -215,13 +215,13 @@ pub(super) fn render_action_prompt_banner(
     recovery: Option<&RecoveryBanner>,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let (request, prompt) = session.active_action_prompt_banner()?;
-    let req_id = request_id(&request);
-    if session.request_is_listed(&req_id) {
+    let request = session.shown_prompt_banner()?;
+    let Some(v1::owner_request::Body::ActionPrompt(prompt)) = request.body.as_ref() else {
         return None;
-    }
+    };
+    let req_id = request_id(request);
     let bump = layout.type_bump;
-    let (_, tone) = prompt_severity(&prompt);
+    let (_, tone) = prompt_severity(prompt);
     let w = BANNER_W.min((layout.window.w - 24.0).max(320.0));
     let x = (layout.window.w - w - 16.0).max(8.0).round();
     let below = recovery.map_or(0.0, |banner| {
@@ -251,16 +251,16 @@ pub(super) fn render_action_prompt_banner(
                 .flex_none()
                 .items_center()
                 .gap(px(8.0))
-                .child(heading(&prompt, bump))
+                .child(heading(prompt, bump))
                 .child(dismiss_button("action-prompt-banner-dismiss", &req_id, cx)),
         )
         .child(prompt_text(
             "action-prompt-banner-text",
-            &prompt,
+            prompt,
             BANNER_TEXT_MAX_H,
             bump,
         ))
-        .child(action_row("banner", &req_id, &prompt, cx));
+        .child(action_row("banner", &req_id, prompt, cx));
 
     Some(
         div()

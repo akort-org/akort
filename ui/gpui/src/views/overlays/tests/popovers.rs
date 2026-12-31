@@ -495,7 +495,13 @@ fn toasts_render_and_support_hover_undo_and_dismiss(cx: &mut TestAppContext) {
             },
             cx,
         );
-        let c = s.push_error_toast("Sync failed", Some("Timeout".into()), cx);
+        s.push_error_toast("Sync failed", Some("Timeout".into()), cx);
+        let c = s
+            .toasts
+            .iter()
+            .find(|t| t.title == "Sync failed")
+            .expect("error toast")
+            .id;
         (a, b, c)
     });
     vcx.run_until_parked();
