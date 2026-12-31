@@ -11,7 +11,7 @@ use akort_host_fs::worktree::{
 use gpui::{App, Context};
 
 use crate::v1;
-use akort_ui_session::session::DesktopSession;
+use akort_ui_session::session::{DesktopSession, Failure};
 
 const AGENT_SCRATCH_ERROR: &str = "That folder is an agent scratch directory, not a workspace.";
 
@@ -562,15 +562,15 @@ pub(super) fn try_add_folder_path(
     let expanded = match expand_leading_tilde(trimmed) {
         Ok(p) => p,
         Err(msg) => {
-            session.last_error = Some(msg);
-            cx.notify();
+            session.report_failure(Failure::input(msg), cx);
             return false;
         }
     };
     let Some(canonical) = normalize_workspace_key(&expanded) else {
-        session.last_error =
-            Some("Enter a valid absolute folder path without `.` or `..` segments.".to_owned());
-        cx.notify();
+        session.report_failure(
+            Failure::input("Enter a valid absolute folder path without `.` or `..` segments."),
+            cx,
+        );
         return false;
     };
     let root_aliases = cached_root_aliases(cx);
@@ -580,8 +580,7 @@ pub(super) fn try_add_folder_path(
             reason = "agent_scratch",
             "rejecting agent scratch manual folder in onboarding"
         );
-        session.last_error = Some(AGENT_SCRATCH_ERROR.to_owned());
-        cx.notify();
+        session.report_failure(Failure::input(AGENT_SCRATCH_ERROR), cx);
         return false;
     }
     let canonical = apply_root_aliases(&canonical, &root_aliases);
@@ -594,26 +593,27 @@ pub(super) fn try_add_folder_path(
                     reason = "agent_scratch",
                     "rejecting agent scratch manual folder in onboarding"
                 );
-                session.last_error = Some(AGENT_SCRATCH_ERROR.to_owned());
-                cx.notify();
+                session.report_failure(Failure::input(AGENT_SCRATCH_ERROR), cx);
                 return false;
             }
             out
         }
         ResolvedWorkspace::LinkedWithoutParent => {
-            session.last_error = Some(
-                "That folder is a linked git worktree without a resolvable main repository checkout."
-                    .to_owned(),
+            session.report_failure(
+                Failure::input(
+                    "That folder is a linked git worktree without a resolvable main repository checkout.",
+                ),
+                cx,
             );
-            cx.notify();
             return false;
         }
         ResolvedWorkspace::UnresolvedEphemeral => {
-            session.last_error = Some(
-                "That folder is an ephemeral worktree path whose parent repository could not be resolved."
-                    .to_owned(),
+            session.report_failure(
+                Failure::input(
+                    "That folder is an ephemeral worktree path whose parent repository could not be resolved.",
+                ),
+                cx,
             );
-            cx.notify();
             return false;
         }
         ResolvedWorkspace::AgentScratch => {
@@ -622,15 +622,15 @@ pub(super) fn try_add_folder_path(
                 reason = "agent_scratch",
                 "rejecting agent scratch manual folder in onboarding"
             );
-            session.last_error = Some(AGENT_SCRATCH_ERROR.to_owned());
-            cx.notify();
+            session.report_failure(Failure::input(AGENT_SCRATCH_ERROR), cx);
             return false;
         }
         ResolvedWorkspace::InspectionError(err) => {
             tracing::warn!(path = %canonical, ?err, "rejecting manual folder after git inspection error");
-            session.last_error =
-                Some("Could not safely inspect git metadata for that folder.".to_owned());
-            cx.notify();
+            session.report_failure(
+                Failure::input("Could not safely inspect git metadata for that folder."),
+                cx,
+            );
             return false;
         }
     };
@@ -648,4 +648,25 @@ pub(super) fn try_add_folder_path(
     st.active_bucket = RecencyBucket::Active14d;
     session.last_error = None;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::try_add_folder_path;
+
+    #[gpui::test]
+    fn rejected_manual_folder_input_shows_inline_without_log_or_toast(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let session = akort_ui_session::test_support::test_session(cx, false);
+        session.update(cx, |s, cx| {
+            assert!(!try_add_folder_path(s, "/src/../bad", cx));
+            assert_eq!(
+                s.last_error.as_deref(),
+                Some("Enter a valid absolute folder path without `.` or `..` segments.")
+            );
+            assert!(s.center.log.is_empty());
+            assert!(s.toasts.is_empty());
+        });
+    }
 }

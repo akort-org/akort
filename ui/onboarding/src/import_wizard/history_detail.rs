@@ -9,7 +9,7 @@ use gpui::{
 use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, AgentState};
-use akort_ui_session::session::DesktopSession;
+use akort_ui_session::session::{DesktopSession, Failure};
 
 use super::discovery::{manual_preview_refusal, preview_manually};
 use super::items::{
@@ -273,6 +273,25 @@ fn render_item_groups(
     col
 }
 
+fn stage_manifest_selection(
+    session: &mut DesktopSession,
+    stage_ref: v1::Ref,
+    stage_mid: &str,
+    policy: v1::DuplicatePolicy,
+    deselected: Option<&HashSet<String>>,
+    cx: &mut Context<DesktopSession>,
+) {
+    match compute_selected_item_ids(&session.import_items(stage_mid), deselected) {
+        Ok(ids) => {
+            session.last_error = None;
+            session.stage_import_selected(stage_ref, policy, ids, cx);
+        }
+        Err(msg) => {
+            session.report_failure(Failure::input(msg), cx);
+        }
+    }
+}
+
 pub(super) fn render_manifest_detail(
     session: &DesktopSession,
     manifest: &v1::ImportManifest,
@@ -356,19 +375,14 @@ pub(super) fn render_manifest_detail(
                                 st.deselected_items.get(&stage_mid).cloned(),
                             )
                         };
-                        match compute_selected_item_ids(
-                            &session.import_items(&stage_mid),
+                        stage_manifest_selection(
+                            session,
+                            stage_ref.clone(),
+                            &stage_mid,
+                            policy,
                             desel.as_ref(),
-                        ) {
-                            Ok(ids) => {
-                                session.last_error = None;
-                                session.stage_import_selected(stage_ref.clone(), policy, ids, cx);
-                            }
-                            Err(msg) => {
-                                session.last_error = Some(msg.to_owned());
-                                cx.notify();
-                            }
-                        }
+                            cx,
+                        );
                     }),
                 ),
             )
@@ -520,4 +534,59 @@ pub(super) fn render_manifest_detail(
         })
         .when(has_actions, |d| d.child(actions_row))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use crate::v1;
+
+    use super::stage_manifest_selection;
+
+    #[gpui::test]
+    fn rejected_stage_selection_shows_inline_without_log_or_toast(cx: &mut gpui::TestAppContext) {
+        let session = akort_ui_session::test_support::test_session(cx, false);
+        session.update(cx, |s, cx| {
+            let manifest_ref = v1::Ref {
+                kind: "imports".to_owned(),
+                id: "import-1".to_owned(),
+                revision: 1,
+                environment_id: "env-local".to_owned(),
+            };
+            let item = v1::ImportItem {
+                r#ref: Some(v1::Ref {
+                    kind: "import_items".to_owned(),
+                    id: "item-1".to_owned(),
+                    revision: 1,
+                    environment_id: "env-local".to_owned(),
+                }),
+                manifest_id: "import-1".to_owned(),
+                source_path: "/src/item-1".to_owned(),
+                disposition: Some(v1::ImportItemDisposition::New as i32),
+                item_kind: Some("thread".to_owned()),
+                ..Default::default()
+            };
+            let snapshot = Arc::make_mut(&mut s.snapshot);
+            Arc::make_mut(&mut snapshot.import_items).insert("item-1".to_owned(), item);
+
+            let deselected = HashSet::from(["item-1".to_owned()]);
+            stage_manifest_selection(
+                s,
+                manifest_ref,
+                "import-1",
+                v1::DuplicatePolicy::Skip,
+                Some(&deselected),
+                cx,
+            );
+
+            assert_eq!(
+                s.last_error.as_deref(),
+                Some("Select at least one item to stage.")
+            );
+            assert!(s.center.log.is_empty());
+            assert!(s.toasts.is_empty());
+        });
+    }
 }

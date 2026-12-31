@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, PreviewEnd};
+use akort_ui_session::session::{DesktopSession, Failure, PreviewEnd};
 
 use super::super::model::{ImportSourceKind, build_import_source_ref};
 use super::run::SOURCES;
@@ -66,16 +66,20 @@ pub(in super::super) fn restage_refusal(
     })
 }
 
-/// Previews `path` now, or says in `last_error` why not.
+/// Previews `path` now, or reports in `last_error` why not.
 pub(in super::super) fn preview_manually(
     session: &mut DesktopSession,
     kind: ImportSourceKind,
     path: &str,
     cx: &mut Context<DesktopSession>,
 ) {
-    let started = start_preview(session, kind, path, cx);
-    session.last_error = started.err();
-    cx.notify();
+    match start_preview(session, kind, path, cx) {
+        Ok(()) => {
+            session.last_error = None;
+            cx.notify();
+        }
+        Err(error) => session.report_failure(Failure::shown(error), cx),
+    }
 }
 
 /// Reads the items of the import the user opened.
@@ -99,7 +103,7 @@ fn read_manually_ended(
 ) {
     run_mut(cx).read_ended();
     if let Err(error) = result {
-        session.last_error = Some(error);
+        session.report_failure(Failure::shown(error), cx);
     }
     advance(session, cx);
     cx.notify();
@@ -142,10 +146,40 @@ fn start_preview(
     session.preview_import_then(*command, cx, on_ended, move |session, result, cx| {
         run_mut(cx).preview_settled(generation, index, result.is_ok());
         if let Err(error) = result {
-            session.last_error = Some(error);
+            session.report_failure(Failure::shown(error), cx);
         }
         advance(session, cx);
         cx.notify();
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::model::ImportSourceKind;
+    use super::{preview_manually, read_manually_ended};
+
+    #[gpui::test]
+    fn failed_manual_preview_logs_once_without_toast_and_clears_on_success(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let session = akort_ui_session::test_support::test_session(cx, false);
+        session.update(cx, |s, cx| {
+            preview_manually(s, ImportSourceKind::Codex, "/src/../codex", cx);
+            assert!(s.last_error.is_some());
+            assert_eq!(s.center.log.len(), 1);
+            assert_eq!(s.center.log[0].times, 1);
+            assert!(s.toasts.is_empty());
+
+            preview_manually(s, ImportSourceKind::Codex, "/src/codex", cx);
+            assert_eq!(s.last_error, None);
+
+            read_manually_ended(s, Err("read failed".to_owned()), cx);
+            assert_eq!(s.last_error.as_deref(), Some("read failed"));
+            assert_eq!(s.center.log.len(), 2);
+            assert_eq!(s.center.log[0].title, "read failed");
+            assert_eq!(s.center.log[0].times, 1);
+            assert!(s.toasts.is_empty());
+        });
+    }
 }
