@@ -260,16 +260,13 @@ fn safe_primary_action_matches_decision_and_action_prompt_only() {
                     option_key: "a".to_owned(),
                     label: "Option A".to_owned(),
                     recommended: false,
-                    ..Default::default()
                 },
                 v1::DecisionOption {
                     option_key: "b".to_owned(),
                     label: "  Every 5s  ".to_owned(),
                     recommended: true,
-                    ..Default::default()
                 },
             ],
-            ..Default::default()
         })),
     );
     assert_eq!(
@@ -290,7 +287,6 @@ fn safe_primary_action_matches_decision_and_action_prompt_only() {
                 option_key: "a".to_owned(),
                 label: "Option A".to_owned(),
                 recommended: false,
-                ..Default::default()
             }],
             ..Default::default()
         })),
@@ -307,7 +303,6 @@ fn safe_primary_action_matches_decision_and_action_prompt_only() {
                 option_key: "a".to_owned(),
                 label: "   ".to_owned(),
                 recommended: true,
-                ..Default::default()
             }],
             ..Default::default()
         })),

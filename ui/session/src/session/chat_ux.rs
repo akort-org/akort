@@ -31,7 +31,7 @@ pub use submission::SubmissionStatus;
 
 enum ReplaceOutcome {
     Superseded,
-    Sent(Result<v1::Receipt, ClientError>),
+    Sent(Box<Result<v1::Receipt, ClientError>>),
 }
 
 /// The version of a queued prompt that an editor was opened on.
@@ -248,11 +248,11 @@ impl DesktopSession {
             if base.is_superseded(&store.snapshot()) {
                 return ReplaceOutcome::Superseded;
             }
-            ReplaceOutcome::Sent(
+            ReplaceOutcome::Sent(Box::new(
                 store
                     .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
                     .await,
-            )
+            ))
         });
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
@@ -270,7 +270,7 @@ impl DesktopSession {
                     Ok(ReplaceOutcome::Sent(sent)) => session
                         .settle_receipt_outcome(
                             "edit queue",
-                            Ok(sent),
+                            Ok(*sent),
                             |message| Failure::action(message, None),
                             cx,
                         )
