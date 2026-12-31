@@ -154,7 +154,7 @@ pub(super) fn folded_title(
     }
 }
 
-fn schedule_task_id(row: &v1::ActivityEvent) -> Option<&str> {
+pub(super) fn schedule_task_id(row: &v1::ActivityEvent) -> Option<&str> {
     let raw = row.subject.as_ref().map(|r| r.id.as_str())?;
     let id = raw.split_once('#').map_or(raw, |(task_id, _)| task_id);
     non_empty(id)
@@ -182,15 +182,15 @@ pub(super) fn host_jump(
         },
         v1::ActivityKind::PrMerged | v1::ActivityKind::PrMergeFailed => {
             match (mission_id, subject_id, folded) {
-                (Some(m), Some(pr), false) => Some(Jump::Pr {
-                    mission_id: m.to_owned(),
+                (m, Some(pr), false) => Some(Jump::Pr {
+                    mission_id: m.unwrap_or_default().to_owned(),
                     pr_id: pr.to_owned(),
                 }),
                 (Some(m), _, _) => Some(Jump::Thread(m.to_owned())),
                 _ => None,
             }
         }
-        v1::ActivityKind::LeadsResumed => subject_id.map(|id| Jump::Recovery(id.to_owned())),
+        v1::ActivityKind::LeadsResumed => mission_id.map(|m| Jump::Thread(m.to_owned())),
         v1::ActivityKind::AccountDisconnected => Some(Jump::Accounts),
         v1::ActivityKind::ThreadFinished | v1::ActivityKind::WaveFinished => {
             mission_id.map(|m| Jump::Thread(m.to_owned()))

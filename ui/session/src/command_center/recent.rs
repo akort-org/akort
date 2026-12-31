@@ -1,6 +1,10 @@
 //! The Recent section: journal rows and this device's failed actions.
 
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
 use akort_client::v1;
+use parking_lot::Mutex;
 
 use crate::command_center::{EventClass, EventKey, Jump, ProjectLabel, RecentItem, Severity};
 use crate::session::{DesktopSession, DeviceLogEntry};
@@ -10,7 +14,8 @@ mod tests;
 mod text;
 
 use text::{
-    default_severity, folded_title, host_action, host_jump, kind_class, non_empty, single_title,
+    default_severity, folded_title, host_action, host_jump, kind_class, non_empty,
+    schedule_task_id, single_title,
 };
 
 const FOLD_WINDOW_MS: i64 = 10 * 60 * 1_000;
@@ -52,10 +57,7 @@ pub fn view(session: &DesktopSession, query: &RecentQuery) -> RecentView {
     let mut folded = fold_entries(entries);
     let total_items = folded.len();
     let hidden_unread_failures = match query.limit {
-        Some(limit) if limit < folded.len() => {
-            let hidden = folded.drain(limit..).map(|g| g.unread_count).sum();
-            hidden
-        }
+        Some(limit) if limit < folded.len() => folded.drain(limit..).map(|g| g.unread_count).sum(),
         _ => 0,
     };
     let items = folded.into_iter().map(|g| g.item).collect();
@@ -89,11 +91,33 @@ pub(super) fn unread_failure_count(session: &DesktopSession) -> usize {
     host.saturating_add(device)
 }
 
+#[derive(PartialEq, Eq)]
+enum FoldKey {
+    Mission(String, v1::ActivityKind),
+    Schedule(Option<String>, String, v1::ActivityKind),
+}
+
+impl FoldKey {
+    fn kind(&self) -> v1::ActivityKind {
+        match *self {
+            Self::Mission(_, kind) | Self::Schedule(_, _, kind) => kind,
+        }
+    }
+
+    fn mission_id(&self) -> Option<&str> {
+        match self {
+            Self::Mission(id, _) => Some(id.as_str()),
+            Self::Schedule(id, _, _) => id.as_deref(),
+        }
+    }
+}
+
 enum RawEntry {
     Host {
         id: String,
-        kind: v1::ActivityKind,
-        mission_id: Option<String>,
+        sort_ms: i64,
+        has_timestamp: bool,
+        fold_key: Option<FoldKey>,
         mission_title: String,
         subject_title: String,
         unread: bool,
@@ -107,16 +131,17 @@ enum RawEntry {
 }
 
 impl RawEntry {
-    fn at_ms(&self) -> i64 {
+    fn sort_ms(&self) -> i64 {
         match self {
-            Self::Host { item, .. } | Self::Device { item, .. } => item.at_ms,
+            Self::Host { sort_ms, .. } => *sort_ms,
+            Self::Device { item, .. } => item.at_ms,
         }
     }
 
     fn sort_cmp(&self, other: &Self) -> std::cmp::Ordering {
         other
-            .at_ms()
-            .cmp(&self.at_ms())
+            .sort_ms()
+            .cmp(&self.sort_ms())
             .then_with(|| match (self, other) {
                 (Self::Device { id: a, .. }, Self::Device { id: b, .. }) => b.cmp(a),
                 (Self::Host { id: a, .. }, Self::Host { id: b, .. }) => b.cmp(a),
@@ -127,19 +152,49 @@ impl RawEntry {
 }
 
 struct FoldedEntry {
-    fold_key: Option<(String, v1::ActivityKind)>,
+    fold_key: Option<FoldKey>,
+    has_timestamp: bool,
     mission_title: String,
     subject_title: String,
     unread_count: usize,
     item: RecentItem,
 }
 
+fn row_timestamp_ms(row: &v1::ActivityEvent) -> Option<i64> {
+    row.occurred_at.as_ref().map(|ts| {
+        ts.seconds
+            .saturating_mul(1_000)
+            .saturating_add(i64::from(ts.nanos / 1_000_000))
+    })
+}
+
+fn warn_missing_timestamp_once(id: &str) {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock();
+    if seen.len() < 1024 && seen.insert(id.to_owned()) {
+        tracing::warn!(row_id = id, "activity row is missing occurred_at");
+    }
+}
+
 fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEntry> {
     let project_filter = session.center.project.as_deref();
     let marks = &session.center.marks;
     let mut entries = Vec::new();
+    // Anchor untimestamped rows to their cursor neighbours so they stay in journal cursor order.
+    let first_ts = session
+        .snapshot
+        .activity
+        .rows
+        .values()
+        .find_map(row_timestamp_ms)
+        .unwrap_or(0);
+    let mut last_ts = first_ts;
 
     for (id, row) in session.snapshot.activity.rows.iter() {
+        let parsed_ts = row_timestamp_ms(row);
+        if let Some(ms) = parsed_ts {
+            last_ts = ms;
+        }
         if marks.dismissed.contains(id.as_str()) {
             continue;
         }
@@ -161,11 +216,13 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
             .map_or_else(|| default_severity(kind), map_severity);
         let unread = severity == Severity::Error && !marks.read.contains(id.as_str());
         let times = row.count.max(1);
-        let at_ms = row.occurred_at.as_ref().map_or(0, |ts| {
-            ts.seconds
-                .saturating_mul(1_000)
-                .saturating_add(i64::from(ts.nanos / 1_000_000))
-        });
+        let (at_ms, sort_ms, has_timestamp) = match parsed_ts {
+            Some(ms) => (ms, ms, true),
+            None => {
+                warn_missing_timestamp_once(id);
+                (0, last_ts, false)
+            }
+        };
         let title = if times > 1 {
             folded_title(kind, times, &row.mission_title, &row.subject_title)
         } else {
@@ -180,10 +237,18 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
             .as_deref()
             .filter(|m| !m.is_empty())
             .map(str::to_owned);
+        let fold_key = match kind {
+            v1::ActivityKind::ScheduledRunStarted | v1::ActivityKind::ScheduledRunFailed => {
+                schedule_task_id(row)
+                    .map(|task_id| FoldKey::Schedule(mission_id, task_id.to_owned(), kind))
+            }
+            _ => mission_id.map(|m| FoldKey::Mission(m, kind)),
+        };
         entries.push(RawEntry::Host {
             id: id.clone(),
-            kind,
-            mission_id,
+            sort_ms,
+            has_timestamp,
+            fold_key,
             mission_title: row.mission_title.clone(),
             subject_title: row.subject_title.clone(),
             unread,
@@ -204,7 +269,7 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
     }
 
     if project_filter.is_none() && filter_matches(filter, EventClass::Failure) {
-        for entry in &session.center.log {
+        for entry in session.center.log.iter() {
             if !include_device_entry(session, entry) {
                 continue;
             }
@@ -244,6 +309,7 @@ fn fold_entries(entries: Vec<RawEntry>) -> Vec<FoldedEntry> {
             RawEntry::Device { unread, item, .. } => {
                 out.push(FoldedEntry {
                     fold_key: None,
+                    has_timestamp: true,
                     mission_title: String::new(),
                     subject_title: String::new(),
                     unread_count: usize::from(unread),
@@ -251,18 +317,19 @@ fn fold_entries(entries: Vec<RawEntry>) -> Vec<FoldedEntry> {
                 });
             }
             RawEntry::Host {
-                kind,
-                mission_id,
+                has_timestamp,
+                fold_key,
                 mission_title,
                 subject_title,
                 unread,
                 item,
                 ..
             } => {
-                let fold_key = mission_id.map(|m| (m, kind));
-                let can_fold = fold_key.is_some()
+                let can_fold = has_timestamp
+                    && fold_key.is_some()
                     && out.last().is_some_and(|prev| {
-                        prev.fold_key == fold_key
+                        prev.has_timestamp
+                            && prev.fold_key == fold_key
                             && prev.item.at_ms.saturating_sub(item.at_ms) <= FOLD_WINDOW_MS
                     });
                 if can_fold && let Some(prev) = out.last_mut() {
@@ -274,20 +341,23 @@ fn fold_entries(entries: Vec<RawEntry>) -> Vec<FoldedEntry> {
                     if prev.item.detail != item.detail {
                         prev.item.detail = None;
                     }
-                    if let Some((ref mid, k)) = prev.fold_key {
+                    if let Some(ref fk) = prev.fold_key {
                         prev.item.title = folded_title(
-                            k,
+                            fk.kind(),
                             prev.item.times,
                             &prev.mission_title,
                             &prev.subject_title,
                         );
-                        if matches!(prev.item.jump, Some(Jump::Agent { .. } | Jump::Pr { .. })) {
-                            prev.item.jump = Some(Jump::Thread(mid.clone()));
+                        if matches!(prev.item.jump, Some(Jump::Agent { .. } | Jump::Pr { .. }))
+                            && let Some(mid) = fk.mission_id()
+                        {
+                            prev.item.jump = Some(Jump::Thread(mid.to_owned()));
                         }
                     }
                 } else {
                     out.push(FoldedEntry {
                         fold_key,
+                        has_timestamp,
                         mission_title,
                         subject_title,
                         unread_count: usize::from(unread),

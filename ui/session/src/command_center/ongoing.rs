@@ -1,6 +1,10 @@
 //! The Ongoing section: background jobs and working threads.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
 use akort_client::v1;
+use parking_lot::Mutex;
 
 use crate::command_center::{Action, Headline, Jump, OngoingItem, OngoingKey, Progress};
 use crate::session::DesktopSession;
@@ -72,24 +76,49 @@ pub(super) fn running_thread_count(session: &DesktopSession) -> usize {
     session
         .snapshot
         .missions
-        .values()
-        .filter(|mission| !mission.archived && mission_is_running(mission))
+        .iter()
+        .filter(|(id, mission)| !mission.archived && mission_is_running(id, mission))
         .count()
 }
 
-fn mission_pause_phase(mission: &v1::Mission) -> v1::PausePhase {
-    mission
-        .pause_phase
-        .and_then(|phase| v1::PausePhase::try_from(phase).ok())
-        .unwrap_or(v1::PausePhase::Live)
+enum ThreadPause {
+    Known(v1::PausePhase),
+    Unknown(i32),
 }
 
-fn mission_is_running(mission: &v1::Mission) -> bool {
+fn mission_pause_phase(mission_id: &str, mission: &v1::Mission) -> ThreadPause {
+    match mission.pause_phase {
+        None => ThreadPause::Known(v1::PausePhase::Live),
+        Some(raw) => match v1::PausePhase::try_from(raw) {
+            Ok(phase) => ThreadPause::Known(phase),
+            Err(_) => {
+                warn_unknown_pause_phase_once(mission_id, raw);
+                ThreadPause::Unknown(raw)
+            }
+        },
+    }
+}
+
+fn warn_unknown_pause_phase_once(mission_id: &str, raw: i32) {
+    static SEEN: OnceLock<Mutex<HashSet<(String, i32)>>> = OnceLock::new();
+    let mut seen = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock();
+    if seen.len() < 1024 && seen.insert((mission_id.to_owned(), raw)) {
+        tracing::warn!(
+            mission_id,
+            raw_phase = raw,
+            "mission has unknown pause_phase"
+        );
+    }
+}
+
+fn mission_is_running(mission_id: &str, mission: &v1::Mission) -> bool {
     let counts = mission.counts.unwrap_or_default();
-    match mission_pause_phase(mission) {
-        v1::PausePhase::Live => counts.running > 0 || counts.queued > 0,
-        v1::PausePhase::PausePending | v1::PausePhase::Resuming => true,
-        v1::PausePhase::Paused => false,
+    match mission_pause_phase(mission_id, mission) {
+        ThreadPause::Known(v1::PausePhase::Live) | ThreadPause::Unknown(_) => {
+            counts.running > 0 || counts.queued > 0
+        }
+        ThreadPause::Known(v1::PausePhase::PausePending | v1::PausePhase::Resuming) => true,
+        ThreadPause::Known(v1::PausePhase::Paused) => false,
     }
 }
 
@@ -182,6 +211,7 @@ fn push_thread_items(
     project_filter: Option<&str>,
     out: &mut Vec<OngoingItem>,
 ) {
+    let waves = waiting_waves_by_mission(session);
     let mut paused = Vec::new();
     for (id, mission) in session.snapshot.missions.iter() {
         if mission.archived {
@@ -192,7 +222,8 @@ fn push_thread_items(
         {
             continue;
         }
-        let Some((is_paused, item)) = thread_item(session, id, mission) else {
+        let Some((is_paused, item)) = thread_item(id, mission, waves.get(id.as_str()).copied())
+        else {
             continue;
         };
         if is_paused {
@@ -205,21 +236,23 @@ fn push_thread_items(
 }
 
 fn thread_item(
-    session: &DesktopSession,
     mission_id: &str,
     mission: &v1::Mission,
+    wave_progress: Option<(u64, u64)>,
 ) -> Option<(bool, OngoingItem)> {
     let counts = mission.counts.unwrap_or_default();
-    let phase = mission_pause_phase(mission);
+    let phase = mission_pause_phase(mission_id, mission);
     let mut detail = match phase {
-        v1::PausePhase::Live if counts.running > 0 => live_running_summary(&counts),
-        v1::PausePhase::Live if counts.queued > 0 => {
+        ThreadPause::Known(v1::PausePhase::Live) if counts.running > 0 => {
+            live_running_summary(&counts)
+        }
+        ThreadPause::Known(v1::PausePhase::Live) if counts.queued > 0 => {
             let mut text = format!("{} queued", counts.queued);
             append_attention_counts(&mut text, &counts);
             text
         }
-        v1::PausePhase::Live => return None,
-        v1::PausePhase::PausePending => {
+        ThreadPause::Known(v1::PausePhase::Live) => return None,
+        ThreadPause::Known(v1::PausePhase::PausePending) => {
             let mut text = if counts.running == 1 {
                 "Pausing, 1 agent finishes its turn".to_owned()
             } else if counts.running > 1 {
@@ -232,39 +265,67 @@ fn thread_item(
             append_attention_counts(&mut text, &counts);
             text
         }
-        v1::PausePhase::Paused if counts.queued > 0 => {
+        ThreadPause::Known(v1::PausePhase::Paused) if counts.queued > 0 => {
             let mut text = format!("Paused, {} queued", counts.queued);
             append_attention_counts(&mut text, &counts);
             text
         }
-        v1::PausePhase::Paused => return None,
-        v1::PausePhase::Resuming => {
+        ThreadPause::Known(v1::PausePhase::Paused) => return None,
+        ThreadPause::Known(v1::PausePhase::Resuming) => {
             let mut text = "Resuming".to_owned();
             append_attention_counts(&mut text, &counts);
             text
         }
+        ThreadPause::Unknown(_) => {
+            let mut text = if counts.running > 0 {
+                live_running_summary(&counts)
+            } else if counts.queued > 0 {
+                let mut t = format!("{} queued", counts.queued);
+                append_attention_counts(&mut t, &counts);
+                t
+            } else {
+                let mut t = "Status unknown".to_owned();
+                append_attention_counts(&mut t, &counts);
+                t
+            };
+            if text.is_empty() {
+                text = "Status unknown".to_owned();
+            }
+            text
+        }
     };
-    if let Some((done, total)) = open_wave_progress(session, mission_id, mission) {
+    if let Some((done, total)) = wave_progress {
         detail.push_str(&format!(", wave {done} of {total} done"));
     }
     let id = mission_id.to_owned();
     let (is_paused, progress, actions) = match phase {
-        v1::PausePhase::Live => (
+        ThreadPause::Known(v1::PausePhase::Live) => (
             false,
             Progress::Busy,
             vec![Action::Pause(id.clone()), Action::Stop(id.clone())],
         ),
-        v1::PausePhase::PausePending => (
+        ThreadPause::Known(v1::PausePhase::PausePending) => (
             false,
             Progress::Busy,
             vec![Action::Resume(id.clone()), Action::Stop(id.clone())],
         ),
-        v1::PausePhase::Paused => (
+        ThreadPause::Known(v1::PausePhase::Paused) => (
             true,
             Progress::Idle,
             vec![Action::Resume(id.clone()), Action::Stop(id.clone())],
         ),
-        v1::PausePhase::Resuming => (false, Progress::Busy, vec![Action::Stop(id.clone())]),
+        ThreadPause::Known(v1::PausePhase::Resuming) => {
+            (false, Progress::Busy, vec![Action::Stop(id.clone())])
+        }
+        ThreadPause::Unknown(_) => (
+            false,
+            if counts.running > 0 || counts.queued > 0 {
+                Progress::Busy
+            } else {
+                Progress::Idle
+            },
+            Vec::new(),
+        ),
     };
     let title = if mission.title.trim().is_empty() {
         "Untitled thread".to_owned()
@@ -317,24 +378,44 @@ fn append_attention_counts(out: &mut String, c: &v1::AgentCounts) {
     }
 }
 
-fn open_wave_progress(
-    session: &DesktopSession,
-    mission_id: &str,
-    mission: &v1::Mission,
-) -> Option<(u64, u64)> {
-    session
+/// Resolves each waiting wave (unsealed or sealed before its barrier wakes) to its thread once.
+fn waiting_waves_by_mission(session: &DesktopSession) -> HashMap<String, (u64, u64)> {
+    let roots: HashMap<&str, &str> = session
         .snapshot
-        .waves
-        .values()
-        .filter(|wave| !wave.sealed && wave.required_count > 0)
-        .filter(|wave| {
-            (!mission.root_id.is_empty() && wave.parent_id == mission.root_id)
-                || session.snapshot.agent_mission(&wave.parent_id).as_deref() == Some(mission_id)
-        })
-        .max_by(|a, b| {
-            let aid = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
-            let bid = b.r#ref.as_ref().map_or("", |r| r.id.as_str());
-            a.generation.cmp(&b.generation).then_with(|| aid.cmp(bid))
-        })
-        .map(|wave| (wave.finished_count, wave.required_count))
+        .missions
+        .iter()
+        .filter(|(_, m)| !m.root_id.is_empty())
+        .map(|(id, m)| (m.root_id.as_str(), id.as_str()))
+        .collect();
+    let mut best: HashMap<String, (u64, &str, u64, u64)> = HashMap::new();
+    for (wave_id, wave) in session.snapshot.waves.iter() {
+        if wave.wake_receipt.is_some() || wave.required_count == 0 {
+            continue;
+        }
+        let mission_id = roots
+            .get(wave.parent_id.as_str())
+            .map(|id| (*id).to_owned())
+            .or_else(|| session.snapshot.agent_mission(&wave.parent_id));
+        let Some(mission_id) = mission_id else {
+            continue;
+        };
+        let key = (wave.generation, wave_id.as_str());
+        let replace = best
+            .get(&mission_id)
+            .is_none_or(|&(generation, id, _, _)| key > (generation, id));
+        if replace {
+            best.insert(
+                mission_id,
+                (
+                    wave.generation,
+                    wave_id.as_str(),
+                    wave.finished_count,
+                    wave.required_count,
+                ),
+            );
+        }
+    }
+    best.into_iter()
+        .map(|(mission_id, (_, _, done, total))| (mission_id, (done, total)))
+        .collect()
 }

@@ -185,6 +185,13 @@ fn thread_table_matches_spec_5_3(cx: &mut TestAppContext) {
 
         assert_eq!(rows[1].detail.as_deref(), Some("3 queued"));
         assert!(!rows[1].needs_you);
+        assert_eq!(
+            rows[1].actions,
+            vec![
+                Action::Pause("m2-live-queued".to_owned()),
+                Action::Stop("m2-live-queued".to_owned()),
+            ]
+        );
 
         assert_eq!(
             rows[2].detail.as_deref(),
@@ -222,6 +229,112 @@ fn thread_table_matches_spec_5_3(cx: &mut TestAppContext) {
                 Action::Stop("m6-paused-queued".to_owned()),
             ]
         );
+    });
+}
+
+#[gpui::test]
+fn sealed_waiting_wave_stays_and_unknown_pause_phase_has_no_actions(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.publish_edit_for_test(
+            |snap| {
+                let missions = Arc::make_mut(&mut snap.missions);
+                missions.clear();
+                missions.insert(
+                    "m-sealed".to_owned(),
+                    mission(
+                        "m-sealed",
+                        "Sealed wave",
+                        "p1",
+                        v1::PausePhase::Live,
+                        counts(2, 0, 0, 0, 0),
+                    ),
+                );
+                missions.insert(
+                    "m-done".to_owned(),
+                    mission(
+                        "m-done",
+                        "Finished wave",
+                        "p1",
+                        v1::PausePhase::Live,
+                        counts(1, 0, 0, 0, 0),
+                    ),
+                );
+                let mut unknown = mission(
+                    "m-unknown",
+                    "Future phase",
+                    "p1",
+                    v1::PausePhase::Live,
+                    counts(1, 0, 0, 0, 0),
+                );
+                unknown.pause_phase = Some(99);
+                missions.insert("m-unknown".to_owned(), unknown);
+
+                let waves = Arc::make_mut(&mut snap.waves);
+                waves.clear();
+                waves.insert(
+                    "w-waiting".to_owned(),
+                    v1::Wave {
+                        r#ref: Some(v1::Ref {
+                            kind: "waves".to_owned(),
+                            id: "w-waiting".to_owned(),
+                            ..Default::default()
+                        }),
+                        parent_id: "root-m-sealed".to_owned(),
+                        generation: 2,
+                        finished_count: 3,
+                        required_count: 6,
+                        sealed: true,
+                        wake_receipt: None,
+                        ..Default::default()
+                    },
+                );
+                waves.insert(
+                    "w-done".to_owned(),
+                    v1::Wave {
+                        r#ref: Some(v1::Ref {
+                            kind: "waves".to_owned(),
+                            id: "w-done".to_owned(),
+                            ..Default::default()
+                        }),
+                        parent_id: "root-m-done".to_owned(),
+                        generation: 2,
+                        finished_count: 6,
+                        required_count: 6,
+                        sealed: true,
+                        wake_receipt: Some(v1::Receipt::default()),
+                        ..Default::default()
+                    },
+                );
+                snap.update_status = None;
+            },
+            cx,
+        );
+    });
+
+    session.read_with(cx, |s, _| {
+        let rows = items(s);
+        let sealed = rows
+            .iter()
+            .find(|r| r.key == OngoingKey::Thread("m-sealed".to_owned()))
+            .expect("sealed wave thread");
+        assert_eq!(
+            sealed.detail.as_deref(),
+            Some("2 agents working, wave 3 of 6 done")
+        );
+
+        let done = rows
+            .iter()
+            .find(|r| r.key == OngoingKey::Thread("m-done".to_owned()))
+            .expect("finished wave thread");
+        assert_eq!(done.detail.as_deref(), Some("1 agent working"));
+
+        let unknown = rows
+            .iter()
+            .find(|r| r.key == OngoingKey::Thread("m-unknown".to_owned()))
+            .expect("unknown phase thread");
+        assert!(unknown.actions.is_empty());
+        assert_eq!(unknown.detail.as_deref(), Some("1 agent working"));
     });
 }
 
@@ -286,6 +399,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
         let rows = items(s);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].key, OngoingKey::Update);
+        assert_eq!(rows[0].title, "Update 0.2.0 available");
         assert_eq!(rows[0].progress, Progress::Idle);
         assert_eq!(
             rows[0].actions,
@@ -308,6 +422,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
     });
     session.read_with(cx, |s, _| {
         let rows = items(s);
+        assert_eq!(rows[0].title, "Downloading update 0.2.0");
         assert_eq!(
             rows[0].progress,
             Progress::Counted {
@@ -322,6 +437,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
     session.update(cx, |s, cx| set_update(s, cx, v1::UpdatePhase::Staged, None));
     session.read_with(cx, |s, _| {
         let rows = items(s);
+        assert_eq!(rows[0].title, "Update 0.2.0 ready to install");
         assert_eq!(rows[0].progress, Progress::Idle);
         assert_eq!(rows[0].actions, vec![Action::OpenUpdates]);
         assert_eq!(running_update_count(s), 0);
@@ -332,6 +448,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
     });
     session.read_with(cx, |s, _| {
         let rows = items(s);
+        assert_eq!(rows[0].title, "Preparing update 0.2.0");
         assert_eq!(rows[0].progress, Progress::Busy);
         assert_eq!(rows[0].actions, vec![Action::CancelUpdate]);
         assert_eq!(running_update_count(s), 1);
@@ -342,6 +459,7 @@ fn update_phases_and_jobs_precede_threads(cx: &mut TestAppContext) {
     });
     session.read_with(cx, |s, _| {
         let rows = items(s);
+        assert_eq!(rows[0].title, "Installing update 0.2.0");
         assert_eq!(rows[0].progress, Progress::Busy);
         assert!(rows[0].actions.is_empty());
         assert_eq!(running_update_count(s), 1);
