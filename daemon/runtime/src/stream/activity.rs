@@ -13,6 +13,7 @@ use crate::event_scope::{activity_floor, activity_scope};
 use crate::mesh::policy::Rpc;
 use crate::paging::MAX_PAGE_BYTES;
 use crate::server::AkortService;
+use crate::state::Entity;
 use crate::storage::log_bounds;
 
 #[cfg(test)]
@@ -31,8 +32,6 @@ async fn journal(
         target,
         ..Default::default()
     };
-    cut.check_window(Some(&window))?;
-    let target = window.target.unwrap_or_default();
     daemon
         .read_pinned(
             actor,
@@ -40,6 +39,9 @@ async fn journal(
             UnknownBridge::Unauthenticated,
             move |state, viewer, sql| {
                 cut.head = log_bounds(sql, &cut.env, &cut.epoch)?.head;
+                // Only an authorized caller may learn whether this host serves the target.
+                cut.check_window(Some(&window))?;
+                let target = window.target.unwrap_or_default();
                 let evicted_through = activity_floor(sql)?;
                 let rows = state
                     .tables
@@ -47,7 +49,8 @@ async fn journal(
                     .values()
                     .filter(|row| {
                         let scope = activity_scope(row);
-                        target_matches(&scope, &target) && row_visible_to(viewer.actor, &scope)
+                        target_matches(&scope, &target)
+                            && row_visible_to(viewer.actor, &row.key(), &scope)
                     })
                     .cloned()
                     .collect();
