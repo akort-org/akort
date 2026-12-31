@@ -2,7 +2,7 @@ use super::*;
 
 /// A generic ACP runtime; [`AntigravityAcp`] is its `antigravity` registration.
 pub struct AcpRuntime {
-    supervisor: SharedHostSupervisor<AcpLauncher>,
+    pub(super) supervisor: SharedHostSupervisor<AcpLauncher>,
     /// Live hosts by control channel URI, whichever supervisor slot owns them.
     hosts: Mutex<HashMap<String, Arc<AcpHost>>>,
     /// Whether agents of an account share a host: learned from the first handshake, never where launches are placed.

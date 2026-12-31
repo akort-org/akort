@@ -2,6 +2,7 @@ use std::os::unix::fs::symlink;
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_containment::containment::ContainmentPolicy;
 use akort_daemon_containment::process::ProcfsHost;
 use akort_providers::pool::{Prepared, ReattachRefused, RuntimeAdapter, SessionBinding};
 use akort_providers::provider::Lifecycle;
