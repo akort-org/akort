@@ -112,3 +112,38 @@ fn leading_wrapper_before_indented_or_quoted_example_keeps_title() {
         Some(format!("> > {EMITTED_RUNTIME}").as_str())
     );
 }
+
+#[test]
+fn a_close_tag_ends_a_quote_only_for_an_open_wrapper() {
+    let quote = "> Please explain this example:";
+    let closed = "<system-reminder>note</system-reminder>";
+    for before in [
+        String::new(),
+        format!("{closed}\n"),
+        "<system-reminder>\nnote\n</system-reminder>\n".to_owned(),
+        "What does <system-reminder> do?\n".to_owned(),
+        "`<system-reminder>` is a tag\n".to_owned(),
+        "> <system-reminder>\n\n".to_owned(),
+        "```\n<system-reminder>\n```\n".to_owned(),
+        "<system-reminder/>\n".to_owned(),
+        "<environment_context>\nenv\n</environment_context>\n".to_owned(),
+    ] {
+        let text = format!("{before}{quote}\n</system-reminder>\n{EMITTED_RUNTIME}");
+        assert_ne!(managed_signal(&text, false), Signal::Strong, "{text}");
+        if let Some(title) = title_text(&text) {
+            assert!(title.contains(EMITTED_RUNTIME), "{title}");
+        }
+    }
+    let stray = format!("{quote}\n</system-reminder>\n{EMITTED_RUNTIME}");
+    assert_eq!(managed_signal(&stray, false), Signal::None);
+    assert_eq!(title_text(&stray), Some(stray.as_str()));
+
+    for wrapper in [
+        format!("<system-reminder>\n{quote}\n</system-reminder>"),
+        format!("{closed}\n<system-reminder>\n{quote}\n</system-reminder>"),
+        format!("<user_request><system-reminder>\n{quote}\n</system-reminder>\nGo</user_request>"),
+    ] {
+        let text = format!("{wrapper}\n{EMITTED_RUNTIME}");
+        assert_eq!(managed_signal(&text, false), Signal::Strong, "{text}");
+    }
+}
