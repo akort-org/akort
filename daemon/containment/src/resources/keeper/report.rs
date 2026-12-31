@@ -1,0 +1,126 @@
+//! What the owner is told about each project's limit.
+
+use std::collections::BTreeMap;
+
+use super::world::World;
+use super::{LimitState, ProjectState};
+use crate::resources::ProjectLimit;
+use crate::resources::limits::{Home, Slice, gb};
+
+/// Something may still change without a new wish, so the keeper looks again.
+pub(super) fn waits(states: &BTreeMap<String, ProjectState>) -> bool {
+    states
+        .values()
+        .any(|state| !matches!(state.limit, LimitState::None | LimitState::Applied))
+}
+
+pub(super) fn states(
+    world: &World,
+    wishes: &BTreeMap<String, ProjectLimit>,
+) -> BTreeMap<String, ProjectState> {
+    let mut states: BTreeMap<String, ProjectState> = wishes
+        .iter()
+        .filter(|(_, wish)| wish.max_bytes.is_some())
+        .map(|(project, wish)| (project.clone(), state(world, project, *wish)))
+        .collect();
+    for project in world.projects.keys() {
+        if !states.contains_key(project) {
+            let state = state(world, project, ProjectLimit::default());
+            states.insert(project.clone(), state);
+        }
+    }
+    states
+}
+
+fn state(world: &World, project: &str, wish: ProjectLimit) -> ProjectState {
+    let unread = world.unread.get(project).or(world.shared_unread.as_ref());
+    let Some(now) = world.projects.get(project) else {
+        let why = unread.map_or("they were not read yet", String::as_str);
+        return ProjectState {
+            limit: LimitState::Failed,
+            detail: format!("This project's memory groups cannot be read: {why}"),
+            max_bytes: None,
+            high_bytes: None,
+        };
+    };
+    let seen = match now.home {
+        Home::Own => now.own,
+        Home::Shared => now.child,
+    };
+    let mut slices = vec![
+        Slice::Own(project.to_owned()),
+        Slice::Child(project.to_owned()),
+    ];
+    // While its agents run in the shared slice, nothing waits for room there yet.
+    if now.home == Home::Own || now.empty {
+        slices.push(Slice::Shared);
+    }
+    let failed = slices.iter().find_map(|slice| world.failed.get(slice));
+    let short = slices.iter().find_map(|slice| world.short.get(slice));
+    let reached =
+        now.home == Home::Own && seen.max == wish.max_bytes && seen.high == wish.high_bytes;
+    let (limit, mut detail) = match wish.max_bytes {
+        _ if unread.is_some() => (
+            LimitState::Failed,
+            format!(
+                "This project's memory groups cannot be read: {}",
+                unread.map_or("", String::as_str)
+            ),
+        ),
+        None if now.home == Home::Shared && seen.max.is_none() => (LimitState::None, String::new()),
+        Some(max) if reached => (
+            LimitState::Applied,
+            format!("Limited to {} and protected from other projects.", gb(max)),
+        ),
+        _ if failed.is_some() => (
+            LimitState::Failed,
+            format!(
+                "The limit could not be changed: {}",
+                failed.map_or("", String::as_str)
+            ),
+        ),
+        None => (
+            LimitState::WaitingForAgents,
+            format!(
+                "The old limit{} stays until this project's running agents have stopped.",
+                seen.max
+                    .map(|max| format!(" of {}", gb(max)))
+                    .unwrap_or_default()
+            ),
+        ),
+        Some(max) => match short {
+            Some(short) => (
+                LimitState::WaitingForMemory,
+                format!(
+                    "Waiting for memory: {} are in use, which is too close to the new limit of {}. Akort tries again \
+                     when something ends, and every minute.",
+                    gb(short.current),
+                    gb(short.target)
+                ),
+            ),
+            None if now.home == Home::Shared && seen.max == Some(max) => (
+                LimitState::Capped,
+                format!(
+                    "Limited to {}. Protected from other projects once its running agents have stopped.",
+                    gb(max)
+                ),
+            ),
+            None => (
+                LimitState::WaitingForMemory,
+                format!("The limit is being changed to {}.", gb(max)),
+            ),
+        },
+    };
+    if now.killed > 0 {
+        detail.push_str(&format!(
+            " While the limit was changed, the system ended {} of this project's processes.",
+            now.killed
+        ));
+    }
+    ProjectState {
+        limit,
+        detail: detail.trim_start().to_owned(),
+        max_bytes: seen.max,
+        high_bytes: seen.high,
+    }
+}
