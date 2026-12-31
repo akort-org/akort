@@ -167,16 +167,26 @@ pub(super) fn authorize(
             if !has(BuiltInTool::TodoUpdate) {
                 return Err(Status::permission_denied("todo_update capability required"));
             }
-            let Some(todo) = state.get::<v1::Todo>(todo_id) else {
-                return Err(Status::permission_denied("todo not found"));
+            // An empty `todo_id` creates a todo for the target agent, the caller by default.
+            let owner = if todo_id.is_empty() {
+                let owner = non_empty(target.entity_id.as_ref()).unwrap_or(agent_id);
+                if state.get::<v1::Agent>(owner).is_none() {
+                    return Err(Status::permission_denied("todo agent not found"));
+                }
+                owner
+            } else {
+                let Some(todo) = state.get::<v1::Todo>(todo_id) else {
+                    return Err(Status::permission_denied("todo not found"));
+                };
+                if let Some(eid) = non_empty(target.entity_id.as_ref())
+                    && eid != todo_id
+                    && eid != todo.agent_id
+                {
+                    return Err(Status::permission_denied("todo target mismatch"));
+                }
+                todo.agent_id.as_str()
             };
-            if let Some(eid) = non_empty(target.entity_id.as_ref())
-                && eid != todo_id
-                && eid != todo.agent_id
-            {
-                return Err(Status::permission_denied("todo target mismatch"));
-            }
-            if canonical_agent_mission(state, &todo.agent_id) != Some(mission_id) {
+            if canonical_agent_mission(state, owner) != Some(mission_id) {
                 return Err(Status::permission_denied(
                     "cross-mission todo update denied",
                 ));
@@ -184,14 +194,14 @@ pub(super) fn authorize(
             match role {
                 CanonicalRole::Root => {}
                 CanonicalRole::Lead | CanonicalRole::SubCoordinator => {
-                    if !is_same_or_descendant(state, agent_id, &todo.agent_id) {
+                    if !is_same_or_descendant(state, agent_id, owner) {
                         return Err(Status::permission_denied(
                             "lead todo_update restricted to own subtree",
                         ));
                     }
                 }
                 _ => {
-                    if todo.agent_id != agent_id {
+                    if owner != agent_id {
                         return Err(Status::permission_denied(
                             "worker may only update its own todos",
                         ));
