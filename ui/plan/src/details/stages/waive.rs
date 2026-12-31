@@ -13,7 +13,11 @@ struct Armed {
 }
 
 #[derive(Default)]
-struct WaiveUi(Option<Armed>);
+struct WaiveUi {
+    armed: Option<Armed>,
+    /// Validation message shown inside the waive form.
+    input_error: Option<&'static str>,
+}
 
 impl Global for WaiveUi {}
 
@@ -44,13 +48,15 @@ pub(super) fn waive(
         revision: check_ref.revision,
     };
     let buttons = div().flex().flex_row().flex_wrap().gap(px(8.0));
-    if cx.default_global::<WaiveUi>().0.as_ref() != Some(&armed) {
+    if cx.default_global::<WaiveUi>().armed.as_ref() != Some(&armed) {
         let id = format!("details-check-waive-{}", armed.check_id);
         let keep_text = view.action_error.is_some();
         let open = components::secondary_button(SharedString::from(id.clone()), "Waive…")
             .debug_selector(move || id)
             .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                cx.default_global::<WaiveUi>().0 = Some(armed.clone());
+                let ui = cx.default_global::<WaiveUi>();
+                ui.armed = Some(armed.clone());
+                ui.input_error = None;
                 reason_input(&armed.check_id, cx).update(cx, |input, cx| {
                     if !keep_text {
                         input.clear(cx);
@@ -61,6 +67,7 @@ pub(super) fn waive(
             }));
         return Some(buttons.child(open));
     }
+    let input_error = cx.default_global::<WaiveUi>().input_error;
     let input = reason_input(&armed.check_id, cx);
     let field = components::input_shell().child(input.clone());
     let confirm = components::danger_button("details-check-waive-confirm", "Waive check")
@@ -68,16 +75,20 @@ pub(super) fn waive(
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             let reason = input.read(cx).text().trim().to_owned();
             if reason.is_empty() {
-                s.report_failure(Failure::input("Type a reason to waive this check."), cx);
+                cx.default_global::<WaiveUi>().input_error =
+                    Some("Type a reason to waive this check.");
+                cx.notify();
                 return;
             }
-            cx.default_global::<WaiveUi>().0 = None;
+            let ui = cx.default_global::<WaiveUi>();
+            ui.armed = None;
+            ui.input_error = None;
             send(s, &armed, reason, cx);
         }));
     let cancel = components::ghost_button("details-check-waive-cancel", "Cancel")
         .debug_selector(|| "details-check-waive-cancel".to_owned())
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            cx.default_global::<WaiveUi>().0 = None;
+            *cx.default_global::<WaiveUi>() = WaiveUi::default();
             cx.notify();
         }));
     Some(
@@ -93,6 +104,7 @@ pub(super) fn waive(
                 ),
             ))
             .child(field)
+            .children(input_error.map(|msg| components::text(small, theme::DANGER, msg)))
             .child(buttons.child(confirm).child(cancel)),
     )
 }

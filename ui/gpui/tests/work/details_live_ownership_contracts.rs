@@ -303,6 +303,13 @@ fn adding_a_file_sends_the_lanes_repo_and_current_version_and_shows_a_rejection(
     h.click(ADD);
     h.click(SEND_GRANT);
     assert!(h.scripts.grant_files.calls().is_empty(), "no path typed");
+    h.redraw();
+    assert!(h.shown("Type a path to grant."));
+    assert!(
+        h.session.read_with(&h.vcx, |s, _| s.center.log.is_empty()
+            && s.toasts.is_empty()),
+        "rejected input is neither logged nor toasted"
+    );
     h.vcx.simulate_input("src/live/new.rs");
     h.settle();
     h.click(SEND_GRANT);

@@ -307,6 +307,13 @@ fn waiving_needs_a_reason_and_a_confirm_and_shows_a_rejection() {
     assert!(h.shown("will count as met without evidence"));
     h.click(CONFIRM);
     assert!(h.scripts.update_stage.calls().is_empty(), "no reason typed");
+    h.redraw();
+    assert!(h.shown("Type a reason to waive this check."));
+    assert!(
+        h.session.read_with(&h.vcx, |s, _| s.center.log.is_empty()
+            && s.toasts.is_empty()),
+        "rejected input is neither logged nor toasted"
+    );
     h.vcx.simulate_input("  covered by the replay suite ");
     h.settle();
     assert!(h.scripts.update_stage.calls().is_empty(), "not confirmed");

@@ -130,6 +130,15 @@ pub(super) fn watch<F: Feed>(
     }
 }
 
+/// Records a form or precondition error on the tab without logging a failure or showing a toast.
+pub(super) fn set_action_error<F: Feed>(
+    message: impl Into<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    slot::<F>(cx).action_error = Some(message.into());
+    cx.notify();
+}
+
 /// Submits `command` through the store, then refetches the tab, also after a rejection. One action per tab at a time.
 pub(super) fn act<F: Feed>(
     session: &DesktopSession,

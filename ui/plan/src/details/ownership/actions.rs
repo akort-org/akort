@@ -39,6 +39,8 @@ struct OwnershipUi {
     armed: Option<Grant>,
     /// The lane whose add-a-file form is open.
     adding_to: Option<String>,
+    /// Validation message shown inside the add-a-file form.
+    input_error: Option<&'static str>,
 }
 
 impl Global for OwnershipUi {}
@@ -151,7 +153,9 @@ pub(super) fn add_file(
         let open = components::secondary_button(SharedString::from(id.clone()), "Add a file…")
             .debug_selector(move || id)
             .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
-                cx.default_global::<OwnershipUi>().adding_to = Some(lane.clone());
+                let ui = cx.default_global::<OwnershipUi>();
+                ui.adding_to = Some(lane.clone());
+                ui.input_error = None;
                 input.update(cx, |input, cx| {
                     if !rejected {
                         input.clear(cx);
@@ -165,24 +169,35 @@ pub(super) fn add_file(
     let text = format!(
         "{holder} becomes the only one allowed to change this path in {repo_id}. Its reviews and checks may have to be redone."
     );
+    let input_error = cx.default_global::<OwnershipUi>().input_error;
     let field = components::input_shell().child(input.clone());
     let grant = components::primary_button("details-files-grant", "Grant")
         .debug_selector(|| "details-files-grant".to_owned())
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             let path = input.read(cx).text().trim().to_owned();
             if path.is_empty() {
-                s.report_failure(Failure::input("Type a path to grant."), cx);
+                cx.default_global::<OwnershipUi>().input_error = Some("Type a path to grant.");
+                cx.notify();
                 return;
             }
-            cx.default_global::<OwnershipUi>().adding_to = None;
+            let ui = cx.default_global::<OwnershipUi>();
+            ui.adding_to = None;
+            ui.input_error = None;
             send_grant(s, &lane, &repo_id, path, cx);
         }));
     Some(
-        panel(text, bump).child(field).child(
-            buttons()
-                .child(grant)
-                .child(cancel("details-files-add-cancel", cx)),
-        ),
+        panel(text, bump)
+            .child(field)
+            .children(
+                input_error.map(|msg| {
+                    components::text(theme::size::CHROME_SMALL + bump, theme::DANGER, msg)
+                }),
+            )
+            .child(
+                buttons()
+                    .child(grant)
+                    .child(cancel("details-files-add-cancel", cx)),
+            ),
     )
 }
 
@@ -217,7 +232,7 @@ fn send_grant(
     cx: &mut Context<DesktopSession>,
 ) {
     let Some(node) = session.snapshot.plan_nodes.get(lane_id) else {
-        set_error(session, "This plan node is no longer in the plan.", cx);
+        live::set_action_error::<Ownership>("This plan node is no longer in the plan.", cx);
         return;
     };
     let command = Command::GrantFiles(v1::GrantFilesRequest {
