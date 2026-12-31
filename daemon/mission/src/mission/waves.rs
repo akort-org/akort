@@ -530,6 +530,7 @@ pub(super) fn continue_after_failure(tx: &mut Tx, agent_id: &str) -> Result<(), 
 
 /// Retries the parked route and the queue; the inbox only behind a parked route, see [`continue_on_route`].
 pub(super) fn retry_waiting_work(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    crate::scheduler::credential::retry_held(tx, agent_id)?;
     match super::blockers::retry_parked_route(tx, agent_id)? {
         true => continue_on_route(tx, agent_id),
         false => super::delivery::start_queued_work(tx, agent_id).map(drop),
@@ -551,6 +552,7 @@ pub(crate) fn continue_on_route(tx: &mut Tx, agent_id: &str) -> Result<(), Rejec
 
 /// Settles the parked route if it may land, then starts the next queued message; `true` when one started.
 fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    crate::scheduler::credential::retry_held(tx, agent_id)?;
     super::blockers::retry_parked_route(tx, agent_id)?;
     super::delivery::start_queued_work(tx, agent_id)
 }

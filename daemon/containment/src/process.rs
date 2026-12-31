@@ -13,6 +13,9 @@ use crate::telemetry::{GuardrailEvent, GuardrailKind};
 pub mod cgroup;
 pub mod revocation;
 
+#[doc(hidden)]
+pub use cgroup::lane_adopted;
+
 /// Host-local runtime resources: `compile` is a two-slot semaphore, the others are exclusive.
 pub const DEFAULT_RESOURCES: &[(&str, u32)] = &[("compile", 2), ("cargo-build", 1), ("gpu", 1)];
 
@@ -652,6 +655,8 @@ impl ProcessHost for ProcfsHost {
 
 #[cfg(test)]
 mod force_release_tests;
+#[cfg(test)]
+mod lane_adopted_tests;
 
 #[cfg(test)]
 mod liveness_tests {

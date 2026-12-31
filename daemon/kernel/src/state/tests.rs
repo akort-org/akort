@@ -31,6 +31,9 @@ fn hold_evidence_round_trips() {
             truncated_bytes: 9,
             truncated_rows: 2,
         },
+        HoldReason::Credential {
+            account: "acct".into(),
+        },
     ] {
         let hold = AgentHold {
             reason,

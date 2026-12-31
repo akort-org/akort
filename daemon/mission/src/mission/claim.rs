@@ -1,6 +1,7 @@
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::checkout::{ClaimGate, claim_gate};
 use super::completion::{self, DeliveryEnd};
 use super::envelope::{
     ClaimRecord, ENVELOPE_CLAIM, ENVELOPE_PRE_RESERVATION, ENVELOPE_SAFE_RESTART,
@@ -94,11 +95,24 @@ pub fn claim_intent(
         intent.dispatch.action,
         AgentDispatchAction::RestartAgent { .. }
     );
-    // A resumed agent whose route could not be admitted has no pin yet: its Send waits for one instead of failing.
-    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
-        && awaiting_repin(tx, &intent.dispatch.agent_id)
+    let send = matches!(intent.dispatch.action, AgentDispatchAction::Send { .. });
+    // An agent whose first route, or re-pin after a resume, was not admitted has no pin: its Send waits for one.
+    if send
+        && (awaits_spawn_route(tx, &intent.dispatch.agent_id)
+            || awaiting_repin(tx, &intent.dispatch.agent_id))
     {
         return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+    }
+    if send || restart {
+        match claim_gate(tx, &intent.dispatch.agent_id)? {
+            ClaimGate::Ready => {}
+            ClaimGate::Blocked => return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved)),
+            // Lane N4 ends the agent here.
+            ClaimGate::Failed { reason } => {
+                tracing::error!(agent_id = %intent.dispatch.agent_id, %reason, "the agent's folder failed; its intent stays pending");
+                return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+            }
+        }
     }
     let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
         DispatchCheck::Authorized(auth) => auth,
@@ -154,6 +168,12 @@ pub fn claim_intent(
     }
     intent.dispatch.authorization = Some(auth.clone());
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
+}
+
+/// Whether the agent still waits for the route its spawn asked for; lane N2 sets and clears it.
+fn awaits_spawn_route(tx: &Tx, agent_id: &str) -> bool {
+    let meta = tx.internal_ref().agents.get(agent_id);
+    meta.is_some_and(|meta| meta.spawn_route.is_some())
 }
 
 /// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.
@@ -251,3 +271,6 @@ fn revalidate_claim(
     }
     Ok(checked)
 }
+
+#[cfg(test)]
+mod tests;

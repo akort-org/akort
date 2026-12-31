@@ -435,6 +435,20 @@ pub(crate) fn grant_scope(tx: &mut Tx, lease_id: &str, holder_id: &str) {
     );
 }
 
+/// `AdoptAgent` gave the lane to another agent: its live leases count as moved for good. Read from lane N5 on.
+pub fn lane_adopted(tx: &mut Tx, node_id: &str) {
+    let leases = tx.rows::<v1::Lease>().iter();
+    let held: Vec<String> = leases
+        .filter(|(_, lease)| lease.holder_id == node_id)
+        .map(|(lease_id, _)| lease_id.clone())
+        .collect();
+    for lease_id in held {
+        if let Some(scope) = tx.internal().lease_scopes.get_mut(&lease_id) {
+            scope.moved = true;
+        }
+    }
+}
+
 /// Active → Withdrawn (no new reservations or `mkdir`); the pin a revocation carries, unless the scope is gone.
 pub(crate) fn withdraw(tx: &mut Tx, lease_id: &str, holder_id: &str) -> Option<ScopeFence> {
     let ownership_revision = ownership_revision(tx.state(), holder_id);

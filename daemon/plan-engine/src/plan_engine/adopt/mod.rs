@@ -38,3 +38,6 @@ pub use git_dirs::{
 #[cfg(all(test, target_os = "linux"))]
 #[path = "evidence_tests.rs"]
 mod adopt_evidence_tests;
+
+#[cfg(test)]
+mod lane_owner_tests;

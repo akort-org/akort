@@ -31,6 +31,8 @@ use crate::storage::Tx;
 
 mod account_status;
 mod accounts;
+#[doc(hidden)]
+pub mod credential;
 mod dispatch_governance;
 mod failback;
 pub(crate) mod initial_route;

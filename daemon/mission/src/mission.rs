@@ -20,6 +20,10 @@ mod attachments;
 mod auto_pin;
 pub mod blockers;
 mod browser_grants;
+#[doc(hidden)]
+pub mod checkout;
+#[doc(hidden)]
+pub mod checkout_policy;
 mod child_results;
 pub mod citations;
 mod claim;

@@ -7,7 +7,7 @@ use super::auto_pin::missing_route;
 use super::{mission_of_agent, pause_phase, unsettled_send_or_restart};
 use crate::error::{ROUTES_BUSY_REASON, Rejection, issue};
 use crate::scheduler;
-use crate::state::{account_status, agent_state, ref_id};
+use crate::state::{AgentMeta, account_status, agent_state, ref_id};
 use crate::storage::Tx;
 
 const PICK_ROUTE_REASON: &str = "The agent has no model to run on. Pick a model for it, or send it a message once an account can run it.";
@@ -93,7 +93,7 @@ pub(crate) fn start_waits(
         return Ok(Some(StartWait::Stopped));
     };
     let state = agent_state(agent);
-    if meta.explicit_stop || terminal(state) {
+    if ended(agent, meta) {
         return Ok(Some(StartWait::Stopped));
     }
     let card = scheduler::parked_switch_card(tx, agent_id)?;
@@ -111,10 +111,7 @@ pub(crate) fn start_waits(
     if route_held && start != Start::Route {
         return Ok(Some(StartWait::RouteHeld));
     }
-    let paused = mission_of_agent(tx.state(), agent_id)
-        .and_then(|mission_id| tx.get::<v1::Mission>(&mission_id))
-        .is_some_and(|mission| pause_phase(mission) != v1::PausePhase::Live);
-    if paused {
+    if mission_paused(tx, agent_id) {
         return Ok(Some(StartWait::Paused));
     }
     if start == Start::JoinTurn {
@@ -146,6 +143,28 @@ pub(crate) fn start_waits(
         None => missing_route(tx, agent_id)?,
     };
     Ok(why.map(|why| StartWait::NoRoute { why }))
+}
+
+/// Whether no retry may change this agent: it is unknown, stopped, stopping or finished, or its mission is not live.
+pub(crate) fn fenced(tx: &Tx, agent_id: &str) -> bool {
+    let (Some(agent), Some(meta)) = (
+        tx.get::<v1::Agent>(agent_id),
+        tx.internal_ref().agents.get(agent_id),
+    ) else {
+        return true;
+    };
+    ended(agent, meta) || mission_paused(tx, agent_id)
+}
+
+/// Stopped, stopping or finished.
+pub(crate) fn ended(agent: &v1::Agent, meta: &AgentMeta) -> bool {
+    meta.explicit_stop || terminal(agent_state(agent))
+}
+
+fn mission_paused(tx: &Tx, agent_id: &str) -> bool {
+    mission_of_agent(tx.state(), agent_id)
+        .and_then(|mission_id| tx.get::<v1::Mission>(&mission_id))
+        .is_some_and(|mission| pause_phase(mission) != v1::PausePhase::Live)
 }
 
 pub(crate) fn has_open_request(tx: &Tx, agent_id: &str) -> bool {
@@ -183,7 +202,7 @@ pub(super) fn waits_for_wave(tx: &Tx, agent_id: &str) -> bool {
         .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none())
 }
 
-fn terminal(state: Option<AgentState>) -> bool {
+pub(super) fn terminal(state: Option<AgentState>) -> bool {
     matches!(
         state,
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
@@ -197,3 +216,6 @@ fn account_usable(tx: &Tx, account_key: &str) -> bool {
             && scheduler::account_health_admits(account)
     })
 }
+
+#[cfg(test)]
+mod tests;

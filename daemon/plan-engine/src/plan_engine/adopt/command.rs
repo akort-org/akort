@@ -12,6 +12,7 @@ use crate::ledger::canonical_scope;
 use crate::mission::mission_of_agent;
 use crate::plan_engine::nodes::{live_node, put_node};
 use crate::plan_engine::{grants, pipelining};
+use crate::process;
 use crate::state::{DaemonState, agent_state};
 use crate::storage::Tx;
 
@@ -373,9 +374,13 @@ pub fn adopt_agent_fenced(
     };
     let owner_stamp = mission_owner_stamp(tx.state(), request.mission_id);
     let node_rev = node.revision;
+    let owner_changes = node.owner != request.agent_id;
     node.owner = request.agent_id.to_owned();
     let node_id = node.id.clone();
     put_node(tx, node);
+    if owner_changes {
+        process::lane_adopted(tx, &node_id);
+    }
     let internal = tx.internal();
     internal.nodes.entry(node_id.clone()).or_default().running = true;
     let record = internal

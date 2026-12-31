@@ -17,8 +17,8 @@ use crate::error::{issue, not_found};
 use crate::harness::session_store::{TurnFence, turn_fence};
 use crate::ledger::{mission_of_agent, pause_phase, revision};
 use crate::outbox::OUTBOX_KIND_SEND;
-use crate::scheduler;
-use crate::state::agent_state;
+use crate::scheduler::{self, credential};
+use crate::state::{HoldReason, agent_state};
 use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
 #[doc(hidden)]
@@ -36,7 +36,16 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
         .agents
         .get(&agent_id)
         .and_then(|meta| meta.hold.clone());
-    let live = matches!(state, Some(AgentState::Running | AgentState::Waiting));
+    // A credential hold leaves its agent in NeedsYou, or Queued; the other holds never do.
+    let credential_held = matches!(
+        hold.as_ref().map(|hold| &hold.reason),
+        Some(HoldReason::Credential { .. })
+    );
+    let live = match state {
+        Some(AgentState::Running | AgentState::Waiting) => true,
+        Some(AgentState::NeedsYou | AgentState::Queued) => credential_held,
+        _ => false,
+    };
     let held = hold.is_some() || agent_session_held(tx, &agent_id)?;
     if !stopped
         && !(live && held)
@@ -228,14 +237,15 @@ pub fn report_cold_recovery(tx: &mut Tx, key: &SessionKey) -> Result<(), crate::
 /// Transcript marker of an Owner recovery that discarded a held session's native context.
 pub const OWNER_RECOVERED_COLD: &str = "owner_recovered:native_context_discarded";
 
-/// The Owner's release of `hold`, each reason with its own attestation; the hold is gone when this returns.
+/// The Owner's release of `hold`, each reason with its own attestation. The hold is gone on success; a credential hold nothing lifts is refused.
 fn release_hold(
     tx: &mut Tx,
     agent_id: &str,
     hold: crate::state::AgentHold,
 ) -> Result<(), crate::error::Rejection> {
-    use crate::state::HoldReason;
-    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+    if !matches!(hold.reason, HoldReason::Credential { .. })
+        && let Some(meta) = tx.internal().agents.get_mut(agent_id)
+    {
         meta.hold = None;
     }
     match hold.reason {
@@ -299,5 +309,13 @@ fn release_hold(
             }
             waves::on_turn_settled(tx, agent_id)
         }
+        HoldReason::Credential { .. } => match credential::retry_held(tx, agent_id)? {
+            credential::HeldRetry::Moved | credential::HeldRetry::NotHeld => Ok(()),
+            credential::HeldRetry::NobodyAdmits { account } => {
+                Err(credential::nobody_admits(tx, &account))
+            }
+            credential::HeldRetry::Fenced => Err(issue(IssueCode::GateBlocked)
+                .with_reason("The agent is still stopping. Resume it after it has stopped.")),
+        },
     }
 }

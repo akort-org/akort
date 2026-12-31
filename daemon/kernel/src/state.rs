@@ -282,6 +282,8 @@ pub enum HoldReason {
         truncated_bytes: u64,
         truncated_rows: u32,
     },
+    /// The provider rejected the account's login and no other account admits the agent.
+    Credential { account: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
