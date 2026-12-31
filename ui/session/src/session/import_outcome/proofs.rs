@@ -151,7 +151,7 @@ impl DesktopSession {
                 .iter()
                 .any(|entry| Some(text(entry)) == shown);
         if is_own && !is_shared {
-            self.last_error = None;
+            self.clear_last_error();
             cx.notify();
         }
     }

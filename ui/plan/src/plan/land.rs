@@ -260,7 +260,7 @@ pub(super) fn render_verification_failure_card(
                             {
                                 ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
                                     plan_ui_state().lock().assigned_lanes.insert(lane_key);
-                                    session.last_error = None;
+                                    session.clear_last_error();
                                 }
                                 ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
                                     session.report_failure(

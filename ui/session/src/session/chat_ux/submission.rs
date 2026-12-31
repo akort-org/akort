@@ -498,7 +498,7 @@ impl DesktopSession {
         let (outcome, log_failure) = classify_submission_outcome(step, outcome);
         match outcome {
             Ok(receipt) => {
-                self.last_error = None;
+                self.clear_last_error();
                 self.accept_submission(submission, &receipt, cx);
                 if queued {
                     self.push_info_toast(turn_over_notice(&receipt, send_mode), None, cx);

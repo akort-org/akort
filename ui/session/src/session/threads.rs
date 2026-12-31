@@ -130,7 +130,7 @@ impl DesktopSession {
                 match outcome {
                     Ok(Ok(receipt)) => match classify_receipt("create thread", &receipt) {
                         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
+                            session.clear_last_error();
                             let stayed = session.launch_origin() == origin;
                             let launch = if form_open {
                                 ThreadLaunch::Accepted

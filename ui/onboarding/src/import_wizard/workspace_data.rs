@@ -646,7 +646,7 @@ pub(super) fn try_add_folder_path(
         st.user_edited_selection = true;
     }
     st.active_bucket = RecencyBucket::Active14d;
-    session.last_error = None;
+    session.clear_last_error();
     true
 }
 

@@ -60,7 +60,7 @@ impl DesktopSession {
             this.update(cx, |session, cx| {
                 match outcome {
                     Ok(Ok(value)) => {
-                        session.last_error = None;
+                        session.clear_last_error();
                         on_ok(session, value, cx);
                     }
                     Ok(Err(error)) => {
@@ -195,7 +195,7 @@ impl DesktopSession {
         match outcome {
             Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
                 ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                    self.last_error = None;
+                    self.clear_last_error();
                     Ok(receipt)
                 }
                 ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
@@ -277,7 +277,7 @@ impl DesktopSession {
                 match outcome {
                     Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
                         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
+                            session.clear_last_error();
                             on_ok(session, receipt, cx);
                             if let Some(title) = success_toast {
                                 session.push_info_toast(title, None, cx);

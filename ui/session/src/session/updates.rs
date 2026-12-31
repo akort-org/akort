@@ -105,7 +105,7 @@ impl DesktopSession {
             None => {
                 let shown = self.center.update_refresh.shown_error.take();
                 if shown.is_some() && self.last_error == shown {
-                    self.last_error = None;
+                    self.clear_last_error();
                     cx.notify();
                 }
             }

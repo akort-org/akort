@@ -283,7 +283,7 @@ fn stage_manifest_selection(
 ) {
     match compute_selected_item_ids(&session.import_items(stage_mid), deselected) {
         Ok(ids) => {
-            session.last_error = None;
+            session.clear_last_error();
             session.stage_import_selected(stage_ref, policy, ids, cx);
         }
         Err(msg) => {

@@ -102,7 +102,7 @@ pub use events::SessionEvent;
 pub use exposure::{
     ExposureState, RecentOnScreen, RecentSurface, UnseenFailures, is_row_on_screen,
 };
-pub use failures::{Failure, FailureToast};
+pub use failures::{Failure, FailureToast, LastError};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
     WorkspaceImportPlan,
@@ -275,7 +275,7 @@ pub struct DesktopSession {
     /// Requests whose banner or modal was closed here; they stay open in Needs you.
     dismissed_action_prompt_overlays: HashSet<String>,
     /// Last failed mutation or window open, shown until the next success.
-    pub last_error: Option<String>,
+    pub last_error: LastError,
     pub status_notice: Option<String>,
 
     _store_listener: Task<()>,

@@ -130,7 +130,7 @@ pub(super) fn render_list(
                         match outcome {
                             Ok(Ok(receipt)) => match classify_receipt("compact plan", &receipt) {
                                 ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                                    session.last_error = None;
+                                    session.clear_last_error();
                                     session.push_info_toast("Folded verified steps", None, cx);
                                 }
                                 ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {

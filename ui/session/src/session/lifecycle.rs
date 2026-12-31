@@ -11,8 +11,8 @@ use gpui::{App, Context};
 
 use super::{
     AccountsBatch, COORDINATOR_TRANSCRIPT, CommandCenter, DesktopSession, DetailsSubView,
-    HistoryImportState, OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, SchedulesUi,
-    SessionEvent, SettingsPage, WindowSlot, chat_ux, default_workflow_stages,
+    HistoryImportState, LastError, OnboardingBatchState, PanelTab, PlanSubView, PrSubTab,
+    SchedulesUi, SessionEvent, SettingsPage, WindowSlot, chat_ux, default_workflow_stages,
     history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
@@ -198,7 +198,7 @@ impl DesktopSession {
             navigation_gen: 0,
             request_answers: Default::default(),
             dismissed_action_prompt_overlays: HashSet::new(),
-            last_error: None,
+            last_error: LastError::none(),
             status_notice: None,
             _store_listener: store_listener,
             _window_closed: window_closed,

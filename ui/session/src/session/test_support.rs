@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
-use gpui::Context;
+use gpui::{Context, SharedString};
 
 use super::request_answers::SentAnswer;
-use super::{DesktopSession, interests};
+use super::{DesktopSession, ToastKind, ToastUndoAction, interests};
 use crate::v1;
 
 #[doc(hidden)]
@@ -71,6 +71,19 @@ impl DesktopSession {
 
     #[doc(hidden)]
     pub fn set_last_error_for_test(&mut self, error: Option<String>) {
-        self.last_error = error;
+        self.last_error.set_for_test(error);
+    }
+
+    #[doc(hidden)]
+    pub fn push_toast_for_test(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action_label: Option<SharedString>,
+        undo: Option<ToastUndoAction>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.push_toast(kind, title, detail, action_label, undo, cx)
     }
 }

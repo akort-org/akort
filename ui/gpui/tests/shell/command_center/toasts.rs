@@ -16,7 +16,7 @@ fn push_with(app: &mut Center, kind: ToastKind, title: &str, detail: Option<&str
         mission_id: MISSION_SEARCH.to_owned(),
     });
     app.act(|s, cx| {
-        s.push_toast(kind, title, detail, None, undo, None, cx);
+        s.push_toast_for_test(kind, title, detail, None, undo, cx);
     });
     app.read(|s| s.toasts.last().expect("the toast").id)
 }

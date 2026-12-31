@@ -141,7 +141,7 @@ pub(super) fn act<F: Feed>(
         return;
     }
     slot.busy = Some(key.into());
-    slot.action_error = None;
+    let previous_error = slot.action_error.take();
     let mission_id = slot.mission_id.clone();
     let task = session.rt.spawn(session.store.submit(command));
     cx.notify();
@@ -160,8 +160,8 @@ pub(super) fn act<F: Feed>(
             if let Some(reason) = &error {
                 tracing::warn!(%reason, action = label, "details action failed");
                 session.report_failure(Failure::shown(reason.clone()), cx);
-            } else {
-                session.last_error = None;
+            } else if previous_error.is_some() && session.last_error == previous_error {
+                session.clear_last_error();
             }
             let slot = self::slot::<F>(cx);
             slot.busy = None;

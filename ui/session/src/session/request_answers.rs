@@ -402,7 +402,7 @@ impl DesktopSession {
         match outcome {
             Ok(receipt) => {
                 let (sent, on_accepted) = (tracked.sent.clone(), tracked.on_accepted.take());
-                self.last_error = None;
+                self.clear_last_error();
                 self.record_accepted(request_id, &sent, &receipt);
                 if self.known_request(request_id).is_none() {
                     self.request_answers.by_request.remove(request_id);
@@ -574,7 +574,7 @@ impl DesktopSession {
                 self.request_answers.by_request.remove(&id);
             } else {
                 let detail = outcome.question.map(Into::into);
-                self.push_toast(ToastKind::Info, outcome.label, detail, None, None, None, cx);
+                self.push_toast(ToastKind::Info, outcome.label, detail, None, None, cx);
             }
             if let Some(on_accepted) = on_accepted {
                 on_accepted(self, cx);

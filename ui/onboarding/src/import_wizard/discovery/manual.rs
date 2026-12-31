@@ -75,7 +75,7 @@ pub(in super::super) fn preview_manually(
 ) {
     match start_preview(session, kind, path, cx) {
         Ok(()) => {
-            session.last_error = None;
+            session.clear_last_error();
             cx.notify();
         }
         Err(error) => session.report_failure(Failure::shown(error), cx),

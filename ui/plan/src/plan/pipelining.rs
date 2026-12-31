@@ -285,7 +285,7 @@ fn reconcile(
         return;
     };
     state.asked.insert(node_id.to_owned(), Asked::Sending);
-    state.refused = None;
+    let previous_error = state.refused.take().map(|(_, message)| message);
     // No expected revision: the command is idempotent, and any other edit of the node would refuse the click.
     let command = Command::ReconcileUpstream(v1::ReconcileUpstreamRequest {
         meta: Some(v1::CommandMeta {
@@ -317,7 +317,9 @@ fn reconcile(
                 tracing::warn!(%reason, %node_id, "reconcile was not accepted");
                 session.report_failure(Failure::shown(reason.clone()), cx);
             } else {
-                session.last_error = None;
+                if previous_error.is_some() && session.last_error == previous_error {
+                    session.clear_last_error();
+                }
                 cx.notify();
             }
             let Some(state) = self::state(&mission_id, cx) else {

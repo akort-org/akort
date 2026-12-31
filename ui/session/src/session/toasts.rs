@@ -19,15 +19,13 @@ pub(super) struct ToastTimer {
 }
 
 impl DesktopSession {
-    #[allow(clippy::too_many_arguments)]
-    pub fn push_toast(
+    pub(super) fn push_toast(
         &mut self,
         kind: ToastKind,
         title: impl Into<SharedString>,
         detail: Option<SharedString>,
         action_label: Option<SharedString>,
         undo: Option<ToastUndoAction>,
-        retry_label: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> u64 {
         self.next_toast_id += 1;
@@ -39,7 +37,6 @@ impl DesktopSession {
             detail,
             action_label,
             undo,
-            retry_label,
             hovered: false,
         });
         while self.toasts.len() > MAX_VISIBLE_TOASTS {
@@ -57,7 +54,7 @@ impl DesktopSession {
         detail: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> u64 {
-        self.push_toast(ToastKind::Info, title, detail, None, None, None, cx)
+        self.push_toast(ToastKind::Info, title, detail, None, None, cx)
     }
 
     /// Shorthand for `report_failure(Failure::action(…))`.
@@ -85,7 +82,6 @@ impl DesktopSession {
             None,
             Some(action_label.into()),
             Some(undo),
-            None,
             cx,
         )
     }

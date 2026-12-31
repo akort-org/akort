@@ -219,23 +219,6 @@ fn render_toast_card(
                     s.trigger_toast_action(id, cx);
                 })),
         );
-    } else if toast.kind == ToastKind::Error
-        && let Some(retry_label) = toast.retry_label.clone()
-    {
-        actions = actions.child(
-            components::secondary_button(
-                SharedString::from(format!("toast-retry-{id}")),
-                retry_label,
-            )
-            .h(px(24.0))
-            .px(px(8.0))
-            .border_color(theme::RECONNECT)
-            .text_color(theme::RECONNECT)
-            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                s.trigger_toast_action(id, cx);
-            })),
-        );
     }
 
     actions = actions.child(

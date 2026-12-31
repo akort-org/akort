@@ -124,13 +124,13 @@ impl DesktopSession {
         let outcome = pin_or_toggle_grid_agent(&mut self.pinned_grid_ids, agent_id);
         match outcome {
             PinGridOutcome::Pinned => {
-                self.last_error = None;
+                self.clear_last_error();
                 self.status_notice = Some("Pinned to Grid".to_owned());
                 self.selected_agent_id = Some(agent_id.to_owned());
                 self.set_tab(PanelTab::Grid, cx);
             }
             PinGridOutcome::Unpinned => {
-                self.last_error = None;
+                self.clear_last_error();
                 self.status_notice = Some("Unpinned from Grid".to_owned());
                 cx.notify();
             }
@@ -198,7 +198,7 @@ impl DesktopSession {
             AgentAction::CopyThreadLink => {
                 let link = target.canonical_thread_link();
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
-                self.last_error = None;
+                self.clear_last_error();
                 self.status_notice = Some("Copied thread link".to_owned());
                 cx.notify();
                 true

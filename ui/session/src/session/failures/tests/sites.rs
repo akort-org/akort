@@ -79,29 +79,29 @@ fn run_owner_only_read_is_neither_logged_nor_toasted(cx: &mut TestAppContext) {
 }
 
 fn seed_queued_prompt(env: &client::InterceptedSession, text: &str) -> QueueItemBase {
-    env.sync_rt
-        .block_on(env.store.queue_message(THREAD_COORDINATOR, text))
-        .expect("queue prompt");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let snap = env.store.snapshot();
-        if let Some(item) = snap
-            .queue
-            .values()
-            .find(|item| item.thread_id == THREAD_COORDINATOR && item.text_preview == text)
-        {
-            let id = item.r#ref.as_ref().expect("queue ref").id.clone();
-            return QueueItemBase::of(&snap, &id).expect("queue item base");
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "queued item did not arrive"
-        );
-        env.sync_rt.block_on(async {
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        });
-    }
+    env.sync_rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut changes = env.store.changes();
+            env.store
+                .queue_message(THREAD_COORDINATOR, text)
+                .await
+                .expect("queue prompt");
+            loop {
+                let snap = env.store.snapshot();
+                if let Some(item) = snap
+                    .queue
+                    .values()
+                    .find(|item| item.thread_id == THREAD_COORDINATOR && item.text_preview == text)
+                {
+                    let id = item.r#ref.as_ref().expect("queue ref").id.clone();
+                    return QueueItemBase::of(&snap, &id).expect("queue item base");
+                }
+                changes.changed().await.expect("store feed closed");
+            }
+        })
+        .await
+        .expect("queued item did not arrive")
+    })
 }
 
 #[gpui::test]
@@ -144,23 +144,23 @@ fn replace_queue_item_changed_before_task_runs_does_not_upload_send_log_or_toast
     });
 
     // Mutate the prompt on sync_rt before session_rt polls the spawned replace task.
-    env.sync_rt
-        .block_on(env.store.edit_queue(
-            &base.item_id,
-            QueueEdit::Replace("Newer from elsewhere".into()),
-        ))
-        .expect("newer edit");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !base.is_superseded(&env.store.snapshot()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "newer edit did not land"
-        );
-        env.sync_rt.block_on(async {
-            tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        });
-    }
+    env.sync_rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut changes = env.store.changes();
+            env.store
+                .edit_queue(
+                    &base.item_id,
+                    QueueEdit::Replace("Newer from elsewhere".into()),
+                )
+                .await
+                .expect("newer edit");
+            while !base.is_superseded(&env.store.snapshot()) {
+                changes.changed().await.expect("store feed closed");
+            }
+        })
+        .await
+        .expect("newer edit did not land");
+    });
 
     env.faults.stage_calls.store(0, Ordering::SeqCst);
     env.faults.edit_queue_calls.store(0, Ordering::SeqCst);

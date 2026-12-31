@@ -68,7 +68,11 @@ impl DesktopSession {
 
     pub fn refresh_scheduled_tasks(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         const LABEL: &str = "refresh scheduled tasks";
-        self.schedules_ui.list_error = None;
+        let previous_error = self
+            .schedules_ui
+            .list_error
+            .take()
+            .map(|reason| format!("{LABEL}: {reason}"));
         cx.notify();
         let is_full_list = project_id.is_none();
         let handle = self
@@ -82,7 +86,10 @@ impl DesktopSession {
             };
             this.update(cx, |session, cx| {
                 match &failure {
-                    None => session.last_error = None,
+                    None if previous_error.is_some() && session.last_error == previous_error => {
+                        session.clear_last_error();
+                    }
+                    None => {}
                     Some(reason) => {
                         tracing::warn!(%reason, action = LABEL, "schedule list request failed");
                         session.report_failure(Failure::shown(format!("{LABEL}: {reason}")), cx);
@@ -191,7 +198,7 @@ impl DesktopSession {
                 match outcome {
                     Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
                         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
+                            session.clear_last_error();
                             if surface_form_error {
                                 session.clear_schedule_form_errors();
                             }

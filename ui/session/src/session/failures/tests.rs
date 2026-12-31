@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui::{Entity, TestAppContext};
 
 use super::{Failure, FailureToast};
-use crate::command_center::{Action, Jump};
+use crate::command_center::Jump;
 use crate::session::notice_log::MAX_LOG_ENTRIES;
 use crate::session::{DesktopSession, ToastKind};
 use crate::test_support::test_session;
@@ -21,13 +21,6 @@ fn quiet_session(cx: &mut TestAppContext) -> Entity<DesktopSession> {
 fn wait(cx: &mut TestAppContext, by: Duration) {
     cx.executor().advance_clock(by);
     cx.run_until_parked();
-}
-
-fn key(id: &str) -> crate::command_center::ImportKey {
-    crate::command_center::ImportKey {
-        manifest_id: id.to_owned(),
-        instance: 1,
-    }
 }
 
 #[gpui::test]
@@ -141,26 +134,6 @@ fn the_log_keeps_the_newest_entries(cx: &mut TestAppContext) {
         assert_eq!(log.len(), MAX_LOG_ENTRIES);
         assert_eq!(log[0].title, format!("Read {}", MAX_LOG_ENTRIES + 4));
         assert_eq!(log[MAX_LOG_ENTRIES - 1].title, "Read 5");
-    });
-}
-
-#[gpui::test]
-fn an_import_that_succeeds_takes_only_its_own_failure_and_toast_away(cx: &mut TestAppContext) {
-    let session = quiet_session(cx);
-    session.update(cx, |s, cx| {
-        for id in ["one", "two"] {
-            let failure = Failure::action("Import failed", Some("offline".to_owned()));
-            let retry = Action::RetryImport(key(id));
-            s.report_failure(failure.with_manifest(id).with_action(retry), cx);
-        }
-        assert_eq!((s.center.log.len(), s.toasts.len()), (2, 2));
-
-        assert!(s.remove_manifest_failures("one", cx));
-        assert!(!s.remove_manifest_failures("one", cx));
-        assert_eq!((s.center.log.len(), s.toasts.len()), (1, 1));
-        let left = &s.center.log[0];
-        assert_eq!(left.manifest_id.as_deref(), Some("two"));
-        assert_eq!(left.action, Some(Action::RetryImport(key("two"))));
     });
 }
 

@@ -81,7 +81,7 @@ pub fn resolve_pr_thread(
             match outcome {
                 Ok(Ok(receipt)) => match classify_receipt("resolve review thread", &receipt) {
                     ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        session.last_error = None;
+                        session.clear_last_error();
                         if !pr_id.is_empty() {
                             let fp = session
                                 .snapshot
@@ -202,7 +202,7 @@ pub fn reply_to_pr_thread(
             match outcome {
                 Ok(Ok(receipt)) => match classify_receipt("reply to review thread", &receipt) {
                     ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                        session.last_error = None;
+                        session.clear_last_error();
                         let input = text_input::input_for(
                             &input_key,
                             TextInputConfig::single_line("Write a reply…"),

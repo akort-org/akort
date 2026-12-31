@@ -195,7 +195,7 @@ impl DesktopSession {
             self.drop_failure_toasts(row, cx);
         }
         let detail = detail.map(Into::into);
-        let toast = self.push_toast(ToastKind::Error, title, detail, None, None, None, cx);
+        let toast = self.push_toast(ToastKind::Error, title, detail, None, None, cx);
         let shown = &self.toasts;
         let toast_rows = &mut self.center.exposure.toast_rows;
         toast_rows.retain(|id, _| shown.iter().any(|toast| toast.id == *id));

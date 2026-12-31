@@ -1,5 +1,7 @@
 //! Failure values describing inline error, toast, and device-log behaviour for `report_failure`.
 
+use std::ops::Deref;
+
 use akort_client::ClientError;
 use gpui::Context;
 
@@ -8,6 +10,35 @@ use crate::command_center::Action;
 
 #[cfg(test)]
 mod tests;
+
+/// Readable everywhere, writable only in this module.
+#[derive(Debug)]
+pub struct LastError(Option<String>);
+
+impl LastError {
+    pub(super) fn none() -> Self {
+        Self(None)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn set_for_test(&mut self, error: Option<String>) {
+        self.0 = error;
+    }
+}
+
+impl Deref for LastError {
+    type Target = Option<String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl PartialEq<Option<String>> for LastError {
+    fn eq(&self, other: &Option<String>) -> bool {
+        self.0 == *other
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureToast {
@@ -129,7 +160,7 @@ pub(super) fn client_error_failure(
 
 impl DesktopSession {
     pub fn clear_last_error(&mut self) {
-        self.last_error = None;
+        self.last_error.0 = None;
     }
 
     /// The one entry point for failures: sets the inline error, writes the log and decides on the toast.
@@ -147,7 +178,7 @@ impl DesktopSession {
             if failure.clear_status_notice {
                 self.status_notice = None;
             }
-            self.last_error = Some(failure.inline_text());
+            self.last_error.0 = Some(failure.inline_text());
         }
         let row = failure.log.then(|| {
             let logged = self.center.log_failure(&failure, at_ms);

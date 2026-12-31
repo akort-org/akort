@@ -326,7 +326,7 @@ pub fn trigger_workspace_import_with_advance(
         session.report_failure(failure, cx);
         return 0;
     }
-    session.last_error = None;
+    session.clear_last_error();
     session.run_workspace_import_plan(plan, advance_on_success, cx);
     selected_count
 }

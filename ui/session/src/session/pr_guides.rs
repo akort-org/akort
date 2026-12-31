@@ -43,13 +43,19 @@ impl DesktopSession {
         {
             return;
         }
-        self.pr_guide_fetches.insert(
-            key.clone(),
-            GuideFetch {
-                load: GuideLoad::Loading,
-                refetch: false,
-            },
-        );
+        let previous_error = self
+            .pr_guide_fetches
+            .insert(
+                key.clone(),
+                GuideFetch {
+                    load: GuideLoad::Loading,
+                    refetch: false,
+                },
+            )
+            .and_then(|fetch| match fetch.load {
+                GuideLoad::Failed(reason) => Some(format!("refresh PR guide: {reason}")),
+                GuideLoad::Loading | GuideLoad::Loaded => None,
+            });
         cx.notify();
         let handle = self.rt.spawn(self.store.review_guide(pr_id));
         let pr_id = pr_id.to_owned();
@@ -71,7 +77,10 @@ impl DesktopSession {
                             cx,
                         );
                     }
-                    _ => session.last_error = None,
+                    _ if previous_error.is_some() && session.last_error == previous_error => {
+                        session.clear_last_error();
+                    }
+                    _ => {}
                 }
                 session.apply_store_snapshot(session.store.snapshot(), cx);
                 let refetch = session

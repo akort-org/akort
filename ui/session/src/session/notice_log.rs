@@ -55,14 +55,6 @@ impl CommandCenter {
 }
 
 impl DesktopSession {
-    /// Removes what this device logged about `manifest_id`, with its toasts; returns whether there was any.
-    pub fn remove_manifest_failures(&mut self, manifest_id: &str, cx: &mut Context<Self>) -> bool {
-        self.remove_log_entries(
-            |entry| entry.manifest_id.as_deref() == Some(manifest_id),
-            cx,
-        )
-    }
-
     /// Returns whether an entry was removed.
     pub(super) fn remove_log_entries(
         &mut self,

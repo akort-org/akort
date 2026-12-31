@@ -124,7 +124,7 @@ impl DesktopSession {
                             .unwrap_or(&receipt);
                         match classify_receipt("switch route", effective) {
                             ReceiptOutcome::Completed => {
-                                session.last_error = None;
+                                session.clear_last_error();
                                 session.staged_handoffs.remove(&agent_key);
                                 session.backend_queued_handoffs.remove(&agent_key);
                                 let title = if display_label.is_empty() {
@@ -135,7 +135,7 @@ impl DesktopSession {
                                 session.push_info_toast(title, None, cx);
                             }
                             ReceiptOutcome::Accepted => {
-                                session.last_error = None;
+                                session.clear_last_error();
                                 session.staged_handoffs.insert(agent_key.clone(), handoff);
                                 session
                                     .backend_queued_handoffs

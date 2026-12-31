@@ -221,7 +221,6 @@ pub struct ToastItem {
     pub detail: Option<SharedString>,
     pub action_label: Option<SharedString>,
     pub undo: Option<ToastUndoAction>,
-    pub retry_label: Option<SharedString>,
     pub hovered: bool,
 }
 

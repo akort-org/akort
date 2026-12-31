@@ -470,7 +470,6 @@ fn marks_and_log_are_replaced_only_when_they_change(cx: &mut TestAppContext) {
         let (marks, log) = (s.center.marks.clone(), s.center.log.clone());
         s.note_exposed(events(seen), cx);
         s.dismiss_event(&[EventKey::Host(row_id(2)), EventKey::Device(99)], cx);
-        assert!(!s.remove_manifest_failures("none", cx));
         let rows = [
             failed_agent(1, "a", 0),
             failed_agent(2, "b", 0),

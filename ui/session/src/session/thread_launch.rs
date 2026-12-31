@@ -86,14 +86,6 @@ impl DesktopSession {
             }
         };
         let label = offer.is_some().then(|| "Open thread".into());
-        self.push_toast(
-            ToastKind::Info,
-            "Thread created",
-            None,
-            label,
-            offer,
-            None,
-            cx,
-        );
+        self.push_toast(ToastKind::Info, "Thread created", None, label, offer, cx);
     }
 }
