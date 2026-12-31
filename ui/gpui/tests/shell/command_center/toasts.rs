@@ -34,9 +34,20 @@ fn a_toast_stands_left_of_the_drawer(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_toast_over_a_narrow_drawer_takes_its_own_clicks(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
+    app.edit(|snapshot| {
+        put_questions(snapshot, 3);
+        put_running_threads(snapshot, 30);
+    });
     app.resize(480.0, 800.0);
     app.open_drawer();
     let toast = push(&mut app, ToastKind::Info);
+    let place = app.bounds(&format!("toast-dismiss-{toast}")).center();
+    let threads = app.read(|s| s.snapshot.missions.keys().cloned().collect::<Vec<_>>());
+    let is_under = |id: &String| {
+        let row = app.vcx.debug_bounds(leak(format!("cc-thread-{id}")));
+        row.is_some_and(|row| row.contains(&place))
+    };
+    assert!(threads.iter().any(is_under), "a row lies under the button");
     let (card, drawer) = (
         app.bounds(&format!("toast-card-{toast}")),
         app.bounds("cc-drawer"),
@@ -48,7 +59,7 @@ fn a_toast_over_a_narrow_drawer_takes_its_own_clicks(cx: &mut TestAppContext) {
     );
     app.click(&format!("toast-dismiss-{toast}"));
     assert!(app.read(|s| s.toasts.is_empty()));
-    assert!(app.drawer_open());
+    assert!(app.drawer_open(), "the row under it opened no thread");
 }
 
 #[gpui::test]

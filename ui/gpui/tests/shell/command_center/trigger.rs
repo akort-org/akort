@@ -127,7 +127,7 @@ fn the_open_pause_menu_follows_its_button_when_the_trigger_grows(cx: &mut TestAp
     let mut app = Center::open_quiet(cx);
     app.click("pause-tree-chevron");
     let before = app.bounds("thread-menu").right();
-    app.edit(|snapshot| put_questions(snapshot, 120));
+    app.edit(|snapshot| put_failures(snapshot, 120));
     let (button, menu) = (app.bounds("chrome-pause"), app.bounds("thread-menu"));
     assert!(menu.right() < before, "the button moved left");
     assert_eq!(menu.right(), button.right());
@@ -209,7 +209,16 @@ fn the_shortcut_leaves_the_page_for_the_thread(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn on_the_page_a_click_selects_overview_and_scrolls_up(cx: &mut TestAppContext) {
+fn on_the_page_a_click_selects_overview_and_opens_no_drawer(cx: &mut TestAppContext) {
+    let mut app = Center::open(cx);
+    app.act(|s, cx| s.open_command_center(CommandCenterView::Recent, cx));
+    app.click("cc-trigger");
+    assert_eq!(app.read(|s| s.center.view), CommandCenterView::Overview);
+    assert!(!app.drawer_open());
+}
+
+#[gpui::test]
+fn on_the_page_a_click_scrolls_overview_up(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
     app.resize(1200.0, 500.0);
     app.act(|s, cx| s.open_command_center(CommandCenterView::Overview, cx));
@@ -221,12 +230,8 @@ fn on_the_page_a_click_selects_overview_and_scrolls_up(cx: &mut TestAppContext) 
     });
     app.vcx.run_until_parked();
     assert!(app.bounds("home-composer-field").top() < top.top());
-    app.act(|s, cx| s.open_command_center(CommandCenterView::Recent, cx));
-
     app.click("cc-trigger");
-    assert_eq!(app.read(|s| s.center.view), CommandCenterView::Overview);
     assert_eq!(app.bounds("home-composer-field").top(), top.top());
-    assert!(!app.drawer_open());
 }
 
 #[gpui::test]
