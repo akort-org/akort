@@ -12,6 +12,59 @@ use crate::v1;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InboxFilter {
+    #[default]
+    All,
+    Blocking,
+    Approvals,
+    Ci,
+}
+
+impl InboxFilter {
+    pub const ALL: [InboxFilter; 4] = [
+        InboxFilter::All,
+        InboxFilter::Blocking,
+        InboxFilter::Approvals,
+        InboxFilter::Ci,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Blocking => "Blocking",
+            Self::Approvals => "Approvals",
+            Self::Ci => "CI",
+        }
+    }
+
+    /// Resolved approvals and connected browser tabs belong to these filters.
+    pub const fn shows_history(self) -> bool {
+        matches!(self, Self::All | Self::Approvals)
+    }
+
+    pub fn matches(self, req: &v1::OwnerRequest) -> bool {
+        match self {
+            Self::All => true,
+            Self::Blocking => req.blocking,
+            Self::Approvals => request_matches_approvals_filter(req),
+            Self::Ci => matches!(req.body, Some(v1::owner_request::Body::FailedCi(_))),
+        }
+    }
+}
+
+pub fn request_matches_approvals_filter(req: &v1::OwnerRequest) -> bool {
+    matches!(
+        req.body,
+        Some(
+            v1::owner_request::Body::Approval(_)
+                | v1::owner_request::Body::Grant(_)
+                | v1::owner_request::Body::ModelApproval(_)
+                | v1::owner_request::Body::BrowserOrigin(_)
+        )
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NeedsScope {
     All,
@@ -129,6 +182,22 @@ impl DesktopSession {
             .collect()
     }
 
+    /// Open requests in the active Needs you scope that match `center.inbox_filter`.
+    pub fn inbox_requests(&self) -> Vec<&v1::OwnerRequest> {
+        let filter = self.center.inbox_filter;
+        self.requests_in(&self.needs_scope())
+            .into_iter()
+            .filter(|request| request.body.is_some() && filter.matches(request))
+            .collect()
+    }
+
+    pub fn set_inbox_filter(&mut self, filter: InboxFilter, cx: &mut Context<Self>) {
+        if self.center.inbox_filter != filter {
+            self.center.inbox_filter = filter;
+            cx.notify();
+        }
+    }
+
     /// Agents on a fallback route within `scope`, excluding any that already have an open request.
     pub fn failback_agents_in(&self, scope: &NeedsScope) -> Vec<String> {
         let open = self.requests_in(scope);
@@ -176,9 +245,13 @@ impl DesktopSession {
         let clear_project = self.center.project.as_ref().is_some_and(|project_id| {
             !request_matches_scope(self, request, &NeedsScope::Project(project_id.clone()))
         });
+        let clear_inbox_filter = !self.center.inbox_filter.matches(request);
         let place = self.request_place(request_id);
         self.center.drawer_open = false;
         self.center.reveal_request = Some(request_id.to_owned());
+        if clear_inbox_filter {
+            self.center.inbox_filter = InboxFilter::All;
+        }
         match place {
             RequestPlace::Page => {
                 if clear_project {

@@ -14,7 +14,7 @@ use super::{
     DesktopSession, Failure, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
     interest_live_at_least,
 };
-use crate::command_center::{Action, EventKey, Jump};
+use crate::command_center::{Action, EventKey, InboxFilter, Jump};
 
 #[cfg(test)]
 mod tests;
@@ -67,6 +67,7 @@ pub struct CommandCenter {
     pub drawer_open: bool,
     pub view: CommandCenterView,
     pub project: Option<String>,
+    pub inbox_filter: InboxFilter,
     pub reveal_request: Option<String>,
     pub pending_agent_jump: Option<PendingAgentJump>,
     agent_jump_seq: u64,

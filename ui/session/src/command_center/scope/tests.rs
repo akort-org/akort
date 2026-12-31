@@ -335,3 +335,41 @@ fn seen_recovery_banners_still_count_until_dismissed(cx: &mut TestAppContext) {
         assert_eq!(page_needs_count(s), 1);
     });
 }
+
+#[gpui::test]
+fn inbox_requests_hides_prompt_filtered_out_while_requests_in_keeps_it(cx: &mut TestAppContext) {
+    let mut prompt = make_request("r-prompt", Some("m1"), false, 10);
+    prompt.body = Some(Body::ActionPrompt(v1::ActionPromptBody {
+        title: "Need sign-in".to_owned(),
+        ..Default::default()
+    }));
+    let mut ci = make_request("r-ci", Some("m1"), false, 20);
+    ci.body = Some(Body::FailedCi(v1::FailedCiBody::default()));
+
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a", false)],
+        vec![prompt, ci],
+        vec![],
+    );
+
+    session.update(cx, |s, cx| {
+        s.open_command_center(CommandCenterView::NeedsYou, cx);
+        s.set_inbox_filter(InboxFilter::Ci, cx);
+
+        let scope = s.needs_scope();
+        let all_ids: Vec<&str> = s.requests_in(&scope).into_iter().map(request_id).collect();
+        let inbox_ids: Vec<&str> = s.inbox_requests().into_iter().map(request_id).collect();
+
+        assert!(all_ids.contains(&"r-prompt"));
+        assert!(all_ids.contains(&"r-ci"));
+        assert!(!inbox_ids.contains(&"r-prompt"));
+        assert_eq!(inbox_ids, vec!["r-ci"]);
+
+        // open_request clears a hiding inbox filter so the target becomes listed.
+        s.open_request("r-prompt", cx);
+        assert_eq!(s.center.inbox_filter, InboxFilter::All);
+        let after_ids: Vec<&str> = s.inbox_requests().into_iter().map(request_id).collect();
+        assert!(after_ids.contains(&"r-prompt"));
+    });
+}

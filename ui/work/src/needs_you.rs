@@ -30,13 +30,11 @@ use akort_ui_kit::theme;
 use akort_ui_session::command_center::{NeedsScope, primary_resolve_action};
 use akort_ui_session::session::DesktopSession;
 
+pub use akort_ui_session::command_center::request_matches_approvals_filter;
 pub use akort_ui_session::request_text::{
     ModelApprovalLabels, active_browser_tab_bindings, format_model_approval_labels,
 };
-pub use model::{
-    BrowserOriginCardView, format_browser_origin_card, request_matches_approvals_filter,
-    resolved_model_approvals,
-};
+pub use model::{BrowserOriginCardView, format_browser_origin_card, resolved_model_approvals};
 
 #[doc(hidden)]
 pub use outcome::{
@@ -47,41 +45,11 @@ pub use selection::focused_request_id;
 pub use selection::reveal_request;
 use selection::{InboxCard, InboxSelection, focus_when_revealed, selectable};
 
+#[doc(hidden)]
+pub use akort_ui_session::command_center::InboxFilter;
+
 const PAGE_W: f32 = 960.0;
 const CUSTOM_ANSWER_PLACEHOLDER: &str = "Type a custom answer…";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[doc(hidden)]
-pub enum InboxFilter {
-    #[default]
-    All,
-    Blocking,
-    Approvals,
-    Ci,
-}
-
-impl InboxFilter {
-    const ALL: [InboxFilter; 4] = [
-        InboxFilter::All,
-        InboxFilter::Blocking,
-        InboxFilter::Approvals,
-        InboxFilter::Ci,
-    ];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Blocking => "Blocking",
-            Self::Approvals => "Approvals",
-            Self::Ci => "CI",
-        }
-    }
-
-    /// Resolved approvals and connected browser tabs belong to these filters.
-    const fn shows_history(self) -> bool {
-        matches!(self, Self::All | Self::Approvals)
-    }
-}
 
 pub const MAX_VISIBLE_REVERSE_ITEMS: usize = 10;
 
@@ -92,8 +60,6 @@ pub fn visible_slice_len(total: usize, expanded: bool, cap: usize) -> usize {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct NeedsYouUiState {
-    #[doc(hidden)]
-    pub filter: InboxFilter,
     last_scope: Option<NeedsScope>,
     selection: InboxSelection,
     chosen_options: HashMap<String, String>,
@@ -116,15 +82,6 @@ pub fn request_id(req: &v1::OwnerRequest) -> String {
 
 fn answer_input_key(req_id: &str) -> String {
     format!("needs-you-answer-{req_id}")
-}
-
-fn matches_filter(req: &v1::OwnerRequest, filter: InboxFilter) -> bool {
-    match filter {
-        InboxFilter::All => true,
-        InboxFilter::Blocking => req.blocking,
-        InboxFilter::Approvals => request_matches_approvals_filter(req),
-        InboxFilter::Ci => matches!(req.body, Some(v1::owner_request::Body::FailedCi(_))),
-    }
 }
 
 fn digit_key_to_option_index(key: &str) -> Option<usize> {
@@ -201,7 +158,7 @@ fn confirm_or_choose(
     let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
     sync_scope(ui, &scope);
-    let cards = visible_cards(session, ui.filter);
+    let cards = visible_cards(session);
     let Some(index) = cards.order.iter().position(|listed| listed == card) else {
         return;
     };
@@ -336,18 +293,14 @@ struct VisibleCards<'a> {
 }
 
 /// Cards on screen: matching requests, then agents that can leave a fallback route.
-fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<'_> {
+fn visible_cards(session: &DesktopSession) -> VisibleCards<'_> {
     let scope = session.needs_scope();
-    let open = session.requests_in(&scope);
-    let failbacks = if filter == InboxFilter::All {
+    let requests = session.inbox_requests();
+    let failbacks = if session.center.inbox_filter == InboxFilter::All {
         session.failback_agents_in(&scope)
     } else {
         Vec::new()
     };
-    let requests: Vec<_> = open
-        .into_iter()
-        .filter(|r| r.body.is_some() && matches_filter(r, filter))
-        .collect();
     let order = requests
         .iter()
         .map(|req| InboxCard::Request(request_id(req)))
@@ -378,12 +331,11 @@ fn pending_reveal_target<'a>(
         .find(|req| req.body.is_some() && request_id(req) == target)
 }
 
-fn apply_reveal(req: &v1::OwnerRequest, ui: &mut NeedsYouUiState) {
-    if !matches_filter(req, ui.filter) {
-        ui.filter = InboxFilter::All;
-    }
+/// Applies a pending reveal to `ui`; returns true if the session's inbox filter must be cleared.
+fn apply_reveal(req: &v1::OwnerRequest, filter: InboxFilter, ui: &mut NeedsYouUiState) -> bool {
     ui.selection
         .reveal_card(InboxCard::Request(request_id(req)));
+    !filter.matches(req)
 }
 
 fn handle_key(
@@ -398,7 +350,7 @@ fn handle_key(
     let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
     sync_scope(ui, &scope);
-    let cards = visible_cards(session, ui.filter);
+    let cards = visible_cards(session);
     let Some(index) = ui.selection.resolve(&cards.order) else {
         return;
     };
@@ -445,11 +397,9 @@ fn handle_key(
     cx.stop_propagation();
 }
 
-fn set_filter(filter: InboxFilter, cx: &mut Context<DesktopSession>) {
-    let ui = cx.default_global::<NeedsYouUiState>();
-    ui.filter = filter;
-    ui.selection.restart();
-    cx.notify();
+fn set_filter(session: &mut DesktopSession, filter: InboxFilter, cx: &mut Context<DesktopSession>) {
+    cx.default_global::<NeedsYouUiState>().selection.restart();
+    session.set_inbox_filter(filter, cx);
 }
 
 fn render_toolbar(
@@ -515,7 +465,7 @@ fn render_toolbar(
                 filter == tab,
             )
             .debug_selector(move || format!("inbox-filter-{}", tab.label()))
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| set_filter(tab, cx)))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| set_filter(s, tab, cx)))
         })))
         .into_any_element()
 }
@@ -557,7 +507,7 @@ fn render_empty_state(
     .child(
         components::secondary_button("inbox-clear-filter", "Show all")
             .mt(px(8.0))
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| set_filter(InboxFilter::All, cx))),
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| set_filter(s, InboxFilter::All, cx))),
     )
     .into_any_element()
 }
@@ -593,32 +543,38 @@ pub fn render_needs_you_tracked(
         handle
     });
     let scope = session.needs_scope();
-    let reveal_id = {
+    let mut filter = session.center.inbox_filter;
+    let reveal_action = {
         let ui = cx.default_global::<NeedsYouUiState>();
         sync_scope(ui, &scope);
         pending_reveal_target(session, &scope).map(|req| {
-            apply_reveal(req, ui);
-            request_id(req)
+            let clear_filter = apply_reveal(req, filter, ui);
+            (request_id(req), clear_filter)
         })
     };
-    if let Some(expected) = reveal_id {
+    if let Some((expected, clear_filter)) = reveal_action {
+        if clear_filter {
+            filter = InboxFilter::All;
+        }
         let session_entity = cx.entity();
         cx.defer(move |cx| {
-            session_entity.update(cx, |s, _| {
+            session_entity.update(cx, |s, cx| {
                 if s.center.reveal_request.as_deref() == Some(expected.as_str()) {
                     let _ = s.take_reveal_request();
+                    if clear_filter {
+                        s.set_inbox_filter(InboxFilter::All, cx);
+                    }
                 }
             });
         });
     }
     let ui = cx.default_global::<NeedsYouUiState>();
-    let filter = ui.filter;
     let scroll = ui.selection.scroll_handle();
     let VisibleCards {
         requests,
         failbacks,
         order,
-    } = visible_cards(session, filter);
+    } = visible_cards(session);
     ui.selection.resolve(&order);
 
     let outcomes = render_answer_outcomes(session, bump, cx);

@@ -24,7 +24,18 @@ impl DesktopSession {
             let scope = self.page_needs_scope();
             match self.center.view {
                 CommandCenterView::Overview => items(self, &scope, OVERVIEW_NEEDS),
-                CommandCenterView::NeedsYou => items(self, &scope, usize::MAX),
+                CommandCenterView::NeedsYou => {
+                    let in_inbox = self
+                        .inbox_requests()
+                        .into_iter()
+                        .any(|req| self::request_id(req) == request_id);
+                    let in_recovery = scope == NeedsScope::All
+                        && self
+                            .snapshot
+                            .recovery_banner()
+                            .is_some_and(|banner| banner.recovery_id == request_id);
+                    return in_inbox || in_recovery;
+                }
                 CommandCenterView::Ongoing | CommandCenterView::Recent => return false,
             }
         } else {

@@ -126,9 +126,12 @@ impl InboxSelection {
 #[doc(hidden)]
 pub fn reveal_request(req_id: &str, cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<NeedsYouUiState>();
-    ui.filter = InboxFilter::All;
     ui.selection
         .reveal_card(InboxCard::Request(req_id.to_owned()));
+    let session = cx.entity();
+    cx.defer(move |cx| {
+        session.update(cx, |s, cx| s.set_inbox_filter(InboxFilter::All, cx));
+    });
     cx.notify();
 }
 
