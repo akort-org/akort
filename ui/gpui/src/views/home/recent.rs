@@ -63,9 +63,13 @@ struct Latest {
     view: Rc<RecentView>,
 }
 
+fn matches_page_query(query: &RecentQuery, session: &DesktopSession, filter: RecentFilter) -> bool {
+    query.filter == filter && query.project == session.center.project && query.limit.is_none()
+}
+
 impl Latest {
-    fn is_of(&self, session: &DesktopSession, query: &RecentQuery) -> bool {
-        self.query == *query && self.inputs == recent::inputs(session)
+    fn is_of(&self, session: &DesktopSession, filter: RecentFilter) -> bool {
+        matches_page_query(&self.query, session, filter) && self.inputs == recent::inputs(session)
     }
 
     fn of(session: &DesktopSession, query: RecentQuery) -> Self {
@@ -88,9 +92,11 @@ impl RecentState {
     }
 
     fn view(&mut self, session: &DesktopSession) -> Rc<RecentView> {
-        let query = self.query(session);
-        let latest = self.latest.take().filter(|old| old.is_of(session, &query));
-        let latest = latest.unwrap_or_else(|| Latest::of(session, query));
+        let latest = self
+            .latest
+            .take()
+            .filter(|old| old.is_of(session, self.filter))
+            .unwrap_or_else(|| Latest::of(session, self.query(session)));
         Rc::clone(&self.latest.insert(latest).view)
     }
 
@@ -133,9 +139,13 @@ pub(super) fn render_recent(
     let filter = page.recent.filter;
     let scroll = page.recent.scroll.clone();
     let base = scroll.0.borrow().base_handle.clone();
-    let query = page.recent.query(session);
-    if page.recent.drawn.as_ref() != Some(&query) {
-        page.recent.drawn = Some(query);
+    if !page
+        .recent
+        .drawn
+        .as_ref()
+        .is_some_and(|drawn| matches_page_query(drawn, session, filter))
+    {
+        page.recent.drawn = Some(page.recent.query(session));
         // The same rows under another filter would not be reported again, nor would the new query.
         page.exposure.forget_report(Part::Recent);
     }

@@ -1,5 +1,6 @@
 //! What each region compares to decide whether a store change concerns it.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use akort_client::{
@@ -343,13 +344,30 @@ impl ChatKey {
     }
 }
 
+/// Reuses the last `Arc<str>` while the selected project id stays the same, so key hits allocate nothing.
+fn shared_project(project: Option<&str>) -> Option<Arc<str>> {
+    let id = project?;
+    thread_local! {
+        static LAST: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    }
+    LAST.with(|cell| {
+        let mut last = cell.borrow_mut();
+        if let Some(cached) = last.as_ref().filter(|cached| cached.as_ref() == id) {
+            return Some(Arc::clone(cached));
+        }
+        let shared: Arc<str> = Arc::from(id);
+        *last = Some(Arc::clone(&shared));
+        Some(shared)
+    })
+}
+
 /// What the Command Center page reads beside the snapshot.
 #[derive(Clone, PartialEq)]
 struct CenterPageKey {
     /// Also has the imports, which Ongoing lists.
     recent: RecentInputs,
     view: CommandCenterView,
-    project: Option<String>,
+    project: Option<Arc<str>>,
 }
 
 impl CenterPageKey {
@@ -358,7 +376,7 @@ impl CenterPageKey {
         Self {
             recent: recent::inputs(session),
             view: center.view,
-            project: center.project.clone(),
+            project: shared_project(center.project.as_deref()),
         }
     }
 }
