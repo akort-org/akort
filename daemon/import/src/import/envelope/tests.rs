@@ -112,9 +112,9 @@ fn title_text_handles_chains_unwrap_attributes_nesting_unclosed_and_prose() {
             None,
         ),
         (
-            "unclosed nested same-name tag yields none",
-            "<system-reminder>a <system-reminder>b</system-reminder> still open",
-            None,
+            "a mention of its own tag does not hide the close",
+            "<system-reminder>a <system-reminder> b</system-reminder> user text",
+            Some("user text"),
         ),
         (
             "unclosed unwrap tag yields none",
@@ -321,4 +321,23 @@ fn hostile_unclosed_and_nested_inputs_stay_linear() {
     );
     assert_eq!(title_text(&deep_unwrap), None);
     assert_eq!(managed_signal(&deep_unwrap, false), Signal::None);
+}
+
+#[test]
+fn a_block_that_mentions_its_own_tag_still_ends_at_its_close() {
+    let raw = "<system-reminder>text in `<system-reminder>` blocks</system-reminder>\n\
+               <system-reminder>more</system-reminder>\nFix the parser";
+    assert_eq!(title_text(raw), Some("Fix the parser"));
+    let managed = "<system-reminder>in `<system-reminder>` blocks</system-reminder>\n\
+                   <external_umcode_orchestration>note</external_umcode_orchestration>\nGo";
+    assert_eq!(managed_signal(managed, false), Signal::Strong);
+}
+
+#[test]
+fn unclosed_quotes_and_long_chains_stay_cheap() {
+    let quotes = format!("<wake>{}", "<wake 'a ".repeat(100_000));
+    assert_eq!(title_text(&quotes), None);
+    let chain = "<wake></wake>".repeat(100_000);
+    assert_eq!(title_text(&chain), None);
+    assert_eq!(managed_signal(&chain, false), Signal::None);
 }

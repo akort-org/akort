@@ -7,6 +7,8 @@ mod tests;
 use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 
 const MAX_UNWRAP_DEPTH: usize = 64;
+/// Blocks looked at in one text; each may cost one pass over it.
+const MAX_BLOCKS: usize = 256;
 
 /// Ownership signal from the leading injected envelope chain of a session message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,11 +41,7 @@ struct BlockSpan {
 pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
     let mut s = raw.trim();
     let mut unwraps = 0usize;
-    loop {
-        while let Some(trimmed) = strip_trailing_block(s) {
-            s = trimmed;
-        }
-        s = s.trim();
+    for _ in 0..MAX_BLOCKS {
         if s.is_empty() {
             return None;
         }
@@ -51,11 +49,13 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
             s = rest.trim();
             continue;
         }
-        let Some(open) = parse_open_tag(s, 0) else {
-            return Some(s);
-        };
-        let Some(kind) = known_tag(open.name) else {
-            return Some(s);
+        let known = parse_open_tag(s, 0).and_then(|open| Some((known_tag(open.name)?, open)));
+        let Some((kind, open)) = known else {
+            let Some(rest) = strip_trailing_block(s) else {
+                return Some(s);
+            };
+            s = rest;
+            continue;
         };
         let span = find_matching_close(s, &open)?;
         match kind {
@@ -77,6 +77,7 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
             }
         }
     }
+    None
 }
 
 /// Strips envelopes, scrubs secrets, and clips to `MAX_TITLE_BYTES`; `None` when empty.
@@ -98,7 +99,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
     let mut best = Signal::None;
     let mut saw_t3_instructions = false;
     let mut unwraps = 0usize;
-    loop {
+    for _ in 0..MAX_BLOCKS {
         if let Some(rest) = strip_leading_line(s) {
             s = rest.trim_start();
             continue;
@@ -159,6 +160,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             }
         }
     }
+    best
 }
 
 fn known_tag(name: &str) -> Option<TagKind> {
@@ -318,6 +320,10 @@ fn parse_open_tag(s: &str, start: usize) -> Option<OpenTag<'_>> {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        // No injected attribute holds `<`; stopping there keeps repeated parsing linear.
+        if b == b'<' {
+            break;
+        }
         if let Some(q) = quote {
             if b == q {
                 quote = None;
@@ -368,6 +374,7 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
     }
 }
 
+/// The balanced end, or else the first close: a block may mention its own tag without closing it.
 fn find_matching_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
     let body_start = open.end?;
     if open.self_closing {
@@ -379,6 +386,7 @@ fn find_matching_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
     }
     let bytes = s.as_bytes();
     let mut depth: usize = 1;
+    let mut first: Option<BlockSpan> = None;
     let mut i = body_start;
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -389,20 +397,22 @@ fn find_matching_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
             && name == open.name
         {
             depth -= 1;
+            let span = BlockSpan {
+                body_start,
+                body_end: i,
+                end: close_end,
+            };
             if depth == 0 {
-                return Some(BlockSpan {
-                    body_start,
-                    body_end: i,
-                    end: close_end,
-                });
+                return Some(span);
             }
+            first.get_or_insert(span);
             i = close_end;
             continue;
         }
         if let Some(nested) = parse_open_tag(s, i)
             && nested.name == open.name
+            && let Some(nested_end) = nested.end
         {
-            let nested_end = nested.end?;
             if !nested.self_closing {
                 depth += 1;
             }
@@ -411,7 +421,7 @@ fn find_matching_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
         }
         i += 1;
     }
-    None
+    first
 }
 
 fn strip_trailing_block(s: &str) -> Option<&str> {
