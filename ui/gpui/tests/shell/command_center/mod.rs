@@ -4,7 +4,10 @@ mod drawer;
 mod exposure;
 mod keys;
 mod page;
+mod recovery;
+mod stop;
 mod sync;
+mod toasts;
 mod trigger;
 
 use std::sync::Arc;
@@ -32,6 +35,8 @@ impl Center {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (session, vcx) = open_home(cx, true, |_| {});
         let mut app = Self { session, vcx };
+        // Rows count as seen only in an active window.
+        app.vcx.update(|window, _| window.activate_window());
         app.resize(1512.0, 960.0);
         app.act(|s, cx| s.open_management(None, cx));
         app.wait(|s| s.snapshot.activity.loads > 0);
@@ -209,7 +214,7 @@ fn prompt(id: &str, surface: v1::PromptSurface) -> v1::OwnerRequest {
     };
     let body = v1::ActionPromptBody {
         dedup_key: format!("test.{id}"),
-        category: "test".to_owned(),
+        category: "test.prompt".to_owned(),
         severity: Some(v1::PromptSeverity::ActionRequired as i32),
         surface: Some(surface as i32),
         title: format!("Prompt {id}"),
@@ -268,7 +273,7 @@ fn put_running_threads(snapshot: &mut StoreSnapshot, count: usize) {
     }));
 }
 
-/// A failure on the host. A subject of its own keeps it from folding with others.
+/// A failure on the host. It names no thread, so it never folds with others.
 fn failure(name: &str) -> v1::ActivityEvent {
     v1::ActivityEvent {
         kind: Some(v1::ActivityKind::AgentFailed as i32),
@@ -279,4 +284,15 @@ fn failure(name: &str) -> v1::ActivityEvent {
         subject_title: name.to_owned(),
         ..Default::default()
     }
+}
+
+/// Adds unread failures of the host, the first one the oldest.
+fn put_failures(snapshot: &mut StoreSnapshot, count: usize) {
+    let rows = &mut Arc::make_mut(&mut snapshot.activity).rows;
+    rows.extend((1..=count).map(|n| {
+        let mut row = failure(&format!("Failure {n:02}"));
+        let id = format!("{n:020}-{n:032x}");
+        row.r#ref = row_ref("activity", &id);
+        (id, row)
+    }));
 }
