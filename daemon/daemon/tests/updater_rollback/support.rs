@@ -406,30 +406,10 @@ pub(super) fn both_agents(state: &str) -> Vec<(String, String)> {
 }
 
 pub(super) fn lock_state(fx: &Fixture, update_id: &str, committed: bool) -> UpdateLockState {
-    UpdateLockState {
-        schema_version: UPDATE_LOCK_SCHEMA_VERSION,
-        update_id: update_id.into(),
-        from_version: "1.0.0".into(),
-        to_version: "2.0.0".into(),
-        pid: std::process::id(),
-        started_at_ms: 1,
-        activation_committed: committed,
-        phase: UpdateLockPhase::Draining,
-        preflight_pid: None,
-        pre_update_db_path: fx.state_dir.join(PRE_UPDATE_DB_FILE),
-        pre_update_db_sha256: None,
-        pre_update_schema_version: None,
-        current_binary_path: fx.binary.clone(),
-        prev_binary_path: fx.prev(),
-        candidate_binary_path: fx.plan.artifact_path.clone(),
-        binary_swapped: false,
-        prev_binary_sha256: None,
-        db_restored: false,
-        binary_restored: false,
-        handoff_path: fx.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
-        handoff_sha256: None,
-        last_error: None,
-    }
+    let plan = fx.with_update(update_id);
+    let mut state = UpdateLockState::draining(&plan, fx.binary.clone(), 1).expect("lock state");
+    state.activation_committed = committed;
+    state
 }
 
 pub(super) fn status_of(status: &v1::UpdateStatus) -> (Option<i32>, Option<&str>, Option<i32>) {

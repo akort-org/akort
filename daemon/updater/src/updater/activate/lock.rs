@@ -6,7 +6,7 @@ use std::time::Duration;
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 
-use super::{fsync_dir, read_optional, remove_if_exists};
+use super::{fsync_dir, prev_binary_path, read_optional, remove_if_exists};
 use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
 
@@ -92,6 +92,40 @@ pub struct UpdateLockState {
     pub handoff_sha256: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub last_error: Option<String>,
+}
+
+impl UpdateLockState {
+    /// The state a new activation of `plan` starts from: draining, nothing swapped or committed.
+    pub fn draining(
+        plan: &ActivationPlan,
+        current_binary_path: PathBuf,
+        started_at_ms: i64,
+    ) -> Result<Self, DaemonError> {
+        Ok(Self {
+            schema_version: UPDATE_LOCK_SCHEMA_VERSION,
+            update_id: plan.update_id.clone(),
+            from_version: plan.from_version.clone(),
+            to_version: plan.version.clone(),
+            pid: std::process::id(),
+            started_at_ms,
+            activation_committed: false,
+            phase: UpdateLockPhase::Draining,
+            preflight_pid: None,
+            pre_update_db_path: plan.state_dir.join(PRE_UPDATE_DB_FILE),
+            pre_update_db_sha256: None,
+            pre_update_schema_version: None,
+            prev_binary_path: prev_binary_path(&current_binary_path)?,
+            current_binary_path,
+            candidate_binary_path: plan.artifact_path.clone(),
+            binary_swapped: false,
+            prev_binary_sha256: None,
+            db_restored: false,
+            binary_restored: false,
+            handoff_path: plan.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
+            handoff_sha256: None,
+            last_error: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

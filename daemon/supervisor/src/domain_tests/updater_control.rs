@@ -194,34 +194,19 @@ async fn cancel_refuses_to_clear_a_locked_activation() {
         ..Default::default()
     };
     seed_state(&daemon, draining_state("upd-1")).await;
-    let guard = activate::acquire_update_lock(
-        daemon.state_dir(),
-        activate::UpdateLockState {
-            schema_version: activate::UPDATE_LOCK_SCHEMA_VERSION,
-            update_id: "upd-1".into(),
-            from_version: "1.0.0".into(),
-            to_version: "9.0.0".into(),
-            pid: std::process::id(),
-            started_at_ms: 1,
-            activation_committed: false,
-            phase: activate::UpdateLockPhase::Draining,
-            preflight_pid: None,
-            pre_update_db_path: dir.0.join(activate::PRE_UPDATE_DB_FILE),
-            pre_update_db_sha256: None,
-            pre_update_schema_version: None,
-            current_binary_path: dir.0.join("akortd"),
-            prev_binary_path: dir.0.join("akortd.prev"),
-            candidate_binary_path: dir.0.join("artifact.bin"),
-            binary_swapped: false,
-            prev_binary_sha256: None,
-            db_restored: false,
-            binary_restored: false,
-            handoff_path: dir.0.join(activate::UPDATE_RESUME_HANDOFF_FILE),
-            handoff_sha256: None,
-            last_error: None,
-        },
-    )
-    .expect("update lock");
+    let plan = activate::ActivationPlan {
+        update_id: "upd-1".into(),
+        version: "9.0.0".into(),
+        from_version: "1.0.0".into(),
+        drain_mode: v1::UpdateDrainMode::HibernateNow,
+        drain_grace_secs: 0,
+        staged_sha256: String::new(),
+        artifact_path: dir.0.join("artifact.bin"),
+        state_dir: dir.0.clone(),
+    };
+    let lock =
+        activate::UpdateLockState::draining(&plan, dir.0.join("akortd"), 1).expect("lock state");
+    let guard = activate::acquire_update_lock(daemon.state_dir(), lock).expect("update lock");
     let cancel = |owner: &Actor| v1::CancelUpdateRequest {
         meta: cmd_meta(owner, target.clone()),
         version: None,

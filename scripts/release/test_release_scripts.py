@@ -244,7 +244,7 @@ class ManifestCryptoTests(unittest.TestCase):
                 "url", "https://evil.example/akort-linux-x86_64-1.0.0.tar.gz"
             ),
             "sha256": lambda d: d["targets"]["macos-arm64"].__setitem__("sha256", "d" * 64),
-            "size_bytes": lambda d: d["targets"]["windows-x86_64"].__setitem__("size_bytes", 1025),
+            "size_bytes": lambda d: d["targets"]["macos-x86_64"].__setitem__("size_bytes", 1025),
             "sig": lambda d: d.__setitem__("ed25519_sig", ("A" if d["ed25519_sig"][0] != "A" else "B") + d["ed25519_sig"][1:]),
         }
         for name, mutate in mutations.items():
@@ -277,7 +277,7 @@ class ManifestCryptoTests(unittest.TestCase):
         cases = [
             ("version", lambda d: d.__setitem__("version", "v1")),
             ("source_sha", lambda d: d.__setitem__("source_sha", "xyz")),
-            ("missing_target", lambda d: d["targets"].pop("windows-x86_64")),
+            ("missing_target", lambda d: d["targets"].pop("macos-x86_64")),
             ("http_url", lambda d: d["targets"]["linux-x86_64"].__setitem__("url", "http://example.com/a")),
             ("bad_sha", lambda d: d["targets"]["linux-x86_64"].__setitem__("sha256", "ABC")),
             ("negative_size", lambda d: d["targets"]["linux-x86_64"].__setitem__("size_bytes", -1)),
@@ -289,6 +289,17 @@ class ManifestCryptoTests(unittest.TestCase):
                 mutate(manifest)
                 with self.assertRaises(m.ManifestError):
                     m.validate_unsigned_manifest(manifest)
+
+    def test_manifest_still_listing_windows_is_refused(self) -> None:
+        manifest = self.sample_manifest()
+        manifest["targets"]["windows-x86_64"] = dict(manifest["targets"]["linux-x86_64"])
+        with self.assertRaisesRegex(m.ManifestError, "targets must be exactly"):
+            m.validate_unsigned_manifest(manifest)
+        # Signed by hand, because sign_manifest already refuses it.
+        signature = self.key.sign(m.canonical_bytes(manifest))
+        signed = {**manifest, "ed25519_sig": m.b64url_encode(signature)}
+        with self.assertRaisesRegex(m.ManifestError, "targets must be exactly"):
+            m.verify_manifest(signed, self.pub_raw)
 
     def test_rust_pubkey_extraction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

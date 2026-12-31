@@ -20,7 +20,6 @@ TARGETS = (
     "linux-aarch64",
     "macos-arm64",
     "macos-x86_64",
-    "windows-x86_64",
 )
 MANIFEST_FIELDS = ("version", "source_sha", "min_schema_version", "targets", "changelog")
 SIGNATURE_FIELD = "ed25519_sig"

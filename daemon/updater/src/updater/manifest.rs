@@ -21,13 +21,21 @@ use crate::error::DaemonError;
 /// prior to signed release candidates (tracked by `F430`).
 pub const RELEASE_SIGNING_PUBLIC_KEY_B64URL: &str = "";
 
+/// The key release manifests are verified against; empty in test builds, so no test trusts a real release.
+pub fn release_public_key() -> &'static str {
+    if cfg!(any(test, feature = "test-support")) {
+        ""
+    } else {
+        RELEASE_SIGNING_PUBLIC_KEY_B64URL
+    }
+}
+
 /// Supported release target triples matching `scripts/release/manifest.py`.
 pub const KNOWN_TARGETS: &[&str] = &[
     "linux-x86_64",
     "linux-aarch64",
     "macos-arm64",
     "macos-x86_64",
-    "windows-x86_64",
 ];
 
 /// Hard upper bound on a fetched `release-manifest.json` payload (256 KiB).
@@ -259,6 +267,11 @@ pub fn current_target() -> Result<&'static str, DaemonError> {
             "unsupported updater target platform: {os}-{arch}"
         ))),
     }
+}
+
+/// Whether releases ship an artifact for this host, so it can update itself.
+pub fn updates_supported() -> bool {
+    current_target().is_ok_and(|target| KNOWN_TARGETS.contains(&target))
 }
 
 /// Validates a base64url-no-pad 32-byte Ed25519 verifying key fail-closed.

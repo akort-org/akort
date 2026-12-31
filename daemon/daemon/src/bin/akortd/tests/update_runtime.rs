@@ -3,30 +3,22 @@ use super::*;
 fn lock_state(
     binary: &std::path::Path,
 ) -> akort_daemon_updater::updater::activate::UpdateLockState {
-    akort_daemon_updater::updater::activate::UpdateLockState {
-        schema_version: akort_daemon_updater::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
+    use akort_daemon_updater::updater::activate::{ActivationPlan, UpdateLockState};
+    let plan = ActivationPlan {
         update_id: "upd-1".into(),
+        version: "2.0.0".into(),
         from_version: "1.0.0".into(),
-        to_version: "2.0.0".into(),
-        pid: 1,
-        started_at_ms: 0,
-        activation_committed: false,
-        phase: akort_daemon_updater::updater::activate::UpdateLockPhase::Draining,
-        preflight_pid: None,
-        pre_update_db_path: PathBuf::new(),
-        pre_update_db_sha256: None,
-        pre_update_schema_version: None,
-        current_binary_path: binary.to_path_buf(),
-        prev_binary_path: binary.with_extension("prev"),
-        candidate_binary_path: PathBuf::new(),
-        binary_swapped: true,
-        prev_binary_sha256: None,
-        db_restored: true,
-        binary_restored: true,
-        handoff_path: PathBuf::new(),
-        handoff_sha256: None,
-        last_error: None,
-    }
+        drain_mode: akort_proto::v1::UpdateDrainMode::HibernateNow,
+        drain_grace_secs: 0,
+        staged_sha256: String::new(),
+        artifact_path: PathBuf::new(),
+        state_dir: PathBuf::new(),
+    };
+    let mut state = UpdateLockState::draining(&plan, binary.to_path_buf(), 0).expect("lock state");
+    state.binary_swapped = true;
+    state.db_restored = true;
+    state.binary_restored = true;
+    state
 }
 
 #[test]

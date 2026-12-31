@@ -520,30 +520,44 @@ async fn forward_recovery_heals_a_crash_between_the_store_mark_and_the_handoff_m
 }
 
 fn lock_state(fx: &Fixture) -> UpdateLockState {
-    UpdateLockState {
-        schema_version: UPDATE_LOCK_SCHEMA_VERSION,
+    let plan = ActivationPlan {
         update_id: "upd-0".into(),
-        from_version: "1.0.0".into(),
-        to_version: "2.0.0".into(),
-        pid: std::process::id(),
-        started_at_ms: 1,
-        activation_committed: false,
-        phase: UpdateLockPhase::Draining,
-        preflight_pid: None,
-        pre_update_db_path: fx.state_dir.join(PRE_UPDATE_DB_FILE),
-        pre_update_db_sha256: None,
-        pre_update_schema_version: None,
-        current_binary_path: fx.binary.clone(),
-        prev_binary_path: prev_binary_path(&fx.binary).expect("prev"),
-        candidate_binary_path: fx.plan.artifact_path.clone(),
-        binary_swapped: false,
-        prev_binary_sha256: None,
-        db_restored: false,
-        binary_restored: false,
-        handoff_path: fx.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
-        handoff_sha256: None,
-        last_error: None,
-    }
+        ..fx.plan.clone()
+    };
+    UpdateLockState::draining(&plan, fx.binary.clone(), 1).expect("lock state")
+}
+
+#[test]
+fn a_draining_state_carries_the_plan_and_nothing_done_yet() {
+    let fx = fixture("draining");
+    let state = UpdateLockState::draining(&fx.plan, fx.binary.clone(), 42).expect("state");
+    assert_eq!(state.schema_version, UPDATE_LOCK_SCHEMA_VERSION);
+    assert_eq!(state.update_id, "upd-1");
+    assert_eq!(state.from_version, "1.0.0");
+    assert_eq!(state.to_version, "2.0.0");
+    assert_eq!((state.pid, state.started_at_ms), (std::process::id(), 42));
+    assert_eq!(state.phase, UpdateLockPhase::Draining);
+    assert!(!state.activation_committed);
+    assert!(!state.binary_swapped && !state.db_restored && !state.binary_restored);
+    assert_eq!(
+        state.pre_update_db_path,
+        fx.state_dir.join(PRE_UPDATE_DB_FILE)
+    );
+    assert_eq!(
+        state.handoff_path,
+        fx.state_dir.join(UPDATE_RESUME_HANDOFF_FILE)
+    );
+    assert_eq!(state.current_binary_path, fx.binary);
+    assert_eq!(
+        state.prev_binary_path,
+        fx.binary
+            .with_file_name(format!("{DAEMON_BINARY_NAME}.prev"))
+    );
+    assert_eq!(state.candidate_binary_path, fx.plan.artifact_path);
+    assert!(matches!(
+        UpdateLockState::draining(&fx.plan, PathBuf::from("/"), 42),
+        Err(DaemonError::Invalid(_))
+    ));
 }
 
 #[test]

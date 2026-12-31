@@ -271,28 +271,16 @@ fn arm_enqueue_probe(daemon: &AkortDaemon) -> tokio::sync::oneshot::Receiver<()>
 }
 
 fn update_lock_state(dir: &Path) -> akort_daemon_updater::updater::activate::UpdateLockState {
-    akort_daemon_updater::updater::activate::UpdateLockState {
-        schema_version: akort_daemon_updater::updater::activate::UPDATE_LOCK_SCHEMA_VERSION,
+    use akort_daemon_updater::updater::activate::{ActivationPlan, UpdateLockState};
+    let plan = ActivationPlan {
         update_id: "upd-race".into(),
+        version: "2.0.0".into(),
         from_version: "1.0.0".into(),
-        to_version: "2.0.0".into(),
-        pid: std::process::id(),
-        started_at_ms: 0,
-        activation_committed: false,
-        phase: akort_daemon_updater::updater::activate::UpdateLockPhase::Draining,
-        preflight_pid: None,
-        pre_update_db_path: dir.join("pre"),
-        pre_update_db_sha256: None,
-        pre_update_schema_version: None,
-        current_binary_path: dir.join("akortd"),
-        prev_binary_path: dir.join("akortd.prev"),
-        candidate_binary_path: dir.join("candidate"),
-        binary_swapped: false,
-        prev_binary_sha256: None,
-        db_restored: false,
-        binary_restored: false,
-        handoff_path: dir.join("handoff"),
-        handoff_sha256: None,
-        last_error: None,
-    }
+        drain_mode: v1::UpdateDrainMode::HibernateNow,
+        drain_grace_secs: 0,
+        staged_sha256: String::new(),
+        artifact_path: dir.join("candidate"),
+        state_dir: dir.to_path_buf(),
+    };
+    UpdateLockState::draining(&plan, dir.join("akortd"), 0).expect("lock state")
 }

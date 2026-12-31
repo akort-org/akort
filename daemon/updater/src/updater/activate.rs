@@ -441,31 +441,7 @@ pub async fn run_activation(
             "activation plan has no update_id".into(),
         ));
     }
-    let current = hooks.current_binary_path()?;
-    let initial = UpdateLockState {
-        schema_version: UPDATE_LOCK_SCHEMA_VERSION,
-        update_id: plan.update_id.clone(),
-        from_version: plan.from_version.clone(),
-        to_version: plan.version.clone(),
-        pid: std::process::id(),
-        started_at_ms: hooks.now_ms(),
-        activation_committed: false,
-        phase: UpdateLockPhase::Draining,
-        preflight_pid: None,
-        pre_update_db_path: plan.state_dir.join(PRE_UPDATE_DB_FILE),
-        pre_update_db_sha256: None,
-        pre_update_schema_version: None,
-        prev_binary_path: prev_binary_path(&current)?,
-        current_binary_path: current,
-        candidate_binary_path: plan.artifact_path.clone(),
-        binary_swapped: false,
-        prev_binary_sha256: None,
-        db_restored: false,
-        binary_restored: false,
-        handoff_path: plan.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
-        handoff_sha256: None,
-        last_error: None,
-    };
+    let initial = UpdateLockState::draining(plan, hooks.current_binary_path()?, hooks.now_ms())?;
     let mut guard = acquire_update_lock(&plan.state_dir, initial)?;
     let mut released = false;
     match activation_steps(plan, hooks, &mut guard, &mut released).await {

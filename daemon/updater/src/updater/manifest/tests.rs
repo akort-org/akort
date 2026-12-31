@@ -170,3 +170,49 @@ fn semver_ordering_handles_prerelease_and_numeric_precedence() {
     assert!(SemVer::parse("1.0.0-alpha.01").is_err());
     assert!(SemVer::parse("1.0.0-0a").is_ok());
 }
+
+#[test]
+fn known_targets_are_the_four_shipped_ones_and_a_manifest_listing_windows_is_refused() {
+    assert_eq!(
+        KNOWN_TARGETS,
+        [
+            "linux-x86_64",
+            "linux-aarch64",
+            "macos-arm64",
+            "macos-x86_64"
+        ]
+    );
+    let (key, pub_b64) = test_keypair(7);
+    let opts = ManifestVerifyOptions {
+        public_key_b64url: &pub_b64,
+        current_version: "1.1.0",
+        current_schema_version: 14,
+        target: "linux-x86_64",
+        allow_http_loopback: false,
+        allow_same_version: false,
+        max_artifact_bytes: MAX_ARTIFACT_SIZE_BYTES,
+    };
+    let mut manifest = sample_manifest("1.2.0", 14);
+    verify_manifest_with(&sign_manifest(&manifest, &key), &opts).expect("the four targets");
+    let artifact = manifest.targets["linux-x86_64"].clone();
+    manifest.targets.insert("windows-x86_64".into(), artifact);
+    assert!(matches!(
+        verify_manifest_with(&sign_manifest(&manifest, &key), &opts),
+        Err(DaemonError::QuarantineRejected(reason))
+            if reason.contains("manifest targets must contain exactly")
+    ));
+}
+
+#[test]
+fn updates_are_supported_on_exactly_the_shipped_hosts() {
+    let shipped = matches!(
+        (std::env::consts::OS, std::env::consts::ARCH),
+        ("linux" | "macos", "x86_64" | "aarch64")
+    );
+    assert_eq!(updates_supported(), shipped);
+}
+
+#[test]
+fn test_builds_have_no_release_key() {
+    assert!(release_public_key().is_empty());
+}

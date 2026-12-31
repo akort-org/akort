@@ -31,13 +31,12 @@ use akort_daemon_supervisor::update_check::{run_auto_check_once, spawn_auto_chec
 use akort_daemon_updater::updater::activate::{
     ActivationFaultPoint, ActivationPlan, ActivationRuntimeHooks, BootRecovery, BootRecoveryHooks,
     FaultAction, HookFuture, PRE_UPDATE_DB_FILE, PREFLIGHT_UPDATE_ID_ARG, UPDATE_LOCK_FILE,
-    UPDATE_LOCK_GUARD_FILE, UPDATE_LOCK_SCHEMA_VERSION, UPDATE_RESUME_HANDOFF_FILE,
-    UpdateLaunchAction, UpdateLockPhase, UpdateLockState, UpdateResumeHandoff, acquire_update_lock,
-    check_update_lock_for_launch, install_activation_runtime, is_activation_locked,
-    mark_handoff_agent_resumed, read_resume_handoff, read_update_lock_state,
-    recover_forward_after_commit, recover_interrupted_update_on_boot,
-    resume_pending_handoff_after_rollback, run_activation, spawn_candidate_preflight,
-    write_resume_handoff,
+    UPDATE_LOCK_GUARD_FILE, UPDATE_RESUME_HANDOFF_FILE, UpdateLaunchAction, UpdateLockPhase,
+    UpdateLockState, UpdateResumeHandoff, acquire_update_lock, check_update_lock_for_launch,
+    install_activation_runtime, is_activation_locked, mark_handoff_agent_resumed,
+    read_resume_handoff, read_update_lock_state, recover_forward_after_commit,
+    recover_interrupted_update_on_boot, resume_pending_handoff_after_rollback, run_activation,
+    spawn_candidate_preflight, write_resume_handoff,
 };
 use akort_daemon_updater::updater::control::{
     DaemonActivationOutcome, UpdaterRuntimeOverrides, install_runtime_overrides,
