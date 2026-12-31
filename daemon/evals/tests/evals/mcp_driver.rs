@@ -818,7 +818,10 @@ fn seeded_implementer_can_acquire_and_release_cargo_target_slot_lease() {
                     Some(&sid),
                     json!({
                         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": { "name": "akort.ask_parent", "arguments": {} }
+                        "params": {
+                            "name": "akort.ask_parent",
+                            "arguments": { "question": "May I take the cargo target slot?" }
+                        }
                     }),
                 )
                 .await;

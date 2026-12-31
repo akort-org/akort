@@ -42,6 +42,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(loaded.repo_root, _REPO_ROOT.resolve())
         ids = [screen.id for screen in loaded.screens]
         app_screens = ["home-triage", "home-zero", "thread-tree", "thread-focus", "thread-chat", "needs-you", "plan"]
+        app_screens.append("design-review")
         self.assertEqual(ids, [*app_screens, "onboarding-connect", "onboarding-project", "command-center-drawer"])
         for screen in loaded.screens:
             self.assertTrue(screen.source_path(loaded.repo_root).is_file(), screen.id)
