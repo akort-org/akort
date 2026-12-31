@@ -74,6 +74,7 @@ fn todo_creation_follows_the_callers_reach() {
         (LEAD, Some("sub"), SUBTREE),
         (LEAD, Some("foreign"), CROSS),
         (LEAD, Some("nobody"), UNKNOWN),
+        (LEAD, Some(" "), UNKNOWN),
         (SUB, Some("implementer"), Ok(())),
         (SUB, Some("other-lead"), SUBTREE),
         (WORKER, None, Ok(())),
@@ -128,6 +129,7 @@ fn updates_of_an_existing_todo_keep_their_checks() {
         (LEAD, "todo", Some("implementer"), Ok(())),
         (LEAD, "todo", Some("lead"), Err("todo target mismatch")),
         (LEAD, "missing", None, Err("todo not found")),
+        (LEAD, " ", None, Err("todo not found")),
         (
             ("hri", CanonicalRole::HighReasoningImplementer),
             "todo",
