@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use akort_proto::design_path_stem;
 use akort_proto::v1::RenderDesignPreviewRequest;
-use akort_proto::v1::render_design_preview_request::Source as RequestSource;
+pub(super) use akort_proto::v1::render_design_preview_request::Source as RequestSource;
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
+use super::attachment::{self, AttachedDesign};
 use super::scope::{PreviewScope, WorkspaceSelectors, select_workspace};
 use crate::daemon::{Actor, AkortDaemon};
 
-const MAX_INLINE_BYTES: usize = 512 * 1024;
+pub(super) const MAX_INLINE_BYTES: usize = 512 * 1024;
 const MAX_PATH_BYTES: usize = 1_024;
 const MAX_NODE_ID_BYTES: usize = 128;
 
@@ -26,6 +27,7 @@ pub(super) enum PreviewSource {
         workspace: Box<WorkspaceSelectors>,
         path: String,
     },
+    Attachment(AttachedDesign),
 }
 
 impl PreviewSource {
@@ -34,6 +36,10 @@ impl PreviewSource {
         let (kind, value) = match self {
             Self::Inline(text) => ("inline", hex::encode(Sha256::digest(text))),
             Self::Workspace { path, .. } => ("path", path.clone()),
+            Self::Attachment(design) => {
+                let (item, artifact, sha256) = &design.key;
+                return format!("{:?}", ("attachment", item, artifact, sha256));
+            }
         };
         format!("{:?}", (kind, &scope.mission_id, &scope.project_id, value))
     }
@@ -93,6 +99,10 @@ pub(super) async fn resolve(
             let workspace = Box::new(select_workspace(daemon, actor, scope).await?);
             let path = path.clone();
             Ok((PreviewSource::Workspace { workspace, path }, titled(stem)))
+        }
+        Some(RequestSource::Attachment(source)) => {
+            let (design, name) = attachment::load(daemon, actor, scope, source).await?;
+            Ok((PreviewSource::Attachment(design), titled(&name)))
         }
     }
 }

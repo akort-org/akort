@@ -10,6 +10,7 @@ use tonic::Status;
 
 use crate::daemon::{Actor, AkortDaemon};
 
+mod attachment;
 mod cache;
 mod emoji;
 mod report;
@@ -23,7 +24,7 @@ mod tests;
 mod work;
 
 use cache::RenderCache;
-use rows::{NewRow, RowKind};
+use rows::{Audience, NewRow, RowKind};
 pub(crate) use scope::WorkspaceSelectors;
 use work::{Outcome, PreviewJob};
 
@@ -68,6 +69,8 @@ impl DesignPreviewer {
         actor: &Actor,
         request: v1::RenderDesignPreviewRequest,
     ) -> Result<v1::RenderDesignPreviewResponse, Status> {
+        attachment::refuse_agents(actor, &request)?;
+        let audience = Audience::of(&request);
         let scope = scope::authorize_preview_scope(daemon, actor, &request).await?;
         let options = source::render_options(&request)?;
         let (source, title) = source::resolve(daemon, actor, &scope, &request).await?;
@@ -98,7 +101,7 @@ impl DesignPreviewer {
             Outcome::Captured { bundle, drawn } => (bundle, drawn),
         };
 
-        let author = rows::author(actor, &scope);
+        let author = rows::author(actor, &scope, audience);
         let bundle_row = NewRow::new(RowKind::Bundle, &bundle, &author, &scope);
         response.content_sha256 = bundle.sha256;
         response.bundle_artifact_id = bundle_row.id.clone();

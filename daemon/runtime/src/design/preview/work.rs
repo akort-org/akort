@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,14 +7,15 @@ use akort_daemon_workspace::artifacts::{
     MAX_FETCH_ARTIFACT_BYTES, read_artifact_blob, write_artifact_blob,
 };
 use akort_daemon_workspace::design::source::RootedFs;
-use akort_design::DesignError;
 use akort_design::fs::WorkspaceFs as _;
 use akort_design::text_icons::CosmicTextShaper;
+use akort_design::{DesignError, ParseMode, parse_source};
 use akort_design_host::{
     Companions, DesignBundle, DesignHostError, DesignStage, StageMode, capture, scratch_outside,
 };
 use tonic::Code;
 
+use super::attachment::AttachedDesign;
 use super::cache::{Drawing, RenderCache, render_key};
 use super::emoji::uses_emoji;
 use super::report::{Failure, Report};
@@ -48,6 +50,30 @@ struct Picture {
     height: u32,
     font_fingerprint: Option<String>,
     is_repeatable: bool,
+}
+
+const USES_OTHER_FILES: &str = "This design uses other files. Open it from the project instead.";
+
+/// A message carries one file, so a design that names others cannot be drawn from it.
+fn attached(design: &AttachedDesign) -> Result<DesignBundle, Stop> {
+    if !design.file.ends_with(".fig") {
+        let source = std::str::from_utf8(&design.bytes).map_err(|_| {
+            Stop::Refused(
+                Code::InvalidArgument,
+                "the attached design is not UTF-8 text".to_owned(),
+            )
+        })?;
+        // A design that does not parse goes on, and the drawing reports why.
+        let parsed = parse_source(source, Some(design.file), ParseMode::LosslessImport);
+        if parsed.is_ok_and(|module| !module.uses.is_empty()) {
+            return Err(Stop::Refused(
+                Code::FailedPrecondition,
+                USES_OTHER_FILES.to_owned(),
+            ));
+        }
+    }
+    let files = BTreeMap::from([(design.file.to_owned(), design.bytes.clone())]);
+    DesignBundle::new(design.file, files).map_err(|error| Stop::Design(error.into()))
 }
 
 /// One preview from the first read to the stored picture; runs on a design thread.
@@ -114,6 +140,7 @@ impl PreviewJob {
                     .map_err(|error| Stop::Design(error.into()));
             }
             PreviewSource::Workspace { workspace, path } => (workspace, path),
+            PreviewSource::Attachment(design) => return attached(design).map(|made| (made, None)),
         };
         let root = workspace
             .resolve()

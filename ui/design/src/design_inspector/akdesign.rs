@@ -55,6 +55,15 @@ pub enum AkDesignSource {
         source: String,
         pill: &'static str,
     },
+    /// A design file attached to a message; the daemon reads it through that message.
+    Attachment {
+        title: String,
+        item_id: String,
+        artifact_id: String,
+        sha256: String,
+        file_name: String,
+        pill: &'static str,
+    },
 }
 
 impl AkDesignSource {
@@ -62,6 +71,10 @@ impl AkDesignSource {
         let (raw, fb) = match self {
             Self::WorkspaceFile { rel_path, .. } => (rel_path.trim(), "Untitled.akdesign"),
             Self::Inline { title, .. } => (title.trim(), "Inline design"),
+            Self::Attachment {
+                title, file_name, ..
+            } if title.trim().is_empty() => (file_name.trim(), "Attached design"),
+            Self::Attachment { title, .. } => (title.trim(), "Attached design"),
         };
         if raw.is_empty() { fb } else { raw }.to_owned()
     }
@@ -91,6 +104,12 @@ impl AkDesignSource {
                     });
                 format!("scope:{env}:{mid}:{pid}:inline:{title}:{h:016x}")
             }
+            Self::Attachment {
+                item_id,
+                artifact_id,
+                sha256,
+                ..
+            } => format!("scope:{env}:{mid}:{pid}:attachment:{item_id}:{artifact_id}:{sha256}"),
         }
     }
 
@@ -103,7 +122,26 @@ impl AkDesignSource {
                     .find(|ext| lower.ends_with(ext))
                     .unwrap_or(".akdesign")
             }
-            Self::Inline { pill, .. } => pill,
+            Self::Inline { pill, .. } | Self::Attachment { pill, .. } => pill,
+        }
+    }
+
+    /// What the daemon is asked to draw.
+    pub fn request_source(&self) -> v1::render_design_preview_request::Source {
+        use v1::render_design_preview_request::Source;
+        match self {
+            Self::WorkspaceFile { rel_path, .. } => Source::WorkspacePath(rel_path.clone()),
+            Self::Inline { source, .. } => Source::InlineSource(source.clone()),
+            Self::Attachment {
+                item_id,
+                artifact_id,
+                sha256,
+                ..
+            } => Source::Attachment(v1::DesignAttachmentSource {
+                item_id: item_id.clone(),
+                artifact_id: artifact_id.clone(),
+                sha256: sha256.clone(),
+            }),
         }
     }
 }
@@ -234,7 +272,10 @@ pub fn open_akdesign_source_with_target(
             } => {
                 same_target
                     && design.is_ok()
-                    && matches!(source, AkDesignSource::Inline { .. })
+                    && matches!(
+                        source,
+                        AkDesignSource::Inline { .. } | AkDesignSource::Attachment { .. }
+                    )
                     && *cur_scope == scope
                     && *cur_src == source
             }
@@ -268,7 +309,6 @@ fn build_req(
     source: &AkDesignSource,
     target_override: Option<&v1::Target>,
 ) -> (v1::Target, AkDesignScopeKey, RenderDesignPreviewRequest) {
-    use v1::render_design_preview_request::Source as ProtoSrc;
     let (mut target, default_pid) = match target_override {
         Some(explicit) => {
             let mut t = explicit.clone();
@@ -315,11 +355,8 @@ fn build_req(
         }
         None => session.build_preview_target_for_agent(None),
     };
-    let (project_id, proto_src, title) = match source {
-        AkDesignSource::WorkspaceFile {
-            project_id,
-            rel_path,
-        } => {
+    let (project_id, title) = match source {
+        AkDesignSource::WorkspaceFile { project_id, .. } => {
             let pid = if project_id.trim().is_empty() {
                 default_pid
             } else {
@@ -342,25 +379,16 @@ fn build_req(
                 }
                 target.project_id = Some(pid.clone());
             }
-            (
-                pid,
-                ProtoSrc::WorkspacePath(rel_path.clone()),
-                source.display_title(),
-            )
+            (pid, source.display_title())
         }
-        AkDesignSource::Inline {
-            title, source: src, ..
-        } => (
-            default_pid,
-            ProtoSrc::InlineSource(src.clone()),
-            title.clone(),
-        ),
+        AkDesignSource::Inline { title, .. } => (default_pid, title.clone()),
+        AkDesignSource::Attachment { .. } => (default_pid, source.display_title()),
     };
     let scope = AkDesignScopeKey::from_target(&target, &project_id);
     let req = RenderDesignPreviewRequest {
         target: Some(target.clone()),
         project_id,
-        source: Some(proto_src),
+        source: Some(source.request_source()),
         node_id: String::new(),
         title,
         scale: 1.0,

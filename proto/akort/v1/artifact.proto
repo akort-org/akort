@@ -71,6 +71,8 @@ message RenderDesignPreviewRequest {
   oneof source {
     string workspace_path = 3;
     string inline_source = 4;
+    // Owner and devices only; target.mission_id is the mission of the message's thread, or empty if it has none.
+    DesignAttachmentSource attachment = 9;
   }
   string node_id = 5;
   string title = 6;

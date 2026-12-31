@@ -433,7 +433,6 @@ fn start_card_load_with_target(
     mut target: v1::Target,
     cx: &mut Context<DesktopSession>,
 ) -> AkDesignCardStatus {
-    use v1::render_design_preview_request::Source as ProtoSource;
     let key = source.cache_key(&scope.environment_id, &scope.mission_id, &scope.project_id);
     let generation = match cx.default_global::<AkDesignCardCache>().begin_load(&key) {
         Ok(g) => g,
@@ -444,11 +443,8 @@ fn start_card_load_with_target(
     } else {
         target.project_id.as_deref().unwrap_or("").trim().to_owned()
     };
-    let (pid, proto_src, title) = match &source {
-        AkDesignSource::WorkspaceFile {
-            project_id,
-            rel_path,
-        } => {
+    let (pid, title) = match &source {
+        AkDesignSource::WorkspaceFile { project_id, .. } => {
             let pid = if project_id.trim().is_empty() {
                 default_pid
             } else {
@@ -457,21 +453,12 @@ fn start_card_load_with_target(
             if !pid.is_empty() {
                 target.project_id = Some(pid.clone());
             }
-            (
-                pid,
-                ProtoSource::WorkspacePath(rel_path.clone()),
-                source.display_title(),
-            )
+            (pid, source.display_title())
         }
-        AkDesignSource::Inline {
-            title, source: s, ..
-        } => (
-            default_pid,
-            ProtoSource::InlineSource(s.clone()),
-            title.clone(),
-        ),
+        AkDesignSource::Inline { title, .. } => (default_pid, title.clone()),
+        AkDesignSource::Attachment { .. } => (default_pid, source.display_title()),
     };
-    let req = preview_req(&target, pid, proto_src, title);
+    let req = preview_req(&target, pid, source.request_source(), title);
     let job = PreviewJob::new(session, target, key, generation, cx);
     let handle = job.rt.spawn(session.render_design_preview(req));
     cx.spawn(async move |this, cx| job.finish(&this, handle, None, cx).await)

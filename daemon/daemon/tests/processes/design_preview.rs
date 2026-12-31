@@ -4,6 +4,8 @@
 #[cfg(unix)]
 mod artifacts;
 #[cfg(unix)]
+mod attachments;
+#[cfg(unix)]
 mod authorization;
 #[cfg(unix)]
 mod jobs;

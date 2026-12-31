@@ -132,7 +132,7 @@ pub(crate) fn render_inline_design_card(
     let cache_key = source.cache_key(&scope.environment_id, &scope.mission_id, &scope.project_id);
     let raw_source = match source {
         AkDesignSource::Inline { source, .. } => Some(source.as_str()),
-        AkDesignSource::WorkspaceFile { .. } => None,
+        AkDesignSource::WorkspaceFile { .. } | AkDesignSource::Attachment { .. } => None,
     };
     render_card_shell(
         session_entity,
@@ -367,6 +367,7 @@ pub fn render_inert_design_card(
     let text = match source {
         AkDesignSource::Inline { source, .. } => source.as_str(),
         AkDesignSource::WorkspaceFile { rel_path, .. } => rel_path.as_str(),
+        AkDesignSource::Attachment { file_name, .. } => file_name.as_str(),
     };
     let header =
         card_heading(&card_key, source.display_title(), source.pill_label(), bump).w_full();

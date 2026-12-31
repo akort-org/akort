@@ -68,8 +68,30 @@ impl NewRow {
     }
 }
 
+/// Who may fetch the rows of a preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Audience {
+    /// The mission the preview was asked for, else the caller.
+    Scope,
+    /// The caller alone: the source may be attached in several missions, and then no agent may read it.
+    CallerOnly,
+}
+
+impl Audience {
+    pub(super) fn of(request: &v1::RenderDesignPreviewRequest) -> Self {
+        use v1::render_design_preview_request::Source;
+        match request.source {
+            Some(Source::Attachment(_)) => Self::CallerOnly,
+            Some(Source::InlineSource(_) | Source::WorkspacePath(_)) | None => Self::Scope,
+        }
+    }
+}
+
 /// Decides who may fetch the rows: a mission's agents see what `mission:<id>` wrote.
-pub(super) fn author(actor: &Actor, scope: &PreviewScope) -> String {
+pub(super) fn author(actor: &Actor, scope: &PreviewScope, audience: Audience) -> String {
+    if audience == Audience::CallerOnly {
+        return actor.principal.clone();
+    }
     match (&actor.kind, scope.mission_id.as_deref()) {
         (ActorKind::Agent { mission_id, .. }, _) => format!("mission:{mission_id}"),
         (_, Some(mission_id)) => format!("mission:{mission_id}"),
