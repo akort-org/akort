@@ -282,7 +282,7 @@ async fn mk_mission(
         target_folders,
         runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
         interaction_mode: Some(v1::InteractionMode::Default as i32),
-        worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+        worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
         ..Default::default()
     })
     .await

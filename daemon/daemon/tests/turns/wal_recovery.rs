@@ -82,7 +82,7 @@ async fn receipts_events_and_projection_survive_restart() {
         stages_ref: None,
         runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
         interaction_mode: Some(v1::InteractionMode::Default as i32),
-        worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+        worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
         ..Default::default()
     };
     let mission = daemon

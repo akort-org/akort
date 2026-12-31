@@ -1874,7 +1874,7 @@ async fn seed_mission(daemon: &AkortDaemon) -> (String, u64, u64) {
                 title: Some("k3 forwarded write".into()),
                 runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
                 interaction_mode: Some(v1::InteractionMode::Default as i32),
-                worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+                worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
                 ..Default::default()
             },
         )
