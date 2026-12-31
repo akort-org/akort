@@ -201,6 +201,10 @@ fn a_digit_picks_the_option_of_the_chosen_request_in_the_filtered_list(cx: &mut 
         0,
         "only picked"
     );
+    assert!(
+        !app.read(|s| s.is_answering(REQUEST_REFRESH)),
+        "and nothing waits for the host"
+    );
     app.press("ctrl-enter");
     let sent = sent_option(&mut app, REQUEST_REFRESH);
     assert_eq!(sent.as_deref(), Some("every-15s"));
