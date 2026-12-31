@@ -210,7 +210,13 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
     match collection {
         "plan" => matches!(
             kind,
-            "plan_nodes" | "findings" | "edges" | "file_locks" | "milestones" | "landing_stages"
+            "plan_nodes"
+                | "findings"
+                | "edges"
+                | "file_locks"
+                | "milestones"
+                | "landing_stages"
+                | "design_gate"
         ),
         "routing" => matches!(
             kind,

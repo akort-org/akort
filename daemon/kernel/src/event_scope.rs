@@ -244,9 +244,15 @@ pub fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                     .get::<v1::Agent>(&r.id)
                     .map(|agent| agent.thread_id.clone());
             }
-            "plan_nodes" => {
+            "plan_nodes" | "design_gate" => {
                 scope.mission_id = node_mission(state, &r.id);
                 scope.node_id = Some(r.id.clone());
+            }
+            "file_locks" => {
+                if let Some(lock) = state.get::<v1::FileLock>(&r.id) {
+                    scope.mission_id = node_mission(state, &lock.holder_lane_id);
+                    scope.node_id = Some(lock.holder_lane_id.clone());
+                }
             }
             "todos" => {
                 if let Some(todo) = state.get::<v1::Todo>(&r.id) {

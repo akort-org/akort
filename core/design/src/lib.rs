@@ -2,6 +2,7 @@
 
 mod bundle;
 mod capture;
+mod check;
 mod error;
 mod job;
 mod limits;
@@ -14,6 +15,7 @@ pub use bundle::{
 pub use capture::{
     CapturedDesign, Companions, FileStamp, ProbedKind, SourceWitness, WitnessMismatch, capture,
 };
+pub use check::{CheckItem, check_items};
 pub use error::{CaptureLimit, DesignHostError};
 pub use job::DesignJobs;
 pub use limits::{EffectiveLimits, effective_limits, engine_config};

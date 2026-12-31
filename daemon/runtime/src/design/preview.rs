@@ -17,6 +17,8 @@ mod rows;
 mod scope;
 mod source;
 #[cfg(test)]
+mod size_tests;
+#[cfg(test)]
 mod tests;
 mod work;
 

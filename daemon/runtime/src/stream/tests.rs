@@ -1,3 +1,4 @@
+mod plan;
 mod proofs;
 
 use std::time::Duration;

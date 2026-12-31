@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use akort_design::CheckReport;
 use akort_design::ir::{CapabilityDiagnostic, LintSeverity};
-use akort_design_host::DesignHostError;
+use akort_design_host::{DesignHostError, check_items};
 use akort_proto::v1::{DesignDiagnosticItem, RenderDesignPreviewResponse};
 
 pub(super) const MAX_DIAGNOSTICS: usize = 256;
@@ -19,9 +19,9 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn add_check(&mut self, check: CheckReport) {
+    pub(super) fn add_check(&mut self, check: &CheckReport) {
         self.passed = check.passed;
-        for issue in check.validation.issues.into_iter().chain(check.lint.issues) {
+        for issue in check_items(check) {
             let severity = match issue.severity {
                 LintSeverity::Error => {
                     self.errors += 1;

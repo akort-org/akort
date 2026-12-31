@@ -150,7 +150,7 @@ impl PreviewJob {
         let stage = DesignStage::open(bundle, StageMode::Preview, &scratch)?;
         let has_check = match stage.check() {
             Ok(check) => {
-                report.add_check(check);
+                report.add_check(&check);
                 true
             }
             Err(error) => {

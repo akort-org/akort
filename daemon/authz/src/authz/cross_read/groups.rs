@@ -44,13 +44,7 @@ pub(super) enum RowClass {
 }
 
 pub(super) fn parse_attempt_ref(id: &str) -> Option<(&str, u64)> {
-    let rest = id.strip_prefix("transcript-")?;
-    let (attempt_key, seq_str) = rest.rsplit_once('-')?;
-    if attempt_key.is_empty() || seq_str.is_empty() {
-        return None;
-    }
-    let seq = seq_str.parse::<u64>().ok().filter(|n| *n >= 1)?;
-    Some((attempt_key, seq))
+    akort_proto::parse_live_row_id(id)
 }
 
 pub(super) fn classify_row(item: &v1::TranscriptItem) -> RowClass {
