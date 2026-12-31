@@ -243,7 +243,7 @@ impl Head {
     fn read(mut records: HeadRecords<'_>) -> Option<Self> {
         let mut head = Self::default();
         let mut is_first = true;
-        while let Some(line) = records.read_next(head.opening.settled()) {
+        while let Some(line) = records.read_next(head.is_settled()) {
             match line {
                 HeadLine::Record { value, counted } => {
                     let had_meta = head.meta.is_some();
@@ -258,6 +258,12 @@ impl Head {
             is_first = false;
         }
         (!records.ran_out()).then_some(head)
+    }
+
+    /// A nameless file stays open, since a replay of another session may still follow.
+    fn is_settled(&self) -> bool {
+        let is_nameless = self.meta.as_ref().is_some_and(|meta| meta.id.is_none());
+        self.opening.settled() && !is_nameless
     }
 
     /// `None` when the record is the metadata of the file and cannot be read.

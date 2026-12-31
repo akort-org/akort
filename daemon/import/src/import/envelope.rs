@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod tests;
 
+use std::ops::Range;
+
 use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 
 const MAX_UNWRAP_DEPTH: usize = 64;
@@ -380,34 +382,62 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// The quotations open at one place of a line, scanned in either direction.
+/// The quotations of the line last asked about. A scan in either direction asks line by line, so each
+/// line is read once.
 #[derive(Default)]
 struct Quotes {
-    backtick: bool,
-    double: bool,
+    line: Range<usize>,
+    /// In order and apart, from the opening mark to the closing one.
+    spans: Vec<(usize, usize)>,
 }
 
 impl Quotes {
-    fn pass(&mut self, byte: u8) {
-        match byte {
-            b'`' => self.backtick = !self.backtick,
-            b'"' => self.double = !self.double,
-            b'\n' => *self = Self::default(),
-            _ => {}
+    /// True for a tag inside a quotation or code span: the text mentions it, and it is no markup.
+    fn hold(&mut self, bytes: &[u8], start: usize, end: usize) -> bool {
+        if !self.line.contains(&start) {
+            let is_break = |byte: &u8| *byte == b'\n';
+            let from = bytes[..start].iter().rposition(is_break);
+            let to = bytes[start..].iter().position(is_break);
+            self.line = from.map_or(0, |at| at + 1)..to.map_or(bytes.len(), |at| start + at);
+            self.spans = quotations(bytes, self.line.clone());
+        }
+        let after = self.spans.partition_point(|span| span.0 < start);
+        after > 0 && self.spans[after - 1].1 >= end
+    }
+}
+
+/// Pairs each mark with the next equal one; a mark without a partner is plain text.
+fn quotations(bytes: &[u8], line: Range<usize>) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut unpaired = [false; 2];
+    let mut at = line.start;
+    while at < line.end {
+        let kind = match bytes[at] {
+            b'`' => 0,
+            b'"' => 1,
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let rest = &bytes[at + 1..line.end];
+        // Without a partner here there is none further on either.
+        let partner = (!unpaired[kind])
+            .then(|| rest.iter().position(|byte| *byte == bytes[at]))
+            .flatten();
+        match partner {
+            Some(length) => {
+                let close = at + 1 + length;
+                spans.push((at, close));
+                at = close + 1;
+            }
+            None => {
+                unpaired[kind] = true;
+                at += 1;
+            }
         }
     }
-
-    /// True for a tag that is a whole quotation: the text mentions it, and it is no markup. The marks
-    /// beside it are not enough, since they can end one quotation and begin another.
-    fn hold(&self, bytes: &[u8], start: usize, end: usize) -> bool {
-        let before = start.checked_sub(1).map(|at| bytes[at]);
-        let is_open = match before {
-            Some(b'`') => self.backtick,
-            Some(b'"') => self.double,
-            _ => false,
-        };
-        is_open && bytes.get(end).copied() == before
-    }
+    spans
 }
 
 /// The balanced end of a block. A first close alone may belong to a block inside a cut one.
@@ -426,7 +456,6 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
     let mut i = body_start;
     while i < bytes.len() {
         if bytes[i] != b'<' {
-            quotes.pass(bytes[i]);
             i += 1;
             continue;
         }
@@ -488,7 +517,6 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
     while pos > 0 {
         pos -= 1;
         if bytes[pos] != b'<' {
-            quotes.pass(bytes[pos]);
             continue;
         }
         if let Some((close_name, close_end)) = parse_close_tag(s, pos)

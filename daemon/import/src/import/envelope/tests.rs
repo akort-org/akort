@@ -344,6 +344,18 @@ fn a_block_that_mentions_its_own_tag_still_ends_at_its_close() {
     let trailing = "Fix <system-reminder>private \"a\"<system-reminder>\"b\"</system-reminder>\
                     c</system-reminder>";
     assert_eq!(title_text(trailing), Some("Fix"));
+    let in_code = "<system-reminder>\nIt consumes `prefix </system-reminder> suffix`.\n\
+                   Private draft.\n</system-reminder>\nFix the build";
+    assert_eq!(title_text(in_code), Some("Fix the build"));
+    let at_the_end = "Fix it\n<system-reminder>\nPrivate.\n\
+                      It reads `a <system-reminder> b` and \"c <system-reminder> d\".\n\
+                      </system-reminder>";
+    assert_eq!(title_text(at_the_end), Some("Fix it"));
+    let only_close_is_quoted = "<t3_context version=\"1\"> what does `x </t3_context> y` do?";
+    assert_eq!(managed_signal(only_close_is_quoted, false), Signal::None);
+    assert_eq!(title_text(only_close_is_quoted), None);
+    let lone_mark = "<system-reminder>a 5\" screen</system-reminder>\nBuy \"it\"";
+    assert_eq!(title_text(lone_mark), Some("Buy \"it\""));
     let unfinished =
         "<t3_context version=\"1\">Explain <t3_context version=\"2\">example</t3_context>";
     assert_eq!(managed_signal(unfinished, false), Signal::None);
@@ -366,6 +378,8 @@ fn an_empty_example_of_an_injected_tag_proves_nothing() {
 fn unclosed_quotes_and_long_chains_stay_cheap() {
     let quotes = format!("<wake>{}", "<wake 'a ".repeat(100_000));
     assert_eq!(title_text(&quotes), None);
+    let marks = format!("<wake>{}", "`<wake>` \"</wake>\" ".repeat(50_000));
+    assert_eq!(title_text(&marks), None);
     let chain = "<wake></wake>".repeat(100_000);
     assert_eq!(title_text(&chain), None);
     assert_eq!(managed_signal(&chain, false), Signal::None);

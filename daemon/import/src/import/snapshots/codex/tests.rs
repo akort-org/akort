@@ -244,13 +244,20 @@ fn only_the_first_metadata_describes_a_file() {
     long["payload"]["base_instructions"] = json!("x".repeat(MAX_JSONL_LINE_BYTES));
     home.write("long", 4, &(lines(&[long]) + &parent));
     let nameless = json!({"type": "session_meta", "payload": {"source": "cli"}});
-    home.write("nameless", 5, &(lines(&[nameless]) + &parent));
+    home.write("nameless", 5, &(lines(&[nameless.clone()]) + &parent));
+    // The replay begins after the start of the file that is always read.
+    let settled = [
+        nameless,
+        message("user", "Hello"),
+        message("assistant", &"x".repeat(100 * 1024)),
+    ];
+    home.write("late", 6, &(lines(&settled) + &parent));
 
     let loaded = home.load();
     assert_eq!(loaded.ids(), ["r"]);
     assert!(loaded.thread("r").source_path.ends_with("/r.jsonl"));
     assert_eq!(loaded.places("r"), [("fork", AgentSlot::Root)]);
-    loaded.assert_logged("session_unread", 3);
+    loaded.assert_logged("session_unread", 4);
     assert!(!loaded.log.contains("superseded"), "{}", loaded.log);
 }
 
