@@ -5,8 +5,8 @@ use akort_daemon_kernel::storage;
 use akort_daemon_runtime::bound::update_status::settle_desktop_handoff_failed;
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DaemonActivationOutcome, PersistedUpdateState,
-    PostCommitArm, apply_update, claim_desktop_handoff, refuse_download_during_install,
-    refuse_install_during_download, stage_update,
+    PostCommitArm, apply_update, check_expected_revision, claim_desktop_handoff,
+    refuse_download_during_install, refuse_install_during_download, stage_update,
 };
 use akort_proto::v1::{Issue, IssueCode, UpdateApplyTarget, UpdateDrainMode, UpdatePhase};
 use tokio::sync::{oneshot, watch};
@@ -370,4 +370,29 @@ async fn a_download_refused_for_an_install_keeps_its_reason_after_the_install_ha
         let refusal = refusal.expect("decided").expect("refused");
         assert_reason(refusal.into_issue(), "being installed");
     }
+}
+
+#[tokio::test]
+async fn an_outdated_download_names_the_revision_at_its_decision() {
+    let [a, _, _] = releases();
+    let host = staged("outdated", &a).await;
+    let admitted_at = host.state().await.revision;
+    let mut request = host.stage_request(VERSION);
+    request.meta.as_mut().expect("meta").expected_revision = admitted_at - 1;
+    let conflict = check_expected_revision(request.meta.as_ref(), admitted_at);
+    let conflict = conflict.expect_err("outdated");
+    assert_eq!(conflict.issue().current_revision, Some(admitted_at));
+
+    // Another command commits between the admission and the decision.
+    host.set_auto_stage(false).await;
+    let now = host.state().await.revision;
+    assert_eq!(now, admitted_at + 1);
+    let admitted = AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(conflict));
+    let decided = host
+        .daemon
+        .host(move |tx| Ok(stage_update(tx, &request, admitted).err()));
+    let refusal = within("the download", decided).await.expect("host");
+    let issue = refusal.expect("decided").expect("refused").into_issue();
+    assert_eq!(issue.code, Some(IssueCode::RevisionConflict as i32));
+    assert_eq!(issue.current_revision, Some(now));
 }
