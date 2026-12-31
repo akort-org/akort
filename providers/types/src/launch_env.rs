@@ -41,6 +41,11 @@ pub fn checkout_rw_dirs(env: &BTreeMap<String, String>) -> Result<Vec<PathBuf>, 
                 "{ENV_CHECKOUT_RW_DIRS}[{index}] must not be an empty path"
             ));
         }
+        if entry.contains('\0') {
+            return Err(format!(
+                "{ENV_CHECKOUT_RW_DIRS}[{index}] must not contain a NUL byte: {entry:?}"
+            ));
+        }
         let path = PathBuf::from(entry);
         if !path.is_absolute() {
             return Err(format!(
@@ -101,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn checkout_rw_dirs_rejects_relative_and_empty_paths() {
+    fn checkout_rw_dirs_rejects_relative_empty_and_nul_paths() {
         let relative = env_with(ENV_CHECKOUT_RW_DIRS, r#"["relative/dir"]"#);
         let err = checkout_rw_dirs(&relative).unwrap_err();
         assert!(err.contains(ENV_CHECKOUT_RW_DIRS), "{err}");
@@ -111,6 +116,11 @@ mod tests {
         let err = checkout_rw_dirs(&empty).unwrap_err();
         assert!(err.contains(ENV_CHECKOUT_RW_DIRS), "{err}");
         assert!(err.contains("empty"), "{err}");
+
+        let nul = env_with(ENV_CHECKOUT_RW_DIRS, r#"["/tmp/a\u0000b"]"#);
+        let err = checkout_rw_dirs(&nul).unwrap_err();
+        assert!(err.contains(ENV_CHECKOUT_RW_DIRS), "{err}");
+        assert!(err.contains("NUL"), "{err}");
     }
 
     #[test]

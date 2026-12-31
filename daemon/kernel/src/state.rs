@@ -186,6 +186,8 @@ pub struct AgentCheckout {
     pub cwd: String,
     pub bound_root: String,
     pub branch: String,
+    /// The branch `base_sha` was read from, fixed when the base is resolved; `None` for a detached `HEAD`.
+    pub base_branch: Option<String>,
     pub base_sha: Option<String>,
     pub tip_sha: Option<String>,
     pub adopted: bool,
