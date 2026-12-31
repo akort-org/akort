@@ -128,6 +128,7 @@ enum TodoAction {
   TODO_ACTION_UNBLOCK = 3;
   TODO_ACTION_CANCEL = 4;
   TODO_ACTION_REOPEN = 5;
+  TODO_ACTION_ADD = 6;
 }
 
 enum RequestOrigin {
@@ -411,6 +412,7 @@ message ApprovalBody {
   Ref detail_ref = 3;
   optional string command_preview = 4;
   optional string payload_preview = 5;
+  optional string provider_request_ref = 6;
 }
 
 message FailedCiBody {
@@ -827,11 +829,13 @@ message UpdateTodoRequest {
   optional TodoAction action = 3;
   optional string reason = 4;
   optional string unblock_when = 5;
+  string title = 6;
 }
 
 message AskParentRequest {
   CommandMeta meta = 1;
   Ref context_ref = 2;
+  string question = 3;
 }
 
 message EscalateRequest {

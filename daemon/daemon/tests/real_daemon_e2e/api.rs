@@ -168,6 +168,7 @@ impl Api {
             meta: self.meta(self.target(), 0),
             source: Some(source),
             import_source_path: import.map(|p| p.to_str().expect("utf8 path").to_owned()),
+            ..Default::default()
         };
         let receipt = self.routing.add_account_source(request).await;
         accepted(&receipt.expect("AddAccountSource").into_inner());

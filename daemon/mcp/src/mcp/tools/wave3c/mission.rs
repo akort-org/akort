@@ -59,6 +59,7 @@ pub(in crate::mcp::tools) async fn dispatch_ask_parent(
                     v1::AskParentRequest {
                         meta: build_meta(request_id, actor, target, 0),
                         context_ref,
+                        question: String::new(),
                     },
                 )
                 .await?;

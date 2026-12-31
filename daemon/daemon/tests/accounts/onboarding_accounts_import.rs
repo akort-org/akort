@@ -22,6 +22,7 @@ fn add_req(src: v1::AccountSource, import_path: Option<String>) -> v1::AddAccoun
         meta: meta(local(), 0),
         source: Some(src),
         import_source_path: import_path,
+        ..Default::default()
     }
 }
 

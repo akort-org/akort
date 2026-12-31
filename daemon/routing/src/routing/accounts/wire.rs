@@ -222,6 +222,7 @@ pub(super) fn to_wire(account: &AccountSource) -> v1::AccountSource {
         home_path: account.binding.home_path(),
         generation: account.generation,
         label: account.label.clone(),
+        client_key_ref: None,
     }
 }
 

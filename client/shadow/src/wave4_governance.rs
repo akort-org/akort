@@ -691,6 +691,7 @@ fn stored_source(
         refresh_owner: Some(binding.refresh_owner() as i32),
         home_path: binding.home_path().map(str::to_owned),
         generation,
+        ..Default::default()
     }
 }
 
@@ -2193,12 +2194,14 @@ mod tests {
             meta: meta(&client),
             source: Some(s),
             import_source_path: None,
+            ..Default::default()
         };
         let invalid = client
             .add_account_source(v1::AddAccountSourceRequest {
                 meta: meta(&client),
                 source: None,
                 import_source_path: None,
+                ..Default::default()
             })
             .await;
         assert!(matches!(invalid, Err(ClientError::InvalidArgument(_))));
@@ -2487,6 +2490,7 @@ mod tests {
                 meta: meta(&client),
                 source: Some(source),
                 import_source_path: None,
+                ..Default::default()
             })
         };
         let update = |source| {
@@ -3122,6 +3126,7 @@ mod tests {
             meta: meta(&client),
             source: Some(s),
             import_source_path: import_path.map(str::to_owned),
+            ..Default::default()
         };
 
         let claude_ok = client

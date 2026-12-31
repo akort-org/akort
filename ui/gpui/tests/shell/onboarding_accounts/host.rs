@@ -427,6 +427,7 @@ impl Setup {
                 ..Default::default()
             }),
             import_source_path: None,
+            ..Default::default()
         };
         let receipt = self
             .rt

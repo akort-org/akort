@@ -501,6 +501,7 @@ mod tests {
             } as i32),
             home_path: local.then(|| format!("/var/lib/akort/accounts/claude/{id}")),
             generation: 1,
+            ..Default::default()
         }
     }
 

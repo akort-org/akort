@@ -66,6 +66,7 @@ pub(super) fn wire_local(
         refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
         home_path: Some(managed_home(state, id).to_string_lossy().into_owned()),
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -90,6 +91,7 @@ fn wire_cliproxy(
         refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
         home_path: None,
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -101,6 +103,7 @@ pub(super) async fn add_source(daemon: &AkortDaemon, source: v1::AccountSource) 
                 meta: wire_meta(),
                 source: Some(source),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await

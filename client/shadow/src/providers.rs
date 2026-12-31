@@ -245,6 +245,7 @@ impl DemoProvider {
             login_blocker: self
                 .held_in(w)
                 .map_or_else(String::new, |held| held.reason.to_owned()),
+            ..Default::default()
         }
     }
 }
@@ -522,6 +523,7 @@ mod tests {
                     meta: meta(&client),
                     source: Some(local(provider, &id, &login.keys[0].key)),
                     import_source_path: Some(login.source_path.clone()),
+                    ..Default::default()
                 })
                 .await
                 .expect(provider);

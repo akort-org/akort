@@ -282,5 +282,6 @@ pub fn build_new_account_source(
         refresh_owner: Some(refresh_owner as i32),
         home_path,
         generation: 1,
+        client_key_ref: None,
     })
 }

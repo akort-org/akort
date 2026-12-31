@@ -119,6 +119,7 @@ mod tests {
                 meta: self.meta(),
                 source: Some(source),
                 import_source_path: None,
+                ..Default::default()
             };
             let real = self.daemon.submit(&Actor::owner(), request.clone()).await;
             let demo = self.shadow.add_account_source(request).await;

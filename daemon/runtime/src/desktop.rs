@@ -293,6 +293,7 @@ impl Stream for DesktopEvents {
                 managed: state.managed,
                 tray: Some(state.tray as i32),
                 state_dir: self.state_dir.clone(),
+                allows_uncontained_workers: None,
             })
         } else if std::mem::take(&mut entry.raise) {
             Event::Raise(v1::RaiseDesktop {})

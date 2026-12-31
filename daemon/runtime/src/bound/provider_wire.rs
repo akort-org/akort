@@ -108,6 +108,7 @@ fn descriptor(entry: &CatalogEntry, login_blocker: String) -> v1::ProviderDescri
         }),
         turn_support: turn_support(meta),
         login_blocker,
+        keyless_label: String::new(),
     }
 }
 

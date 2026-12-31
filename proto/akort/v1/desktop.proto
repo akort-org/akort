@@ -35,6 +35,7 @@ message DesktopSupervision {
   optional DesktopTrayState tray = 2;
   // Canonical state directory of this akortd; a desktop that uses another one must not apply its settings here.
   string state_dir = 3;
+  optional bool allows_uncontained_workers = 4;
 }
 
 message RaiseDesktop {}

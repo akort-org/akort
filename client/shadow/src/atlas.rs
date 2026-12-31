@@ -1323,6 +1323,7 @@ fn seed_requests(world: &mut World) {
                 payload_preview: Some(
                     "{\"lane\":\"node-map-view\",\"include_cluster_bounds\":true}".to_owned(),
                 ),
+                ..Default::default()
             })),
             resolution: None,
             source_mission_id: Some(MISSION_LIVE.to_owned()),
@@ -2069,6 +2070,7 @@ fn seed_routing(world: &mut World) {
                 label: label.to_owned(),
                 host_environment_id: host.to_owned(),
                 discovered_at: ts(at(8, 0)),
+                ..Default::default()
             },
         );
         world.labels.insert(format!("model:{id}"), label.to_owned());
@@ -2186,6 +2188,7 @@ fn seed_routing(world: &mut World) {
                     quotas_ref: Some(rref("quotas", key, 1, ENV_LOCAL)),
                     status: Some(status as i32),
                     pending_status: None,
+                    ..Default::default()
                 },
                 pool_key: pool.to_owned(),
                 outage_since: None,

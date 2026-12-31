@@ -7405,6 +7405,7 @@ fn custom_source(id: &str, harness: &str, upstream: &str, enabled: bool) -> v1::
         refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
         home_path: None,
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -7424,6 +7425,7 @@ async fn add_source(b: &Backend, source: v1::AccountSource) -> W4 {
             meta: m(env(), 0),
             source: Some(source),
             import_source_path: None,
+            ..Default::default()
         })
         .await)
 }
@@ -11837,6 +11839,7 @@ async fn r5_commands_parity_scenario(b: Backend) -> R5CommandsObs {
         .ask_parent(v1::AskParentRequest {
             meta: m(env(), 0),
             context_ref: None,
+            ..Default::default()
         })
         .await);
 

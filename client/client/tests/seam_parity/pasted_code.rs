@@ -264,6 +264,7 @@ impl Run {
             meta: m(env(), 0),
             source: Some(source),
             import_source_path: None,
+            ..Default::default()
         };
         let answer = match &self.host {
             Host::Demo(backend, _) => {

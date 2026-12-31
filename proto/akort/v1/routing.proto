@@ -130,6 +130,7 @@ message Model {
   string label = 4;
   string host_environment_id = 5;
   google.protobuf.Timestamp discovered_at = 6;
+  repeated string effort_keys = 7;
 }
 
 message Pool {
@@ -153,6 +154,7 @@ message Account {
   Ref quotas_ref = 10;
   optional AccountLifecycleStatus status = 11;
   optional AccountLifecycleStatus pending_status = 12;
+  optional string sign_in_required = 13;
 }
 
 // environment_id names the inference host; Target.environment_id names the execution host.
@@ -595,6 +597,7 @@ message AccountSource {
   optional AccountRefreshOwner refresh_owner = 10;
   optional string home_path = 11;
   uint64 generation = 12;
+  optional string client_key_ref = 13;
 }
 
 message ListAccountSourcesRequest {
@@ -644,6 +647,7 @@ message ProviderDescriptor {
   repeated Capability turn_support = 9;
   // Why this machine cannot use the provider's accounts or run its sign-in; empty when nothing here stops them.
   string login_blocker = 10;
+  string keyless_label = 11;
 }
 
 enum LoginKeyStrength {
@@ -680,6 +684,7 @@ message AddAccountSourceRequest {
   CommandMeta meta = 1;
   AccountSource source = 2;
   optional string import_source_path = 3;
+  bool keyless = 4;
 }
 
 message UpdateAccountSourceRequest {
@@ -697,4 +702,20 @@ message ReorderAccountSourcesRequest {
   CommandMeta meta = 1;
   string harness_key = 2;
   repeated string source_ids = 3;
+}
+
+enum AccountSecretKind {
+  ACCOUNT_SECRET_KIND_MANAGEMENT = 0;
+  ACCOUNT_SECRET_KIND_CLIENT = 1;
+}
+
+message StoreAccountSecretRequest {
+  string provider_key = 1;
+  string source_id = 2;
+  optional AccountSecretKind kind = 3;
+  bytes secret = 4;
+}
+
+message StoreAccountSecretResponse {
+  string secret_ref = 1;
 }

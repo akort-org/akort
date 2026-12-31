@@ -413,6 +413,7 @@ pub(super) async fn dispatch_todo_update(
                 action: Some(action as i32),
                 reason,
                 unblock_when,
+                title: String::new(),
             },
         )
         .await?;

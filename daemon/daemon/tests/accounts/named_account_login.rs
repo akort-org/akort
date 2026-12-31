@@ -112,6 +112,7 @@ impl Host {
             meta: common::meta(common::local(), 0),
             source: Some(source),
             import_source_path: import.map(|path| path.to_str().unwrap().to_owned()),
+            ..Default::default()
         };
         self.daemon.submit(&owner(), request).await.expect("add")
     }

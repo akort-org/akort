@@ -1363,6 +1363,7 @@ impl Shared {
                 A::Block => S::Blocked,
                 A::Cancel => S::Cancelled,
                 A::Reopen => S::Pending,
+                A::Add => return Err(issue(v1::IssueCode::GateBlocked)),
             };
             todo.state = Some(state as i32);
             todo.reason = req.reason.clone();

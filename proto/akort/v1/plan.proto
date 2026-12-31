@@ -353,6 +353,43 @@ message DesignGate {
   google.protobuf.Timestamp decided_at = 6;
 }
 
+// Why a step with UI files may not start.
+enum DesignGateBlock {
+  DESIGN_GATE_BLOCK_NO_DESIGN = 0;
+  DESIGN_GATE_BLOCK_AWAITING_REVIEW = 1;
+  DESIGN_GATE_BLOCK_CHANGES_REQUESTED = 2;
+  // Attached, approved or skipped for an earlier structural revision of the step.
+  DESIGN_GATE_BLOCK_STEP_CHANGED = 3;
+  // The files no longer match the attached design.
+  DESIGN_GATE_BLOCK_FILES_CHANGED = 4;
+  // The stored decision does not match the one in memory; only a new attach or skip repairs it.
+  DESIGN_GATE_BLOCK_RECORD_MISMATCH = 5;
+}
+
+message DesignGateRow {
+  DesignGate gate = 1;
+  // The step's write scope holds UI files.
+  bool required = 2;
+  // Why admission refuses the step now; absent when it does not. The review status is gate.state, blocked or not.
+  optional DesignGateBlock block = 3;
+  // The request had no budget left to check the design files.
+  bool unverified = 4;
+  // Up to 8 of the scopes that make it a UI step.
+  repeated string ui_scopes = 5;
+  // Bound to an earlier structural revision, so it cannot be approved. Set whether or not the step is blocked.
+  bool step_changed = 6;
+}
+
+// window.target.mission_id is required
+message ListDesignGatesRequest {
+  Window window = 1;
+}
+message ListDesignGatesResponse {
+  repeated DesignGateRow rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
 message LockedDecision {
   string text = 1;
   optional string adr_ref = 2;

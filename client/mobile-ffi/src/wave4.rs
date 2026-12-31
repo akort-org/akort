@@ -274,6 +274,7 @@ impl From<MobileAccountSourceInput> for v1::AccountSource {
             refresh_owner: Some(v1::AccountRefreshOwner::from(input.refresh_owner) as i32),
             home_path: input.home_path,
             generation: input.generation,
+            client_key_ref: None,
         }
     }
 }

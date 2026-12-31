@@ -4830,6 +4830,7 @@ fn custom_source(base_url: &str, secret_ref: &str) -> v1::AccountSource {
         refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
         home_path: None,
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -4881,6 +4882,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
                 meta: meta(local(), 0),
                 source: Some(source.clone()),
                 import_source_path: None,
+                ..Default::default()
             })
             .await
             .expect_err("add refuses a pasted credential");
@@ -4908,6 +4910,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
                 &format!("vault:{REF_NAME}"),
             )),
             import_source_path: None,
+            ..Default::default()
         })
         .await
         .expect("a valid source reaches the account-pool decision")
@@ -4926,6 +4929,7 @@ async fn pasted_account_credentials_never_reach_sqlite() {
                 meta: add_meta.clone(),
                 source: Some(path_key.clone()),
                 import_source_path: None,
+                ..Default::default()
             })
             .await
             .expect("a key in a valid URL path still reaches the decision")
@@ -5063,6 +5067,7 @@ async fn wave4_commands_mirror_0012_before_any_receipt() {
                 meta: meta(local(), 0),
                 source: Some(fresh),
                 import_source_path: None,
+                ..Default::default()
             })
             .await,
         "generation 0",

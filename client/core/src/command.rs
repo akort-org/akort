@@ -499,6 +499,7 @@ impl Command {
             meta,
             source: Some(source),
             import_source_path,
+            keyless: false,
         }))
     }
 

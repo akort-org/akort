@@ -93,6 +93,7 @@ impl ModelEdit {
                     label: model.label,
                     host_environment_id: host,
                     discovered_at: Some(ts(tx.now)),
+                    effort_keys: Vec::new(),
                 });
             }
             Self::Retire(id) => {

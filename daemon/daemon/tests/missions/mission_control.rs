@@ -698,6 +698,7 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
             &v1::AskParentRequest {
                 meta: None,
                 context_ref: None,
+                ..Default::default()
             },
         )
     })
@@ -726,6 +727,7 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
             &v1::AskParentRequest {
                 meta: None,
                 context_ref: None,
+                ..Default::default()
             },
         )
     })
@@ -779,6 +781,7 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
             &v1::AskParentRequest {
                 meta: None,
                 context_ref: None,
+                ..Default::default()
             },
         )
     })
@@ -803,6 +806,7 @@ async fn answering_an_ask_parent_resumes_the_waiting_asker() {
             &v1::AskParentRequest {
                 meta: None,
                 context_ref: None,
+                ..Default::default()
             },
         )
     })
@@ -902,6 +906,7 @@ async fn a_parent_answers_a_routed_question_over_mcp_and_the_child_gets_a_turn()
             v1::AskParentRequest {
                 meta: as_actor(&asker),
                 context_ref: None,
+                ..Default::default()
             },
         )
         .await
@@ -973,6 +978,7 @@ async fn an_implementer_parent_answers_through_ask_parent_and_a_retry_replays() 
             v1::AskParentRequest {
                 meta: as_actor(&child),
                 context_ref: None,
+                ..Default::default()
             },
         )
         .await
@@ -1132,6 +1138,7 @@ async fn ask_parent_through_the_gateway_authz_reaches_the_decide() {
             v1::AskParentRequest {
                 meta: as_actor(&lead),
                 context_ref: None,
+                ..Default::default()
             },
         )
         .await

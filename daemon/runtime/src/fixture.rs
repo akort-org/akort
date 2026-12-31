@@ -1243,6 +1243,7 @@ fn seed_requests(tx: &mut Tx) {
             payload_preview: Some(
                 "{\"lane\":\"node-map-view\",\"include_cluster_bounds\":true}".to_owned(),
             ),
+            ..Default::default()
         })),
         resolution: None,
         source_mission_id: Some(MISSION_LIVE.to_owned()),
@@ -1852,6 +1853,7 @@ fn seed_routing(tx: &mut Tx) {
             quotas_ref: r(tx, "quotas", key),
             status: Some(status as i32),
             pending_status: None,
+            ..Default::default()
         });
         tx.internal().accounts.insert(
             key.to_owned(),

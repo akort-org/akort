@@ -52,6 +52,7 @@ async fn answers(host: &Host) -> Vec<(&'static str, String)> {
         meta: from_phone(),
         source: source(),
         import_source_path: None,
+        ..Default::default()
     };
     let import = v1::AddAccountSourceRequest {
         source: Some(v1::AccountSource {

@@ -12,6 +12,7 @@ fn import(provider: &str, path: &str) -> v1::AddAccountSourceRequest {
             ..Default::default()
         }),
         import_source_path: Some(path.into()),
+        ..Default::default()
     }
 }
 

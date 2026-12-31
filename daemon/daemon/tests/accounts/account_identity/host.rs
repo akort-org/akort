@@ -313,6 +313,7 @@ impl Host {
                 ..Default::default()
             }),
             import_source_path: Some(folder.to_str().unwrap().to_owned()),
+            ..Default::default()
         };
         self.daemon.submit(&owner(), request).await.expect("import")
     }

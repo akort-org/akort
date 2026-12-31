@@ -228,6 +228,7 @@ fn route_pill_derives_model_and_account_from_store_snapshot() {
             quotas_ref: None,
             status: None,
             pending_status: None,
+            ..Default::default()
         },
     );
     let mut snapshot = StoreSnapshot {

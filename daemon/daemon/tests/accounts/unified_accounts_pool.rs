@@ -2676,6 +2676,7 @@ async fn p1_refresh_marker_fences_all_account_ownership_mutations() {
                     true,
                 )),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -2688,6 +2689,7 @@ async fn p1_refresh_marker_fences_all_account_ownership_mutations() {
                 meta: pool_meta(),
                 source: Some(wire_cliproxy("rpc-fresh", "org-1", PROXY, true)),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -2770,6 +2772,7 @@ async fn p1_duplicate_add_never_probes_uncommitted_cliproxy_base() {
                     ..Default::default()
                 }),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -3622,6 +3625,7 @@ fn wire_custom(id: &str, upstream: &str, priority: u32, enabled: bool) -> v1::Ac
         refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
         home_path: None,
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -3643,6 +3647,7 @@ fn wire_cliproxy(id: &str, upstream: &str, base_url: &str, enabled: bool) -> v1:
         refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
         home_path: None,
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -3677,6 +3682,7 @@ fn wire_local(id: &str, upstream: &str, home_path: PathBuf, enabled: bool) -> v1
         refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
         home_path: Some(home_path.to_string_lossy().into_owned()),
         generation: 1,
+        ..Default::default()
     }
 }
 
@@ -3701,6 +3707,7 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
                 meta: wire_meta(),
                 source: Some(wire_custom("acct-a", "upstream-a", 0, true)),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -3713,6 +3720,7 @@ async fn account_source_rpc_handlers_dispatch_through_the_daemon() {
                 meta: wire_meta(),
                 source: Some(wire_custom("acct-b", "upstream-b", 1, true)),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -3917,6 +3925,7 @@ async fn f501_account_sources_page_stably_and_reject_garbage_tokens() {
                         false,
                     )),
                     import_source_path: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -3997,6 +4006,7 @@ async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
                 meta: wire_meta(),
                 source: Some(wire_local("first", "upstream-x", first_home.clone(), true)),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -4016,6 +4026,7 @@ async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
                     true,
                 )),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -4054,6 +4065,7 @@ async fn f506_rejected_local_add_never_leaves_a_home_on_disk() {
                     false,
                 )),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -4098,6 +4110,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
                 meta: pool_meta(),
                 source: Some(good_p1),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -4113,6 +4126,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
                 meta: pool_meta(),
                 source: Some(evil_p1),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await
@@ -4145,6 +4159,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
                 meta: pool_meta(),
                 source: Some(good_p2),
                 import_source_path: None,
+                ..Default::default()
             },
         ),
         daemon.submit(
@@ -4153,6 +4168,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
                 meta: pool_meta(),
                 source: Some(evil_p2.clone()),
                 import_source_path: None,
+                ..Default::default()
             },
         )
     );
@@ -4195,6 +4211,7 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
                 meta: pool_meta(),
                 source: Some(evil_p2),
                 import_source_path: None,
+                ..Default::default()
             },
         )
         .await

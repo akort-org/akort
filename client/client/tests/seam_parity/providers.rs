@@ -131,6 +131,7 @@ async fn provider_without_import_answers_with_a_rejected_receipt() {
                 meta: m(env(), 0),
                 source: Some(source),
                 import_source_path: Some("/nonexistent/akort-seam-login".into()),
+                ..Default::default()
             };
             answers.push(w4(within(b.client.add_account_source(request)).await));
         }

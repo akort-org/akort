@@ -473,6 +473,7 @@ fn account_source(id: &str, harness: &str, generation: u64, priority: u32) -> v1
         upstream_identity: format!("upstream-{id}"),
         home_path: None,
         generation,
+        ..Default::default()
     }
 }
 

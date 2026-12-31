@@ -159,6 +159,7 @@ fn add_request(provider: &str, id: &str, import: Option<&Path>) -> v1::AddAccoun
             ..Default::default()
         }),
         import_source_path: import.map(|path| path.to_str().unwrap().to_owned()),
+        ..Default::default()
     }
 }
 

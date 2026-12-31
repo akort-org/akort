@@ -3833,6 +3833,7 @@ async fn add_local(c: &std::sync::Arc<dyn AkortClient>, provider: &str, id: &str
             ..Default::default()
         }),
         import_source_path: None,
+        ..Default::default()
     })
     .await
     .unwrap()

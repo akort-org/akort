@@ -24,6 +24,7 @@ fn wave4_every_row_budget_and_residency_cap_is_enforced() {
         upstream_identity: "u".repeat(akort_proto::MAX_PROVIDER_ACCOUNT_ID_BYTES),
         home_path: None,
         generation: 1,
+        ..Default::default()
     };
     let base = estimate_account_source_row_bytes(&source);
     source.label = "l".repeat(MAX_ACCOUNT_SOURCE_ROW_BYTES - base);

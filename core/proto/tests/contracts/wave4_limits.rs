@@ -455,6 +455,7 @@ fn source(kind: v1::AccountSourceKind, owner: v1::AccountRefreshOwner) -> v1::Ac
         refresh_owner: Some(owner as i32),
         home_path: None,
         generation: 1,
+        ..Default::default()
     }
 }
 

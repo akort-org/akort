@@ -298,6 +298,7 @@ async fn finding_evidence_ref_cannot_smuggle_or_grant_foreign_artifact_access() 
                         0,
                     ),
                     context_ref: Some(foreign_ref),
+                    ..Default::default()
                 },
             )
             .await

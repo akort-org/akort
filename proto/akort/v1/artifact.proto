@@ -25,6 +25,13 @@ message Attachment {
   Ref artifact = 8;
 }
 
+// A design file attached to a message.
+message DesignAttachmentSource {
+  string item_id = 1;
+  string artifact_id = 2;
+  string sha256 = 3;
+}
+
 // Authorized against target like ListArtifacts; a digest mismatch fails instead of streaming other bytes.
 message FetchArtifactRequest {
   Target target = 1;
