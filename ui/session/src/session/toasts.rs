@@ -7,6 +7,9 @@ use gpui::{Context, SharedString};
 
 use super::{DesktopSession, Failure, ToastItem, ToastKind, ToastUndoAction};
 
+#[cfg(test)]
+mod tests;
+
 const TOAST_INFO_MS: u64 = 3_500;
 const TOAST_UNDO_MS: u64 = 5_000;
 const TOAST_ERROR_MS: u64 = 8_000;

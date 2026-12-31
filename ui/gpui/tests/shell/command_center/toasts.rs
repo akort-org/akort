@@ -1,8 +1,12 @@
 //! Toasts beside the open drawer, over it, and in the smallest window.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use akort_client::shadow::atlas::MISSION_SEARCH;
 use akort_gpui::session::{ToastKind, ToastUndoAction};
-use gpui::{Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px};
+use gpui::{MouseExitEvent, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
 use super::*;
 
@@ -170,16 +174,184 @@ fn a_new_toast_scrolls_into_view(cx: &mut TestAppContext) {
     assert!(is_in_view(&mut app, new));
 }
 
+fn shown(app: &Center) -> Vec<u64> {
+    app.read(|s| s.toasts.iter().map(|t| t.id).collect())
+}
+
+fn wait(app: &mut Center, seconds: u64) {
+    app.vcx
+        .executor()
+        .advance_clock(Duration::from_secs(seconds));
+    app.vcx.run_until_parked();
+}
+
+fn point_at(app: &mut Center, place: Point<Pixels>) {
+    app.vcx
+        .simulate_mouse_move(place, None, Modifiers::default());
+    app.vcx.run_until_parked();
+}
+
+/// The toasts whose Dismiss button is at `place`, inside the stack.
+fn dismissed_at(app: &mut Center, place: Point<Pixels>) -> Vec<u64> {
+    assert!(app.bounds("toast-stack").contains(&place));
+    let toasts = shown(app).into_iter();
+    toasts
+        .filter(|id| app.bounds(&format!("toast-dismiss-{id}")).contains(&place))
+        .collect()
+}
+
 #[gpui::test]
-fn a_new_toast_waits_until_the_pointer_leaves_the_stack(cx: &mut TestAppContext) {
+fn the_button_under_the_pointer_stays_there_when_toasts_arrive(cx: &mut TestAppContext) {
+    use ToastKind::{Error, Undo};
+    // Fewer than fit, just as many, and more, each with the pointer on the oldest and the newest in view.
+    for (count, at_end) in [(1, true), (2, false), (3, true), (4, false), (5, true)] {
+        for arriving in [[Error].as_slice(), &[Undo], &[Error, Undo, Error]] {
+            let mut app = open_smallest(cx);
+            push(&mut app, Undo);
+            for _ in 1..count {
+                push(&mut app, Error);
+            }
+            let over = app.bounds("toast-stack").center();
+            wheel(&mut app, over, if at_end { -500.0 } else { 0.0 });
+            let mut in_view = shown(&app);
+            in_view.retain(|id| is_in_view(&mut app, *id));
+            let target = if at_end {
+                in_view[0]
+            } else {
+                *in_view.last().unwrap()
+            };
+            let place = app.bounds(&format!("toast-dismiss-{target}")).center();
+            point_at(&mut app, place);
+            assert_eq!(dismissed_at(&mut app, place), [target]);
+
+            let case = format!("{count} toasts, then {arriving:?}");
+            let mut expected = shown(&app);
+            for kind in arriving {
+                expected.push(push(&mut app, *kind));
+                assert_eq!(dismissed_at(&mut app, place), [target], "{case}");
+            }
+            assert_eq!(shown(&app), expected, "nothing is dropped: {case}");
+            app.click_at(place);
+            expected.retain(|id| *id != target);
+            assert_eq!(shown(&app), expected, "only that one goes: {case}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_new_undo_waits_for_the_pointer_to_leave_and_then_has_its_full_time(cx: &mut TestAppContext) {
     let (mut app, _) = open_scrolled(cx);
-    let new = push(&mut app, ToastKind::Error);
+    let new = push(&mut app, ToastKind::Undo);
     assert!(
         !is_in_view(&mut app, new),
         "nothing moves under the pointer"
     );
+    wait(&mut app, 60);
+    assert_eq!(shown(&app).len(), 6);
     move_pointer_away(&mut app);
     assert!(is_in_view(&mut app, new));
+    assert_eq!(shown(&app).len(), 5, "the surplus is gone");
+    wait(&mut app, 4);
+    assert!(shown(&app).contains(&new));
+    wait(&mut app, 5);
+    assert!(shown(&app).is_empty());
+}
+
+/// Between two cards that are in view.
+fn gap(app: &mut Center) -> Point<Pixels> {
+    let stack = app.bounds("toast-stack");
+    let cards = shown(app).into_iter();
+    let cards: Vec<_> = cards
+        .map(|id| app.bounds(&format!("toast-card-{id}")))
+        .collect();
+    let mut below = cards.iter().map(|card| card.bottom() + px(4.0));
+    let y = below.find(|y| {
+        let is_free = !cards.iter().any(|c| c.top() <= *y && *y <= c.bottom());
+        is_free && *y > stack.top() + px(20.0) && *y < stack.bottom() - px(20.0)
+    });
+    point(stack.center().x, y.expect("a gap in view"))
+}
+
+#[gpui::test]
+fn leaving_through_a_gap_shows_the_new_toast_too(cx: &mut TestAppContext) {
+    let (mut app, _) = open_scrolled(cx);
+    let gap = gap(&mut app);
+    point_at(&mut app, gap);
+    assert!(
+        app.read(|s| s.toasts.iter().all(|t| !t.hovered)),
+        "on no card"
+    );
+    let new = push(&mut app, ToastKind::Error);
+    wait(&mut app, 60);
+    assert_eq!(shown(&app).len(), 6, "a gap is part of the stack");
+    assert!(!is_in_view(&mut app, new));
+    move_pointer_away(&mut app);
+    assert!(is_in_view(&mut app, new));
+}
+
+type Act = fn(&mut Center);
+
+#[gpui::test]
+fn toasts_under_a_resting_pointer_go_on_once_it_no_longer_counts(cx: &mut TestAppContext) {
+    let ends: [(&str, Act); 3] = [
+        ("a menu covers them", |app| {
+            let agent = AGENT_CLIENT.to_owned();
+            app.act(|s, cx| s.open_context_menu_in_window(agent, (10.0, 10.0), None, cx));
+        }),
+        ("the pointer leaves the window", |app| {
+            app.vcx.simulate_event(MouseExitEvent::default());
+            app.vcx.run_until_parked();
+        }),
+        ("the drawer closes and the pointer leaves", |app| {
+            app.press("escape");
+            assert!(!app.drawer_open() && !shown(app).is_empty());
+            move_pointer_away(app);
+        }),
+    ];
+    for (name, end) in ends {
+        let (mut app, _) = open_scrolled(cx);
+        wait(&mut app, 60);
+        assert_eq!(shown(&app).len(), 5, "held before {name}");
+        end(&mut app);
+        wait(&mut app, 9);
+        assert!(shown(&app).is_empty(), "{name}");
+    }
+}
+
+#[gpui::test]
+fn an_inactive_window_holds_no_toast(cx: &mut TestAppContext) {
+    let (mut app, _) = open_scrolled(cx);
+    assert!(app.read(DesktopSession::is_toast_stack_hovered));
+    // Asked before the next frame, for which the test platform puts the pointer at the origin.
+    let held = Rc::new(Cell::new(None));
+    let seen = Rc::clone(&held);
+    let session = app.session.clone();
+    let _watch = app.vcx.update(|window, cx| {
+        session.update(cx, |_, cx| {
+            cx.observe_window_activation(window, move |s, _, _| {
+                seen.set(Some(s.is_toast_stack_hovered()));
+            })
+        })
+    });
+    app.vcx.run_until_parked();
+    held.set(None);
+    app.vcx.deactivate_window();
+    assert_eq!(held.get(), Some(false));
+    wait(&mut app, 9);
+    assert!(shown(&app).is_empty());
+}
+
+#[gpui::test]
+fn after_the_last_toast_is_dismissed_by_hand_the_next_one_leaves(cx: &mut TestAppContext) {
+    let mut app = open_smallest(cx);
+    let only = push(&mut app, ToastKind::Error);
+    app.hover(&format!("toast-dismiss-{only}"));
+    app.click(&format!("toast-dismiss-{only}"));
+    assert!(shown(&app).is_empty());
+    move_pointer_away(&mut app);
+    push(&mut app, ToastKind::Error);
+    wait(&mut app, 9);
+    assert!(shown(&app).is_empty());
 }
 
 #[gpui::test]
