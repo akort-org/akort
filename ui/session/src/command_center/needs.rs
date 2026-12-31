@@ -1,1 +1,156 @@
 //! The Needs you section: requests and paused leads.
+
+use crate::command_center::NeedsKey;
+use crate::command_center::scope::{NeedsScope, request_id};
+use crate::session::DesktopSession;
+use crate::v1;
+use crate::v1::owner_request::Body;
+use crate::v1::prompt_action::Behavior;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeedsView {
+    pub items: Vec<NeedsKey>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestPrimaryAction {
+    DecisionOption { option_key: String, label: String },
+    ActionPrompt(v1::PromptAction),
+}
+
+impl RequestPrimaryAction {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::DecisionOption { label, .. } => label.as_str(),
+            Self::ActionPrompt(action) => action.label.trim(),
+        }
+    }
+}
+
+/// Items of the Needs you section for `scope`, truncated to `limit`, with the full count.
+pub fn items(session: &DesktopSession, scope: &NeedsScope, limit: usize) -> NeedsView {
+    let requests = session.requests_in(scope);
+    let recovery_id = (*scope == NeedsScope::All)
+        .then(|| {
+            session
+                .active_recovery_banner()
+                .map(|banner| banner.recovery_id)
+        })
+        .flatten();
+    let total = requests
+        .len()
+        .saturating_add(usize::from(recovery_id.is_some()));
+
+    let mut promoted: Vec<String> = Vec::new();
+    for overlay in [
+        session.active_action_prompt_modal(),
+        session.active_action_prompt_banner(),
+    ] {
+        let Some((req, _)) = overlay else {
+            continue;
+        };
+        let id = request_id(&req);
+        if !id.is_empty()
+            && requests.iter().any(|listed| request_id(listed) == id)
+            && !promoted.iter().any(|seen| seen == id)
+        {
+            promoted.push(id.to_owned());
+        }
+    }
+
+    let mut keys = Vec::with_capacity(total.min(limit));
+    for id in &promoted {
+        if keys.len() >= limit {
+            break;
+        }
+        keys.push(NeedsKey::Request(id.clone()));
+    }
+    for req in requests {
+        if keys.len() >= limit {
+            break;
+        }
+        let id = request_id(req);
+        if !promoted.iter().any(|seen| seen == id) {
+            keys.push(NeedsKey::Request(id.to_owned()));
+        }
+    }
+    if keys.len() < limit
+        && let Some(id) = recovery_id
+    {
+        keys.push(NeedsKey::Recovery(id));
+    }
+
+    NeedsView { items: keys, total }
+}
+
+pub fn recommended_decision_option(decision: &v1::DecisionBody) -> Option<&v1::DecisionOption> {
+    decision
+        .options
+        .iter()
+        .find(|o| o.recommended && !o.option_key.is_empty() && !o.label.trim().is_empty())
+}
+
+fn known_action_style(action: &v1::PromptAction) -> Option<v1::PromptActionStyle> {
+    let style = action
+        .style
+        .and_then(|raw| v1::PromptActionStyle::try_from(raw).ok());
+    if style.is_none() {
+        tracing::warn!(
+            action_id = %action.action_id,
+            style = ?action.style,
+            "action prompt button has no known style; never confirmed as primary action"
+        );
+    }
+    style
+}
+
+/// The unambiguous action the keyboard confirms; never a link, danger, unknown style, or multi-choice.
+pub fn primary_resolve_action(prompt: &v1::ActionPromptBody) -> Option<&v1::PromptAction> {
+    use v1::PromptActionStyle::{Ghost, Primary, Secondary};
+    let mut primaries = Vec::new();
+    let mut others = Vec::new();
+    for action in &prompt.actions {
+        if !matches!(action.behavior, Some(Behavior::Resolve(true))) {
+            continue;
+        }
+        if action.action_id.is_empty() || action.label.trim().is_empty() {
+            continue;
+        }
+        match known_action_style(action) {
+            Some(Primary) => primaries.push(action),
+            Some(Secondary | Ghost) => others.push(action),
+            _ => {}
+        }
+    }
+    match (primaries.as_slice(), others.as_slice()) {
+        ([only], _) => Some(*only),
+        ([], [only]) => Some(*only),
+        _ => None,
+    }
+}
+
+/// The one safe primary action a compact card or keyboard shortcut may run, if the request has one.
+pub fn safe_primary_action(request: &v1::OwnerRequest) -> Option<RequestPrimaryAction> {
+    match request.body.as_ref()? {
+        Body::Decision(decision) => {
+            let option = recommended_decision_option(decision)?;
+            Some(RequestPrimaryAction::DecisionOption {
+                option_key: option.option_key.clone(),
+                label: option.label.trim().to_owned(),
+            })
+        }
+        Body::ActionPrompt(prompt) => primary_resolve_action(prompt)
+            .cloned()
+            .map(RequestPrimaryAction::ActionPrompt),
+        Body::Approval(_)
+        | Body::Grant(_)
+        | Body::FailedCi(_)
+        | Body::Escalation(_)
+        | Body::ModelApproval(_)
+        | Body::BrowserOrigin(_) => None,
+    }
+}

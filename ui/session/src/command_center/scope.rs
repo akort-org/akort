@@ -1,1 +1,216 @@
 //! Which requests a surface lists, and where a request opens.
+
+use std::collections::HashSet;
+
+use gpui::Context;
+
+use crate::session::{
+    CommandCenterView, DesktopSession, ManagementView, PanelTab, resolve_agent_route_view,
+};
+use crate::v1;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum NeedsScope {
+    All,
+    Project(String),
+    Thread(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabScope {
+    ThisThread,
+    AllThreads,
+}
+
+pub const TAB_SCOPE: TabScope = TabScope::ThisThread;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RequestPlace {
+    Page,
+    ThreadTab(String),
+}
+
+pub(crate) fn request_id(request: &v1::OwnerRequest) -> &str {
+    request.r#ref.as_ref().map_or("", |r| r.id.as_str())
+}
+
+pub(crate) fn has_paused_leads(session: &DesktopSession) -> bool {
+    session.active_recovery_banner().is_some()
+}
+
+fn request_matches_scope(
+    session: &DesktopSession,
+    request: &v1::OwnerRequest,
+    scope: &NeedsScope,
+) -> bool {
+    match scope {
+        NeedsScope::All => true,
+        NeedsScope::Project(project_id) => {
+            let target = project_id.trim();
+            !target.is_empty()
+                && session
+                    .snapshot
+                    .needs_you_source(request)
+                    .mission_id
+                    .and_then(|id| session.snapshot.missions.get(id))
+                    .is_some_and(|mission| mission.project_id.trim() == target)
+        }
+        NeedsScope::Thread(mission_id) => {
+            !mission_id.is_empty()
+                && session.snapshot.needs_you_source(request).mission_id
+                    == Some(mission_id.as_str())
+        }
+    }
+}
+
+fn agent_matches_scope(session: &DesktopSession, agent_id: &str, scope: &NeedsScope) -> bool {
+    match scope {
+        NeedsScope::All => true,
+        NeedsScope::Project(project_id) => {
+            let target = project_id.trim();
+            !target.is_empty()
+                && session
+                    .snapshot
+                    .agent_mission(agent_id)
+                    .and_then(|mid| session.snapshot.missions.get(&mid))
+                    .is_some_and(|mission| mission.project_id.trim() == target)
+        }
+        NeedsScope::Thread(mission_id) => {
+            !mission_id.is_empty()
+                && session.snapshot.agent_mission(agent_id).as_deref() == Some(mission_id.as_str())
+        }
+    }
+}
+
+impl DesktopSession {
+    /// What the surface on screen lists. On the page: the project filter. In the tab: `TAB_SCOPE`.
+    pub fn needs_scope(&self) -> NeedsScope {
+        if self.visible_management() == Some(ManagementView::Home) {
+            self.page_needs_scope()
+        } else {
+            self.tab_needs_scope()
+        }
+    }
+
+    pub fn page_needs_scope(&self) -> NeedsScope {
+        match self
+            .center
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(project_id) => NeedsScope::Project(project_id.to_owned()),
+            None => NeedsScope::All,
+        }
+    }
+
+    pub fn tab_needs_scope(&self) -> NeedsScope {
+        match TAB_SCOPE {
+            TabScope::ThisThread => NeedsScope::Thread(self.active_mission_id.clone()),
+            TabScope::AllThreads => NeedsScope::All,
+        }
+    }
+
+    pub fn requests_in(&self, scope: &NeedsScope) -> Vec<&v1::OwnerRequest> {
+        self.owner_requests()
+            .into_iter()
+            .filter(|request| request_matches_scope(self, request, scope))
+            .collect()
+    }
+
+    /// Agents on a fallback route within `scope`, excluding any that already have an open request.
+    pub fn failback_agents_in(&self, scope: &NeedsScope) -> Vec<String> {
+        let open = self.requests_in(scope);
+        let sources: HashSet<&str> = open.iter().map(|req| req.source_id.as_str()).collect();
+        self.snapshot
+            .agents
+            .keys()
+            .filter(|id| {
+                !sources.contains(id.as_str())
+                    && resolve_agent_route_view(&self.snapshot, id).can_switch_back
+                    && agent_matches_scope(self, id, scope)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// `ThreadTab` only when the request names a loaded, non-archived thread; otherwise `Page`.
+    pub fn request_place(&self, request_id: &str) -> RequestPlace {
+        let Some(request) = self
+            .owner_requests()
+            .into_iter()
+            .find(|req| self::request_id(req) == request_id)
+            .or_else(|| self.snapshot.requests.get(request_id))
+        else {
+            return RequestPlace::Page;
+        };
+        let Some(mission_id) = self.snapshot.needs_you_source(request).mission_id else {
+            return RequestPlace::Page;
+        };
+        match self.snapshot.missions.get(mission_id) {
+            Some(mission) if !mission.archived => RequestPlace::ThreadTab(mission_id.to_owned()),
+            _ => RequestPlace::Page,
+        }
+    }
+
+    pub fn open_request(&mut self, request_id: &str, cx: &mut Context<Self>) {
+        let Some(request) = self
+            .owner_requests()
+            .into_iter()
+            .find(|req| self::request_id(req) == request_id)
+        else {
+            self.push_error_toast("Request is no longer available", None, cx);
+            return;
+        };
+        let clear_project = self.center.project.as_ref().is_some_and(|project_id| {
+            !request_matches_scope(self, request, &NeedsScope::Project(project_id.clone()))
+        });
+        let place = self.request_place(request_id);
+        self.center.drawer_open = false;
+        self.center.reveal_request = Some(request_id.to_owned());
+        match place {
+            RequestPlace::Page => {
+                if clear_project {
+                    self.center.project = None;
+                }
+                self.open_command_center(CommandCenterView::NeedsYou, cx);
+            }
+            RequestPlace::ThreadTab(mission_id) => {
+                if self.active_mission_id != mission_id {
+                    self.select_mission(mission_id, cx);
+                }
+                self.set_tab(PanelTab::NeedsYou, cx);
+            }
+        }
+    }
+
+    pub fn take_reveal_request(&mut self) -> Option<String> {
+        self.center.reveal_request.take()
+    }
+}
+
+pub fn needs_count(session: &DesktopSession, scope: &NeedsScope) -> usize {
+    let requests = session.requests_in(scope).len();
+    let recovery = usize::from(*scope == NeedsScope::All && has_paused_leads(session));
+    requests.saturating_add(recovery)
+}
+
+pub fn trigger_needs_count(session: &DesktopSession) -> usize {
+    needs_count(session, &NeedsScope::All)
+}
+
+pub fn sidebar_needs_count(session: &DesktopSession) -> usize {
+    needs_count(session, &NeedsScope::All)
+}
+
+pub fn page_needs_count(session: &DesktopSession) -> usize {
+    needs_count(session, &session.page_needs_scope())
+}
+
+pub fn tab_needs_count(session: &DesktopSession) -> usize {
+    needs_count(session, &session.tab_needs_scope())
+}
