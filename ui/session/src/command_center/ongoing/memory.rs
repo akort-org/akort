@@ -47,11 +47,27 @@ pub fn format_bytes_limit_gb(bytes: u64) -> String {
 
 /// Builds the Ongoing memory line, or `None` when no project has a limit or no reading exists yet.
 pub fn memory_line(session: &DesktopSession) -> Option<MemoryLine> {
-    let any_stored_limit = session
-        .snapshot
-        .projects
-        .values()
-        .any(|p| p.settings.as_ref().is_some_and(|s| s.memory_max_mib > 0));
+    memory_line_for(session, None)
+}
+
+/// Builds the Ongoing memory line; with `project`, shows it only when that project has a limit.
+pub fn memory_line_for(session: &DesktopSession, project: Option<&str>) -> Option<MemoryLine> {
+    let project_has_stored_limit = |id: &str| {
+        session
+            .snapshot
+            .projects
+            .get(id)
+            .and_then(|p| p.settings.as_ref())
+            .is_some_and(|s| s.memory_max_mib > 0)
+    };
+    let any_stored_limit = match project {
+        Some(project_id) => project_has_stored_limit(project_id),
+        None => session
+            .snapshot
+            .projects
+            .values()
+            .any(|p| p.settings.as_ref().is_some_and(|s| s.memory_max_mib > 0)),
+    };
     let usage = session.resource_usage();
     let resp = usage.response.as_ref()?;
     let stale = usage.stale_error.is_some();
@@ -84,7 +100,13 @@ pub fn memory_line(session: &DesktopSession) -> Option<MemoryLine> {
         }
     }
 
-    if !any_stored_limit && limited.is_empty() {
+    if let Some(project_id) = project {
+        let project_is_limited =
+            any_stored_limit || limited.iter().any(|(_, id, _, _)| *id == project_id);
+        if !project_is_limited {
+            return None;
+        }
+    } else if !any_stored_limit && limited.is_empty() {
         return None;
     }
 

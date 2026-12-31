@@ -183,20 +183,22 @@ pub(super) fn render_ongoing(
     let project = session.center.project.as_deref();
     let items = ongoing::items(session, project).into_iter();
     let (threads, jobs): (Vec<_>, Vec<_>) = items.partition(is_thread);
+    let memory = ongoing::memory_line_for(session, project)
+        .map(|line| rows::memory_line(&line, bump));
     drop_gone_stop(&threads, cx);
     let mut page = page_column()
         .h_full()
         .pt(px(PAGE_PAD))
         .gap(px(16.0))
-        .children(pills);
+        .children(pills)
+        .children(memory);
     if threads.is_empty() && jobs.is_empty() {
         let body = "Working threads, imports and updates appear here.";
         return page
-            .child(components::empty_state(
-                "circle-check",
-                "Nothing is running",
-                body,
-            ))
+            .child(
+                components::empty_state("circle-check", "Nothing is running", body)
+                    .debug_selector(|| "home-ongoing-empty".to_owned()),
+            )
             .into_any_element();
     }
     if !jobs.is_empty() {

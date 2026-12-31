@@ -231,3 +231,67 @@ fn the_pills_take_their_own_height_above_a_list(cx: &mut TestAppContext) {
     let gap: Pixels = list.top() - last.bottom();
     assert!(gap >= px(0.0) && gap <= px(17.0), "{gap:?}");
 }
+
+#[gpui::test]
+fn ongoing_page_shows_memory_line_above_empty_state_and_follows_filter(cx: &mut TestAppContext) {
+    let mut app = open_home(cx);
+    app.publish(|snapshot| {
+        Arc::make_mut(&mut snapshot.missions).clear();
+        snapshot.update_status = None;
+        let projects = Arc::make_mut(&mut snapshot.projects);
+        projects
+            .get_mut("proj-001")
+            .expect("proj-001")
+            .settings
+            .get_or_insert_default()
+            .memory_max_mib = 26 * 1024;
+    });
+    app.act(|session, cx| {
+        session.open_command_center(CommandCenterView::Ongoing, cx);
+        session.set_resource_usage_for_test(
+            Some(v1::GetResourceUsageResponse {
+                unavailable_reason: None,
+                pool_bytes: 54 << 30,
+                shared_max_bytes: 28 << 30,
+                rows: vec![v1::ProjectMemory {
+                    project_id: "proj-001".to_owned(),
+                    used_bytes: 19 << 30,
+                    max_bytes: Some(26 << 30),
+                    high_bytes: None,
+                    state: Some(v1::LimitState::Applied as i32),
+                    detail: String::new(),
+                }],
+            }),
+            None,
+            cx,
+        );
+    });
+
+    app.session
+        .read_with(&app.vcx, |s, _| assert!(s.resource_usage_visible()));
+    let memory = app
+        .vcx
+        .debug_bounds("cc-ongoing-memory")
+        .expect("memory line");
+    let empty = app
+        .vcx
+        .debug_bounds("home-ongoing-empty")
+        .expect("empty state");
+    assert!(memory.bottom() <= empty.top());
+
+    app.act(|session, cx| {
+        session.center.project = Some("proj-001".to_owned());
+        cx.notify();
+    });
+    assert!(is_drawn(&mut app, "cc-ongoing-memory"));
+
+    app.act(|session, cx| {
+        session.center.project = Some("proj-002".to_owned());
+        cx.notify();
+    });
+    assert!(!is_drawn(&mut app, "cc-ongoing-memory"));
+
+    app.act(|session, cx| session.open_command_center(CommandCenterView::Overview, cx));
+    app.session
+        .read_with(&app.vcx, |s, _| assert!(!s.resource_usage_visible()));
+}

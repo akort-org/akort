@@ -387,6 +387,11 @@ pub(super) fn projects(
                 .synonyms("project tracked directories paths repositories"),
         );
         entries.push(
+            row("memory", "Memory limit")
+                .value(facts.memory)
+                .synonyms("project ram cgroup slow down at limit"),
+        );
+        entries.push(
             row("archive", "Archive project")
                 .value(if facts.archived {
                     "Archived"

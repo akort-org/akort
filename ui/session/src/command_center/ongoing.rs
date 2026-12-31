@@ -15,7 +15,9 @@ pub mod memory;
 #[cfg(test)]
 mod tests;
 
-pub use memory::{MemoryLine, format_bytes_limit_gb, format_bytes_used_gb, memory_line};
+pub use memory::{
+    MemoryLine, format_bytes_limit_gb, format_bytes_used_gb, memory_line, memory_line_for,
+};
 
 /// Active background jobs followed by working and queued threads; with `project`, only its threads.
 pub fn items(session: &DesktopSession, project: Option<&str>) -> Vec<OngoingItem> {

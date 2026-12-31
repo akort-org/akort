@@ -648,3 +648,84 @@ fn unavailable_host_shows_reason_in_ongoing_only_when_a_limit_is_stored(cx: &mut
         );
     });
 }
+
+#[gpui::test]
+fn memory_line_for_project_filter_shows_only_when_that_project_has_a_limit(
+    cx: &mut TestAppContext,
+) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.publish_edit_for_test(
+            |snap| {
+                let projects = Arc::make_mut(&mut snap.projects);
+                projects.clear();
+                projects.insert(
+                    "p-larp".to_owned(),
+                    project_with_limit("p-larp", "gta-larp", 26 * 1024),
+                );
+                projects.insert(
+                    "p-other".to_owned(),
+                    project_with_limit("p-other", "sunrise", 0),
+                );
+            },
+            cx,
+        );
+        s.set_resource_usage_for_test(
+            Some(v1::GetResourceUsageResponse {
+                unavailable_reason: None,
+                pool_bytes: gib_tenths(541),
+                shared_max_bytes: gib_tenths(281),
+                rows: vec![
+                    v1::ProjectMemory {
+                        project_id: "p-larp".to_owned(),
+                        used_bytes: gib_tenths(192),
+                        max_bytes: Some(gib_tenths(260)),
+                        high_bytes: None,
+                        state: Some(v1::LimitState::Applied as i32),
+                        detail: String::new(),
+                    },
+                    v1::ProjectMemory {
+                        project_id: "p-other".to_owned(),
+                        used_bytes: gib_tenths(110),
+                        max_bytes: None,
+                        high_bytes: None,
+                        state: Some(v1::LimitState::None as i32),
+                        detail: String::new(),
+                    },
+                ],
+            }),
+            None,
+            cx,
+        );
+    });
+
+    session.read_with(cx, |s, _| {
+        assert_eq!(
+            super::memory_line_for(s, Some("p-larp"))
+                .expect("limited project")
+                .display_text(),
+            "gta-larp 19.2 of 26 GB · others 11.0 of 28.1 GB"
+        );
+        assert_eq!(super::memory_line_for(s, Some("p-other")), None);
+    });
+
+    session.update(cx, |s, cx| {
+        s.set_resource_usage_for_test(
+            Some(v1::GetResourceUsageResponse {
+                unavailable_reason: Some("cgroup v2 is required".to_owned()),
+                ..Default::default()
+            }),
+            None,
+            cx,
+        );
+    });
+    session.read_with(cx, |s, _| {
+        assert_eq!(
+            super::memory_line_for(s, Some("p-larp"))
+                .expect("unavailable for limited project")
+                .display_text(),
+            "cgroup v2 is required"
+        );
+        assert_eq!(super::memory_line_for(s, Some("p-other")), None);
+    });
+}

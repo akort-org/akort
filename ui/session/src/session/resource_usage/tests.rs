@@ -116,6 +116,9 @@ fn visibility_tracks_project_settings_and_command_center(cx: &mut TestAppContext
         s.open_command_center(CommandCenterView::Ongoing, cx);
         assert!(s.resource_usage_visible());
 
+        s.open_command_center(CommandCenterView::Overview, cx);
+        assert!(!s.resource_usage_visible());
+
         s.open_command_center(CommandCenterView::Recent, cx);
         assert!(!s.resource_usage_visible());
     });

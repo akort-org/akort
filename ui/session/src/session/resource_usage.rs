@@ -187,10 +187,7 @@ impl DesktopSession {
             self.settings_open && matches!(self.settings_page, SettingsPage::Project(_));
         let command_center = self.center.drawer_open
             || (self.visible_management() == Some(ManagementView::Home)
-                && matches!(
-                    self.center.view,
-                    CommandCenterView::Overview | CommandCenterView::Ongoing
-                ));
+                && self.center.view == CommandCenterView::Ongoing);
         project_settings || command_center
     }
 

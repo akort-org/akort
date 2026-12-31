@@ -721,3 +721,38 @@ fn a_large_workspace_is_counted_but_not_drawn_whole(cx: &mut TestAppContext) {
     println!("{index} entries, {each:?} for one search of them");
     assert!(each.as_millis() < 100, "{each:?} for one search");
 }
+
+#[gpui::test]
+fn project_memory_limit_is_indexed_and_follows_changes(cx: &mut TestAppContext) {
+    let mut shell = Shell::open(cx);
+    let id = format!("project-{PROJECT_ATLAS}-memory");
+    assert_eq!(shell.value(&id).as_deref(), Some("No limit"));
+
+    let found = shell.ids("atlas memory");
+    assert_eq!(found.first().map(String::as_str), Some(id.as_str()));
+    let entry = shell.entry(&id);
+    assert_eq!(
+        anchor_of(&entry),
+        (
+            SettingsPage::Project(PROJECT_ATLAS.to_owned()),
+            Some(SettingsAnchor::Section("memory"))
+        )
+    );
+
+    shell.edit(|snapshot| {
+        let atlas = Arc::make_mut(&mut snapshot.projects).get_mut(PROJECT_ATLAS);
+        let settings = atlas.expect("Atlas").settings.get_or_insert_default();
+        settings.memory_max_mib = 26 * 1024;
+    });
+    assert_eq!(shell.value(&id).as_deref(), Some("26 GB"));
+
+    shell.search("atlas memory");
+    shell.press("enter");
+    shell.drive();
+    assert_eq!(
+        shell.page(),
+        Some(SettingsPage::Project(PROJECT_ATLAS.to_owned()))
+    );
+    assert_eq!(shell.anchor(), Some(SettingsAnchor::Section("memory")));
+    assert!(shell.has("settings-anchor"));
+}
