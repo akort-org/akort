@@ -684,7 +684,7 @@ fn add_account_and_accounts_say_why_no_provider_is_listed(cx: &mut TestAppContex
 /// Repaints the page and says whether that read the list; an answered read clears the last error.
 fn reads_the_list(h: &mut Harness) -> bool {
     h.session.update(&mut h.vcx, |s, cx| {
-        s.last_error = Some("before".to_owned());
+        s.set_last_error_for_test(Some("before".to_owned()));
         cx.notify();
     });
     h.drive();
@@ -707,7 +707,7 @@ fn add_account_reads_a_missing_or_blocked_list_once_per_visit(cx: &mut TestAppCo
         h.drive();
         list(&mut h, providers.clone());
         h.session.update(&mut h.vcx, |s, cx| {
-            s.last_error = Some("before".to_owned());
+            s.set_last_error_for_test(Some("before".to_owned()));
             s.open_settings(SettingsPage::AddAccount(None), cx);
         });
         assert_eq!(reads_the_list(&mut h), reads, "{providers:?}");
@@ -731,7 +731,7 @@ fn compare_and_provider_pages_read_an_unloaded_provider_list_once_per_visit(
             h.drive();
             list(&mut h, providers.clone());
             h.session.update(&mut h.vcx, |s, cx| {
-                s.last_error = Some("before".to_owned());
+                s.set_last_error_for_test(Some("before".to_owned()));
                 s.open_settings(page.clone(), cx);
             });
             assert_eq!(reads_the_list(&mut h), reads, "{page:?}: {providers:?}");

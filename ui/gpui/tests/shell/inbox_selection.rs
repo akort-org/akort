@@ -70,7 +70,7 @@ fn selected(vcx: &mut VisualTestContext) -> Option<String> {
 /// Presses the confirm chord and counts what reached the backend, refusals included.
 fn confirm(session: &Entity<DesktopSession>, vcx: &mut VisualTestContext) -> usize {
     let before = session.read_with(vcx, |s, _| s.store.snapshot().receipts.len());
-    session.update(vcx, |s, _| s.last_error = None);
+    session.update(vcx, |s, _| s.clear_last_error());
     vcx.simulate_keystrokes("ctrl-enter");
     let rt = session.read_with(vcx, |s, _| s.rt.clone());
     for _ in 0..20 {

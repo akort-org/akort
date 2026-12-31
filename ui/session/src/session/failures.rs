@@ -128,6 +128,10 @@ pub(super) fn client_error_failure(
 }
 
 impl DesktopSession {
+    pub fn clear_last_error(&mut self) {
+        self.last_error = None;
+    }
+
     /// The one entry point for failures: sets the inline error, writes the log and decides on the toast.
     pub fn report_failure(&mut self, failure: Failure, cx: &mut Context<Self>) {
         self.report_failure_at(failure, chrono::Utc::now().timestamp_millis(), cx);

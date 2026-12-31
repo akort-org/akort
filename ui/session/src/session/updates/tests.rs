@@ -414,7 +414,9 @@ fn a_read_that_changes_nothing_keeps_other_errors_and_does_not_notify(cx: &mut T
     let (rt, session, control, store) = setup(cx);
     session.update(cx, |s, cx| s.refresh_update_status(cx));
     settle(cx, &rt);
-    session.update(cx, |s, _| s.last_error = Some("send: offline".into()));
+    session.update(cx, |s, _| {
+        s.set_last_error_for_test(Some("send: offline".into()));
+    });
     let notified = Arc::new(AtomicUsize::new(0));
     let seen = notified.clone();
     let _watch = cx.update(|cx| {

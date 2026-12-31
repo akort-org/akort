@@ -87,7 +87,7 @@ fn a_failed_launch_keeps_the_draft_after_the_user_left_home(cx: &mut TestAppCont
     session.update(&mut vcx, |s, cx| {
         assert!(s.settings_open && s.active_mission_id.is_empty());
         assert_eq!(s.toasts.last().map(|t| t.kind), Some(ToastKind::Error));
-        assert_eq!(composer_error(cx), s.last_error);
+        assert_eq!(composer_error(cx).as_deref(), s.last_error.as_deref());
     });
     assert_eq!(draft(&mut vcx), "Keep this draft");
 }

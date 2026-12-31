@@ -662,7 +662,7 @@ fn shadow_local_account_login_dispatches_rpc_surfaces_status_and_errors_honestly
         .read_with(&h.vcx, |s, _| s.snapshot.accounts.len());
 
     h.session.update(&mut h.vcx, |s, cx| {
-        s.last_error = Some("unbind tab: unrelated error".to_owned());
+        s.set_last_error_for_test(Some("unbind tab: unrelated error".to_owned()));
         trigger_local_account_login(s, "src-cli-local", "claude", None, None, cx);
         let mut snap = (*s.snapshot).clone();
         let mut receipts = (*snap.receipts).clone();
@@ -762,7 +762,7 @@ fn shadow_add_source_notice_resolves_and_does_not_borrow_unrelated_session_error
     let session_id = h.session.entity_id();
     reset_add_source_submission_state(session_id);
     h.session.update(&mut h.vcx, |s, cx| {
-        s.last_error = Some("unbind tab: unrelated error".to_owned());
+        s.set_last_error_for_test(Some("unbind tab: unrelated error".to_owned()));
         submit_add_account_source(s, valid_local_draft("src-f876-ok", "f876-up"), 0, cx);
     });
     assert!(matches!(

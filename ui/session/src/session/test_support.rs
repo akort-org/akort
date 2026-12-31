@@ -68,4 +68,9 @@ impl DesktopSession {
         self.keep_host_row(request_id, row);
         cx.notify();
     }
+
+    #[doc(hidden)]
+    pub fn set_last_error_for_test(&mut self, error: Option<String>) {
+        self.last_error = error;
+    }
 }

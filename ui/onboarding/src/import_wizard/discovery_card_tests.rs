@@ -327,7 +327,11 @@ fn a_held_source_disables_its_preview_button(cx: &mut TestAppContext) {
     setup.click_and_answer(PREVIEW);
     let error = |setup: &mut Setup| {
         let live = &setup.live;
-        live.update(&mut setup.vcx, |s, _| s.last_error.take())
+        live.update(&mut setup.vcx, |s, _| {
+            let error = s.last_error.clone();
+            s.clear_last_error();
+            error
+        })
     };
     assert!(error(&mut setup).is_some_and(|e| e.contains("host down")));
     setup.live.update(&mut setup.vcx, |s, _| {

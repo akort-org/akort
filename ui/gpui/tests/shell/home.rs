@@ -193,7 +193,7 @@ fn a_rejected_launch_keeps_the_draft_and_says_why(cx: &mut TestAppContext) {
     settle(&session, &mut vcx, |s| !s.new_thread_submitting);
     let error = session.update(&mut vcx, |s, cx| {
         assert_eq!(s.visible_management(), HOME);
-        assert_eq!(composer_error(cx), s.last_error);
+        assert_eq!(composer_error(cx).as_deref(), s.last_error.as_deref());
         composer_error(cx)
     });
     assert!(error.is_some_and(|message| !message.is_empty()));

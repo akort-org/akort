@@ -388,7 +388,7 @@ fn idle_auto_delivery_and_atomic_draft_citation_clearing(cx: &mut TestAppContext
     let running = open_inline(&mut h, AGENT_EVENTS);
     set_mode(&mut h, &running.thread_id, Mode::Queue);
     attach_quote(&mut h, &running.thread_id, "m-run", "running quote");
-    h.session.update(&mut h.vcx, |s, _| s.last_error = None);
+    h.session.update(&mut h.vcx, |s, _| s.clear_last_error());
     set_draft(&mut h, &running.thread_id, "/clear");
     send_inline(&mut h, &running, "/clear", false);
     pump_until(&mut h, |s| s.last_error.is_some());
@@ -468,13 +468,13 @@ fn restart_and_steer_toggle_dispatches_steer_or_restart(cx: &mut TestAppContext)
     let turn0 = pump_text(&mut h, rt, "Live steer 1").turn_id;
     send_inline(&mut h, &running, "Live steer 2", true);
     assert_eq!(pump_text(&mut h, rt, "Live steer 2").turn_id, turn0);
-    h.session.update(&mut h.vcx, |s, _| s.last_error = None);
+    h.session.update(&mut h.vcx, |s, _| s.clear_last_error());
     send_inline(&mut h, &idle, "Idle live steer fails", true);
     pump_until(&mut h, |s| s.last_error.is_some());
 
     h.session.update(&mut h.vcx, |s, cx| {
         s.composer_steer_native = false;
-        s.last_error = None;
+        s.clear_last_error();
         cx.notify();
     });
     assert_eq!(mode(&h), Mode::Restart);

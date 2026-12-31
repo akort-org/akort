@@ -77,7 +77,7 @@ fn each_constructor_has_exactly_its_effects(cx: &mut TestAppContext) {
 fn a_failure_can_leave_the_inline_error_alone(cx: &mut TestAppContext) {
     let session = quiet_session(cx);
     session.update(cx, |s, cx| {
-        s.last_error = Some("before".to_owned());
+        s.set_last_error_for_test(Some("before".to_owned()));
         let failure = Failure {
             inline_error: false,
             toast: FailureToast::None,
