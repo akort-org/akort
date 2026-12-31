@@ -418,6 +418,28 @@ fn a_child_file_with_another_identity_makes_its_thread_drift() {
 }
 
 #[test]
+fn a_file_that_grew_leaves_the_others_their_identity_reads() {
+    let mut source = Source::new("nest-grown");
+    let mut kept_back = 0;
+    let nested = source.map.roots.get_mut("thread:r").unwrap();
+    for child in &mut nested.children {
+        let text = fs::read_to_string(source.root.join(&child.rel_path)).unwrap();
+        let first = text.lines().next().unwrap().len() as u64 + 1;
+        child.head.identity_bytes = first;
+        kept_back += first;
+    }
+    source.write("a", "a", "r", &["more"; 2_000]);
+    let session = LoadedThreadTurns::default();
+    let mut loaded = BTreeMap::from([("thread:r".to_owned(), session)]);
+    let dir = Dir::open(&source.root).unwrap();
+    let kind = SourceKind::Codex;
+    load::load_trees_within(kept_back, kind, &dir, &source.map, &Lines, &mut loaded);
+    let tree = loaded["thread:r"].tree.as_deref().expect("a tree");
+    let ids: Vec<&str> = agents(tree).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, ["a", "b", "c"]);
+}
+
+#[test]
 fn a_child_keeps_its_newest_messages_within_its_share() {
     let source = Source::new("nest-share");
     let many: Vec<String> = (0..50).map(|n| format!("m{n}")).collect();

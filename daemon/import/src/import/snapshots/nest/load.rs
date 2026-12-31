@@ -51,6 +51,17 @@ pub(in crate::import::snapshots) fn load_trees(
     format: &impl ChildFormat,
     loaded: &mut BTreeMap<String, LoadedThreadTurns>,
 ) {
+    load_trees_within(MAX_LOAD_BYTES, source, dir, children, format, loaded);
+}
+
+pub(super) fn load_trees_within(
+    max_bytes: u64,
+    source: SourceKind,
+    dir: &Dir,
+    children: &ChildMap,
+    format: &impl ChildFormat,
+    loaded: &mut BTreeMap<String, LoadedThreadTurns>,
+) {
     let selected = loaded.keys().filter_map(|path| children.roots.get(path));
     let selected: Vec<&Child> = selected.flat_map(|nested| &nested.children).collect();
     // Over all kept children, not only the selected ones, as for Umcode.
@@ -60,7 +71,7 @@ pub(in crate::import::snapshots) fn load_trees(
         source,
         dir,
         format,
-        budget: ReadBudget::new(MAX_LOAD_BYTES),
+        budget: ReadBudget::new(max_bytes),
         identity_bytes: selected.iter().map(|child| child.head.identity_bytes).sum(),
         files_left: selected.len(),
         max_turns: share.turns,
@@ -143,15 +154,17 @@ impl<F: ChildFormat> Loader<'_, F> {
 
     /// Every transcript may read an equal part of what the identities leave, so no file starves a later one.
     fn read(&mut self, child: &Child) -> Read {
-        self.identity_bytes = self
-            .identity_bytes
-            .saturating_sub(child.head.identity_bytes);
         let files = self.files_left.max(1) as u64;
         self.files_left = self.files_left.saturating_sub(1);
+        let spare = self.budget.left().saturating_sub(self.identity_bytes) / files;
+        let own = child.head.identity_bytes;
+        self.identity_bytes = self.identity_bytes.saturating_sub(own);
         let Ok(file) = SessionFile::open(self.dir, &child.rel_path) else {
             return Read::Missing;
         };
-        let Ok(mut records) = self.budget.open(&file, MAX_HEAD_BYTES) else {
+        // A file that grew is read further ahead, which must not use what others need.
+        let head_bytes = MAX_HEAD_BYTES.min(own.saturating_add(spare));
+        let Ok(mut records) = self.budget.open(&file, head_bytes) else {
             return Read::Missing;
         };
         match self.format.recheck(&mut records, child) {

@@ -380,11 +380,34 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// True for a tag between two equal quotes or backticks: the text mentions it, and it is no markup.
-fn is_quoted(bytes: &[u8], start: usize, end: usize) -> bool {
-    start > 0
-        && matches!(bytes[start - 1], b'`' | b'\'' | b'"')
-        && bytes.get(end) == Some(&bytes[start - 1])
+/// The quotations open at one place of a line, scanned in either direction.
+#[derive(Default)]
+struct Quotes {
+    backtick: bool,
+    double: bool,
+}
+
+impl Quotes {
+    fn pass(&mut self, byte: u8) {
+        match byte {
+            b'`' => self.backtick = !self.backtick,
+            b'"' => self.double = !self.double,
+            b'\n' => *self = Self::default(),
+            _ => {}
+        }
+    }
+
+    /// True for a tag that is a whole quotation: the text mentions it, and it is no markup. The marks
+    /// beside it are not enough, since they can end one quotation and begin another.
+    fn hold(&self, bytes: &[u8], start: usize, end: usize) -> bool {
+        let before = start.checked_sub(1).map(|at| bytes[at]);
+        let is_open = match before {
+            Some(b'`') => self.backtick,
+            Some(b'"') => self.double,
+            _ => false,
+        };
+        is_open && bytes.get(end).copied() == before
+    }
 }
 
 /// The balanced end of a block. A first close alone may belong to a block inside a cut one.
@@ -399,15 +422,17 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
     }
     let bytes = s.as_bytes();
     let mut depth: usize = 1;
+    let mut quotes = Quotes::default();
     let mut i = body_start;
     while i < bytes.len() {
         if bytes[i] != b'<' {
+            quotes.pass(bytes[i]);
             i += 1;
             continue;
         }
         if let Some((name, close_end)) = parse_close_tag(s, i)
             && name == open.name
-            && !is_quoted(bytes, i, close_end)
+            && !quotes.hold(bytes, i, close_end)
         {
             depth -= 1;
             if depth == 0 {
@@ -423,7 +448,7 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
         if let Some(nested) = parse_open_tag(s, i)
             && nested.name == open.name
             && let Some(nested_end) = nested.end
-            && !is_quoted(bytes, i, nested_end)
+            && !quotes.hold(bytes, i, nested_end)
         {
             if !nested.self_closing {
                 depth += 1;
@@ -458,15 +483,17 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
     }
     let close_start = i - 2;
     let mut depth: usize = 1;
+    let mut quotes = Quotes::default();
     let mut pos = close_start;
     while pos > 0 {
         pos -= 1;
         if bytes[pos] != b'<' {
+            quotes.pass(bytes[pos]);
             continue;
         }
         if let Some((close_name, close_end)) = parse_close_tag(s, pos)
             && close_name == name
-            && !is_quoted(bytes, pos, close_end)
+            && !quotes.hold(bytes, pos, close_end)
         {
             depth += 1;
             continue;
@@ -476,7 +503,7 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
             && !open.self_closing
             && open
                 .end
-                .is_some_and(|end| end <= close_start && !is_quoted(bytes, pos, end))
+                .is_some_and(|end| end <= close_start && !quotes.hold(bytes, pos, end))
         {
             depth -= 1;
             if depth == 0 {
