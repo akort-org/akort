@@ -1,8 +1,9 @@
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
-use super::agent_state::{agent_target, refresh_mission, set_agent_state};
+use super::agent_state::{agent_target, refresh_mission};
 use super::close_sends::close_unsettled_sends;
+use super::completion;
 use super::intents::{CancelOutboxPayload, cancel_intent_key};
 use super::owner_recovery::drop_owner_recovery;
 use crate::error::{invalid, issue, not_found};
@@ -44,7 +45,7 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
     if !live {
         return Ok(false);
     }
-    set_agent_state(tx, agent_id, AgentState::Stopped)?;
+    completion::finish(tx, agent_id, AgentState::Stopped, None)?;
     let held: Vec<v1::QueueItem> = tx
         .rows::<v1::QueueItem>()
         .values()

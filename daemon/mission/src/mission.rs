@@ -18,9 +18,12 @@ mod attachments;
 mod auto_pin;
 pub mod blockers;
 mod browser_grants;
+mod child_results;
 pub mod citations;
 mod claim;
 mod close_sends;
+#[doc(hidden)]
+pub mod completion;
 pub mod control;
 mod create;
 pub mod delivery;

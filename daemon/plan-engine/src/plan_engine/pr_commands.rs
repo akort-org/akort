@@ -8,7 +8,8 @@ use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::ledger::node_target;
 use crate::mission::watchers::insert_cursor;
 use crate::mission::{
-    bump, mission_of_agent, refresh_mission, required, revision, set_agent_state, target,
+    bump, completion, mission_of_agent, refresh_mission, required, revision, set_agent_state,
+    target,
 };
 use crate::staging::{STAGED_BATCH_KIND, read_sealed};
 use crate::state::ref_id;
@@ -126,12 +127,11 @@ pub fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
             insert_cursor(tx, "watcher-prs", &rule_id, watcher.generation)?;
         }
         tx.put(watcher);
-        let next_state = if any_watched {
-            v1::AgentState::Waiting
+        if any_watched {
+            set_agent_state(tx, &agent_id, v1::AgentState::Waiting)?;
         } else {
-            v1::AgentState::Stopped
-        };
-        set_agent_state(tx, &agent_id, next_state)?;
+            completion::finish(tx, &agent_id, v1::AgentState::Stopped, None)?;
+        }
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
             refresh_mission(tx, &mission_id);
         }

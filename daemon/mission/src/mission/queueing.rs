@@ -3,6 +3,7 @@
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
+use super::completion::{self, Cause};
 use super::start_gate::{Start, start_waits};
 use super::{MAX_QUEUE_PREVIEW, bump, mission_of_agent, thread_agent, truncate_utf8};
 use crate::error::{Rejection, invalid, issue, not_found};
@@ -29,7 +30,8 @@ pub(super) fn put_item(
     message: v1::Ref,
     full_text: &str,
     send_meta: QueuedSendMeta,
-) -> Option<v1::Ref> {
+) -> Result<Option<v1::Ref>, Rejection> {
+    completion::reopen(tx, &ref_id(&agent.r#ref), Cause::Message)?;
     let id = tx.next_id("queue");
     let item = v1::QueueItem {
         r#ref: Some(tx.make_ref("queue", &id, 1)),
@@ -44,7 +46,7 @@ pub(super) fn put_item(
     let result = item.r#ref.clone();
     tx.internal().queued_send_meta.insert(id, send_meta);
     tx.put(item);
-    result
+    Ok(result)
 }
 
 /// Claims a queue item for the intent that will deliver it. No other code sets a `claim_id`, and this asks the start
@@ -77,8 +79,7 @@ pub(crate) fn park_spawn_task(
 ) -> Result<(), Rejection> {
     let (agent, stored_target) = thread_agent(tx, child)?;
     let full_text = read_sealed_text(tx, &message, &stored_target)?;
-    put_item(tx, &agent, message, &full_text, QueuedSendMeta::default());
-    Ok(())
+    put_item(tx, &agent, message, &full_text, QueuedSendMeta::default()).map(drop)
 }
 
 /// The send options of a queue item; an item without them is corrupt, never one to skip.

@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{DaemonError, Rejection, issue};
 use crate::harness::session_store::{self as store, HandleState, SessionHandle};
+use crate::mission::completion::Cause;
 use crate::mission::{mission_of_agent, pause_phase, restart_seeded_in_tx};
 pub use crate::session::FRESH_CHECKPOINT_PREFIX;
 use crate::storage::Tx;
@@ -393,7 +394,15 @@ pub fn commit(
             artifact_id: artifact_ref.as_ref().map(|r| r.id.clone()),
             covered_to: committed,
         });
-        restart_seeded_in_tx(tx, agent_id.to_owned(), policy, None, None, seed)?;
+        restart_seeded_in_tx(
+            tx,
+            agent_id.to_owned(),
+            policy,
+            None,
+            None,
+            seed,
+            Cause::System,
+        )?;
     }
     Ok(Committed { artifact_ref })
 }

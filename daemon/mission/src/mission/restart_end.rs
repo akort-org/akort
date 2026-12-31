@@ -2,6 +2,7 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::completion::{self, DeliveryEnd};
 use super::envelope::{ENVELOPE_CLAIM, ENVELOPE_RETRY, ENVELOPE_ROTATION, with_envelope};
 use super::intents::{AgentOutboxReport, RestartEnvelopes};
 use super::settlement::{ClaimSettlement, fail_dispatched, finish_claim, requeue_claim};
@@ -89,7 +90,7 @@ pub fn fail_restart(
         rotation::abandon_in_tx(tx, &agent_id, rotation.rotation_gen);
     }
     crate::restart_keys::release_attempt_in_tx(tx, &agent_id, &s.intent_key);
-    if !fail_dispatched(tx, s, reason, None)? {
+    if !fail_dispatched(tx, s, reason.clone(), None)? {
         return Ok(RestartEnd::Moved);
     }
     let pin_generation = tx
@@ -97,17 +98,18 @@ pub fn fail_restart(
         .map(|pin| pin.generation)
         .unwrap_or_default();
     match settle_turn(tx, &agent_id, &turn_id, turn_generation, pin_generation) {
-        Ok(_) => Ok(RestartEnd::Failed),
+        Ok(_) => {}
         Err(rejection)
             if [IssueCode::StaleTurn, IssueCode::OwnershipUncertain]
                 .iter()
                 .any(|code| rejection.issue().code == Some(*code as i32)) =>
         {
             waves::continue_after_failure(tx, &agent_id)?;
-            Ok(RestartEnd::Failed)
         }
-        Err(rejection) => Err(rejection),
+        Err(rejection) => return Err(rejection),
     }
+    completion::on_delivery_ended(tx, &agent_id, DeliveryEnd::RestartFailed { reason })?;
+    Ok(RestartEnd::Failed)
 }
 
 /// T10's one retry: done here plus `<key>:r1` carrying the origin and progress; `None` when the rotation it

@@ -156,7 +156,7 @@ async fn wave_finished_records_success_when_satisfied_and_warning_otherwise() {
     store
         .run(|writer| {
             writer.internal(|tx| {
-                crate::mission::set_agent_state(tx, "child-ok", AgentState::Done)?;
+                crate::mission::completion::finish(tx, "child-ok", AgentState::Done, None)?;
                 Ok(())
             })
         })
@@ -189,7 +189,7 @@ async fn wave_finished_records_success_when_satisfied_and_warning_otherwise() {
     store
         .run(|writer| {
             writer.internal(|tx| {
-                crate::mission::set_agent_state(tx, "child-fail", AgentState::Failed)?;
+                crate::mission::completion::finish(tx, "child-fail", AgentState::Failed, None)?;
                 Ok(())
             })
         })
@@ -251,7 +251,7 @@ async fn evaluating_a_finished_wave_twice_records_one_row() {
     store
         .run(|writer| {
             writer.internal(|tx| {
-                crate::mission::set_agent_state(tx, "child-1", AgentState::Done)?;
+                crate::mission::completion::finish(tx, "child-1", AgentState::Done, None)?;
                 Ok(())
             })
         })

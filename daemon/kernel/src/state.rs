@@ -144,10 +144,11 @@ pub struct TerminalResult {
     pub artifact_id: String,
 }
 
-/// Outcome of the agent's most recently settled turn.
+/// How the last settled turn ended; valid only while `turn_id` and `turn_generation` both match the current turn.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnEnd {
     pub turn_id: String,
+    pub turn_generation: u64,
     pub completed: bool,
     pub reason: Option<String>,
 }

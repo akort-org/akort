@@ -9,7 +9,7 @@ use super::accounts::MAX_RESUME_SELECTION;
 use super::pin::continue_turn;
 use crate::clock::{digest_hex, ts};
 use crate::error::{invalid, issue, not_found};
-use crate::mission::{mission_of_agent, pause_phase, refresh_mission, set_agent_state};
+use crate::mission::{completion, mission_of_agent, pause_phase, refresh_mission, set_agent_state};
 use crate::state::{account_health, account_status, agent_state};
 use crate::storage::Tx;
 
@@ -45,6 +45,8 @@ fn touch_batch(tx: &mut Tx, recovery_id: &str) {
     tx.put(batch);
 }
 
+const OUTAGE_PAUSE_REASON: &str = "paused after repeated outages";
+
 /// Retry budget exhausted: checkpoint-stop the leads as recovery-paused and publish their batch.
 #[doc(hidden)]
 pub fn recovery_pause(
@@ -59,7 +61,8 @@ pub fn recovery_pause(
         if tx.get::<v1::Agent>(lead_id).is_none() {
             return Err(not_found());
         }
-        set_agent_state(tx, lead_id, AgentState::Stopped)?;
+        let why = Some(OUTAGE_PAUSE_REASON.to_owned());
+        completion::finish(tx, lead_id, AgentState::Stopped, why)?;
         if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
             meta.recovery_paused = true;
         }

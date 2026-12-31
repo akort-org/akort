@@ -3,6 +3,7 @@ use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
 use super::close_sends::close_send;
+use super::completion::{self, DeliveryEnd};
 use super::intents::{AgentDispatchAction, ClaimedAgentIntent, SteerDraft};
 use super::safe_restart::end_unexecuted_safe_restart;
 use super::turn_state::start_turn;
@@ -196,6 +197,7 @@ pub fn settle_dispatched(
     {
         close_send(tx, &s.intent_key, true, "stale")?;
         waves::continue_after_failure(tx, &s.agent_id)?;
+        completion::on_delivery_ended(tx, &s.agent_id, DeliveryEnd::Stale)?;
         return Ok(Dispatched::Settled);
     }
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
@@ -258,6 +260,13 @@ pub(super) fn fail_claim(
         return Ok(false);
     }
     let agent_id = s.agent_id.clone();
+    // Only a Send ends here: a Steer gives its draft back, and `fail_restart` reports a restart's end.
+    let ended = s.started_turn.is_some().then(|| match failure.code {
+        Some(code) if code == IssueCode::StaleTurn as i32 => DeliveryEnd::Stale,
+        _ => DeliveryEnd::Refused {
+            reason: delivery::undelivered_reason(&failure, shown).to_owned(),
+        },
+    });
     // A failed restart's turn is settled right after, and that settlement retries.
     let retries = s.restart_turn.is_none();
     let from_queue = s.promoted_item_id.is_some();
@@ -305,6 +314,9 @@ pub(super) fn fail_claim(
         waves::continue_after_failure(tx, &agent_id)?;
     }
     blockers::capacity_freed(tx, &agent_id);
+    if let Some(ended) = ended {
+        completion::on_delivery_ended(tx, &agent_id, ended)?;
+    }
     Ok(true)
 }
 

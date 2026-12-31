@@ -76,7 +76,7 @@ async fn repair(daemon: &AkortDaemon, account: &str, status: v1::AccountLifecycl
 
 async fn member_ends(daemon: &AkortDaemon, state: AgentState) {
     host(daemon, move |tx| {
-        akort_daemon_mission::mission::set_agent_state(tx, MEMBER, state).map(drop)
+        akort_daemon_mission::mission::completion::finish(tx, MEMBER, state, None).map(drop)
     })
     .await;
 }

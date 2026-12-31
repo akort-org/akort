@@ -5,6 +5,7 @@ use prost::Message;
 use super::agent_state::{agent_target, refresh_mission, set_agent_state};
 use super::citations;
 use super::close_sends::close_unsettled_sends;
+use super::completion::{self, Cause};
 use super::envelope::{ENVELOPE_ROTATION, encode_intent, with_envelope};
 use super::intents::{AgentOutboxPayload, RestartRotation, restart_intent_key};
 use super::owner_recovery::repin_after_stop;
@@ -20,7 +21,14 @@ pub fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision
     // Unknown agent wins over a bad policy, as before the restart_in_tx split.
     tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
     let policy: v1::ContextPolicy = enum_field("context_policy", request.context_policy)?;
-    restart_in_tx(tx, agent_id, policy, None, request.meta.as_ref())
+    restart_in_tx(
+        tx,
+        agent_id,
+        policy,
+        None,
+        request.meta.as_ref(),
+        Cause::Message,
+    )
 }
 
 pub(crate) fn restart_in_tx(
@@ -29,8 +37,9 @@ pub(crate) fn restart_in_tx(
     policy: v1::ContextPolicy,
     rotation: Option<RestartRotation>,
     meta: Option<&v1::CommandMeta>,
+    cause: Cause,
 ) -> Decision {
-    restart_seeded_in_tx(tx, agent_id, policy, rotation, meta, None)
+    restart_seeded_in_tx(tx, agent_id, policy, rotation, meta, None, cause)
 }
 
 pub(crate) fn restart_seeded_in_tx(
@@ -40,6 +49,7 @@ pub(crate) fn restart_seeded_in_tx(
     rotation: Option<RestartRotation>,
     meta: Option<&v1::CommandMeta>,
     seed: Option<crate::handoff::RestartSeed>,
+    cause: Cause,
 ) -> Decision {
     let agent = tx
         .get::<v1::Agent>(&agent_id)
@@ -52,6 +62,7 @@ pub(crate) fn restart_seeded_in_tx(
     {
         return Err(issue(IssueCode::GateBlocked));
     }
+    completion::reopen(tx, &agent_id, cause)?;
     close_unsettled_sends(tx, &agent_id, "restart")?;
     repin_after_stop(tx, &agent_id)?;
     let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;

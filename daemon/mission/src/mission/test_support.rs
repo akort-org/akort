@@ -20,7 +20,14 @@ pub fn restart_in_tx(
     rotation: Option<RestartRotation>,
     meta: Option<&v1::CommandMeta>,
 ) -> Decision {
-    super::restart_in_tx(tx, agent_id, policy, rotation, meta)
+    super::restart_in_tx(
+        tx,
+        agent_id,
+        policy,
+        rotation,
+        meta,
+        super::completion::Cause::Message,
+    )
 }
 
 #[doc(hidden)]

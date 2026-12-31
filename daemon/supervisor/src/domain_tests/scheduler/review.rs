@@ -201,7 +201,9 @@ async fn replaced_reviewer_cannot_submit_for_its_slot() {
     let old = submit_spawn(&daemon, spawn()).await.result.expect("old").id;
     let done = old.clone();
     daemon
-        .host(move |tx| akort_daemon_mission::mission::set_agent_state(tx, &done, AgentState::Done))
+        .host(move |tx| {
+            akort_daemon_mission::mission::completion::finish(tx, &done, AgentState::Done, None)
+        })
         .await
         .expect("host")
         .expect("mark done");

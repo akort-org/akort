@@ -1,7 +1,8 @@
 use akort_proto::v1;
-use akort_proto::v1::AgentState;
+use akort_proto::v1::{AgentState, IssueCode};
 
 use super::{blockers, waves};
+use crate::error::issue;
 use crate::ledger::{bump, mission_of_agent, required, revision, target};
 use crate::state::agent_state;
 use crate::storage::Tx;
@@ -35,12 +36,17 @@ pub fn refresh_mission(tx: &mut Tx, mission_id: &str) {
     }
 }
 
+/// Writes a state of a live agent; `Done`, `Failed` and `Stopped` are refused, only `completion::finish` writes them.
 #[doc(hidden)]
 pub fn set_agent_state(
     tx: &mut Tx,
     agent_id: &str,
     state: AgentState,
 ) -> Result<Option<u64>, crate::error::Rejection> {
+    if waves::is_terminal(Some(state)) {
+        tracing::error!(%agent_id, ?state, "an ending bypassed completion::finish; refused");
+        return Err(issue(IssueCode::Unsupported));
+    }
     let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(None);
     };
@@ -58,12 +64,6 @@ pub fn set_agent_state(
     }
     let rev = bump(&mut agent.r#ref);
     tx.put(agent);
-    if matches!(
-        state,
-        AgentState::Done | AgentState::Failed | AgentState::Stopped
-    ) {
-        waves::on_member_terminal(tx, agent_id)?;
-    }
     if stops_running {
         blockers::capacity_freed(tx, agent_id);
     }

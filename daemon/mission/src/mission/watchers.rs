@@ -7,6 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
 use super::agent_state::{refresh_mission, set_agent_state};
+use super::completion;
 use super::threads::non_empty;
 use super::waves::{enqueue_system_wake, inbox_holds, withdraw_system_wake};
 use super::{bump, mission_of_agent, watchers};
@@ -617,10 +618,6 @@ pub fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decision {
         .ok_or_else(not_found)?;
     let rule_id = ref_id(&watcher.rule_ref);
     let agent_id = watcher.root_id.clone();
-    let next_state = match action {
-        v1::WatcherAction::Enable => AgentState::Waiting,
-        v1::WatcherAction::Disable | v1::WatcherAction::Remove => AgentState::Stopped,
-    };
     let (rev, result) = if action == v1::WatcherAction::Remove {
         tx.remove::<v1::Watcher>(&watcher_id);
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty())
@@ -657,7 +654,12 @@ pub fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decision {
         (rev, result)
     };
     watchers::on_set_watcher(tx, &watcher_id, action)?;
-    set_agent_state(tx, &agent_id, next_state)?;
+    match action {
+        v1::WatcherAction::Enable => set_agent_state(tx, &agent_id, AgentState::Waiting)?,
+        v1::WatcherAction::Disable | v1::WatcherAction::Remove => {
+            completion::finish(tx, &agent_id, AgentState::Stopped, None)?
+        }
+    };
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
         refresh_mission(tx, &mission_id);
     }

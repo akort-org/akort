@@ -13,6 +13,7 @@ use crate::clock::ts;
 use crate::error::{Rejection, issue, not_found};
 use crate::harness::session_store::{HandleState, resume_fence};
 use crate::mission::citations::next_ordinal;
+use crate::mission::completion::Cause;
 use crate::mission::{RestartRotation, restart_in_tx};
 use crate::state::{
     ActiveAttempt, AgentMeta, DaemonState, RotationIntent, RotationState, agent_state,
@@ -639,6 +640,7 @@ fn apply_ready(tx: &mut Tx, agent_id: &str, restart: RestartRotation) -> Result<
         v1::ContextPolicy::Compact,
         Some(restart),
         None,
+        Cause::System,
     )?;
     let agent = tx
         .get::<v1::Agent>(agent_id)

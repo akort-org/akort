@@ -1,6 +1,7 @@
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
+use super::completion::{self, DeliveryEnd};
 use super::envelope::{
     ClaimRecord, ENVELOPE_CLAIM, ENVELOPE_PRE_RESERVATION, ENVELOPE_SAFE_RESTART,
     decode_claimed_intent, envelope, hold_undecodable, with_envelope,
@@ -192,6 +193,7 @@ pub fn revalidate_for_dispatch(
         finish_claim(tx, &intent_key, claim_generation, "done")?;
         waves::continue_after_failure(tx, &item.dispatch.agent_id)?;
         blockers::capacity_freed(tx, &item.dispatch.agent_id);
+        completion::on_delivery_ended(tx, &item.dispatch.agent_id, DeliveryEnd::NothingToSay)?;
         return Ok(Ok(None));
     }
     Ok(Ok(Some(item)))

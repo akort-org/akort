@@ -10,7 +10,9 @@ use super::{
 };
 use crate::error::Rejection;
 use crate::routing::governance::GovernanceError;
-use crate::state::{ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason};
+use crate::state::{
+    ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason, TurnEnd,
+};
 use crate::storage::Tx;
 
 /// The cumulative total a runtime thread had counted when an attempt ended.
@@ -133,9 +135,17 @@ pub(super) fn settle_in_tx(
         pin_generation,
     )?;
     mark_unanswered(tx, agent_id, attempt, terminal)?;
-    if let Some(active) = clear_attempt_in_tx(tx, agent_id, |active| {
+    let end = TurnEnd {
+        turn_id: attempt.turn_id.clone(),
+        turn_generation: attempt.turn_generation,
+        completed: terminal.completed,
+        reason: unanswered_reason(tx, agent_id, terminal),
+    };
+    let cleared = clear_attempt_in_tx(tx, agent_id, |active| {
         active.intent_key == attempt.intent_key
-    }) {
+    });
+    crate::mission::completion::on_attempt_settled(tx, agent_id, end)?;
+    if let Some(active) = cleared {
         crate::mission::rotation::arm_on_settle_in_tx(
             tx,
             agent_id,
@@ -156,22 +166,30 @@ pub(super) fn mark_unanswered(
     attempt: &TurnAttempt,
     terminal: &Terminal,
 ) -> Result<(), Rejection> {
+    match unanswered_reason(tx, agent_id, terminal) {
+        Some(reason) => {
+            crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, &reason)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Why a failed turn left nothing in the thread; `None` for any other turn.
+fn unanswered_reason(tx: &Tx, agent_id: &str, terminal: &Terminal) -> Option<String> {
     let harness = || {
         tx.get::<v1::Pin>(agent_id)
             .and_then(|pin| pin.route.as_ref())
             .map_or("the agent", |route| route.harness_key.as_str())
     };
-    let reason = match &terminal.unanswered {
-        None => return Ok(()),
-        Some(Unanswered::NotRun(why)) => why.to_string(),
-        Some(Unanswered::Failed {
+    Some(match terminal.unanswered.as_ref()? {
+        Unanswered::NotRun(why) => why.to_string(),
+        Unanswered::Failed {
             http_status: Some(status),
-        }) => format!("{} failed (HTTP {status})", harness()),
-        Some(Unanswered::Failed { http_status: None }) => {
+        } => format!("{} failed (HTTP {status})", harness()),
+        Unanswered::Failed { http_status: None } => {
             format!("{} failed before it answered", harness())
         }
-    };
-    crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, &reason)
+    })
 }
 
 /// The distinct models the provider reported; an empty model_key is an unreported field (see `CallUsage`), not an executed model.
@@ -226,7 +244,8 @@ pub(super) fn executed_model_blocked(
         if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
             meta.turn_settled = true;
         }
-        crate::mission::set_agent_state(tx, agent_id, v1::AgentState::Failed)?;
+        let why = Some(reason.clone());
+        crate::mission::completion::finish(tx, agent_id, v1::AgentState::Failed, why)?;
         if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), agent_id) {
             crate::mission::refresh_mission(tx, &mission_id);
         }

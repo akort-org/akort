@@ -10,7 +10,7 @@ use super::rollover::rollover;
 use crate::capacity::account_health_admits;
 use crate::error::{invalid, issue, not_found};
 use crate::mission::{
-    blockers, bump, enum_field, mission_of_agent, refresh_mission, revision, set_agent_state,
+    blockers, bump, completion, enum_field, mission_of_agent, refresh_mission, revision,
 };
 use crate::state::account_status;
 use crate::storage::{Accepted, Decision, Tx};
@@ -36,6 +36,8 @@ fn ensure_pins_turn_safe(tx: &Tx, pins: &[String]) -> Result<(), crate::error::R
     Ok(())
 }
 
+const NO_ACCOUNT_REASON: &str = "no account can run it";
+
 fn force_migrate_pins(
     tx: &mut Tx,
     pins: Vec<String>,
@@ -47,7 +49,8 @@ fn force_migrate_pins(
             .flatten()
             .is_none()
         {
-            set_agent_state(tx, &agent_id, AgentState::Stopped)?;
+            let why = Some(NO_ACCOUNT_REASON.to_owned());
+            completion::finish(tx, &agent_id, AgentState::Stopped, why)?;
             release_pin(tx, &agent_id, RouteEventKind::Stopped, reason)?;
         }
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {

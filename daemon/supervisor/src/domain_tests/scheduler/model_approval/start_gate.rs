@@ -196,8 +196,13 @@ pub(super) async fn end(daemon: &AkortDaemon, agent: &str, reason: Reason) {
         }
         Reason::Barrier => {
             host(daemon, |tx| {
-                akort_daemon_mission::mission::set_agent_state(tx, MEMBER, AgentState::Done)
-                    .map(drop)
+                akort_daemon_mission::mission::completion::finish(
+                    tx,
+                    MEMBER,
+                    AgentState::Done,
+                    None,
+                )
+                .map(drop)
             })
             .await;
         }

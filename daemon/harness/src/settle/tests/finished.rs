@@ -396,7 +396,7 @@ async fn lead_settling_after_its_wave_gives_one_thread_finished() {
     })
     .await;
     rig.host_ok(|tx| {
-        crate::mission::set_agent_state(tx, "child-wave", v1::AgentState::Done).map(|_| ())
+        crate::mission::completion::finish(tx, "child-wave", v1::AgentState::Done, None).map(|_| ())
     })
     .await;
     assert_eq!(

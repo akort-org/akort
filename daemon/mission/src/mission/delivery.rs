@@ -9,6 +9,7 @@ use super::citations::{
     format_turn_payload, from_queued_citations, next_ordinal, put_owner_item, to_queued_citations,
     validate_send_request_in_tx,
 };
+use super::completion::{self, Cause};
 use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
 use super::start_gate::{Start, StartWait, start_waits, waits_for_wave};
 use super::{
@@ -291,7 +292,7 @@ fn enqueue_queued_send(
         fresh_context: request.fresh_context,
         attachments: encode_queued_attachments(&attachments),
     };
-    let result = put_item(tx, agent, message, &full_text, send_meta);
+    let result = put_item(tx, agent, message, &full_text, send_meta)?;
     let agent_id = ref_id(&agent.r#ref);
     super::title::reserve_auto_title_in_tx(tx, &agent_id, result.as_ref(), &full_text);
     Ok(Accepted::completed(1, result))
@@ -360,6 +361,7 @@ fn dispatch_send_body(
     origin: SendOrigin,
 ) -> Decision {
     let agent_id = ref_id(&agent.r#ref);
+    completion::reopen(tx, &agent_id, Cause::Message)?;
     let owner_id = |tx: &mut Tx| {
         tx.request_id
             .map(str::to_owned)
@@ -607,6 +609,20 @@ fn current_turn(tx: &Tx, agent_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Why a Send never ran, in the words the Owner sees.
+pub(super) fn undelivered_reason<'a>(failure: &'a v1::Issue, shown: Option<&'a str>) -> &'a str {
+    let provider_reason = failure
+        .provider
+        .as_ref()
+        .map(|provider| provider.reason_code.as_str())
+        .filter(|reason| !reason.is_empty());
+    match shown.or(provider_reason) {
+        Some(reason) => truncate_utf8(reason, MAX_UNDELIVERED_REASON),
+        None if failure.code == Some(IssueCode::StaleTurn as i32) => STALE_SEND_REASON,
+        None => "the daemon gave no reason.",
+    }
+}
+
 /// Tells the Owner, in the thread, that a Send they saw accepted never ran; `shown` replaces a reason in a provider's words.
 pub(super) fn mark_undelivered(
     tx: &mut Tx,
@@ -619,16 +635,7 @@ pub(super) fn mark_undelivered(
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(());
     };
-    let provider_reason = failure
-        .provider
-        .as_ref()
-        .map(|provider| provider.reason_code.as_str())
-        .filter(|reason| !reason.is_empty());
-    let reason = match shown.or(provider_reason) {
-        Some(reason) => truncate_utf8(reason, MAX_UNDELIVERED_REASON),
-        None if failure.code == Some(IssueCode::StaleTurn as i32) => STALE_SEND_REASON,
-        None => "the daemon gave no reason.",
-    };
+    let reason = undelivered_reason(failure, shown);
     put_marker(
         tx,
         &agent,

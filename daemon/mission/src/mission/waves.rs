@@ -5,7 +5,10 @@ use akort_proto::v1::{AgentState, IssueCode};
 use rusqlite::OptionalExtension;
 use sha2::Digest;
 
-use super::{AgentOutboxPayload, OUTBOX_KIND_SEND, bump, encode_intent, pause_phase};
+use super::completion::{self, Cause};
+use super::{
+    AgentOutboxPayload, OUTBOX_KIND_SEND, bump, child_results, encode_intent, pause_phase,
+};
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::state::{SystemWake, WaveMeta, agent_state, ref_id};
@@ -139,7 +142,7 @@ fn seal(tx: &mut Tx, mut wave: v1::Wave, required_count: u64) -> v1::Wave {
     wave
 }
 
-/// `set_agent_state` hook on Done/Failed/Stopped: evaluates the member's wave barrier.
+/// `completion::finish` hook on Done/Failed/Stopped: evaluates the member's wave barrier.
 pub fn on_member_terminal(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     let Some(wave_id) = tx
         .get::<v1::Agent>(agent_id)
@@ -229,6 +232,7 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
     };
     // Agents are never deleted, so a missing parent is corrupt state, not a parked wake.
     tx.get::<v1::Agent>(&wave.parent_id).ok_or_else(not_found)?;
+    child_results::consume_for_barrier(tx, wave_id)?;
     let results_ref = write_child_results(tx, &wave, outcome, &members);
     let receipt = v1::Receipt {
         client_request_id: format!("wave-wake:{wave_id}:{}", wave.generation),
@@ -271,7 +275,7 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
     Ok(())
 }
 
-fn is_terminal(state: Option<AgentState>) -> bool {
+pub(super) fn is_terminal(state: Option<AgentState>) -> bool {
     matches!(
         state,
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
@@ -416,6 +420,7 @@ pub(super) fn push_system_notice(
     text: String,
     attachment: Option<v1::Ref>,
 ) -> Result<bool, Rejection> {
+    completion::reopen(tx, agent_id, Cause::System)?;
     let agent = tx
         .get::<v1::Agent>(agent_id)
         .cloned()
