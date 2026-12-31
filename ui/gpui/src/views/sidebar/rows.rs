@@ -307,3 +307,7 @@ impl ContentMemo {
         content
     }
 }
+
+#[cfg(test)]
+#[path = "rows_tests.rs"]
+mod tests;

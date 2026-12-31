@@ -60,8 +60,9 @@ pub struct ThreadStatus {
     waiting: u64,
     needs_you: u64,
     queued: u64,
-    /// Zero while the row shows something else instead.
     done: u64,
+    failed: u64,
+    stopped: u64,
 }
 
 impl ThreadStatus {
@@ -70,13 +71,14 @@ impl ThreadStatus {
         let Some(c) = &mission.counts else {
             return Self::default();
         };
-        let is_quiet = c.running == 0 && c.waiting == 0 && c.needs_you == 0;
         Self {
             running: c.running,
             waiting: c.waiting,
             needs_you: c.needs_you,
             queued: c.queued,
-            done: if is_quiet { c.done } else { 0 },
+            done: c.done,
+            failed: c.failed,
+            stopped: c.stopped,
         }
     }
 
@@ -98,8 +100,14 @@ impl ThreadStatus {
     }
 
     #[doc(hidden)]
-    pub fn open_agents(self) -> u64 {
-        self.running + self.waiting + self.needs_you + self.queued
+    pub fn agent_count(self) -> u64 {
+        self.running
+            + self.waiting
+            + self.needs_you
+            + self.queued
+            + self.done
+            + self.failed
+            + self.stopped
     }
 
     #[doc(hidden)]
@@ -108,7 +116,10 @@ impl ThreadStatus {
             (self.running, "Running"),
             (self.waiting, "Waiting"),
             (self.needs_you, "Needs you"),
+            (self.queued, "Queued"),
+            (self.failed, "Failed"),
             (self.done, "Done"),
+            (self.stopped, "Stopped"),
         ];
         let parts: Vec<String> = counted
             .into_iter()
@@ -384,3 +395,6 @@ pub fn project_index(session: &DesktopSession) -> Arc<ProjectIndex> {
         index
     })
 }
+
+#[cfg(test)]
+mod tests;
