@@ -62,6 +62,15 @@ impl RootView {
                 this.setup_decided = session.update(cx, decide_setup);
             }
             this.model = RootModel::of(session.read(cx));
+            let switch_seq = session.read(cx).mission_switch_seq;
+            if this.mission_switch_seq != switch_seq {
+                this.mission_switch_seq = switch_seq;
+                this.shell_ui.update(cx, |ui, cx| {
+                    if ui.close_menus() {
+                        cx.notify();
+                    }
+                });
+            }
             cx.notify();
         });
         let observe_store =
@@ -102,6 +111,7 @@ impl RootView {
             s.main_window_id = Some(main_window_id);
             s.set_popout_opener(popout::open_popout_window);
             if std::mem::take(&mut s.capture_design_inspector) {
+                s.seed_design_capture();
                 open::open_design_inspector(s, None, cx);
             }
             if !s.projects_loaded {
@@ -110,6 +120,7 @@ impl RootView {
             decide_setup(s, cx)
         });
         let model = RootModel::of(session.read(cx));
+        let mission_switch_seq = session.read(cx).mission_switch_seq;
         let focus = cx.focus_handle();
         let palette_focus = cx.focus_handle();
         let overlay_focus = cx.focus_handle();
@@ -167,6 +178,7 @@ impl RootView {
             center_focus,
             prior_focus: None,
             focused_overlay: None,
+            mission_switch_seq,
             page_was_covered: false,
             drawn_model: model.clone(),
             model,

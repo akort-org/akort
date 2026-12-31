@@ -133,11 +133,11 @@ fn pages_that_draw_nothing_do_not_load_the_whole_thread(cx: &mut TestAppContext)
     let spawn = |_: u64| sized(0);
     while trigger(&mut screen).is_some() {
         pages += 1;
-        assert!(pages <= FILL_LIMIT);
+        assert!(pages <= PAGES_BY_ITSELF);
         screen.thread.prepend(1, spawn);
         screen.show();
     }
-    assert_eq!(pages, FILL_LIMIT);
+    assert_eq!(pages, PAGES_BY_ITSELF);
 }
 
 #[gpui::test]

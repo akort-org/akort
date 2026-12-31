@@ -1,10 +1,13 @@
 //! The review header: which design, its decision state, and the owner's actions.
 
+use super::actions::{action_button, render_actions};
+use super::block::{Situation, situation};
 use super::*;
 
-const NO_DESIGN: &str = "Attach a design first";
-
-fn gate_state_of(session: &DesktopSession, node_id: &str) -> Option<v1::DesignGateState> {
+pub(super) fn gate_state_of(
+    session: &DesktopSession,
+    node_id: &str,
+) -> Option<v1::DesignGateState> {
     session
         .design_gate(node_id)
         .and_then(|gate| gate.state)
@@ -33,24 +36,39 @@ fn gate_state_colors(state: Option<v1::DesignGateState>) -> (theme::Token, theme
     }
 }
 
-/// Every plan node with a design, titled for people.
-fn design_nodes(session: &DesktopSession) -> Vec<(String, String)> {
-    let snapshot = &session.snapshot;
-    let artifact_nodes = snapshot
-        .design_artifacts
-        .values()
-        .map(|artifact| &artifact.node_id)
-        .filter(|id| !id.is_empty());
-    let mut nodes: Vec<(String, String)> = Vec::new();
-    for id in snapshot.design_gates.keys().chain(artifact_nodes) {
-        if nodes.iter().any(|(known, _)| known == id) {
-            continue;
+/// What stops the step, from the list and from whatever is newer.
+pub(super) fn situation_of(session: &DesktopSession, node_id: &str) -> Situation {
+    let need = session.snapshot.design_gate_needs.get(node_id);
+    let gate = session.design_gate(node_id);
+    let artifact = match gate {
+        Some(gate) => gate.artifact.as_ref(),
+        None => active_design_artifact(session, node_id),
+    };
+    let has_design = artifact.is_some_and(|artifact| artifact.source.is_some());
+    situation(need, gate_state_of(session, node_id), has_design)
+}
+
+/// The state in a word or two; a decision that no longer counts does not show.
+fn pill(
+    situation: &Situation,
+    state: Option<v1::DesignGateState>,
+) -> (&'static str, (theme::Token, theme::Token)) {
+    use v1::DesignGateBlock as Block;
+    let warn = gate_state_colors(Some(v1::DesignGateState::Revise));
+    match situation.block {
+        Some(Block::NoDesign) => ("Needs a design", warn),
+        Some(Block::StepChanged) => ("Step changed", warn),
+        Some(Block::FilesChanged) => ("Files changed", warn),
+        Some(Block::RecordMismatch) => ("Attach again", warn),
+        Some(Block::AwaitingReview | Block::ChangesRequested) | None => {
+            let is_open = matches!(state, None | Some(v1::DesignGateState::Pending));
+            if is_open && !situation.has_design {
+                ("No design", gate_state_colors(None))
+            } else {
+                (gate_state_label(state), gate_state_colors(state))
+            }
         }
-        let title = snapshot.plan_nodes.get(id).and_then(|n| n.title.clone());
-        nodes.push((id.clone(), title.unwrap_or_else(|| id.clone())));
     }
-    nodes.truncate(8);
-    nodes
 }
 
 pub(super) fn feedback_input(cx: &mut Context<DesktopSession>) -> gpui::Entity<TextInput> {
@@ -59,161 +77,6 @@ pub(super) fn feedback_input(cx: &mut Context<DesktopSession>) -> gpui::Entity<T
         _ => "Give a reason",
     };
     ensure_design_input(GATE_INPUT_KEY, placeholder, false, cx)
-}
-
-/// A change request is about `shown`, unless text for an earlier revision is still in the field.
-fn open_feedback(
-    mode: GateFeedbackMode,
-    shown: Option<&ArtifactCacheKey>,
-    cx: &mut Context<DesktopSession>,
-) {
-    let ui = cx.default_global::<DesignInspectorUiState>();
-    ui.feedback_mode = Some(mode);
-    ui.last_status = None;
-    if mode == GateFeedbackMode::Revise {
-        let has_text = !feedback_input(cx).read(cx).text().trim().is_empty();
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        if !has_text || ui.feedback_artifact.is_none() {
-            ui.feedback_artifact = shown.cloned();
-        }
-    }
-    cx.notify();
-}
-
-/// `design-…` action button, or its disabled twin when `blocked` gives a reason.
-fn action_button(
-    id: &'static str,
-    label: &'static str,
-    blocked: Option<&'static str>,
-    enabled: impl FnOnce(&'static str, &'static str) -> gpui::Stateful<gpui::Div>,
-    on_click: impl Fn(&mut DesktopSession, &gpui::Window, &mut Context<DesktopSession>) + 'static,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<gpui::Div> {
-    match blocked {
-        Some(reason) => components::disabled_cta(id, label, reason),
-        None => enabled(id, label)
-            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| on_click(s, window, cx))),
-    }
-    .debug_selector(move || id.to_owned())
-}
-
-fn approve_button(
-    shown: Option<&ArtifactCacheKey>,
-    blocked: Option<&'static str>,
-    primary: bool,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Stateful<gpui::Div> {
-    let shown = shown.cloned();
-    let look = if primary {
-        components::primary_button
-    } else {
-        components::secondary_button
-    };
-    action_button(
-        "design-approve",
-        "Approve",
-        blocked,
-        look,
-        move |s, window, cx| {
-            let window = window.window_handle().window_id();
-            let result = match &shown {
-                Some(shown) => trigger_approve(s, shown, window, cx),
-                None => Err(NO_DESIGN),
-            };
-            if let Err(message) = result {
-                cx.default_global::<DesignInspectorUiState>().last_status =
-                    Some(message.to_owned());
-                cx.notify();
-            }
-        },
-        cx,
-    )
-}
-
-fn render_actions(
-    session: &DesktopSession,
-    node_id: &str,
-    shown: Option<&ArtifactCacheKey>,
-    cx: &mut Context<DesktopSession>,
-) -> gpui::Div {
-    let state = gate_state_of(session, node_id);
-    let waived = state == Some(v1::DesignGateState::Waived);
-    let approved = state == Some(v1::DesignGateState::Approved);
-    let busy_elsewhere = {
-        let ui = cx.default_global::<DesignInspectorUiState>();
-        ui.feedback_mode.is_some() || ui.pin_mode
-    };
-    let sending = decision::sending_block(node_id, cx);
-    let unreviewed = match shown {
-        Some(shown) => review::review_block(session, shown, cx),
-        None => Some(NO_DESIGN),
-    };
-    let unapprovable = match shown {
-        Some(shown) => approve_block(session, shown, cx),
-        None => Some(NO_DESIGN),
-    };
-    let outdated = unreviewed.filter(|reason| *reason == review::OUTDATED);
-    let approve_blocked = sending.or(outdated).or(if waived {
-        Some("Undo the skipped review to approve")
-    } else if approved {
-        Some("This design is already approved")
-    } else {
-        unapprovable
-    });
-    let feedback = |id, label, mode, blocked, look: fn(&'static str, &'static str) -> _| {
-        let shown = shown.cloned();
-        let open =
-            move |_: &mut DesktopSession, _: &gpui::Window, cx: &mut Context<DesktopSession>| {
-                open_feedback(mode, shown.as_ref(), cx);
-            };
-        (id, label, blocked, look, open)
-    };
-    let buttons = if waived {
-        vec![feedback(
-            "design-revoke-waiver",
-            "Review after all",
-            GateFeedbackMode::RevokeWaiver,
-            sending,
-            components::secondary_button,
-        )]
-    } else {
-        vec![
-            feedback(
-                "design-waive",
-                "Skip review",
-                GateFeedbackMode::Waive,
-                sending,
-                components::ghost_button,
-            ),
-            feedback(
-                "design-revise",
-                "Request changes",
-                GateFeedbackMode::Revise,
-                sending.or(unreviewed),
-                components::secondary_button,
-            ),
-        ]
-    };
-    let mut actions = row(6.0).flex_none();
-    for (id, label, blocked, look, open) in buttons {
-        actions = actions.child(action_button(id, label, blocked, look, open, cx));
-    }
-    let refresh_id = node_id.to_owned();
-    if let Some(retry) = decision::retry_of(node_id, cx) {
-        let button = receipt::retry_button("design-decision-retry", retry, cx);
-        actions = actions.child(button.debug_selector(|| "design-decision-retry".to_owned()));
-    }
-    actions
-        .child(approve_button(shown, approve_blocked, !busy_elsewhere, cx))
-        .child(
-            components::icon_button("design-refresh", "rotate-cw", false)
-                .debug_selector(|| "design-refresh".to_owned())
-                .tooltip(components::text_tooltip("Refresh"))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.refresh_design_gate(&refresh_id, cx);
-                    retry_artifact_fetch(s, &refresh_id, cx);
-                })),
-        )
 }
 
 /// Offers the newer revision without replacing the one being inspected.
@@ -288,6 +151,60 @@ fn render_confirm_feedback(
     )
 }
 
+/// Closes the form and keeps its text, so that the owner looks at the step before deciding again.
+fn render_check_again(cx: &mut Context<DesktopSession>) -> gpui::Stateful<gpui::Div> {
+    action_button(
+        "design-gate-check-again",
+        decision::STEP_CHANGED,
+        None,
+        components::secondary_button,
+        |_, _, cx| {
+            let ui = cx.default_global::<DesignInspectorUiState>();
+            ui.feedback_mode = None;
+            ui.feedback_revision = None;
+            cx.notify();
+        },
+        cx,
+    )
+}
+
+fn render_submit(
+    mode: GateFeedbackMode,
+    label: &'static str,
+    node_id: &str,
+    opened_at: Option<u64>,
+    input: gpui::Entity<TextInput>,
+    blocked: Option<&'static str>,
+    cx: &mut Context<DesktopSession>,
+) -> gpui::Stateful<gpui::Div> {
+    let node_id = node_id.to_owned();
+    action_button(
+        "design-gate-submit",
+        label,
+        blocked,
+        components::primary_button,
+        move |s, _, cx| {
+            let text = input.read(cx).text().to_owned();
+            let result = match (mode, opened_at) {
+                (GateFeedbackMode::Revise, _) => trigger_revise(s, &text, cx),
+                (_, None) => Err(decision::STEP_MISSING),
+                (GateFeedbackMode::Waive, Some(reviewed)) => {
+                    trigger_waive(s, &node_id, reviewed, &text, cx)
+                }
+                (GateFeedbackMode::RevokeWaiver, Some(reviewed)) => {
+                    trigger_revoke_waiver(s, &node_id, reviewed, &text, cx)
+                }
+            };
+            if let Err(message) = result {
+                cx.default_global::<DesignInspectorUiState>().last_status =
+                    Some(message.to_owned());
+                cx.notify();
+            }
+        },
+        cx,
+    )
+}
+
 fn render_feedback_bar(
     session: &DesktopSession,
     node_id: &str,
@@ -303,33 +220,29 @@ fn render_feedback_bar(
         GateFeedbackMode::RevokeWaiver => ("Why review it after all?", "Bring review back"),
     };
     let input = feedback_input(cx);
-    let submit_node = node_id.to_owned();
-    let submit_input = input.clone();
     let is_revise = mode == GateFeedbackMode::Revise;
     let outdated = is_revise
         .then(|| review::feedback_block(session, cx))
         .flatten();
     let blocked = decision::sending_block(node_id, cx).or(outdated);
-    let submit = action_button(
-        "design-gate-submit",
-        action_label,
-        blocked,
-        components::primary_button,
-        move |s, _, cx| {
-            let text = submit_input.read(cx).text().to_owned();
-            let result = match mode {
-                GateFeedbackMode::Revise => trigger_revise(s, &text, cx),
-                GateFeedbackMode::Waive => trigger_waive(s, &submit_node, &text, cx),
-                GateFeedbackMode::RevokeWaiver => trigger_revoke_waiver(s, &submit_node, &text, cx),
-            };
-            if let Err(message) = result {
-                cx.default_global::<DesignInspectorUiState>().last_status =
-                    Some(message.to_owned());
-                cx.notify();
-            }
-        },
-        cx,
-    );
+    let opened_at = cx
+        .default_global::<DesignInspectorUiState>()
+        .feedback_revision;
+    let has_moved =
+        !is_revise && opened_at != steps::structural_revision(&session.snapshot, node_id);
+    let submit = if has_moved && blocked.is_none() {
+        render_check_again(cx)
+    } else {
+        render_submit(
+            mode,
+            action_label,
+            node_id,
+            opened_at,
+            input.clone(),
+            blocked,
+            cx,
+        )
+    };
     let confirm = is_revise
         .then(|| render_confirm_feedback(session, bump, cx))
         .flatten();
@@ -364,21 +277,18 @@ pub(super) fn render_gate_header(
     session: &DesktopSession,
     node_id: &str,
     shown: Option<&DisplayedDesign>,
+    thread: &thread_designs::Listed,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let state = gate_state_of(session, node_id);
+    let situation = situation_of(session, node_id);
     let newer = shown.is_some_and(|shown| review::newer_design(session, &shown.key).is_some());
     let (label, (fill, fg)) = if newer {
         ("New version to review", gate_state_colors(None))
     } else {
-        (gate_state_label(state), gate_state_colors(state))
+        pill(&situation, gate_state_of(session, node_id))
     };
-    let nodes = design_nodes(session);
-    let title = nodes
-        .iter()
-        .find(|(id, _)| id == node_id)
-        .map_or_else(|| node_id.to_owned(), |(_, title)| title.clone());
+    let title = steps::title_of(&session.snapshot, node_id);
 
     let mut meta = row(8.0).child(components::state_pill(label, fg, fill));
     if let Some(DisplayedDesign { artifact, .. }) = shown {
@@ -393,41 +303,28 @@ pub(super) fn render_gate_header(
             .tooltip(components::text_tooltip(digest)),
         );
     }
-    let actions = render_actions(session, node_id, shown.map(|shown| &shown.key), cx);
-    let mut block = col(10.0)
+    let message = situation.message.clone().map(|message| {
+        components::text(theme::size::CHROME_SMALL + bump, theme::BODY, message)
+            .debug_selector(|| "design-gate-message".to_owned())
+    });
+    let actions = render_actions(session, node_id, shown, &situation, cx);
+    let title = components::title(theme::size::NODE_TITLE + bump, title).truncate();
+    col(10.0)
         .flex_none()
         .px(px(16.0))
         .py(px(12.0))
         .border_b_1()
-        .border_color(theme::HAIRLINE);
-    if nodes.len() > 1 {
-        let chips: Vec<_> = nodes
-            .into_iter()
-            .map(|(id, title)| {
-                let active = id == node_id;
-                components::pill_chip(title, active)
-                    .id(SharedString::from(format!("design-node-{id}")))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        select_node(Some(id.clone()), cx);
-                    }))
-            })
-            .collect();
-        block = block.child(row(6.0).flex_wrap().children(chips));
-    }
-    block = block.child(
-        row(12.0)
-            .flex_wrap()
-            .justify_between()
-            .child(
-                col(6.0)
-                    .child(components::title(theme::size::NODE_TITLE + bump, title).truncate())
-                    .child(meta),
-            )
-            .child(actions),
-    );
-    block
+        .border_color(theme::HAIRLINE)
+        .child(
+            row(12.0)
+                .flex_wrap()
+                .justify_between()
+                .child(col(6.0).child(title).child(meta))
+                .child(actions),
+        )
+        .children(message)
         .children(shown.and_then(|shown| render_newer_notice(session, shown, bump, cx)))
+        .children(attach::render_panel(node_id, thread, bump, cx))
         .children(render_feedback_bar(session, node_id, bump, cx))
         .children(render_status_line(bump, cx))
         .into_any_element()

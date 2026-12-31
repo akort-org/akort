@@ -31,6 +31,7 @@ mod update_policy;
 mod update_summary;
 mod updates;
 pub(crate) mod widgets;
+mod worker_safety;
 
 pub use approval_rule::{
     ModelPolicyDraft, RuleValues, RuleView, approval_rule as model_approval_rule,

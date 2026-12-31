@@ -321,7 +321,7 @@ fn render_pause_split(
                     if let Some(ui) = &pause_ui {
                         ui.update(cx, |s, cx| {
                             s.pause_menu_open = !s.pause_menu_open;
-                            s.stop_all_armed = false;
+                            s.stop = None;
                             cx.notify();
                         });
                     }

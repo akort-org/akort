@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use gpui::{App, Context};
 
+use super::digests::publish_digest;
 use super::fetch::{DesignProblem, Job, fetch_design};
 use super::loader::LoadedDesign;
 use super::state::{
-    ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256, reset_view,
+    ArtifactFetchState, DesignInspectorUiState, canonical_expected_sha256, reset_view, sync_mission,
 };
 use crate::v1::{self, RenderDesignPreviewRequest, RenderDesignPreviewResponse};
 use akort_ui_session::session::DesktopSession;
@@ -44,7 +45,7 @@ impl AkDesignScopeKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AkDesignSource {
     WorkspaceFile {
         project_id: String,
@@ -253,6 +254,7 @@ pub fn open_akdesign_source_with_target(
     target_override: Option<v1::Target>,
     cx: &mut Context<DesktopSession>,
 ) {
+    sync_mission(session, cx);
     let (_, scope, _) = build_req(session, &source, target_override.as_ref());
     let reuse_existing = {
         let ui = cx.default_global::<DesignInspectorUiState>();
@@ -299,8 +301,12 @@ pub fn refresh_akdesign_source(session: &DesktopSession, cx: &mut Context<Deskto
 
 pub fn close_akdesign_source(cx: &mut Context<DesktopSession>) {
     reset_view(cx);
-    cx.default_global::<DesignInspectorUiState>()
-        .clear_akdesign();
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    ui.clear_akdesign();
+    // Back in the review, only the step on screen can still be waiting for a design.
+    if ui.attach_to != ui.selected_node_id {
+        ui.attach_to = None;
+    }
     cx.notify();
 }
 
@@ -474,6 +480,13 @@ fn start_load(
             };
             fetched.await
         };
+        if design.is_ok() && matches!(source, AkDesignSource::WorkspaceFile { .. }) {
+            let key = scope_key(&scope, &source);
+            let digest = canonical_expected_sha256(&resp.content_sha256).to_owned();
+            // Without a session nobody is left who could ask for it.
+            this.update(cx, |_, cx| publish_digest(key, digest, cx))
+                .ok();
+        }
         let next = AkDesignPreviewState::Ready {
             scope,
             source,
@@ -484,6 +497,10 @@ fn start_load(
     });
     cx.default_global::<DesignInspectorUiState>().previewing = Some(previewing);
     cx.notify();
+}
+
+fn scope_key(scope: &AkDesignScopeKey, source: &AkDesignSource) -> String {
+    source.cache_key(&scope.environment_id, &scope.mission_id, &scope.project_id)
 }
 
 fn finish(

@@ -6,19 +6,24 @@ use std::sync::Arc;
 use akort_client::{AkortStore, ShadowControls, StoreSnapshot};
 use gpui::{Context, Task};
 
+mod account_keys;
 mod accounts;
 mod action_prompt;
 mod agent;
 mod agent_actions;
+mod app_version;
 mod background;
+mod capture_design;
 mod capture_models;
 mod capture_onboarding;
 mod capture_settings;
+mod chat_navigation;
 mod chat_ux;
 mod command_center;
 mod design;
 mod doc_library;
 mod docs;
+mod draft_book;
 mod drafts;
 mod events;
 mod exposure;
@@ -62,20 +67,22 @@ mod targets;
 pub mod test_support;
 #[cfg(test)]
 mod tests;
+mod thread_actions;
 mod thread_launch;
 mod threads;
 mod toasts;
 mod types;
 mod updates;
 mod window_keys;
+mod worker_containment;
 mod workflow;
 
+pub use account_keys::AccountKey;
 pub use action_prompt::{ActionPromptRouteTarget, parse_action_prompt_route};
 pub use agent::{
     AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
     HandoffContextMode, HandoffTiming, MAX_GRID_PINS, MenuAnchor, OperationalStopKind,
-    PinGridOutcome, ReceiptOutcome, StagedHandoff, apply_receipt_outcome,
-    build_design_artifact_target, classify_receipt, clear_thread_draft_if_unchanged,
+    PinGridOutcome, ReceiptOutcome, StagedHandoff, build_design_artifact_target, classify_receipt,
     close_inline_interest_pair, close_thread_interest_pair, default_context_mode,
     design_node_mission_id, format_receipt_issue, is_watcher_paused, open_inline_interest_pair,
     open_thread_interest_pair, operational_stop_kind, pin_or_toggle_grid_agent,
@@ -88,15 +95,17 @@ pub use background::{BackgroundHost, BackgroundMode, TrayIcon};
 pub use capture_onboarding::{CAPTURED_NAME, OnboardingCapture, found_row_id};
 #[doc(hidden)]
 pub use capture_settings::CaptureSettings;
+pub(crate) use chat_ux::ComposerSubmission;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use chat_ux::turns::TURN_ITEMS_READ;
 #[doc(hidden)]
-pub use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
+pub use chat_ux::{Followed, QueueItemBase, Retry, SubmissionStatus};
 pub use chat_ux::{OutgoingMessage, OutgoingPhase};
 pub use command_center::{
     ActivityMarks, CommandCenter, CommandCenterView, DeviceLogEntry, ExposedRows,
 };
+pub(crate) use draft_book::{DraftFile, FileUpload};
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
 pub use exposure::{
@@ -123,6 +132,7 @@ pub use pr_guides::GuideLoad;
 pub use request_answers::AnswerNotice;
 pub use schedules::SchedulesUi;
 pub use settings_nav::{SettingsAnchor, SettingsPage};
+pub use stop::{STOP_WAITS, StopRefused, StopTarget};
 pub use thread_launch::ThreadLaunch;
 pub use toasts::Toasts;
 pub use types::{
@@ -132,6 +142,7 @@ pub use types::{
     ToastKind, ToastUndoAction, WorkspaceImportOp,
 };
 pub use window_keys::{PopoutSurface, VIEW_STEMS, WindowKey, WindowSlot};
+pub use worker_containment::WorkerContainment;
 pub use workflow::{
     DIRECT_LABEL, WORKFLOW_FIRST_LABEL, WORKFLOW_STAGES, WorkflowStage, default_workflow_stages,
 };
@@ -151,6 +162,11 @@ pub struct DesktopSession {
     pub dev_mode: bool,
     /// `None` without a local akortd to keep running: remote, Shadow and captures.
     pub background: Option<BackgroundMode>,
+    /// `None` where agents have a sandbox or no local host is attached.
+    pub worker_containment: Option<WorkerContainment>,
+    worker_choice_problem: Option<gpui::SharedString>,
+    /// `None` without a local host whose version could differ.
+    app_version: Option<app_version::AppVersion>,
     pub sidebar_collapsed: bool,
     pub panel_collapsed: bool,
     threadless_tab_open: bool,
@@ -190,6 +206,9 @@ pub struct DesktopSession {
     pr_guide_fetches: pr_guides::GuideFetches,
     pub selected_agent_id: Option<String>,
     pub inline_agent: Option<AgentTarget>,
+    /// The agent chats the main window showed before.
+    chat_back: crate::chat_back::BackList,
+    popout_targets: crate::popout_targets::PopoutTargets,
     pub inline_transcript_interest: Option<String>,
     pub inline_queue_interest: Option<String>,
     inline_interest_gen: u64,
@@ -239,6 +258,11 @@ pub struct DesktopSession {
     pub pr_sub_tab: PrSubTab,
     pub plan_sub_view: PlanSubView,
     pub composer_draft: String,
+    draft_book: draft_book::DraftBook,
+    /// Follows what is typed into the comments of quotes.
+    comment_inputs: HashMap<gpui::EntityId, gpui::Subscription>,
+    /// Why the device refuses to save drafts, once that has lasted.
+    drafts_not_saved: Option<Arc<str>>,
     pub composer_steer_native: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -282,6 +306,8 @@ pub struct DesktopSession {
 
     _store_listener: Task<()>,
     _window_closed: gpui::Subscription,
+    _draft_listener: Task<()>,
+    _app_quit: gpui::Subscription,
 }
 
 impl DesktopSession {

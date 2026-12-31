@@ -159,7 +159,7 @@ fn grid_receipt_draft_clearing_blank_guard_and_detached_isolation(cx: &mut gpui:
         assert_eq!(
             s.thread_draft(THREAD_MAP_VIEW),
             "",
-            "accepted receipt clears store draft via clear_thread_draft_if_unchanged"
+            "the draft leaves its composer once the message is saved as sent"
         );
         let detached_input =
             ensure_pane_input(s, true, MISSION_LIVE, AGENT_MAP_VIEW, THREAD_MAP_VIEW, cx);

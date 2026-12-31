@@ -1,12 +1,16 @@
-//! Images staged beside a draft: reading, uploading, and sending them with the message.
+//! Files staged beside a draft: reading, uploading, and sending them with the message.
 
 mod intake;
+mod kind;
+mod stored;
 mod submit;
 
 pub use intake::{
     IncomingAttachment, ReadingAttachment, reading_attachments, remove_reading_attachment,
     stage_in_background, stage_pasted_image,
 };
+pub use kind::{AttachmentRefusal, RefusalReason, StagedKind};
+pub(crate) use stored::{draft_files, from_stored, take_sent, threads_with_files};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,12 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{App, ClipboardEntry, Context, Global};
 
-use super::{citations, delivery, draft_quotes};
+use self::kind::CheckedContent;
+use super::{delivery, draft_quotes};
 use crate::session::{AgentTarget, DesktopSession, Failure};
 use crate::v1;
-use akort_ui_kit::images::decode::{
-    self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,
-};
 
 pub const MAX_STAGED_ATTACHMENTS: usize = 8;
 const MAX_UPLOAD_FILENAME_BYTES: usize = 512;
@@ -43,9 +45,7 @@ pub enum AttachmentUploadState {
 pub struct StagedComposerAttachment {
     pub id: String,
     pub name: String,
-    pub format: SupportedImageFormat,
-    pub width: u32,
-    pub height: u32,
+    pub kind: StagedKind,
     pub byte_size: usize,
     bytes: Arc<Vec<u8>>,
     #[doc(hidden)]
@@ -133,7 +133,7 @@ impl StagedComposerAttachment {
         let mission_id = resolve_upload_mission_id(session, target);
         struct PendingUploadWork {
             id: String,
-            format: SupportedImageFormat,
+            media_type: String,
             filename: String,
             bytes: Vec<u8>,
         }
@@ -150,10 +150,10 @@ impl StagedComposerAttachment {
             for entry in entries.iter_mut() {
                 if matches!(entry.upload_state, AttachmentUploadState::Pending) {
                     entry.upload_state = AttachmentUploadState::Uploading;
-                    let filename = sanitize_upload_filename(&entry.name, entry.format);
+                    let filename = sanitize_upload_filename(&entry.name, &entry.kind);
                     work.push(PendingUploadWork {
                         id: entry.id.clone(),
-                        format: entry.format,
+                        media_type: entry.kind.media_type().to_owned(),
                         filename,
                         bytes: (*entry.bytes).clone(),
                     });
@@ -168,7 +168,7 @@ impl StagedComposerAttachment {
 
         for item in pending {
             let rpc = session.upload_artifact(
-                item.format.media_type(),
+                &item.media_type,
                 &item.filename,
                 item.bytes,
                 Some(thread_id.clone()),
@@ -277,18 +277,21 @@ fn resolve_upload_mission_id(session: &DesktopSession, target: &AgentTarget) -> 
     (!session.active_mission_id.is_empty()).then(|| session.active_mission_id.clone())
 }
 
-fn sanitize_upload_filename(raw: &str, format: SupportedImageFormat) -> String {
-    let base = raw
+fn sanitize_upload_filename(raw: &str, kind: &StagedKind) -> String {
+    let mut base = raw
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
         .chars()
         .filter(|c| !c.is_control())
-        .collect::<String>()
-        .replace("..", "_");
+        .collect::<String>();
+    // The host refuses `..`; one dot keeps the extension.
+    while base.contains("..") {
+        base = base.replace("..", ".");
+    }
     let trimmed = base.trim();
     if trimmed.is_empty() {
-        return format!("attachment.{}", format.to_gpui_format().extension());
+        return kind.fallback_name();
     }
     if trimmed.len() <= MAX_UPLOAD_FILENAME_BYTES {
         return trimmed.to_owned();
@@ -299,7 +302,7 @@ fn sanitize_upload_filename(raw: &str, format: SupportedImageFormat) -> String {
     }
     let truncated = trimmed[..end].trim();
     if truncated.is_empty() {
-        format!("attachment.{}", format.to_gpui_format().extension())
+        kind.fallback_name()
     } else {
         truncated.to_owned()
     }
@@ -346,30 +349,35 @@ fn next_staged_id() -> String {
 
 fn push_staged_attachment(
     thread_id: &str,
-    validated: decode::ValidatedImage,
-    fallback_name: String,
+    name: String,
+    content: CheckedContent,
     cx: &mut App,
-) -> Result<StagedComposerAttachment, DecodeError> {
-    let state = cx.default_global::<ComposerAttachmentsState>();
-    let entries = state.by_thread.entry(thread_id.to_owned()).or_default();
-    if entries.len() >= MAX_STAGED_ATTACHMENTS {
-        return Err(DecodeError::DecodeFailed(format!(
-            "attachment limit of {MAX_STAGED_ATTACHMENTS} reached"
-        )));
+) -> Result<StagedComposerAttachment, AttachmentRefusal> {
+    if !has_room(thread_id, cx) {
+        let reason = RefusalReason::LimitReached;
+        return Err(AttachmentRefusal { name, reason });
     }
-    let id = next_staged_id();
     let attachment = StagedComposerAttachment {
-        id,
-        name: fallback_name,
-        format: validated.format,
-        width: validated.width,
-        height: validated.height,
-        byte_size: validated.byte_size,
-        bytes: Arc::new(validated.sanitized_bytes),
+        id: next_staged_id(),
+        name,
+        kind: content.kind,
+        byte_size: content.byte_size,
+        bytes: Arc::new(content.bytes),
         upload_state: AttachmentUploadState::Pending,
     };
-    entries.push(attachment.clone());
+    cx.default_global::<ComposerAttachmentsState>()
+        .by_thread
+        .entry(thread_id.to_owned())
+        .or_default()
+        .push(attachment.clone());
     Ok(attachment)
+}
+
+fn has_room(thread_id: &str, cx: &App) -> bool {
+    let staged = cx
+        .try_global::<ComposerAttachmentsState>()
+        .and_then(|state| state.by_thread.get(thread_id));
+    staged.map_or(0, Vec::len) < MAX_STAGED_ATTACHMENTS
 }
 
 pub fn staged_attachments(thread_id: &str, cx: &App) -> Vec<StagedComposerAttachment> {
@@ -394,12 +402,6 @@ pub fn remove_staged_attachment(thread_id: &str, attachment_id: &str, cx: &mut A
             state.by_thread.remove(thread_id);
         }
     }
-}
-
-/// Takes the staged attachments of a message being sent out of its composer.
-fn take_staged_attachments(thread_id: &str, cx: &mut App) -> Vec<StagedComposerAttachment> {
-    let state = cx.default_global::<ComposerAttachmentsState>();
-    state.by_thread.remove(thread_id).unwrap_or_default()
 }
 
 /// Puts the attachments of an unsent message back in front of what is staged now.

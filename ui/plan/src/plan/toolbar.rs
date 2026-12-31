@@ -10,10 +10,12 @@ use super::ui_state::cached_milestones_for_session;
 use akort_ui_kit::components;
 use akort_ui_kit::layout;
 use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::design_gates::{GateList, GateLoad};
 use akort_ui_session::session::{DesktopSession, PlanSubView};
 
 pub(super) fn render_plan_summary_strip(
     summary: &PlanSummaryStrip,
+    gate_list: &GateList,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -27,13 +29,19 @@ pub(super) fn render_plan_summary_strip(
     };
     let mut notes: Vec<String> = Vec::new();
     for (count, label) in [
-        (summary.design_gates_pending, "design to approve"),
+        (summary.design_gates_pending, "waiting for design"),
         (summary.live_adoptions, "adopted"),
         (summary.active_cross_read_grants, "sharing threads"),
     ] {
         if count > 0 {
             notes.push(format!("{count} {label}"));
         }
+    }
+    if gate_list.stale {
+        notes.push("updating".to_owned());
+    }
+    if matches!(gate_list.load, GateLoad::Failed(_)) {
+        notes.push("design gates unavailable".to_owned());
     }
 
     let follow_ups = (summary.untriaged_followups > 0).then(|| {

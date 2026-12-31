@@ -3,16 +3,20 @@
 use gpui::Context;
 
 use super::{NewThreadState, ThreadMode, new_thread_input};
+use crate::v1;
 use crate::views::overlays::OverlayUiStore;
 use akort_ui_session::session::DesktopSession;
+use akort_ui_session::worktree_offer::WorktreeForm;
 
 #[derive(Clone)]
 pub(super) struct ThreadDraft {
     pub(super) prompt: String,
     pub(super) project_id: Option<String>,
-    pub(super) worktree_index: usize,
+    /// What the owner picked, if anything.
+    pub(super) worktree: Option<v1::WorktreePolicy>,
     pub(super) env_index: usize,
     pub(super) route_index: usize,
+    pub(super) effort: Option<String>,
     pub(super) mode: ThreadMode,
     pub(super) folders: Vec<String>,
 }
@@ -20,9 +24,10 @@ pub(super) struct ThreadDraft {
 impl NewThreadState {
     pub(super) fn select(&mut self, draft: ThreadDraft) {
         self.selected_project_id = draft.project_id;
-        self.worktree_index = draft.worktree_index;
+        self.worktree = WorktreeForm::with_choice(draft.worktree);
         self.env_index = draft.env_index;
         self.route_index = draft.route_index;
+        self.effort = draft.effort;
         self.mode = draft.mode;
         self.selected_folders = draft.folders;
         self.error = None;

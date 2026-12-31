@@ -285,6 +285,7 @@ impl DesktopSession {
                     let _ = self.pin_to_grid(&agent_id, cx);
                 }
                 ToastUndoAction::OpenThread { mission_id } => self.select_mission(mission_id, cx),
+                ToastUndoAction::StopNewerWork(target) => self.stop_mission(target, cx),
             }
         }
         cx.notify();

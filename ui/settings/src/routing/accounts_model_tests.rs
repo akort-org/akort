@@ -161,6 +161,12 @@ fn every_state_has_its_own_pill_and_only_active_is_ready() {
         AccountState::NotResponding
     );
     assert_eq!(state(|a| a.status = None), AccountState::Unknown);
+    let mark = |a: &mut v1::Account| a.sign_in_required = Some("Sign in again.".to_owned());
+    assert_eq!(state(mark), AccountState::Rejected);
+    assert_eq!(
+        state(|a| a.sign_in_required = Some(String::new())),
+        AccountState::Active
+    );
 
     let off = snapshot(&[(
         "a",

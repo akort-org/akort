@@ -2444,10 +2444,11 @@ public struct MobileAccountSourceInput: Equatable, Hashable {
     public var refreshOwner: MobileAccountRefreshOwner
     public var homePath: String?
     public var generation: UInt64
+    public var clientKeyRef: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String?, revision: UInt64, kind: MobileAccountSourceKind, harnessKey: String, label: String, priority: UInt32, enabled: Bool, baseUrl: String?, secretRef: String?, upstreamIdentity: String, refreshOwner: MobileAccountRefreshOwner, homePath: String?, generation: UInt64) {
+    public init(id: String?, revision: UInt64, kind: MobileAccountSourceKind, harnessKey: String, label: String, priority: UInt32, enabled: Bool, baseUrl: String?, secretRef: String?, upstreamIdentity: String, refreshOwner: MobileAccountRefreshOwner, homePath: String?, generation: UInt64, clientKeyRef: String?) {
         self.id = id
         self.revision = revision
         self.kind = kind
@@ -2461,6 +2462,7 @@ public struct MobileAccountSourceInput: Equatable, Hashable {
         self.refreshOwner = refreshOwner
         self.homePath = homePath
         self.generation = generation
+        self.clientKeyRef = clientKeyRef
     }
 
     
@@ -2491,7 +2493,8 @@ public struct FfiConverterTypeMobileAccountSourceInput: FfiConverterRustBuffer {
                 upstreamIdentity: FfiConverterString.read(from: &buf), 
                 refreshOwner: FfiConverterTypeMobileAccountRefreshOwner.read(from: &buf), 
                 homePath: FfiConverterOptionString.read(from: &buf), 
-                generation: FfiConverterUInt64.read(from: &buf)
+                generation: FfiConverterUInt64.read(from: &buf), 
+                clientKeyRef: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2509,6 +2512,7 @@ public struct FfiConverterTypeMobileAccountSourceInput: FfiConverterRustBuffer {
         FfiConverterTypeMobileAccountRefreshOwner.write(value.refreshOwner, into: &buf)
         FfiConverterOptionString.write(value.homePath, into: &buf)
         FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterOptionString.write(value.clientKeyRef, into: &buf)
     }
 }
 

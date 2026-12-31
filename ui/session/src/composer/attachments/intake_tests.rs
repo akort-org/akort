@@ -161,12 +161,10 @@ fn rejected_files_are_reported_and_the_rest_still_lands(cx: &mut TestAppContext)
     assert_eq!(staged_names("thread-a", cx), ["good.svg"]);
     assert!(reading_names("thread-a", cx).is_empty());
     let shown = toasts(&session, cx);
-    assert_eq!(shown.len(), 1);
+    assert_eq!(shown.len(), 2);
     assert_eq!(shown[0].0, "Rejected");
-
-    drop_files(&session, "thread-b", &[&folder], cx);
-    cx.run_until_parked();
-    assert_eq!(toasts(&session, cx)[1].0, "Nothing to attach");
+    assert!(shown[0].1.starts_with("bad.svg: "), "{}", shown[0].1);
+    assert_eq!(shown[1].1, "folder.png: folders cannot be attached");
 }
 
 #[gpui::test]
@@ -180,6 +178,28 @@ fn a_drop_past_the_limit_keeps_what_fits_and_says_so(cx: &mut TestAppContext) {
     assert_eq!(staged_names("thread-a", cx).len(), MAX_STAGED_ATTACHMENTS);
     assert!(reading_names("thread-a", cx).is_empty());
     let shown = toasts(&session, cx);
-    assert_eq!(shown.len(), 1);
-    assert!(shown[0].1.contains("attachment limit"), "{}", shown[0].1);
+    assert_eq!(shown.len(), 3, "each file that did not fit is named");
+    for (_, detail) in shown {
+        assert_eq!(detail, "a.svg: attachment limit of 8 reached");
+    }
+}
+
+#[gpui::test]
+fn many_refusals_are_all_named_in_a_few_messages(cx: &mut TestAppContext) {
+    let temp = TestDir::new();
+    let names: Vec<String> = (0..7).map(|n| format!("{n}.bin")).collect();
+    let files: Vec<PathBuf> = names
+        .iter()
+        .map(|name| file(temp.path(), name, b"\0"))
+        .collect();
+    let session = test_session(cx, false);
+    drop_files(&session, "thread-a", &files.iter().collect::<Vec<_>>(), cx);
+    cx.run_until_parked();
+    let shown = toasts(&session, cx);
+    assert_eq!(shown.len(), MAX_REFUSAL_TOASTS);
+    assert!(shown[3].1.starts_with("4 more files: "), "{}", shown[3].1);
+    let said: String = shown.into_iter().map(|(_, detail)| detail).collect();
+    for name in names {
+        assert!(said.contains(&name), "{name} in {said}");
+    }
 }

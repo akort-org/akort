@@ -26,6 +26,10 @@ pub(crate) fn render_app(
     let background = session
         .background
         .map(|mode| section("BACKGROUND", render_background_card(mode, bump, cx)));
+    let safety = session.worker_containment.map(|containment| {
+        let card = worker_safety::render_worker_safety_card(session, containment, bump, cx);
+        section("AGENT SAFETY", card)
+    });
     let updates = section("UPDATES", updates::render_updates_card(session, bump, cx));
     let advanced = section(
         "ADVANCED",
@@ -37,6 +41,7 @@ pub(crate) fn render_app(
         .child(anchor_target(session, &at("appearance"), appearance, cx))
         .child(anchor_target(session, &at("layout"), display, cx))
         .children(background.map(|section| anchor_target(session, &at("background"), section, cx)))
+        .children(safety.map(|section| anchor_target(session, &at("agent-safety"), section, cx)))
         .child(anchor_target(session, &at("updates"), updates, cx))
         .child(anchor_target(session, &at("advanced"), advanced, cx))
 }

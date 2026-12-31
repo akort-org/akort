@@ -64,10 +64,12 @@ fn attach(bench: &mut Bench<'_>) {
 fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut TestAppContext) {
     let mut bench = Bench::start(cx, Surface::Inspector);
     attach(&mut bench);
+    let step = bench.step_revision();
 
     // A waiver that does not exist cannot be revoked.
     let before = receipts(&bench);
-    let refused = bench.on_session(|s, cx| trigger_revoke_waiver(s, NODE_MAP_VIEW, "why", cx));
+    let refused =
+        bench.on_session(|s, cx| trigger_revoke_waiver(s, NODE_MAP_VIEW, step, "why", cx));
     assert_eq!(refused, Err("design gate is not waived"));
     assert_eq!(receipts(&bench), before);
 
@@ -107,10 +109,11 @@ fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut Test
 
     // So is an empty reason.
     let before = receipts(&bench);
-    let refused = bench.on_session(|s, cx| trigger_waive(s, NODE_MAP_VIEW, " ", cx));
+    let refused = bench.on_session(|s, cx| trigger_waive(s, NODE_MAP_VIEW, step, " ", cx));
     assert_eq!(refused, Err("waiver reason is required"));
     assert_eq!(receipts(&bench), before);
-    let sent = bench.on_session(|s, cx| trigger_waive(s, NODE_MAP_VIEW, "Backend-only change", cx));
+    let sent =
+        bench.on_session(|s, cx| trigger_waive(s, NODE_MAP_VIEW, step, "Backend-only change", cx));
     assert_eq!(sent, Ok(()));
     until_gate(&mut bench, DesignGateState::Waived);
     bench.until("the waiver to be answered", |bench| {
@@ -118,17 +121,17 @@ fn design_gate_approve_revise_waive_revoke_dispatch_against_shadow(cx: &mut Test
     });
 
     let sent = bench.on_session(|s, cx| {
-        trigger_revoke_waiver(s, NODE_MAP_VIEW, "Waiver no longer applies", cx)
+        trigger_revoke_waiver(s, NODE_MAP_VIEW, step, "Waiver no longer applies", cx)
     });
     assert_eq!(sent, Ok(()));
     bench.until("the waiver to be revoked", |bench| {
         gate_state(bench).is_some_and(|state| state != DesignGateState::Waived as i32)
             && bench.ui(|ui| ui.pending_decisions.is_empty())
     });
-    let again =
-        bench.on_session(|s, cx| trigger_revoke_waiver(s, NODE_MAP_VIEW, "Already revoked", cx));
+    let again = bench
+        .on_session(|s, cx| trigger_revoke_waiver(s, NODE_MAP_VIEW, step, "Already revoked", cx));
     assert_eq!(again, Err("design gate is not waived"));
     let unknown =
-        bench.on_session(|s, cx| trigger_revoke_waiver(s, "node-without-gate", "why", cx));
+        bench.on_session(|s, cx| trigger_revoke_waiver(s, "node-without-gate", step, "why", cx));
     assert_eq!(unknown, Err("no design gate cached for node"));
 }

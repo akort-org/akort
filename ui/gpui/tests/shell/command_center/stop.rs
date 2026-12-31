@@ -1,4 +1,4 @@
-//! Stop in the drawer: two clicks on unchanged work, and everything that takes the first one back.
+//! Stop in the drawer: two clicks, and everything that takes the first one back.
 
 use akort_client::shadow::atlas::MISSION_SEARCH;
 use gpui::TestAppContext;
@@ -87,7 +87,7 @@ fn the_first_escape_disarms_stop_and_the_next_closes_the_drawer(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn a_thread_that_changed_between_the_clicks_is_not_stopped(cx: &mut TestAppContext) {
+fn an_agent_that_finished_between_the_clicks_does_not_hold_up_stop(cx: &mut TestAppContext) {
     let mut app = open(cx);
     arm(&mut app);
     let running = |s: &DesktopSession| {
@@ -99,11 +99,13 @@ fn a_thread_that_changed_between_the_clicks_is_not_stopped(cx: &mut TestAppConte
         agent_id: "agent-sr-1".to_owned(),
     });
     app.wait(move |s| running(s) < before);
-    let pending = app.pending();
+    assert!(is_armed(&mut app));
     click_stop(&mut app);
-    assert!(app.drawer_open());
-    assert_eq!((app.pending(), stops(&app)), (pending, 0), "outdated");
-    assert_first_stop(&mut app);
+    app.wait(|s| {
+        let shadow = s.shadow.as_ref();
+        shadow.is_some_and(|s| s.dispatch_count("stop_all") > 0)
+    });
+    assert_eq!(stops(&app), 1);
 }
 
 /// Highlights the only thread there is, in `phase`, with the pointer elsewhere.

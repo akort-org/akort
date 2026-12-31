@@ -26,6 +26,9 @@ impl RowGroup {
         if matches!(row.id, RowId::Outgoing(_)) {
             return Some(Self::Turn);
         }
+        if rows.is_drawn_above(&row.id) {
+            return None;
+        }
         let item = rows.window().row(row.item?)?;
         match item.body {
             Some(v1::transcript_item::Body::Tool(_)) => Some(Self::Tool),
@@ -45,6 +48,9 @@ impl RowGroup {
 }
 
 pub(super) fn row_gap(rows: &ChatRows, position: usize, style: ChatStyle) -> f32 {
+    if rows.goes_on_from_above(position) {
+        return 0.0;
+    }
     let Some(group) = RowGroup::at(rows, position) else {
         return if position == 0 { 0.0 } else { 2.0 * GROUP_GAP };
     };
@@ -66,13 +72,18 @@ struct ChatScope {
 }
 
 impl ChatScope {
-    fn row<'a>(&'a self, session: &'a DesktopSession) -> RowContext<'a> {
+    fn context<'a>(
+        &'a self,
+        session: &'a DesktopSession,
+        row: Option<&'a RowScope>,
+    ) -> RowContext<'a> {
         RowContext {
             session,
             surface: RowSurface::Agent(&self.target),
             thread_id: &self.target.thread_id,
             window_id: self.window_id,
             view: &self.view,
+            row,
             bump: self.bump,
         }
     }
@@ -87,6 +98,7 @@ impl ChatScope {
             RowId::Older => Some(older_notice::render_older_row(
                 session,
                 &self.target.thread_id,
+                scope.rows.reply_start(),
                 self.bump,
                 cx,
             )),
@@ -95,7 +107,7 @@ impl ChatScope {
                     tracing::error!(%request_id, "a sent message left the session before its row");
                     return None;
                 };
-                let turns = self.row(session).turns();
+                let turns = self.context(session, None).turns();
                 let row = outgoing_row::render_outgoing_row(session, message, turns, self.bump, cx);
                 Some(column(div().child(row)))
             }
@@ -106,7 +118,8 @@ impl ChatScope {
             }
             RowId::Item(key) => {
                 let item = scope.rows.window().row(scope.row.item?)?;
-                let row = self.row(session).render_item(key, item, None, cx)?;
+                let context = self.context(session, Some(scope));
+                let row = context.render_item(key, item, None, cx)?;
                 let row = div().child(row);
                 let row = row.debug_selector(|| format!("agent-chat-row-{key}"));
                 Some(column(row))

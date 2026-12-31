@@ -219,7 +219,9 @@ fn render_demo_rows(
         }
         if is_listed(item) {
             let summary = summary_turn(item, done, required, bump);
-            out.extend(render_transcript_row(scope, view, key, item, summary, cx));
+            out.extend(render_transcript_row(
+                scope, view, None, key, item, summary, cx,
+            ));
         }
     }
     if let Some((_, switch)) = switch {
@@ -238,11 +240,11 @@ fn highlight_jump_target(thread_id: &str, window: &ThreadWindow, cx: &mut App) {
     let Some(source) = ui.take_pending_jump(thread_id) else {
         return;
     };
-    if window.index_of(&source).is_none() {
-        tracing::warn!(%thread_id, item_id = %source, "the quoted message is not in the demo thread");
+    if window.index_of(&source.item).is_none() {
+        tracing::warn!(%thread_id, item_id = %source.item, "the quoted message is not in the demo thread");
         return;
     }
-    ui.mark_highlighted(thread_id, &source);
+    ui.mark_highlighted(thread_id, &source.item);
     schedule_highlight_expiry_refresh(cx);
 }
 

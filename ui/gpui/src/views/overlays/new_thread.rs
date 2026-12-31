@@ -13,15 +13,21 @@ use akort_ui_kit::project_icon::{project_wants_favicon, render_project_icon};
 use akort_ui_kit::shortcuts::shift_chord;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme::{self, radius};
+use akort_ui_session::effort;
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface, favicon_cache_key};
 use akort_ui_session::session::{DesktopSession, ThreadLaunch};
+use akort_ui_session::worktree_offer::{Launch, WorktreeForm};
 
 mod choices;
 mod drafts;
+mod effort_chip;
 mod mode;
+mod worktree;
 
 use drafts::{ThreadDraft, keep_failed_draft};
+use effort_chip::render_effort_chip;
 use mode::render_mode_chip;
+use worktree::{render_worktree_chip, render_worktree_note, worktree_form};
 
 pub(crate) use choices::{available_environments, available_starting_routes, available_worktrees};
 pub(crate) use mode::ThreadMode;
@@ -39,9 +45,11 @@ pub(super) struct NewThreadState {
     pub(super) last_open_seq: u64,
     pub(super) pending_focus: bool,
     pub(super) selected_project_id: Option<String>,
-    pub(super) worktree_index: usize,
+    worktree: WorktreeForm,
     pub(super) env_index: usize,
     pub(super) route_index: usize,
+    /// Kept when the route changes; one its model does not publish is marked and blocks the launch.
+    effort: Option<String>,
     mode: ThreadMode,
     pub(super) selected_folders: Vec<String>,
     pub(super) error: Option<String>,
@@ -208,9 +216,10 @@ pub(super) fn sync_new_thread_lifecycle(
             state.pending_focus = true;
             state.selected_project_id =
                 requested_id.or_else(|| projects.first().map(|p| p.id.clone()));
-            state.worktree_index = 0;
+            state.worktree = WorktreeForm::default();
             state.env_index = 0;
             state.route_index = 0;
+            state.effort = None;
             state.mode = session.new_thread_open_mode.into();
             state.selected_folders.clear();
             state.error = None;
@@ -232,6 +241,7 @@ pub(super) fn sync_new_thread_lifecycle(
         state.pending_focus = false;
         state.selected_project_id = None;
         state.selected_folders.clear();
+        state.worktree = WorktreeForm::default();
         state.error = None;
     }
 }
@@ -241,26 +251,36 @@ pub fn submit_new_thread(
     prompt: String,
     cx: &mut Context<DesktopSession>,
 ) {
+    submit_prompt(session, prompt, false, cx);
+}
+
+fn set_error(message: String, cx: &mut Context<DesktopSession>) {
+    let session_id = cx.entity_id();
+    let store = cx.default_global::<OverlayUiStore>();
+    let state = store.sessions.entry(session_id).or_default();
+    state.new_thread.error = Some(message);
+    cx.notify();
+}
+
+/// `resumed` launches have waited for the check of their folder.
+fn submit_prompt(
+    session: &mut DesktopSession,
+    prompt: String,
+    resumed: bool,
+    cx: &mut Context<DesktopSession>,
+) {
     if session.new_thread_submitting {
         return;
     }
     let session_id = cx.entity_id();
-    let (
-        selected_project_id,
-        worktree_idx,
-        env_idx,
-        route_idx,
-        mode,
-        selected_folders,
-        submit_open_gen,
-    ) = {
+    let (selected_project_id, env_idx, route_idx, effort, mode, selected_folders, submit_open_gen) = {
         let store = cx.default_global::<OverlayUiStore>();
         let st = &store.sessions.entry(session_id).or_default().new_thread;
         (
             st.selected_project_id.clone(),
-            st.worktree_index,
             st.env_index,
             st.route_index,
+            st.effort.clone(),
             st.mode,
             st.selected_folders.clone(),
             st.open_gen,
@@ -273,24 +293,24 @@ pub fn submit_new_thread(
         &selected_folders,
     ) {
         Ok(valid) => valid,
-        Err(msg) => {
-            let store = cx.default_global::<OverlayUiStore>();
-            store
-                .sessions
-                .entry(session_id)
-                .or_default()
-                .new_thread
-                .error = Some(msg);
-            cx.notify();
-            return;
-        }
+        Err(msg) => return set_error(msg, cx),
     };
-    let worktrees = available_worktrees(session);
     let envs = available_environments(session);
-    let worktree = &worktrees[worktree_idx % worktrees.len()];
     let env = &envs[env_idx % envs.len()];
     let routes = available_starting_routes(session, &env.id);
-    let route = routes[route_idx % routes.len()].route.clone();
+    let mut route = routes[route_idx % routes.len()].route.clone();
+    match route.as_mut() {
+        Some(route) => {
+            route.effort_key.clone_from(&effort);
+            if let Some(refusal) = effort::refusal(&session.snapshot, route) {
+                return set_error(refusal, cx);
+            }
+        }
+        None if effort.is_some() => {
+            return set_error("Choose a model before its effort.".to_owned(), cx);
+        }
+        None => {}
+    }
     {
         let store = cx.default_global::<OverlayUiStore>();
         store
@@ -300,21 +320,28 @@ pub fn submit_new_thread(
             .new_thread
             .error = None;
     }
+    let policy = match worktree::launch(session, &project.id, &target_folders, &prompt, resumed, cx)
+    {
+        Launch::Send(policy) => policy,
+        Launch::Wait => return cx.notify(),
+        Launch::Refuse(reason) => return set_error(reason, cx),
+    };
 
     let input_for_cb = new_thread_input(cx);
     let visible_draft_at_submit = input_for_cb.read(cx).text().to_owned();
     let draft = ThreadDraft {
         prompt: visible_draft_at_submit.clone(),
         project_id: Some(project.id.clone()),
-        worktree_index: worktree_idx,
+        worktree: worktree_form(session_id, cx).choice(),
         env_index: env_idx,
         route_index: route_idx,
+        effort,
         mode,
         folders: selected_folders,
     };
     session.create_thread_with_folders_and_callback(
         project.id.clone(),
-        worktree.policy,
+        policy,
         mode.into(),
         env.id.clone(),
         prompt,
@@ -328,6 +355,15 @@ pub fn submit_new_thread(
                     form_open: false, ..
                 } if !draft.prompt.trim().is_empty() => {
                     keep_failed_draft(draft, cx);
+                    return false;
+                }
+                ThreadLaunch::Failed {
+                    reason,
+                    form_open: true,
+                } => {
+                    if worktree_form(session_id, cx).note_failure(policy, &reason) {
+                        set_error(reason, cx);
+                    }
                     return false;
                 }
                 ThreadLaunch::Detached | ThreadLaunch::Failed { .. } => return false,
@@ -373,9 +409,9 @@ pub(super) fn render_new_thread_popover(
 
     let (
         selected_project_id,
-        worktree_idx,
         env_idx,
         route_idx,
+        effort,
         mode,
         selected_folders,
         inline_error,
@@ -385,9 +421,9 @@ pub(super) fn render_new_thread_popover(
         let st = &store.sessions.entry(session_id).or_default().new_thread;
         (
             st.selected_project_id.clone(),
-            st.worktree_index,
             st.env_index,
             st.route_index,
+            st.effort.clone(),
             st.mode,
             st.selected_folders.clone(),
             st.error.clone(),
@@ -396,11 +432,15 @@ pub(super) fn render_new_thread_popover(
     };
 
     let projects = available_projects(session);
-    let worktrees = available_worktrees(session);
     let envs = available_environments(session);
     let project =
         folder_picker::resolve_selected_project(&projects, selected_project_id.as_deref());
-    let worktree = &worktrees[worktree_idx % worktrees.len()];
+    worktree::follow(
+        session,
+        project.map(|project| project.id.as_str()),
+        &selected_folders,
+        cx,
+    );
     let env = &envs[env_idx % envs.len()];
     let routes = available_starting_routes(session, &env.id);
     let starting_route = &routes[route_idx % routes.len()];
@@ -431,7 +471,6 @@ pub(super) fn render_new_thread_popover(
     };
 
     let next_pid = folder_picker::next_project_id(&projects, selected_project_id.as_deref());
-    let worktree_count = worktrees.len();
     let env_count = envs.len();
     let route_count = routes.len();
 
@@ -534,22 +573,7 @@ pub(super) fn render_new_thread_popover(
                             cx.notify();
                         })),
                 )
-                .child(
-                    chip_button(
-                        "new-thread-worktree-chip",
-                        "git-branch",
-                        worktree.label.clone(),
-                        bump,
-                    )
-                    .tooltip(components::text_tooltip("Click to switch worktree policy"))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        let store = cx.default_global::<OverlayUiStore>();
-                        let st = &mut store.sessions.entry(session_id).or_default().new_thread;
-                        st.worktree_index = (st.worktree_index + 1) % worktree_count.max(1);
-                        cx.notify();
-                    })),
-                )
+                .child(render_worktree_chip(session, bump, cx))
                 .child(render_mode_chip(mode, bump, cx))
                 .child({
                     let env_chip =
@@ -601,6 +625,7 @@ pub(super) fn render_new_thread_popover(
         .child(
             div()
                 .id("new-thread-route-chip")
+                .debug_selector(|| "new-thread-route-chip".to_owned())
                 .flex()
                 .flex_row()
                 .min_w_0()
@@ -635,6 +660,13 @@ pub(super) fn render_new_thread_popover(
                     cx.notify();
                 })),
         )
+        .children(render_effort_chip(
+            session,
+            starting_route.route.as_ref(),
+            effort.as_deref(),
+            bump,
+            cx,
+        ))
         .child(
             components::text(
                 theme::size::TRAY_LABEL + bump,
@@ -739,7 +771,8 @@ pub(super) fn render_new_thread_popover(
             AutoFocusSlot::NewThread,
         ))
         .child(title_row)
-        .child(chip_row);
+        .child(chip_row)
+        .children(render_worktree_note(bump, cx));
     if let Some(proj) = project
         && !proj.tracked_folders.is_empty()
     {

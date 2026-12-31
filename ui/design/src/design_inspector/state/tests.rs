@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use akort_client::shadow::atlas::NODE_MAP_VIEW;
+use akort_client::{DesignGateNeed, StoreSnapshot};
 use gpui::TestAppContext;
 
 use super::super::fetch::ProblemKind;
@@ -32,30 +33,72 @@ fn cache_key_prefers_ref_id_and_preserves_digest() {
     assert_eq!(bare.artifact_id, "node-2@3");
 }
 
+fn need(mission_id: &str, block: Option<v1::DesignGateBlock>) -> DesignGateNeed {
+    DesignGateNeed {
+        mission_id: mission_id.to_owned(),
+        required: true,
+        block,
+        unverified: false,
+        ui_scopes: vec!["src/App.tsx".to_owned()],
+        step_changed: false,
+    }
+}
+
 #[gpui::test]
-fn resolve_prefers_override_then_owned_node_then_gates(cx: &mut TestAppContext) {
+fn the_opened_step_comes_first_then_the_agents_then_a_blocked_one(cx: &mut TestAppContext) {
     let (_rt, store, session) = boot(cx);
     session.update(cx, |s, _| {
-        let overridden = resolve_inspector_node_id(s, Some(NODE_MAP_VIEW));
-        assert_eq!(overridden.as_deref(), Some(NODE_MAP_VIEW));
-        assert!(resolve_inspector_node_id(s, None).is_some());
+        assert_eq!(
+            resolve_inspector_node_id(s, None),
+            None,
+            "no step of the plan needs a design"
+        );
+        let opened = resolve_inspector_node_id(s, Some(NODE_MAP_VIEW));
+        assert_eq!(opened.as_deref(), Some(NODE_MAP_VIEW));
 
-        s.selected_agent_id = Some("agent-map-view".to_owned());
-        let first = resolve_inspector_node_id(s, None);
-        assert_eq!(first.as_deref(), Some(NODE_MAP_VIEW));
-        assert_eq!(resolve_inspector_node_id(s, Some("missing-node")), first);
-
-        let gate = v1::DesignGate {
-            state: Some(v1::DesignGateState::Pending as i32),
-            ..Default::default()
-        };
+        let blocked = Some(v1::DesignGateBlock::NoDesign);
+        let mission = s.active_mission_id.clone();
+        let needs = [
+            ("a-other-mission", need("elsewhere", blocked)),
+            ("b-blocked", need(&mission, blocked)),
+            (NODE_MAP_VIEW, need(&mission, None)),
+        ];
         s.snapshot = Arc::new(StoreSnapshot {
-            design_gates: Arc::new([("gate-node".to_owned(), gate)].into_iter().collect()),
-            plan_nodes: Arc::new(Default::default()),
+            design_gate_needs: Arc::new(needs.map(|(id, need)| (id.to_owned(), need)).into()),
             ..(*s.snapshot).clone()
         });
-        let gated = resolve_inspector_node_id(s, None);
-        assert_eq!(gated.as_deref(), Some("gate-node"));
+        let first = resolve_inspector_node_id(s, None);
+        assert_eq!(first.as_deref(), Some("b-blocked"));
+        for foreign in ["a-other-mission", "missing"] {
+            assert_eq!(resolve_inspector_node_id(s, Some(foreign)), first);
+        }
+        s.selected_agent_id = Some("agent-map-view".to_owned());
+        let owned = resolve_inspector_node_id(s, None);
+        assert_eq!(owned.as_deref(), Some(NODE_MAP_VIEW));
+    });
+    store.close();
+}
+
+#[gpui::test]
+fn another_mission_starts_afresh_but_keeps_what_is_on_its_way(cx: &mut TestAppContext) {
+    let (_rt, store, session) = boot(cx);
+    session.update(cx, |s, cx| {
+        select_node(Some(NODE_MAP_VIEW.to_owned()), cx);
+        sync_mission(s, cx);
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        assert_eq!(ui.selected_node_id.as_deref(), Some(NODE_MAP_VIEW));
+        ui.feedback_mode = Some(GateFeedbackMode::Waive);
+        ui.attach_to = Some(NODE_MAP_VIEW.to_owned());
+        let generation = ui.fetch_generation;
+
+        s.active_mission_id = "elsewhere".to_owned();
+        sync_mission(s, cx);
+        let ui = cx.default_global::<DesignInspectorUiState>();
+        assert_eq!(ui.mission_id.as_deref(), Some("elsewhere"));
+        assert_eq!((&ui.selected_node_id, &ui.attach_to), (&None, &None));
+        assert_eq!(ui.feedback_mode, None);
+        assert_ne!(ui.fetch_generation, generation, "late answers are dropped");
+        assert!(!ui.is_showing(NODE_MAP_VIEW));
     });
     store.close();
 }

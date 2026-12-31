@@ -12,12 +12,16 @@ fn table_align(align: TableAlign) -> TextAlign {
 
 pub(super) fn render_table_block(
     block_idx: usize,
-    headers: &[String],
-    alignments: &[TableAlign],
-    rows: &[Vec<String>],
+    table: &PreparedTable,
     bump: f32,
     selection: Option<BodyRow<'_>>,
 ) -> AnyElement {
+    let PreparedTable {
+        edges,
+        headers,
+        alignments,
+        rows,
+    } = table;
     let mut header_row = div()
         .flex()
         .flex_row()
@@ -45,10 +49,10 @@ pub(super) fn render_table_block(
             .text_color(theme::INK);
         let cell = if let Some(sel) = selection {
             let block_id = format!("{}:tbl:{block_idx}:h:{col}", sel.item_key);
-            let styled = StyledText::new(SharedString::from(header.clone()));
+            let styled = StyledText::new(header.shown().clone());
             cell.child(build_selectable_text(sel, block_id, styled, header))
         } else {
-            cell.child(SharedString::from(header.clone()))
+            cell.child(header.shown().clone())
         };
         header_row = header_row.child(cell);
     }
@@ -65,8 +69,7 @@ pub(super) fn render_table_block(
             } else {
                 theme::RAISED
             });
-        for col in 0..headers.len() {
-            let cell_text = row.get(col).cloned().unwrap_or_default();
+        for (col, cell_text) in row.iter().enumerate() {
             let align = alignments
                 .get(col)
                 .copied()
@@ -84,25 +87,19 @@ pub(super) fn render_table_block(
                 .text_color(theme::BODY);
             let cell = if let Some(sel) = selection {
                 let block_id = format!("{}:tbl:{block_idx}:{row_idx}:{col}", sel.item_key);
-                let styled = StyledText::new(SharedString::from(cell_text.clone()));
-                cell.child(build_selectable_text(sel, block_id, styled, &cell_text))
+                let styled = StyledText::new(cell_text.shown().clone());
+                cell.child(build_selectable_text(sel, block_id, styled, cell_text))
             } else {
-                cell.child(SharedString::from(cell_text))
+                cell.child(cell_text.shown().clone())
             };
             row_el = row_el.child(cell);
         }
         body = body.child(row_el);
     }
 
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::LINE)
-        .overflow_hidden()
-        .child(header_row)
+    edges
+        .frame()
+        .children((!edges.is_cut_above).then_some(header_row))
         .child(body)
         .into_any_element()
 }

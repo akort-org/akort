@@ -66,14 +66,14 @@ pub(super) fn action_callback(cx: &mut Context<DesktopSession>) -> ActionCallbac
                 .update(cx, |session, cx| {
                     if let Action::Stop(thread) = &action {
                         let now = cx.background_executor().now();
-                        match state(cx).arming.click_stop(thread, session, now) {
-                            StopClick::Confirmed => {}
-                            StopClick::Outdated => return cx.notify(),
-                            StopClick::Armed(click) => {
-                                expire_stop(click, window, cx);
-                                return cx.notify();
-                            }
+                        let shown = &session.snapshot;
+                        match state(cx).arming.click_stop(thread, shown, now) {
+                            StopClick::Confirmed(target) => session.stop_mission(target, cx),
+                            StopClick::Outdated => {}
+                            StopClick::Refused(refused) => session.refuse_stop(refused, cx),
+                            StopClick::Armed(click) => expire_stop(click, window, cx),
                         }
+                        return cx.notify();
                     }
                     session.run_action(action, cx);
                 })
@@ -162,8 +162,8 @@ fn render_thread(item: &OngoingItem, bump: f32, cx: &mut Context<DesktopSession>
 fn drop_gone_stop(threads: &[OngoingItem], cx: &mut Context<DesktopSession>) {
     let arming = &mut state(cx).arming;
     let is_gone = match arming.shown() {
-        Some(Armed::Stop(id)) => {
-            let stop = Action::Stop(id.clone());
+        Some(Armed::Stop(target)) => {
+            let stop = Action::Stop(target.mission_id().to_owned());
             !threads.iter().any(|item| item.actions.contains(&stop))
         }
         _ => false,

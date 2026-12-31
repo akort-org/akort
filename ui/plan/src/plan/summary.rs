@@ -42,6 +42,7 @@ pub const PLAN_SUMMARY_STRIP_H: f32 = 28.0;
 
 pub(super) fn compute_plan_summary_with_dag(
     snapshot: &StoreSnapshot,
+    mission_id: &str,
     dag: &PlanDagLayout,
 ) -> PlanSummaryStrip {
     let phase_count = dag
@@ -128,14 +129,7 @@ pub(super) fn compute_plan_summary_with_dag(
         .values()
         .filter(|grant| grant.revoked_at.is_none())
         .count();
-    let design_gates_pending = snapshot
-        .design_gates
-        .values()
-        .filter(|gate| {
-            gate.state == Some(v1::DesignGateState::Pending as i32)
-                || gate.state == Some(v1::DesignGateState::Revise as i32)
-        })
-        .count();
+    let design_gates_pending = akort_ui_session::design_gates::waiting_count(snapshot, mission_id);
 
     PlanSummaryStrip {
         total_nodes,
@@ -165,12 +159,24 @@ pub(super) fn plan_revision(snapshot: &StoreSnapshot) -> u64 {
 mod tests {
     use super::*;
     use crate::plan::dag::layout_plan_dag_from_snapshot;
+    use akort_client::DesignGateNeed;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
     fn summarize(snapshot: &StoreSnapshot) -> PlanSummaryStrip {
         let dag = layout_plan_dag_from_snapshot(&snapshot.plan_nodes, &snapshot.plan_edges);
-        compute_plan_summary_with_dag(snapshot, &dag)
+        compute_plan_summary_with_dag(snapshot, "m1", &dag)
+    }
+
+    fn need(mission_id: &str, block: Option<v1::DesignGateBlock>) -> DesignGateNeed {
+        DesignGateNeed {
+            mission_id: mission_id.to_owned(),
+            required: block.is_some(),
+            block,
+            unverified: false,
+            ui_scopes: Vec::new(),
+            step_changed: false,
+        }
     }
 
     #[test]
@@ -258,20 +264,15 @@ mod tests {
                     },
                 ),
             ])),
-            design_gates: Arc::new(BTreeMap::from([
+            design_gate_needs: Arc::new(BTreeMap::from([
                 (
                     "n1".to_owned(),
-                    v1::DesignGate {
-                        state: Some(v1::DesignGateState::Pending as i32),
-                        ..Default::default()
-                    },
+                    need("m1", Some(v1::DesignGateBlock::AwaitingReview)),
                 ),
+                ("n2".to_owned(), need("m1", None)),
                 (
-                    "n2".to_owned(),
-                    v1::DesignGate {
-                        state: Some(v1::DesignGateState::Approved as i32),
-                        ..Default::default()
-                    },
+                    "other-mission".to_owned(),
+                    need("m2", Some(v1::DesignGateBlock::NoDesign)),
                 ),
             ])),
             ..Default::default()
@@ -428,12 +429,9 @@ mod tests {
                     },
                 ),
             ])),
-            design_gates: Arc::new(BTreeMap::from([(
+            design_gate_needs: Arc::new(BTreeMap::from([(
                 "lane-a".to_owned(),
-                v1::DesignGate {
-                    state: Some(v1::DesignGateState::Pending as i32),
-                    ..Default::default()
-                },
+                need("m1", Some(v1::DesignGateBlock::AwaitingReview)),
             )])),
             ..Default::default()
         };

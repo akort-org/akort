@@ -1,6 +1,16 @@
 //! Splits markdown text into blocks.
 
+mod carry;
+mod reader;
+
 use super::*;
+use akort_ui_kit::markdown::{Fence, LineKind, OpenProse};
+
+pub(crate) use carry::{Carry, Joint, NOTHING_OPEN, Open};
+pub(crate) use reader::{After, Reading, RichPart, SeenLine, read_text};
+
+/// A larger diagram, page or design is shown as code.
+pub(crate) const MAX_PICTURE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
@@ -21,6 +31,8 @@ pub enum DiffLineKind {
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub text: String,
+    /// The byte position of the line in the message.
+    pub source: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,139 +84,78 @@ pub enum MermaidDiagram {
     },
 }
 
+/// Prose goes to the shared parser; fences, SVG, diffs and tables are taken out before.
 pub fn parse_rich_blocks(text: &str) -> Vec<RichBlock> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut blocks = Vec::new();
-    let mut paragraph: Vec<&str> = Vec::new();
-    let mut idx = 0;
+    let reading = read_text(text, &NOTHING_OPEN, &SharedString::default(), false);
+    reading.parts.into_iter().map(|part| part.block).collect()
+}
 
-    let flush_paragraph = |paragraph: &mut Vec<&str>, blocks: &mut Vec<RichBlock>| {
-        let joined = paragraph.join("\n");
-        paragraph.clear();
-        let trimmed = joined.trim_matches('\n').trim();
-        if !trimmed.is_empty() {
-            blocks.push(RichBlock::Paragraph(trimmed.to_owned()));
+impl From<Block> for RichBlock {
+    fn from(block: Block) -> Self {
+        match block {
+            Block::Heading { level, text } => Self::Heading { level, text },
+            Block::Paragraph(text) => Self::Paragraph(text),
+            Block::Item {
+                depth,
+                marker,
+                text,
+            } => Self::Item {
+                depth,
+                marker,
+                text,
+            },
+            Block::Quote(text) => Self::Quote(text),
+            Block::Rule => Self::Rule,
         }
-    };
-
-    while idx < lines.len() {
-        let line = lines[idx];
-        let trimmed = line.trim();
-
-        if trimmed.starts_with("```") {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            let raw_lang = trimmed.trim_start_matches('`').trim();
-            let language = raw_lang
-                .split_whitespace()
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let mut code_lines = Vec::new();
-            idx += 1;
-            while idx < lines.len() && !lines[idx].trim().starts_with("```") {
-                code_lines.push(lines[idx]);
-                idx += 1;
-            }
-            if idx < lines.len() {
-                idx += 1;
-            }
-            let lowered = language.as_deref().unwrap_or("").to_ascii_lowercase();
-            let joined = code_lines.join("\n");
-            match lowered.as_str() {
-                "diff" | "patch" => blocks.push(RichBlock::DiffBlock {
-                    lines: parse_diff_lines(&code_lines),
-                }),
-                "mermaid" => blocks.push(RichBlock::MermaidBlock { source: joined }),
-                "html" => blocks.push(RichBlock::InertHtmlBlock { raw: joined }),
-                "svg" => blocks.push(RichBlock::InertSvgBlock { raw: joined }),
-                "akdesign" | "akd" => blocks.push(RichBlock::AkDesignBlock {
-                    language: lowered,
-                    source: joined,
-                }),
-                _ => blocks.push(RichBlock::CodeBlock {
-                    language,
-                    code: joined,
-                }),
-            }
-            continue;
-        }
-
-        if is_raw_svg_start(trimmed) {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            let mut raw_lines = vec![line];
-            let mut closed = line.to_ascii_lowercase().contains("</svg>");
-            idx += 1;
-            while idx < lines.len() && !closed {
-                raw_lines.push(lines[idx]);
-                if lines[idx].to_ascii_lowercase().contains("</svg>") {
-                    closed = true;
-                }
-                idx += 1;
-            }
-            blocks.push(RichBlock::InertSvgBlock {
-                raw: raw_lines.join("\n"),
-            });
-            continue;
-        }
-
-        if is_diff_start(&lines, idx) {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            let mut diff_lines = Vec::new();
-            while idx < lines.len() && is_diff_body_line(lines[idx]) {
-                diff_lines.push(lines[idx]);
-                idx += 1;
-            }
-            if !diff_lines.is_empty() {
-                blocks.push(RichBlock::DiffBlock {
-                    lines: parse_diff_lines(&diff_lines),
-                });
-            }
-            continue;
-        }
-
-        if trimmed.contains('|')
-            && idx + 1 < lines.len()
-            && let Some(alignments) = parse_table_separator(lines[idx + 1])
-        {
-            let headers = split_table_row(trimmed);
-            if !headers.is_empty() && headers.len() == alignments.len() {
-                flush_paragraph(&mut paragraph, &mut blocks);
-                let mut rows = Vec::new();
-                idx += 2;
-                while idx < lines.len() {
-                    let row_line = lines[idx].trim();
-                    if row_line.is_empty() || !row_line.contains('|') || row_line.starts_with("```")
-                    {
-                        break;
-                    }
-                    let mut cells = split_table_row(row_line);
-                    cells.resize(headers.len(), String::new());
-                    cells.truncate(headers.len());
-                    rows.push(cells);
-                    idx += 1;
-                }
-                blocks.push(RichBlock::TableBlock {
-                    headers,
-                    alignments,
-                    rows,
-                });
-                continue;
-            }
-        }
-
-        if trimmed.is_empty() {
-            flush_paragraph(&mut paragraph, &mut blocks);
-            idx += 1;
-            continue;
-        }
-
-        paragraph.push(line);
-        idx += 1;
     }
+}
 
-    flush_paragraph(&mut paragraph, &mut blocks);
-    blocks
+fn joined(lines: &[Line<'_>]) -> String {
+    let lines: Vec<&str> = lines.iter().map(|line| line.text).collect();
+    lines.join("\n")
+}
+
+/// The block that `lines` draw as a whole; `None` when they are code.
+fn picture(open: &Open, lines: &[Line<'_>]) -> Option<RichBlock> {
+    open.picture_opener()?;
+    let language = open.language()?.to_ascii_lowercase();
+    let source = joined(lines);
+    Some(match language.as_str() {
+        "mermaid" => RichBlock::MermaidBlock { source },
+        "html" => RichBlock::InertHtmlBlock { raw: source },
+        "svg" => RichBlock::InertSvgBlock { raw: source },
+        _ => RichBlock::AkDesignBlock { language, source },
+    })
+}
+
+/// The picture whose source several rows hold together.
+pub(super) fn whole_picture(open: &Open, source: &str) -> Option<RichBlock> {
+    let lines: Vec<Line<'_>> = markdown::lines(source).collect();
+    picture(open, &lines)
+}
+
+type TableStart<'a> = (Line<'a>, Vec<SourceText>, Vec<TableAlign>);
+
+/// The line under the head, the head and the columns.
+fn table_start<'a>(head: Line<'a>, under: Option<Line<'a>>) -> Option<TableStart<'a>> {
+    let under = under.filter(|_| head.text.contains('|'))?;
+    let columns = parse_table_separator(under)?;
+    let headers = split_table_row(head);
+    (headers.len() == columns.len()).then_some((under, headers, columns))
+}
+
+/// Whether two lines begin a table or a diff together. An `under` that `is_cut_off` counts as long as it still could.
+pub(crate) fn may_begin_pair(line: Line<'_>, under: Line<'_>, is_cut_off: bool) -> bool {
+    let plus = under.text.trim_start();
+    let may_be_diff = line.text.trim_start().starts_with("--- ")
+        && (plus.starts_with("+++ ") || (is_cut_off && "+++ ".starts_with(plus)));
+    let is_bare = |c: char| c.is_whitespace() || matches!(c, '|' | ':' | '-');
+    let may_be_table = if is_cut_off {
+        line.text.contains('|') && under.text.chars().all(is_bare)
+    } else {
+        table_start(line, Some(under)).is_some()
+    };
+    may_be_diff || may_be_table
 }
 
 fn is_raw_svg_start(trimmed: &str) -> bool {
@@ -213,17 +164,12 @@ fn is_raw_svg_start(trimmed: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("<svg"))
 }
 
-fn is_diff_start(lines: &[&str], idx: usize) -> bool {
-    let trimmed = lines[idx].trim_start();
-    if trimmed.starts_with("diff --git ") || trimmed.starts_with("@@ ") {
-        return true;
-    }
-    if trimmed.starts_with("--- ")
-        && let Some(next) = lines.get(idx + 1)
-    {
-        return next.trim_start().starts_with("+++ ");
-    }
-    false
+fn is_diff_start(line: Line<'_>, next: Option<Line<'_>>) -> bool {
+    let text = line.text.trim_start();
+    let has_plus = || next.is_some_and(|next| next.text.trim_start().starts_with("+++ "));
+    text.starts_with("diff --git ")
+        || text.starts_with("@@ ")
+        || (text.starts_with("--- ") && has_plus())
 }
 
 fn is_diff_body_line(line: &str) -> bool {
@@ -242,62 +188,51 @@ fn is_diff_body_line(line: &str) -> bool {
         || line.starts_with(' ')
 }
 
-fn parse_diff_lines(lines: &[&str]) -> Vec<DiffLine> {
-    lines
-        .iter()
-        .map(|raw| {
-            let kind = if raw.starts_with("@@") {
-                DiffLineKind::Hunk
-            } else if raw.starts_with('+') && !raw.starts_with("+++") {
-                DiffLineKind::Addition
-            } else if raw.starts_with('-') && !raw.starts_with("---") {
-                DiffLineKind::Deletion
-            } else {
-                DiffLineKind::Context
-            };
-            DiffLine {
-                kind,
-                text: (*raw).to_owned(),
-            }
-        })
-        .collect()
+fn diff_line(line: Line<'_>) -> DiffLine {
+    let raw = line.text;
+    let kind = if raw.starts_with("@@") {
+        DiffLineKind::Hunk
+    } else if raw.starts_with('+') && !raw.starts_with("+++") {
+        DiffLineKind::Addition
+    } else if raw.starts_with('-') && !raw.starts_with("---") {
+        DiffLineKind::Deletion
+    } else {
+        DiffLineKind::Context
+    };
+    DiffLine {
+        kind,
+        text: raw.to_owned(),
+        source: line.start,
+    }
 }
 
-fn split_table_row(line: &str) -> Vec<String> {
-    let trimmed = line.trim();
-    let body = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
-    body.split('|').map(|cell| cell.trim().to_owned()).collect()
+fn split_table_row(line: Line<'_>) -> Vec<SourceText> {
+    let row = line.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = row.strip_suffix('|').unwrap_or(row);
+    let mut start = 0;
+    let cells = row.text.split('|').map(|cell| {
+        let range = start..start + cell.len();
+        start = range.end + 1;
+        row.slice(range).trim().into()
+    });
+    cells.collect()
 }
 
-fn parse_table_separator(line: &str) -> Option<Vec<TableAlign>> {
-    if !line.contains('|') && !line.contains('-') {
+fn parse_table_separator(line: Line<'_>) -> Option<Vec<TableAlign>> {
+    if !line.text.contains(['|', '-']) {
         return None;
     }
-    let cells = split_table_row(line);
-    if cells.is_empty() {
-        return None;
-    }
-    let mut alignments = Vec::with_capacity(cells.len());
-    for cell in cells {
-        let cell = cell.trim();
-        if cell.is_empty() {
+    let align = |cell: &SourceText| {
+        let dashes = cell.trim_matches(':');
+        if dashes.is_empty() || !dashes.bytes().all(|b| b == b'-') {
             return None;
         }
-        let left = cell.starts_with(':');
-        let right = cell.ends_with(':');
-        let core = cell.trim_matches(':');
-        if core.is_empty() || !core.chars().all(|c| c == '-') {
-            return None;
-        }
-        alignments.push(match (left, right) {
+        Some(match (cell.starts_with(':'), cell.ends_with(':')) {
             (true, true) => TableAlign::Center,
             (false, true) => TableAlign::Right,
             _ => TableAlign::Left,
-        });
-    }
-    Some(alignments)
+        })
+    };
+    split_table_row(line).iter().map(align).collect()
 }

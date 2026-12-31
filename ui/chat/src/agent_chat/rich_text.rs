@@ -1,11 +1,14 @@
 //! Pure rich-markdown parsing, syntax highlighting, inert Mermaid/HTML/SVG blocks, and workspace file links.
 
+mod body;
 mod cache;
 mod code;
+mod link_tooltip;
 mod media_blocks;
 mod mermaid;
 mod paragraph;
 mod parse;
+mod prepare;
 mod syntax;
 mod table;
 #[cfg(test)]
@@ -19,6 +22,16 @@ pub use parse::{
 };
 pub use syntax::highlight_code_line;
 
+pub(crate) use body::BodyText;
+pub(crate) use cache::message_source;
+pub(crate) use parse::{
+    After, Carry, MAX_PICTURE_BYTES, NOTHING_OPEN, Reading, RichPart, SeenLine, may_begin_pair,
+    read_text,
+};
+#[cfg(test)]
+pub(crate) use parse::{Joint, Open};
+
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -26,17 +39,21 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, FontWeight, Global, HighlightStyle,
-    ImageSource, InteractiveElement, InteractiveText, IntoElement, ObjectFit, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText,
-    TextAlign, UnderlineStyle, WindowId, div, img, prelude::FluentBuilder as _, px,
+    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage as _, StyledText, TextAlign,
+    WindowId, div, img, prelude::FluentBuilder as _, px,
 };
 
 use crate::chat_view::{ChatView, CodeBlock};
 use akort_ui_design::design_inspector::akdesign::AkDesignSource;
 use akort_ui_kit::components;
+use akort_ui_kit::markdown::{
+    self, Block, Inline, Line, LineBreaks, Mark, MarkKind, Prose, SourceText,
+};
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::DesktopSession;
 
+use super::copy_button::CopyButton;
 use super::design_card;
 use super::link_open;
 use super::links;
@@ -45,10 +62,16 @@ use super::overlays;
 use super::row_height::RowRef;
 use super::sanitize::{self, InertHtmlResult, SanitizeViolation};
 use super::selectable_text;
+use body::{Edges, PreparedFrom};
+use cache::cached_rich_message;
 use code::{code_scroll, render_code_block, render_diff_block};
 use media_blocks::{render_inert_html_block, render_inline_svg_block, security_banner};
 use mermaid::render_mermaid_inert;
-use paragraph::{build_selectable_text, render_paragraph};
+use paragraph::{BodyStyle, build_selectable_text, render_plain, render_prose};
+use prepare::{
+    PreparedCode, PreparedDiff, PreparedRichBlock, PreparedRichMessage, PreparedTable, ProseKind,
+    ProseText, prepare_rich_message,
+};
 use table::render_table_block;
 
 /// The message a body belongs to, and the conversation that keeps what the reader did in it.
@@ -57,7 +80,6 @@ pub(crate) struct BodyRow<'a> {
     pub(crate) view: &'a Entity<ChatView>,
     pub(crate) thread_id: &'a str,
     pub(crate) item_key: &'a str,
-    pub(crate) is_selectable: bool,
 }
 
 /// What a rendered body may act on: open links, fetch designs, show overlays. Inert bodies have none.
@@ -78,18 +100,30 @@ impl LiveScope<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RichBlock {
-    Paragraph(String),
+    Paragraph(SourceText),
+    Heading {
+        level: usize,
+        text: SourceText,
+    },
+    Item {
+        depth: usize,
+        /// As shown: a bullet, or the number with its dot.
+        marker: String,
+        text: SourceText,
+    },
+    Quote(SourceText),
+    Rule,
     CodeBlock {
         language: Option<String>,
-        code: String,
+        code: SourceText,
     },
     DiffBlock {
         lines: Vec<DiffLine>,
     },
     TableBlock {
-        headers: Vec<String>,
+        headers: Vec<SourceText>,
         alignments: Vec<TableAlign>,
-        rows: Vec<Vec<String>>,
+        rows: Vec<Vec<SourceText>>,
     },
     MermaidBlock {
         source: String,
@@ -106,101 +140,50 @@ pub enum RichBlock {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PreparedRichBlock {
-    Plain(RichBlock),
-    MermaidOk(MermaidDiagram),
-    MermaidBlocked(String),
-    Html(InertHtmlResult),
-    SvgSanitized(Arc<sanitize::SanitizedSvg>),
-    SvgBlocked(String),
-    AkDesign(AkDesignSource),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreparedRichMessage {
-    blocks: Vec<PreparedRichBlock>,
-}
-
-fn prepare_rich_block(block: RichBlock) -> PreparedRichBlock {
-    match block {
-        RichBlock::MermaidBlock { source } => match parse_inert_mermaid(&source) {
-            Ok(diagram) => PreparedRichBlock::MermaidOk(diagram),
-            Err(violation) => PreparedRichBlock::MermaidBlocked(violation.to_string()),
-        },
-        RichBlock::InertHtmlBlock { raw } => {
-            PreparedRichBlock::Html(sanitize::inspect_html_inert(&raw))
-        }
-        RichBlock::InertSvgBlock { raw } => match sanitize::sanitize_svg(raw.as_bytes()) {
-            Ok(sanitized) => PreparedRichBlock::SvgSanitized(Arc::new(sanitized)),
-            Err(violation) => PreparedRichBlock::SvgBlocked(violation.to_string()),
-        },
-        RichBlock::AkDesignBlock { language, source } => {
-            PreparedRichBlock::AkDesign(design_card::fence_design_source(&language, source))
-        }
-        other => PreparedRichBlock::Plain(other),
-    }
-}
-
-fn prepare_rich_message(text: &str) -> PreparedRichMessage {
-    PreparedRichMessage {
-        blocks: parse_rich_blocks(text)
-            .into_iter()
-            .map(prepare_rich_block)
-            .collect(),
-    }
-}
-
-fn cached_rich_message(text: &str, cx: &mut App) -> Arc<PreparedRichMessage> {
-    if let Some(message) = cx.default_global::<RichTextCache>().get(text) {
-        return message;
-    }
-    let message = Arc::new(prepare_rich_message(text));
-    cx.default_global::<RichTextCache>()
-        .insert(text, Arc::clone(&message));
-    message
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_prepared_block(
-    live: Option<&LiveScope<'_>>,
-    message_key: &str,
+/// The place of a block in its message, and how the message is drawn.
+#[derive(Clone, Copy)]
+struct BlockScope<'a> {
+    live: Option<&'a LiveScope<'a>>,
+    message_key: &'a str,
     block_idx: usize,
+    style: BodyStyle,
+}
+
+impl<'a> BlockScope<'a> {
+    /// The row whose text can be selected.
+    fn selection(&self) -> Option<BodyRow<'a>> {
+        self.live.and_then(|live| live.row)
+    }
+}
+
+fn render_prepared_block(
+    scope: BlockScope<'_>,
     block: &PreparedRichBlock,
-    body_color: theme::Token,
-    bump: f32,
-    selection: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let BlockScope {
+        live,
+        message_key,
+        block_idx,
+        style: BodyStyle { bump, .. },
+    } = scope;
+    let selection = scope.selection();
     match block {
-        PreparedRichBlock::Plain(RichBlock::Paragraph(text)) => render_paragraph(
-            live,
-            message_key,
-            block_idx,
-            text,
-            body_color,
-            bump,
-            selection,
-            cx,
-        ),
-        PreparedRichBlock::Plain(RichBlock::CodeBlock { language, code }) => render_code_block(
-            message_key,
-            block_idx,
-            language.as_deref(),
-            code,
-            bump,
-            selection,
-            code_scroll(live, block_idx, cx),
-        ),
-        PreparedRichBlock::Plain(RichBlock::DiffBlock { lines }) => {
+        PreparedRichBlock::Prose(kind, text) => render_prose(scope, kind, text, cx),
+        PreparedRichBlock::Rule => div()
+            .debug_selector(|| format!("rich-rule-{message_key}-{block_idx}"))
+            .py(px(4.0))
+            .child(components::hairline_h())
+            .into_any_element(),
+        PreparedRichBlock::Code(code) => {
             let scroll = code_scroll(live, block_idx, cx);
-            render_diff_block(message_key, block_idx, lines, bump, selection, scroll)
+            render_code_block(message_key, block_idx, code, bump, selection, scroll)
         }
-        PreparedRichBlock::Plain(RichBlock::TableBlock {
-            headers,
-            alignments,
-            rows,
-        }) => render_table_block(block_idx, headers, alignments, rows, bump, selection),
+        PreparedRichBlock::Diff(diff) => {
+            let scroll = code_scroll(live, block_idx, cx);
+            render_diff_block(message_key, block_idx, diff, bump, selection, scroll)
+        }
+        PreparedRichBlock::Table(table) => render_table_block(block_idx, table, bump, selection),
         PreparedRichBlock::MermaidOk(diagram) => render_mermaid_inert(diagram, bump),
         PreparedRichBlock::MermaidBlocked(reason) => {
             security_banner("circle-x", "Mermaid blocked", reason.clone(), bump)
@@ -229,96 +212,26 @@ fn render_prepared_block(
                 bump,
             ),
         },
-        PreparedRichBlock::Plain(
-            RichBlock::MermaidBlock { .. }
-            | RichBlock::InertHtmlBlock { .. }
-            | RichBlock::InertSvgBlock { .. }
-            | RichBlock::AkDesignBlock { .. },
-        ) => unreachable!("rich media blocks are prepared before render"),
     }
 }
 
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
-}
-
-fn has_markdown_or_rich_syntax(text: &str) -> bool {
-    if text.contains('\n')
-        || text.contains('`')
-        || text.contains('|')
-        || text.contains('<')
-        || text.contains('>')
-    {
-        return true;
+/// Space above a block: items of one list stand close together, a heading apart from what it ends.
+fn block_gap(previous: &PreparedRichBlock, block: &PreparedRichBlock) -> f32 {
+    use PreparedRichBlock::Prose;
+    match (previous, block) {
+        (Prose(ProseKind::Item { .. }, _), Prose(ProseKind::Item { .. }, _)) => 4.0,
+        (_, Prose(ProseKind::Heading { .. }, _)) => 14.0,
+        _ => 8.0,
     }
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("diff --git ")
-        || trimmed.starts_with("--- ")
-        || trimmed.starts_with("@@ ")
-    {
-        return true;
-    }
-    contains_ascii_case_insensitive(text, b".akd")
-        || !links::extract_file_line_tokens(text).is_empty()
-        || !links::extract_design_file_tokens(text).is_empty()
-}
-
-fn selectable_paragraph_element(
-    sel: BodyRow<'_>,
-    block_id: String,
-    styled: StyledText,
-    full_text: &str,
-    body_color: theme::Token,
-    bump: f32,
-) -> AnyElement {
-    div()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(px(14.0 + bump))
-        .line_height(px(21.7 + bump))
-        .text_color(body_color)
-        .child(build_selectable_text(sel, block_id, styled, full_text))
-        .into_any_element()
-}
-
-fn plain_body_element(
-    text: &str,
-    body_color: theme::Token,
-    bump: f32,
-    selection: Option<BodyRow<'_>>,
-) -> AnyElement {
-    if let Some(sel) = selection {
-        return selectable_paragraph_element(
-            sel,
-            format!("{}:p:0", sel.item_key),
-            StyledText::new(SharedString::from(text.to_owned())),
-            text,
-            body_color,
-            bump,
-        );
-    }
-    div()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(px(14.0 + bump))
-        .line_height(px(21.7 + bump))
-        .text_color(body_color)
-        .child(SharedString::from(text.to_owned()))
-        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_body_in_row(
+pub(crate) fn render_body_in_row<'a>(
     session: &DesktopSession,
     target: Option<&akort_ui_session::session::AgentTarget>,
     message_key: &str,
     row: BodyRow<'_>,
-    text: &str,
+    text: impl Into<BodyText<'a>>,
     body_color: theme::Token,
     bump: f32,
     window_id: Option<WindowId>,
@@ -362,11 +275,11 @@ pub fn render_rich_message_body_for_target(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_rich_message_body_inner(
+fn render_rich_message_body_inner<'a>(
     session: &DesktopSession,
     target: Option<&akort_ui_session::session::AgentTarget>,
     message_key: &str,
-    text: &str,
+    text: impl Into<BodyText<'a>>,
     body_color: theme::Token,
     bump: f32,
     window_id: Option<WindowId>,
@@ -381,15 +294,7 @@ fn render_rich_message_body_inner(
         window_id,
         row,
     };
-    render_body(
-        Some(&live),
-        message_key,
-        text,
-        body_color,
-        bump,
-        row.filter(|row| row.is_selectable),
-        cx,
-    )
+    render_body(Some(&live), message_key, text, body_color, bump, cx)
 }
 
 /// Text from outside a conversation: nothing in it may reach the daemon, a thread, or the agent's workspace.
@@ -400,25 +305,22 @@ pub fn render_inert_rich_body(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    render_body(None, message_key, text, body_color, bump, None, cx)
+    render_body(None, message_key, text, body_color, bump, cx)
 }
 
-fn render_body(
+fn render_body<'a>(
     live: Option<&LiveScope<'_>>,
     message_key: &str,
-    text: &str,
+    text: impl Into<BodyText<'a>>,
     body_color: theme::Token,
     bump: f32,
-    selection: Option<BodyRow<'_>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    if !has_markdown_or_rich_syntax(text) {
-        return plain_body_element(text, body_color, bump, selection);
-    }
-
-    let prepared = cached_rich_message(text, cx);
-    if prepared.blocks.is_empty() {
-        return plain_body_element(text, body_color, bump, selection);
+    let prepared = cached_rich_message(message_key, text, cx);
+    let style = BodyStyle { body_color, bump };
+    if let Some(text) = prepared.plain() {
+        let selection = live.and_then(|live| live.row);
+        return render_plain(message_key, &text, style, selection);
     }
 
     let mut column = div()
@@ -426,21 +328,21 @@ fn render_body(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(8.0))
         .text_size(px(14.0 + bump))
         .line_height(px(21.7 + bump))
         .text_color(body_color);
     for (idx, block) in prepared.blocks.iter().enumerate() {
-        column = column.child(render_prepared_block(
+        let before = idx.checked_sub(1).map(|before| &prepared.blocks[before]);
+        let gap = before.map_or(0.0, |before| block_gap(before, block));
+        let scope = BlockScope {
             live,
             message_key,
-            idx,
-            block,
-            body_color,
-            bump,
-            selection,
-            cx,
-        ));
+            block_idx: idx,
+            style,
+        };
+        let block = render_prepared_block(scope, block, cx);
+        let slot = div().w_full().min_w_0().pt(px(gap));
+        column = column.child(slot.child(block));
     }
     column.into_any_element()
 }

@@ -374,6 +374,13 @@ impl<'a> Bench<'a> {
         self.draw();
     }
 
+    /// The structural revision of the step under review.
+    pub fn step_revision(&mut self) -> u64 {
+        self.session.read_with(self.vcx, |s, _| {
+            s.snapshot.plan_nodes[NODE_MAP_VIEW].structural_revision
+        })
+    }
+
     pub fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
         let bounds = self.vcx.debug_bounds(selector);
         bounds.unwrap_or_else(|| panic!("{selector} is not on screen"))

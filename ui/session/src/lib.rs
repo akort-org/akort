@@ -2,11 +2,14 @@
 
 pub(crate) use akort_client::v1;
 
+mod chat_back;
 pub mod command_center;
 #[doc(hidden)]
 pub mod composer;
 #[doc(hidden)]
 pub mod design_gates;
+#[doc(hidden)]
+pub mod effort;
 pub mod favicon_cache;
 #[doc(hidden)]
 pub mod live_slot;
@@ -18,6 +21,7 @@ pub mod mission_lookup;
 pub mod open_chats;
 #[doc(hidden)]
 pub mod paste_code_form;
+mod popout_targets;
 #[doc(hidden)]
 pub mod pr_summary;
 #[doc(hidden)]
@@ -38,3 +42,5 @@ pub mod test_support;
 pub mod thread_recency;
 #[doc(hidden)]
 pub mod workspace_links;
+#[doc(hidden)]
+pub mod worktree_offer;

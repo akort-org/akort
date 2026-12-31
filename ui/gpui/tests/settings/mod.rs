@@ -1,8 +1,10 @@
 //! Settings pages: accounts, approvals, machines, models, projects and tools.
 
+mod account_keys;
 mod account_sources;
 #[path = "settings_add_account/host.rs"]
 pub(crate) mod add_account_host;
+mod app_safety_version;
 mod approvals_accounts;
 pub(crate) mod approvals_support;
 mod environments;

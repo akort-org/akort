@@ -4,6 +4,7 @@ mod artifacts;
 mod commands;
 mod design;
 mod docs;
+mod drafts;
 mod imports;
 mod lifecycle;
 mod marks;
@@ -17,6 +18,7 @@ mod scheduled_tasks;
 mod setup;
 mod updates;
 
+pub use drafts::{StoredDrafts, next_draft_seq};
 pub use marks::ActivityMarks;
 pub(super) use marks::MarksState;
 pub use recovery::ResumedRecovery;

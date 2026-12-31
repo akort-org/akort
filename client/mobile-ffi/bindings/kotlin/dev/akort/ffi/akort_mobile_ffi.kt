@@ -4633,6 +4633,8 @@ data class MobileAccountSourceInput (
     var `homePath`: kotlin.String?
     , 
     var `generation`: kotlin.ULong
+    , 
+    var `clientKeyRef`: kotlin.String?
     
 ){
     
@@ -4662,6 +4664,7 @@ public object FfiConverterTypeMobileAccountSourceInput: FfiConverterRustBuffer<M
             FfiConverterTypeMobileAccountRefreshOwner.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -4678,7 +4681,8 @@ public object FfiConverterTypeMobileAccountSourceInput: FfiConverterRustBuffer<M
             FfiConverterString.allocationSize(value.`upstreamIdentity`) +
             FfiConverterTypeMobileAccountRefreshOwner.allocationSize(value.`refreshOwner`) +
             FfiConverterOptionalString.allocationSize(value.`homePath`) +
-            FfiConverterULong.allocationSize(value.`generation`)
+            FfiConverterULong.allocationSize(value.`generation`) +
+            FfiConverterOptionalString.allocationSize(value.`clientKeyRef`)
     )
 
     override fun write(value: MobileAccountSourceInput, buf: ByteBuffer) {
@@ -4695,6 +4699,7 @@ public object FfiConverterTypeMobileAccountSourceInput: FfiConverterRustBuffer<M
             FfiConverterTypeMobileAccountRefreshOwner.write(value.`refreshOwner`, buf)
             FfiConverterOptionalString.write(value.`homePath`, buf)
             FfiConverterULong.write(value.`generation`, buf)
+            FfiConverterOptionalString.write(value.`clientKeyRef`, buf)
     }
 }
 

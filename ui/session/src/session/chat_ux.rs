@@ -2,11 +2,13 @@ mod follow;
 pub(in crate::session) mod grid_turns;
 pub(in crate::session) mod outgoing;
 mod request;
+mod saving;
 mod settlement;
 mod submission;
 #[cfg(test)]
 mod submission_tests;
 pub(crate) mod turns;
+mod unsent;
 
 use std::sync::Arc;
 
@@ -21,10 +23,9 @@ use crate::v1;
 use akort_ui_kit::theme::AgentState;
 #[doc(hidden)]
 pub use follow::{Followed, Retry};
-#[doc(hidden)]
-pub use outgoing::OutgoingExtras;
 pub use outgoing::{OutgoingMessage, OutgoingPhase};
 use request::Delivery;
+pub(crate) use submission::ComposerSubmission;
 use submission::Outgoing;
 #[doc(hidden)]
 pub use submission::SubmissionStatus;
@@ -207,9 +208,11 @@ impl DesktopSession {
         draft: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(submission) = self.begin_submission(thread_id, draft, cx) else {
+        let Some(submission) = self.begin_submission(thread_id, cx) else {
             return;
         };
+        self.show_as_draft(thread_id, &draft, cx);
+        let submission = submission.clearing(self.draft_book.generation(thread_id));
         let outgoing = Outgoing {
             label: "clear context",
             body: String::new(),

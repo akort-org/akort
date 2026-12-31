@@ -17,7 +17,7 @@ use akort_ui_session::command_center::{
     recent,
 };
 use akort_ui_session::session::{
-    DesktopSession, RecentSurface, SessionEvent, UnseenFailures, is_row_on_screen,
+    DesktopSession, RecentSurface, SessionEvent, StopTarget, UnseenFailures, is_row_on_screen,
 };
 use akort_ui_work::needs_you::build_decision_answer;
 
@@ -143,7 +143,10 @@ impl CenterUi {
             self.highlight = None;
         }
         let stop_left = match self.arming.shown() {
-            Some(Armed::Stop(id)) => !is_drawn(&RowKey::Ongoing(OngoingKey::Thread(id.clone()))),
+            Some(Armed::Stop(target)) => {
+                let thread = OngoingKey::Thread(target.mission_id().to_owned());
+                !is_drawn(&RowKey::Ongoing(thread))
+            }
             _ => false,
         };
         if stop_left {
@@ -161,17 +164,24 @@ impl CenterUi {
         was_armed
     }
 
-    /// Whether this click on Stop is the second one; the first only arms it.
-    pub(crate) fn click_stop(&mut self, thread: &str, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.session.upgrade() else {
-            return false;
-        };
+    /// What to stop now, if this click on Stop is the second one; the first only arms it.
+    pub(crate) fn click_stop(
+        &mut self,
+        thread: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<StopTarget> {
+        let session = self.session.upgrade()?;
         let now = cx.background_executor().now();
-        let click = self.arming.click_stop(thread, session.read(cx), now);
+        let shown = session.read(cx).snapshot.clone();
+        let click = self.arming.click_stop(thread, &shown, now);
         cx.notify();
         match click {
-            StopClick::Confirmed => true,
-            StopClick::Outdated => false,
+            StopClick::Confirmed(target) => Some(target),
+            StopClick::Outdated => None,
+            StopClick::Refused(refused) => {
+                session.update(cx, |session, cx| session.refuse_stop(refused, cx));
+                None
+            }
             StopClick::Armed(first) => {
                 let ui = cx.weak_entity();
                 when_stop_expires(first, cx, move |click, cx| {
@@ -182,7 +192,7 @@ impl CenterUi {
                     })
                     .ok();
                 });
-                false
+                None
             }
         }
     }

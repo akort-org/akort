@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use akort_client::{ThreadWindow, Transcripts};
+use akort_proto::live_row_id;
 
 use crate::v1::{self, transcript_item::Body};
 
@@ -44,17 +45,36 @@ pub(crate) fn text(body: &str) -> v1::TranscriptItem {
 pub(crate) struct TestThread {
     pub(crate) transcripts: Arc<Transcripts>,
     pub(crate) ordinals: VecDeque<u64>,
+    /// The ID of the message at an ordinal.
+    pub(crate) name: fn(u64) -> String,
 }
 
 pub(crate) fn id(ordinal: u64) -> String {
     format!("m-{ordinal:07}")
 }
 
+/// Messages before the first one of a new thread, when all are rows of one reply.
+pub(crate) const REPLY_ROWS_BEFORE: u64 = 99;
+
+/// The ID of a row of one reply, whose first row is [`REPLY_ROWS_BEFORE`] messages before a new thread.
+pub(crate) fn reply_id(ordinal: u64) -> String {
+    live_row_id("a", ordinal + REPLY_ROWS_BEFORE + 1 - 1_000_000)
+}
+
 impl TestThread {
+    /// An empty thread that gets the rows of one reply, from the middle on.
+    pub(crate) fn of_reply() -> Self {
+        Self {
+            name: reply_id,
+            ..Self::new(0)
+        }
+    }
+
     pub(crate) fn new(count: usize) -> Self {
         let mut thread = Self {
             transcripts: Arc::default(),
             ordinals: VecDeque::new(),
+            name: id,
         };
         thread.append(count, |ordinal| text(&format!("Message {ordinal}")));
         thread
@@ -75,6 +95,7 @@ impl TestThread {
         Self {
             transcripts: Arc::new(rows.collect()),
             ordinals,
+            name: id,
         }
     }
 
@@ -86,7 +107,7 @@ impl TestThread {
     pub(crate) fn put(&mut self, ordinal: u64, mut item: v1::TranscriptItem) {
         item.thread_id = THREAD.to_owned();
         item.ordinal = ordinal;
-        Arc::make_mut(&mut self.transcripts).insert(id(ordinal), item);
+        Arc::make_mut(&mut self.transcripts).insert((self.name)(ordinal), item);
     }
 
     pub(crate) fn append(&mut self, count: usize, mut item: impl FnMut(u64) -> v1::TranscriptItem) {
@@ -111,13 +132,13 @@ impl TestThread {
 
     pub(crate) fn trim(&mut self, count: usize) {
         for ordinal in self.ordinals.drain(..count) {
-            Arc::make_mut(&mut self.transcripts).remove(&id(ordinal));
+            Arc::make_mut(&mut self.transcripts).remove(&(self.name)(ordinal));
         }
     }
 
     pub(crate) fn remove(&mut self, index: usize) {
         if let Some(ordinal) = self.ordinals.remove(index) {
-            Arc::make_mut(&mut self.transcripts).remove(&id(ordinal));
+            Arc::make_mut(&mut self.transcripts).remove(&(self.name)(ordinal));
         }
     }
 }

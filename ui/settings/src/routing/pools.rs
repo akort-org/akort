@@ -24,6 +24,11 @@ impl PoolAccount<'_> {
         self.row.id == id || self.sources.iter().any(|source| source_id(source) == id)
     }
 
+    /// The sign-in source the account runs on.
+    pub(super) fn source(&self) -> Option<&v1::AccountSource> {
+        self.sources.first().copied()
+    }
+
     /// The sign-in folder the host reports, if it reports one.
     pub(super) fn home(&self) -> Option<String> {
         self.sources

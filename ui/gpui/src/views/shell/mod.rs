@@ -14,6 +14,7 @@ mod root;
 mod settings_header;
 mod settings_rail;
 mod status;
+mod stop;
 mod thread_header;
 
 use std::collections::HashSet;
@@ -22,7 +23,7 @@ use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
 use akort_ui_kit::layout::{LayoutRects, compute_layout_full};
 use akort_ui_session::session::{
-    DesktopSession, ManagementView, MenuAnchor, SettingsAnchor, SettingsPage,
+    DesktopSession, ManagementView, MenuAnchor, SettingsAnchor, SettingsPage, StopTarget,
 };
 
 use crate::views::command_center::keys::CenterUi;
@@ -90,12 +91,12 @@ pub struct ThreadMenu {
 #[derive(Debug, Default)]
 pub(crate) struct ShellUiState {
     pub(crate) pause_menu_open: bool,
-    pub(crate) stop_all_armed: bool,
+    /// The thread whose Stop waits for its second click in the menu.
+    pub(crate) stop: Option<StopTarget>,
     pub(crate) collapsed_projects: HashSet<String>,
     pub(crate) filter_active_missions: bool,
     pub(crate) archived_projects_expanded: bool,
     /// Projects whose archived threads are unfolded.
-    #[expect(dead_code, reason = "the rail does not list archived threads yet")]
     pub(crate) archived_threads: HashSet<String>,
     pub(crate) thread_menu: Option<ThreadMenu>,
 }
@@ -109,7 +110,7 @@ impl ShellUiState {
         let was_open = self.has_open_menu();
         self.pause_menu_open = false;
         self.thread_menu = None;
-        self.stop_all_armed = false;
+        self.stop = None;
         was_open
     }
 
@@ -136,6 +137,8 @@ pub struct RootView {
     center_focus: FocusHandle,
     prior_focus: Option<FocusHandle>,
     focused_overlay: Option<dismiss::TopLayer>,
+    /// The thread switch last seen, after which an open menu belongs to another thread.
+    mission_switch_seq: u64,
     /// A layer lay over the page in the last frame.
     page_was_covered: bool,
     /// The newest model seen, against which a store change is compared.

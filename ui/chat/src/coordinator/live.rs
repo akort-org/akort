@@ -58,6 +58,9 @@ fn row_box(selector: String, row: AnyElement) -> AnyElement {
 
 /// Cards sit closer to each other and to the row they follow than two turns do.
 pub(super) fn row_gap(rows: &ChatRows, position: usize, _: ChatStyle) -> f32 {
+    if rows.goes_on_from_above(position) {
+        return 0.0;
+    }
     let is_worker = |position: usize| {
         let row = rows.row(position);
         row.is_some_and(|row| matches!(row.id, RowId::Worker(_) | RowId::MoreWorkers(_)))
@@ -118,7 +121,7 @@ fn render_row(
         .map(|item| &**item);
     match &row.row.id {
         RowId::Item(key) => {
-            let el = render_transcript_row(scope, view, key, item?, None, cx)?;
+            let el = render_transcript_row(scope, view, Some(row), key, item?, None, cx)?;
             Some(row_box(format!("conversation-row-{key}"), el))
         }
         RowId::RouteSwitch(key) => {
@@ -159,6 +162,7 @@ fn render_row(
         RowId::Older => Some(agent_chat::older_notice::render_older_row(
             session,
             scope.thread_id,
+            row.rows.reply_start(),
             bump,
             cx,
         )),

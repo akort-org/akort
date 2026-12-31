@@ -37,6 +37,8 @@ pub(super) enum AccountState {
     TurnedOff,
     Disconnecting,
     Disconnected,
+    /// The provider or the proxy refused its login or key.
+    Rejected,
     Unknown,
 }
 
@@ -50,6 +52,7 @@ impl AccountState {
             Self::TurnedOff => ("Turned off", Tone::Neutral),
             Self::Disconnecting => ("Disconnecting", Tone::Danger),
             Self::Disconnected => ("Disconnected", Tone::Danger),
+            Self::Rejected => ("Rejected", Tone::Danger),
             Self::Unknown => ("Not checked yet", Tone::Neutral),
         }
     }
@@ -122,6 +125,14 @@ fn limiting_window<'a>(
         })
 }
 
+/// The host's text about a login or key that was rejected, while that holds.
+pub(super) fn rejection(account: &v1::Account) -> Option<&str> {
+    account
+        .sign_in_required
+        .as_deref()
+        .filter(|text| !text.is_empty())
+}
+
 fn account_state(
     status: Option<v1::AccountLifecycleStatus>,
     in_cooldown: bool,
@@ -144,6 +155,7 @@ fn account_state(
         Some(Status::AccountStatusDisabled) => AccountState::TurnedOff,
         Some(Status::AccountStatusDisconnected) => AccountState::Disconnected,
         _ if pending == Some(Status::AccountStatusDisconnected) => AccountState::Disconnecting,
+        _ if account.and_then(rejection).is_some() => AccountState::Rejected,
         _ if in_cooldown => AccountState::OutOfQuota,
         Some(Status::AccountStatusDraining) => AccountState::Pausing,
         Some(_) if failing => AccountState::NotResponding,
@@ -311,6 +323,7 @@ fn trouble(name: &str, row: &AccountRow, now: i64) -> Option<String> {
         AccountState::TurnedOff => format!("{name} is turned off."),
         AccountState::Disconnecting => format!("{name} is disconnecting."),
         AccountState::Disconnected => format!("{name} is disconnected."),
+        AccountState::Rejected => format!("{name} was rejected by its provider."),
         AccountState::Unknown => format!("{name} has not been checked yet."),
     })
 }

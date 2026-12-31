@@ -207,7 +207,15 @@ impl DesktopSession {
             }
             Action::Pause(mission_id) => self.pause_thread(&mission_id, cx),
             Action::Resume(mission_id) => self.resume_thread(&mission_id, cx),
-            Action::Stop(mission_id) => self.stop_mission(&mission_id, cx),
+            Action::Stop(mission_id) => {
+                tracing::warn!(
+                    code = "stop_without_confirmation",
+                    %mission_id,
+                    "a stop came without its first click, so nothing was stopped"
+                );
+                let detail = "Press Stop on the thread, then confirm it.".to_owned();
+                self.report_failure(Failure::action("Nothing was stopped", Some(detail)), cx);
+            }
             Action::ResumeRecovery(recovery_id) => self.resume_all_recovery(&recovery_id, cx),
             Action::RunSchedule(task_id) => self.run_scheduled_task_now(task_id, cx),
         }

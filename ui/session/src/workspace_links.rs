@@ -1,10 +1,14 @@
 //! Workspace-scoped `file:line` link resolution and token extraction.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
+use akort_proto::design_file_kind;
 use gpui::{App, Global};
+use parking_lot::Mutex;
 
 use crate::session::DesktopSession;
 
@@ -84,17 +88,45 @@ fn active_project_id_for_session(session: &DesktopSession) -> Option<String> {
     (!pid.is_empty()).then(|| pid.clone())
 }
 
-pub fn workspace_root(cx: &App) -> PathBuf {
-    cx.try_global::<FileLinkState>()
-        .and_then(|state| state.workspace_root_override.clone())
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-}
-
 pub fn workspace_root_for_session(session: &DesktopSession, cx: &App) -> Option<PathBuf> {
     workspace_root_for_target(session, None, cx)
 }
 
+/// The folder that a conversation works in, or `None` with a warning when it has none.
 pub fn workspace_root_for_target(
+    session: &DesktopSession,
+    target: Option<&crate::session::AgentTarget>,
+    cx: &App,
+) -> Option<PathBuf> {
+    let root = bound_root(session, target, cx);
+    if root.is_none() {
+        let mission_id = target.map(|target| target.mission_id.clone());
+        let mission_id = mission_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| active_mission_id_for_session(session));
+        warn_without_folder_once(mission_id.unwrap_or_default());
+    }
+    root
+}
+
+/// Every drawn message asks for its folder, so each mission is reported once.
+fn warn_without_folder_once(mission_id: String) {
+    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let mut seen = SEEN.lock();
+    if seen.len() == 1024 {
+        seen.clear();
+    }
+    if !seen.contains(&mission_id) {
+        tracing::warn!(
+            code = "workspace_folder_missing",
+            mission_id,
+            "no folder is bound to this conversation, so its file links do not open"
+        );
+        seen.insert(mission_id);
+    }
+}
+
+fn bound_root(
     session: &DesktopSession,
     target: Option<&crate::session::AgentTarget>,
     cx: &App,
@@ -159,20 +191,14 @@ pub fn workspace_root_for_target(
         .map(|t| t.agent_id.as_str())
         .filter(|id| !id.is_empty())
         .or_else(|| inline_id.filter(|id| !id.is_empty()))
-        .or(session.selected_agent_id.as_deref());
-    if let Some(agent_id) = agent_id {
-        let mis = active_mission_id.as_deref();
-        if let Some(path) = session.snapshot.plan_nodes.values().find_map(|n| {
-            let om = (n.owner == agent_id).then(|| session.mission_id_for_agent(&n.owner))?;
-            mis.is_none_or(|m| om.is_empty() || om == m)
-                .then_some(n.worktree_ref.as_ref()?)
-                .and_then(|w| valid_workspace_path(&w.id))
-        }) {
-            return Some(path);
-        }
-    }
-    let cwd = std::env::current_dir().ok()?;
-    cwd.parent().is_some().then_some(cwd)
+        .or(session.selected_agent_id.as_deref())?;
+    let mis = active_mission_id.as_deref();
+    session.snapshot.plan_nodes.values().find_map(|n| {
+        let om = (n.owner == agent_id).then(|| session.mission_id_for_agent(&n.owner))?;
+        mis.is_none_or(|m| om.is_empty() || om == m)
+            .then_some(n.worktree_ref.as_ref()?)
+            .and_then(|w| valid_workspace_path(&w.id))
+    })
 }
 
 pub fn set_workspace_root_for_test(root: Option<PathBuf>, cx: &mut App) {
@@ -593,12 +619,20 @@ pub fn extract_file_line_tokens(text: &str) -> Vec<(Range<usize>, String)> {
     results
 }
 
-/// Extracts workspace-relative `.akdesign` artifact path tokens even without a `:line` suffix.
+/// Whether the text can hold a design link at all; cheap, because every message is asked.
+pub fn may_name_design(text: &str) -> bool {
+    text.as_bytes().windows(4).any(|four| {
+        four[0] == b'.'
+            && (four[1..].eq_ignore_ascii_case(b"akd") || four[1..].eq_ignore_ascii_case(b"fig"))
+    })
+}
+
+/// Extracts workspace-relative design path tokens even without a `:line` suffix.
 pub fn extract_design_file_tokens(text: &str) -> Vec<(Range<usize>, String)> {
     extract_design_file_tokens_for_root(text, None)
 }
 
-/// Extracts `.akdesign` artifact path tokens valid within `root` (including in-workspace absolute paths).
+/// Extracts design path tokens valid within `root` (including in-workspace absolute paths).
 pub fn extract_design_file_tokens_for_root(
     text: &str,
     root: Option<&Path>,
@@ -647,15 +681,9 @@ pub fn extract_design_file_tokens_for_root(
 
 fn is_bare_design_ext(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.eq_ignore_ascii_case(".akd") || name.eq_ignore_ascii_case(".akdesign")
-}
-
-fn is_valid_normalized_design_rel(relative_path: &str) -> bool {
-    if is_bare_design_ext(relative_path) {
-        return false;
-    }
-    let lower = relative_path.to_ascii_lowercase();
-    lower.ends_with(".akd") || lower.ends_with(".akdesign")
+    [".akd", ".akdesign", ".fig"]
+        .iter()
+        .any(|suffix| name.eq_ignore_ascii_case(suffix))
 }
 
 pub fn normalize_design_rel_path(token: &str) -> Option<String> {
@@ -669,7 +697,7 @@ pub fn normalize_design_rel_path(token: &str) -> Option<String> {
         return None;
     }
     let link = validate_workspace_file_link_lexical(Path::new("/akort-workspace"), trimmed).ok()?;
-    if link.relative_path.is_empty() || !is_valid_normalized_design_rel(&link.relative_path) {
+    if link.relative_path.is_empty() || design_file_kind(&link.relative_path).is_none() {
         return None;
     }
     Some(link.relative_path)
@@ -682,7 +710,7 @@ pub fn normalize_design_rel_path_for_root(root: Option<&Path>, token: &str) -> O
             && !trimmed.contains("..")
             && let Ok(link) = validate_workspace_file_link_lexical(root, trimmed)
             && !link.relative_path.is_empty()
-            && is_valid_normalized_design_rel(&link.relative_path)
+            && design_file_kind(&link.relative_path).is_some()
         {
             return Some(link.relative_path);
         }
@@ -690,5 +718,7 @@ pub fn normalize_design_rel_path_for_root(root: Option<&Path>, token: &str) -> O
     normalize_design_rel_path(token)
 }
 
+#[cfg(test)]
+mod design_tests;
 #[cfg(test)]
 mod tests;

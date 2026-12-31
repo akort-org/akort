@@ -17,6 +17,7 @@ doctest = false
 akort-client.workspace = true
 akort-design.workspace = true
 akort-design-host.workspace = true
+akort-proto.workspace = true
 akort-ui-kit.workspace = true
 akort-ui-session.workspace = true
 gpui.workspace = true

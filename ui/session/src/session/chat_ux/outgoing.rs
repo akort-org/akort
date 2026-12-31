@@ -3,13 +3,11 @@
 use akort_client::{StoreSnapshot, v1::MessageCitation};
 use gpui::{App, Context};
 
-use super::super::{DesktopSession, drafts::join_drafts};
+use super::super::{DesktopSession, ReceiptOutcome, classify_receipt};
 use super::settlement::is_accepted;
-use super::submission::{ComposerSubmission, is_awaiting_reply};
+use super::submission::is_awaiting_reply;
 use super::turns::{LiveInterest, ThreadTurns, is_stale};
-use crate::composer::attachments::{self, StagedComposerAttachment};
-use crate::composer::{citations, inputs};
-use crate::open_chats;
+use crate::composer::attachments::StagedComposerAttachment;
 use crate::v1;
 
 /// What the conversation says about a sent message that has no host row yet.
@@ -20,16 +18,21 @@ pub enum OutgoingPhase<'a> {
     Sent,
     /// Not sent, and the composer had newer content, so the message stays here.
     Failed(&'a str),
+    /// Like `Failed`, left by an earlier run that did not note why.
+    Unsent,
 }
 
-enum Stage {
+pub(super) enum Stage {
     Sending,
+    /// Handed over by an earlier run; the host has not answered yet.
+    Unanswered,
     Accepted(Accepted),
     Failed(String),
+    Unsent,
 }
 
 /// The host's receipt, and the interests open when it came: any later one loads what it committed.
-struct Accepted {
+pub(super) struct Accepted {
     receipt: Box<v1::Receipt>,
     open_interests: Vec<(String, u64)>,
 }
@@ -63,19 +66,21 @@ pub struct OutgoingMessage {
     pub body: String,
     pub citations: Vec<MessageCitation>,
     pub attachments: Vec<StagedComposerAttachment>,
+    /// Files an earlier run had not uploaded; only their names are left.
+    pub lost_files: Vec<String>,
     /// Seconds since the epoch.
     pub created_at: i64,
     /// The composer's own text, which can hold a command that `body` leaves out.
-    draft: String,
-    stage: Stage,
+    pub(super) draft: String,
+    pub(super) stage: Stage,
 }
 
 /// Every sent message without a host row, in send order.
 #[derive(Default)]
-pub(in crate::session) struct OutgoingMessages(Vec<OutgoingMessage>);
+pub(in crate::session) struct OutgoingMessages(pub(super) Vec<OutgoingMessage>);
 
 impl OutgoingMessages {
-    fn position(&self, request_id: &str) -> Option<usize> {
+    pub(super) fn position(&self, request_id: &str) -> Option<usize> {
         self.0.iter().position(|m| m.request_id == request_id)
     }
 }
@@ -125,14 +130,6 @@ fn host_row_for<'a>(
     )
 }
 
-/// What a message takes out of the composer besides its text.
-#[derive(Default)]
-#[doc(hidden)]
-pub struct OutgoingExtras {
-    pub(crate) citations: Vec<MessageCitation>,
-    pub(crate) attachments: Vec<StagedComposerAttachment>,
-}
-
 impl DesktopSession {
     /// Sent messages of `thread_id` that have no host row yet, in send order.
     pub fn outgoing_in(&self, thread_id: &str) -> impl Iterator<Item = &OutgoingMessage> {
@@ -153,43 +150,8 @@ impl DesktopSession {
                 OutgoingPhase::AwaitingReply
             }
             Stage::Sending => OutgoingPhase::Sending,
-        }
-    }
-
-    /// Shows `body` as sent and empties the composer it came from, before anything is uploaded.
-    pub(crate) fn publish_outgoing(
-        &mut self,
-        submission: &mut ComposerSubmission,
-        body: String,
-        extras: OutgoingExtras,
-        cx: &mut Context<Self>,
-    ) {
-        let thread_id = submission.thread_id().to_owned();
-        let draft = submission.draft.take().unwrap_or_default();
-        self.clear_sent_draft(&thread_id, &draft, cx);
-        self.outgoing.0.push(OutgoingMessage {
-            request_id: submission.request_id.clone(),
-            body,
-            citations: extras.citations,
-            attachments: extras.attachments,
-            created_at: chrono::Utc::now().timestamp(),
-            draft,
-            stage: Stage::Sending,
-            thread_id: thread_id.clone(),
-        });
-        open_chats::show_latest(&thread_id, cx);
-        cx.notify();
-    }
-
-    /// Empties the composers of `thread_id`, unless their text is no longer `draft`.
-    pub(super) fn clear_sent_draft(
-        &mut self,
-        thread_id: &str,
-        draft: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if self.clear_thread_draft_if_unchanged(thread_id, draft, cx) {
-            inputs::clear_composer_inputs(thread_id, draft, cx);
+            Stage::Unanswered => OutgoingPhase::AwaitingReply,
+            Stage::Unsent => OutgoingPhase::Unsent,
         }
     }
 
@@ -226,11 +188,18 @@ impl DesktopSession {
         let (snapshot, turns) = (&self.snapshot, &self.turns);
         let mut is_changed = false;
         self.outgoing.0.retain_mut(|message| {
-            if matches!(message.stage, Stage::Sending)
+            let is_open = matches!(message.stage, Stage::Sending | Stage::Unanswered);
+            if is_open
                 && let Some(receipt) = snapshot.receipts.get(&message.request_id)
                 && is_accepted(receipt)
             {
                 message.stage = Stage::Accepted(Accepted::new(receipt.clone(), snapshot));
+                is_changed = true;
+            }
+            if matches!(message.stage, Stage::Unanswered)
+                && let Some(unsent) = unsent_stage(snapshot, &message.request_id)
+            {
+                message.stage = unsent;
                 is_changed = true;
             }
             let is_kept = is_waiting_for_its_row(snapshot, message, turns);
@@ -241,87 +210,22 @@ impl DesktopSession {
             cx.notify();
         }
     }
+}
 
-    /// Gives an unsent message back: to an empty composer, else to its row in the conversation.
-    pub(in crate::session) fn fail_outgoing(
-        &mut self,
-        request_id: &str,
-        reason: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(position) = self.outgoing.position(request_id) else {
-            return;
-        };
-        if self.is_composer_empty(&self.outgoing.0[position].thread_id, cx) {
-            let message = self.outgoing.0.remove(position);
-            self.fill_composer(message, cx);
-        } else {
-            self.outgoing.0[position].stage = Stage::Failed(reason.to_owned());
-        }
-        cx.notify();
+/// What became of an earlier run's request that the outbox let go of without the host taking it.
+fn unsent_stage(snapshot: &StoreSnapshot, request_id: &str) -> Option<Stage> {
+    if snapshot.pending.contains_key(request_id) {
+        return None;
     }
-
-    /// "Put back" on an unsent message: adds it below what the composer holds now.
-    #[doc(hidden)]
-    pub fn put_back_outgoing(&mut self, request_id: &str, cx: &mut Context<Self>) {
-        let Some(position) = self.failed_position(request_id) else {
-            return;
-        };
-        let message = &self.outgoing.0[position];
-        let thread_id = &message.thread_id;
-        let quotes = citations::snapshot_proto_citations_for_thread(thread_id, cx).len();
-        let staged = attachments::staged_attachments(thread_id, cx).len()
-            + attachments::reading_attachments(thread_id, cx).len();
-        let blocked = if staged + message.attachments.len() > attachments::MAX_STAGED_ATTACHMENTS {
-            Some("Too many attachments to put this message back")
-        } else if quotes + message.citations.len() > akort_proto::MAX_CITATIONS_PER_MESSAGE {
-            Some("Too many quotes to put this message back")
-        } else {
-            None
-        };
-        if let Some(title) = blocked {
-            let detail = "Remove some from the composer first".into();
-            self.push_info_toast(title, Some(detail), cx);
-            return;
-        }
-        let message = self.outgoing.0.remove(position);
-        self.fill_composer(message, cx);
-        cx.notify();
-    }
-
-    /// "Dismiss" on an unsent message: the owner gives it up.
-    #[doc(hidden)]
-    pub fn dismiss_outgoing(&mut self, request_id: &str, cx: &mut Context<Self>) {
-        if let Some(position) = self.failed_position(request_id) {
-            self.outgoing.0.remove(position);
-            cx.notify();
-        }
-    }
-
-    fn failed_position(&self, request_id: &str) -> Option<usize> {
-        let position = self.outgoing.position(request_id)?;
-        matches!(self.outgoing.0[position].stage, Stage::Failed(_)).then_some(position)
-    }
-
-    fn is_composer_empty(&self, thread_id: &str, cx: &App) -> bool {
-        self.thread_draft(thread_id).trim().is_empty()
-            && citations::snapshot_proto_citations_for_thread(thread_id, cx).is_empty()
-            && attachments::staged_attachments(thread_id, cx).is_empty()
-            && attachments::reading_attachments(thread_id, cx).is_empty()
-    }
-
-    fn fill_composer(&mut self, message: OutgoingMessage, cx: &mut Context<Self>) {
-        let thread_id = message.thread_id.as_str();
-        let current = self.thread_draft(thread_id);
-        let text = if current.trim().is_empty() {
-            message.draft
-        } else {
-            join_drafts(current, message.body)
-        };
-        self.set_thread_draft(thread_id, text, cx);
-        restore_citations(thread_id, message.citations, cx);
-        attachments::restore_staged_attachments(thread_id, message.attachments, cx);
-    }
+    let refused = snapshot.receipts.get(request_id);
+    Some(
+        match refused.map(|receipt| classify_receipt("send", receipt)) {
+            Some(ReceiptOutcome::Rejected(reason) | ReceiptOutcome::Failed(reason)) => {
+                Stage::Failed(reason)
+            }
+            Some(ReceiptOutcome::Accepted | ReceiptOutcome::Completed) | None => Stage::Unsent,
+        },
+    )
 }
 
 /// Whether `message` still has to be shown; one whose row is not coming is settled and logged.
@@ -358,30 +262,4 @@ fn is_waiting_for_its_row(
         );
     }
     !is_missing
-}
-
-/// Puts quotes back under their own IDs, which the message text may name.
-fn restore_citations(thread_id: &str, taken: Vec<MessageCitation>, cx: &mut App) {
-    if taken.is_empty() {
-        return;
-    }
-    let state = cx.default_global::<citations::ComposerCitationsState>();
-    for citation in taken {
-        let entry = state.by_thread.entry(thread_id.to_owned()).or_default();
-        if entry.items.iter().any(|item| item.id == citation.id) {
-            state.attach_citation(thread_id, citation);
-            continue;
-        }
-        entry.items.push(citations::DraftCitation {
-            id: citation.id,
-            source_item_id: citation.source_item_id,
-            quoted_text: citation.quoted_text,
-            comment: citation.comment,
-            start_offset: citation.start_offset,
-            end_offset: citation.end_offset,
-            prefix: citation.prefix,
-            suffix: citation.suffix,
-            comment_input: None,
-        });
-    }
 }

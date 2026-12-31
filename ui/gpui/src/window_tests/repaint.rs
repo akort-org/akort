@@ -88,7 +88,7 @@ fn a_quote_repaints_both_conversations_and_nothing_else(cx: &mut TestAppContext)
             thread_id: thread_id(0),
             source_item_id: "m-1".to_owned(),
             block_id: "0".to_owned(),
-            full_text: "quoted".to_owned(),
+            full_text: "quoted".into(),
             anchor_offset: 0,
             head_offset: 6,
             dragging: false,

@@ -37,8 +37,8 @@ pub use command::Command;
 pub use error::{ClientError, PairingFailure};
 pub use identity::{DeviceSigner, subscribe_request_digest, subscribe_scope_digest};
 pub use outbox::{
-    AppliedCursor, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage,
-    PendingIntent,
+    AppliedCursor, DeviceScope, DeviceStorage, DraftAttachment, DraftContent, DraftFence, DraftOp,
+    HeldMessage, LocalBatch, LocalState, MAX_DRAFT_BYTES, MemoryDeviceStorage, PendingIntent,
 };
 pub use pairing::{PendingContext, PendingPair};
 pub use search::parse_query;
@@ -56,13 +56,14 @@ pub use store::{
     MAX_THREAD_READ_GRANTS, MAX_UPDATE_STATUS_ROW_BYTES, NamedLoginOutcome, NeedsYouKind,
     NeedsYouSource, PagedList, PendingCommand, PendingPhase, PendingPreview, ProviderListing,
     QueueEdit, QueueEntry, RecoveryBanner, RequestRows, ResumedRecovery, SendOptions, StoreIndexes,
-    StoreSnapshot, ThreadPin, account_provider, estimate_account_source_row_bytes,
+    StoreSnapshot, StoredDrafts, ThreadPin, account_provider, estimate_account_source_row_bytes,
     estimate_design_artifact_row_bytes, estimate_design_gate_row_bytes,
     estimate_import_item_row_bytes, estimate_import_manifest_row_bytes,
     estimate_model_approval_policy_row_bytes, estimate_owner_request_row_bytes,
     estimate_plan_adoption_row_bytes, estimate_pr_guide_entry_row_bytes,
     estimate_project_row_bytes, estimate_tab_binding_row_bytes,
     estimate_thread_read_grant_row_bytes, estimate_update_status_row_bytes, named_login_outcome,
+    next_draft_seq,
 };
 pub use sync::{
     Collection, InterestPhase, InterestSpec, InterestStatus, InterestTable,

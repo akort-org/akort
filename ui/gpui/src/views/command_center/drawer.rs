@@ -246,9 +246,12 @@ fn action_callback(ui: &Entity<CenterUi>, cx: &mut Context<DesktopSession>) -> A
     let session = cx.weak_entity();
     let ui = ui.clone();
     Rc::new(move |action, _, _, cx| {
-        if let Action::Stop(thread) = &action
-            && !ui.update(cx, |ui, cx| ui.click_stop(thread, cx))
-        {
+        if let Action::Stop(thread) = &action {
+            if let Some(target) = ui.update(cx, |ui, cx| ui.click_stop(thread, cx)) {
+                session
+                    .update(cx, |session, cx| session.stop_mission(target, cx))
+                    .ok();
+            }
             return;
         }
         session

@@ -3,6 +3,7 @@ mod connections;
 mod design;
 mod design_gate_epoch;
 mod design_gate_lists;
+mod drafts;
 mod efficiency;
 mod feeds;
 mod generations;

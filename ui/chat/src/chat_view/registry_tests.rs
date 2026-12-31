@@ -5,6 +5,7 @@ use gpui::{TestAppContext, WindowId};
 use super::super::older_search::Search;
 use super::super::state::CodeBlock;
 use super::*;
+use crate::agent_chat::citations::QuotedPlace;
 
 const GAP: RowGap = |_, _, _| 0.0;
 
@@ -18,7 +19,7 @@ fn selection(thread_id: &str) -> ActiveAssistantSelection {
         thread_id: thread_id.to_owned(),
         source_item_id: "m-1".to_owned(),
         block_id: "b-0".to_owned(),
-        full_text: "Selected words".to_owned(),
+        full_text: "Selected words".into(),
         anchor_offset: 0,
         head_offset: 8,
         dragging: false,
@@ -106,7 +107,12 @@ fn a_search_ends_when_its_conversation_leaves_the_surface(cx: &mut TestAppContex
     let (main, popout) = (window(cx), window(cx));
     cx.update(|cx| {
         let search = |view: &Entity<ChatView>, cx: &mut App| {
-            view.update(cx, |view, _| view.search = Some(Search::new("m-1".into())));
+            view.update(cx, |view, _| {
+                view.search = Some(Search::new(QuotedPlace {
+                    item: "m-1".to_owned(),
+                    offset: 0,
+                }))
+            });
         };
         let runs = |view: &Entity<ChatView>, cx: &App| view.read(cx).search.is_some();
         let elsewhere = open(Surface::Popout, popout, "t-1", GAP, cx);

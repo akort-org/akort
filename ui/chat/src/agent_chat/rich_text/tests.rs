@@ -1,4 +1,3 @@
-use super::paragraph::inline_code_ranges;
 use super::*;
 
 #[test]
@@ -47,10 +46,8 @@ fn table_alignment_parses() {
     else {
         panic!("expected table");
     };
-    assert_eq!(
-        headers,
-        &vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
-    );
+    let headers: Vec<&str> = headers.iter().map(|header| &**header).collect();
+    assert_eq!(headers, ["a", "b", "c"]);
     assert_eq!(
         alignments,
         &vec![TableAlign::Left, TableAlign::Center, TableAlign::Right]
@@ -112,11 +109,4 @@ fn mermaid_parser_handles_flow_sequence_state_and_blocks_unsafe() {
         parse_inert_mermaid("graph TD\nA[\"<script>x</script>\"]"),
         Err(SanitizeViolation::ScriptElement)
     ));
-}
-
-#[test]
-fn inline_code_ranges_do_not_panic() {
-    let ranges = inline_code_ranges("a `b 🚀 c` d `unclosed");
-    assert_eq!(ranges.len(), 1);
-    assert_eq!(ranges[0].end - ranges[0].start, "b 🚀 c".len());
 }

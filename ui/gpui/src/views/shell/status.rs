@@ -133,6 +133,24 @@ fn strip_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
         .debug_selector(move || id.to_owned())
 }
 
+fn strip_notice(id: &'static str, text: &str, bump: f32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .min_w_0()
+        .flex_1()
+        .overflow_hidden()
+        .cursor_pointer()
+        .child(
+            components::text(
+                theme::size::TRAY_LABEL + bump,
+                theme::ACCENT,
+                text.to_owned(),
+            )
+            .truncate(),
+        )
+}
+
 pub(super) fn render_status(
     model: &StatusModel,
     layout: &LayoutRects,
@@ -186,21 +204,14 @@ pub(super) fn render_status(
 
     if let Some(notice) = &model.notice {
         left = left.child(
-            div()
-                .id("status-notice")
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.clear_status_notice(cx)))
-                .child(
-                    components::text(
-                        theme::size::TRAY_LABEL + bump,
-                        theme::ACCENT,
-                        notice.clone(),
-                    )
-                    .truncate(),
-                ),
+            strip_notice("status-notice", notice, bump)
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.clear_status_notice(cx))),
+        );
+    } else if let Some(notice) = &model.version_notice {
+        left = left.child(
+            strip_notice("status-version-notice", notice, bump)
+                .tooltip(components::text_tooltip(notice.clone()))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| open_update_settings(s, cx))),
         );
     }
 

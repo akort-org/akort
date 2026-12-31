@@ -1,6 +1,7 @@
 //! `DesktopSession` tests, split by concern.
 
 mod actions;
+mod drafts;
 mod handoff_receipts;
 mod handoff_undo;
 mod history_import;

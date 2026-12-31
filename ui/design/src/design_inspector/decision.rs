@@ -12,7 +12,11 @@ pub enum GateDecision {
     Revise,
     Waive,
     RevokeWaiver,
+    Attach,
 }
+
+pub(super) const STEP_CHANGED: &str = "The step changed. Check it again";
+pub(super) const STEP_MISSING: &str = "This step is not loaded yet. Refresh and try again";
 
 impl GateDecision {
     fn action(self) -> &'static str {
@@ -21,6 +25,7 @@ impl GateDecision {
             Self::Revise => "revise design",
             Self::Waive => "waive design gate",
             Self::RevokeWaiver => "revoke design waiver",
+            Self::Attach => "attach design",
         }
     }
 
@@ -30,6 +35,7 @@ impl GateDecision {
             Self::Revise => "Sending your change request",
             Self::Waive => "Skipping the review",
             Self::RevokeWaiver => "Bringing the review back",
+            Self::Attach => "Attaching the design",
         }
     }
 
@@ -39,12 +45,13 @@ impl GateDecision {
             Self::Revise => "Change request sent",
             Self::Waive => "Review skipped",
             Self::RevokeWaiver => "Review is needed again",
+            Self::Attach => "Design attached",
         }
     }
 
     fn feedback_mode(self) -> Option<GateFeedbackMode> {
         match self {
-            Self::Approve => None,
+            Self::Approve | Self::Attach => None,
             Self::Revise => Some(GateFeedbackMode::Revise),
             Self::Waive => Some(GateFeedbackMode::Waive),
             Self::RevokeWaiver => Some(GateFeedbackMode::RevokeWaiver),
@@ -58,6 +65,8 @@ pub struct PendingDecision {
     decision: GateDecision,
     /// What the owner wrote with it, and the revision a change request is about.
     feedback: Option<SentFeedback>,
+    /// The project file that is being attached.
+    attached_path: Option<String>,
     retry: Retry,
     awaiting_reply: bool,
 }
@@ -127,6 +136,7 @@ fn submit(
     let pending = PendingDecision {
         decision,
         feedback,
+        attached_path: None,
         retry,
         awaiting_reply: false,
     };
@@ -149,6 +159,10 @@ fn finish(
     let on_screen = ui.is_showing(node_id);
     match result {
         Ok(()) => {
+            if let Some(path) = &sent.attached_path {
+                attach::show_attached(node_id, path, cx);
+            }
+            let ui = cx.default_global::<DesignInspectorUiState>();
             ui.say_on(node_id, decision.done());
             if on_screen {
                 close_feedback(sent, cx);
@@ -160,6 +174,9 @@ fn finish(
         }
     }
     session.refresh_design_gate(node_id, cx);
+    if let Some(mission_id) = steps::mission_of(&session.snapshot, node_id) {
+        design_gates::reload(&mission_id, cx);
+    }
 }
 
 /// Closes the field only if it still holds what was accepted, for the revision it was accepted for.
@@ -180,6 +197,7 @@ fn close_feedback(sent: PendingDecision, cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<DesignInspectorUiState>();
     ui.feedback_mode = None;
     ui.feedback_artifact = None;
+    ui.feedback_revision = None;
 }
 
 /// Approves exactly the revision and digest the owner has on screen in `window`.
@@ -190,6 +208,7 @@ pub fn trigger_approve(
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
     if let Some(reason) = sending_block(&reviewed.node_id, cx)
+        .or_else(|| gate::situation_of(session, &reviewed.node_id).approve_refusal)
         .or_else(|| review::approve_block_in(session, reviewed, Some(window), cx))
     {
         return Err(reason);
@@ -232,9 +251,19 @@ pub fn trigger_revise(
     submit(session, node_id, GateDecision::Revise, sent, command, cx)
 }
 
+/// Why a decision about the step as it was at `reviewed` cannot be sent now.
+fn moved_on(session: &DesktopSession, node_id: &str, reviewed: u64) -> Option<&'static str> {
+    match steps::structural_revision(&session.snapshot, node_id) {
+        None => Some(STEP_MISSING),
+        Some(live) => (live != reviewed).then_some(STEP_CHANGED),
+    }
+}
+
+/// Skips the review of the step as the owner saw it, at the structural revision `reviewed`.
 pub fn trigger_waive(
     session: &mut DesktopSession,
     node_id: &str,
+    reviewed: u64,
     reason: &str,
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
@@ -242,10 +271,13 @@ pub fn trigger_waive(
     if reason.is_empty() {
         return Err("waiver reason is required");
     }
-    if let Some(blocked) = sending_block(node_id, cx) {
+    if let Some(blocked) =
+        sending_block(node_id, cx).or_else(|| moved_on(session, node_id, reviewed))
+    {
         return Err(blocked);
     }
-    let command = Command::waive_design_gate(new_meta(session, node_id), reason);
+    let meta = Some(session.node_request_meta(node_id, reviewed));
+    let command = Command::waive_design_gate(meta, reason);
     let sent = Some(SentFeedback {
         text: reason.to_owned(),
         artifact: None,
@@ -253,10 +285,11 @@ pub fn trigger_waive(
     submit(session, node_id, GateDecision::Waive, sent, command, cx)
 }
 
-/// The daemon revokes a waiver through `ReviseDesign` aimed at the waiver's revision.
+/// The daemon revokes a waiver through `ReviseDesign` aimed at the waiver's revision; `reviewed` as in [`trigger_waive`].
 pub fn trigger_revoke_waiver(
     session: &mut DesktopSession,
     node_id: &str,
+    reviewed: u64,
     reason: &str,
     cx: &mut Context<DesktopSession>,
 ) -> Result<(), &'static str> {
@@ -279,7 +312,11 @@ pub fn trigger_revoke_waiver(
         .map(|artifact| artifact.revision)
         .filter(|revision| *revision > 0)
         .ok_or("waiver revision is missing")?;
-    let command = Command::revise_design(new_meta(session, node_id), waiver_revision, reason);
+    if let Some(blocked) = moved_on(session, node_id, reviewed) {
+        return Err(blocked);
+    }
+    let meta = Some(session.node_request_meta(node_id, reviewed));
+    let command = Command::revise_design(meta, waiver_revision, reason);
     let sent = Some(SentFeedback {
         text: reason.to_owned(),
         artifact: None,
@@ -292,4 +329,42 @@ pub fn trigger_revoke_waiver(
         command,
         cx,
     )
+}
+
+/// Attaches the project file at `path`, but only with the bytes the owner looked at: the host refuses any others.
+///
+/// `sha256` is the digest of the previewed bundle, `RenderDesignPreviewResponse.content_sha256`.
+pub fn trigger_attach(
+    session: &mut DesktopSession,
+    node_id: &str,
+    path: &str,
+    sha256: &str,
+    cx: &mut Context<DesktopSession>,
+) -> Result<(), &'static str> {
+    if let Some(blocked) = sending_block(node_id, cx) {
+        return Err(blocked);
+    }
+    let digest = canonical_expected_sha256(sha256);
+    let command = Command::attach_design_path(new_meta(session, node_id), path, digest);
+    submit(session, node_id, GateDecision::Attach, None, command, cx)?;
+    let ui = cx.default_global::<DesignInspectorUiState>();
+    if let Some(pending) = ui.pending_decisions.get_mut(node_id) {
+        pending.attached_path = Some(path.to_owned());
+    }
+    Ok(())
+}
+
+/// Attaches the link on screen again, for the step as it is now.
+pub(super) fn trigger_attach_link(
+    session: &DesktopSession,
+    node_id: &str,
+    link: &str,
+    digest: &str,
+    cx: &mut Context<DesktopSession>,
+) -> Result<(), &'static str> {
+    if let Some(blocked) = sending_block(node_id, cx) {
+        return Err(blocked);
+    }
+    let command = Command::attach_design_external(new_meta(session, node_id), link, digest);
+    submit(session, node_id, GateDecision::Attach, None, command, cx)
 }

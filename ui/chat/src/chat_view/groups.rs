@@ -96,8 +96,14 @@ impl Groups {
         !self.mentions.errors.is_empty() || self.switch.is_some()
     }
 
-    /// `origin` is the key of the first message.
-    pub(super) fn rows(&self, window: &ThreadWindow, of: &CoordinatorModel, origin: i64) -> Sparse {
+    /// `origin` is the key of the first message; `waiting` are the messages that do not show yet.
+    pub(super) fn rows(
+        &self,
+        window: &ThreadWindow,
+        of: &CoordinatorModel,
+        origin: i64,
+        waiting: &[usize],
+    ) -> Sparse {
         let messages = window.len();
         let mut draft = Draft::default();
         if of.filter != JumpFilter::Decisions
@@ -118,6 +124,9 @@ impl Groups {
             }
         } else {
             self.place_groups(&mut draft, window, of);
+            for index in waiting {
+                draft.marks.entry(*index).or_default().item = ItemRow::Hidden;
+            }
         }
         let marks = draft.marks.into_iter().map(|(index, mark)| {
             let index = i64::try_from(index).expect("a window has fewer rows than i64 counts");

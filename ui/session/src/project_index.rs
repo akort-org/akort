@@ -1,10 +1,12 @@
 //! Which threads belong to which project, grouped once per change of the project or thread list.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::session::DesktopSession;
+use crate::thread_recency::{Recency, cached_thread_recency};
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
 
@@ -83,7 +85,16 @@ impl ThreadStatus {
     }
 
     pub(crate) fn is_busy(self) -> bool {
-        self.running > 0 || self.needs_you > 0
+        matches!(
+            self.state(),
+            Some(AgentState::Running | AgentState::NeedsYou | AgentState::Failed)
+        )
+    }
+
+    /// True while any agent of the thread is still open.
+    #[doc(hidden)]
+    pub fn has_open_agents(self) -> bool {
+        self.running > 0 || self.waiting > 0 || self.needs_you > 0 || self.queued > 0
     }
 
     /// The one state the thread's dot and header pill show; `None` when it is idle.
@@ -94,6 +105,7 @@ impl ThreadStatus {
             (self.running, AgentState::Running),
             (self.waiting, AgentState::Waiting),
             (self.queued, AgentState::Queued),
+            (self.failed, AgentState::Failed),
         ]
         .into_iter()
         .find_map(|(n, state)| (n > 0).then_some(state))
@@ -162,7 +174,9 @@ pub struct ProjectThreads {
     env_id: String,
     /// Threads that are not archived, in id order.
     thread_ids: Vec<String>,
-    /// The first of them by title.
+    /// Threads that are archived, in id order.
+    archived_thread_ids: Vec<String>,
+    /// The first unarchived thread by latest activity, then title and id.
     first: Option<usize>,
 }
 
@@ -175,6 +189,7 @@ pub struct ProjectIndex {
     #[doc(hidden)]
     pub archived: Vec<ProjectThreads>,
     missions: Arc<Missions>,
+    recency: HashMap<String, Recency>,
 }
 
 /// The threads a list shows, and the one it puts first.
@@ -194,6 +209,19 @@ fn project_id_of(mission: &v1::Mission) -> &str {
     } else {
         &mission.project_id
     }
+}
+
+/// Latest activity first, then title and id.
+fn rank<'a>(
+    recency: &HashMap<String, Recency>,
+    id: &'a str,
+    mission: &'a v1::Mission,
+) -> (Reverse<Recency>, &'a str, &'a str) {
+    (
+        Reverse(recency.get(id).copied().unwrap_or_default()),
+        &mission.title,
+        id,
+    )
 }
 
 impl ThreadOrder<'_> {
@@ -226,12 +254,10 @@ impl ProjectIndex {
             groups.insert(id, ProjectThreads::new(face, r.environment_id, true));
         }
         let missions = Arc::clone(&session.snapshot.missions);
+        let recency = (*cached_thread_recency(&session.snapshot)).clone();
         for (id, mission) in missions.iter() {
             #[cfg(any(test, feature = "test-support"))]
             akort_ui_kit::scale_counters::project_list_visited();
-            if mission.archived {
-                continue;
-            }
             let project_id = project_id_of(mission);
             if !groups.contains_key(project_id) {
                 let face = ProjectFace {
@@ -247,11 +273,19 @@ impl ProjectIndex {
                 );
             }
             if let Some(group) = groups.get_mut(project_id) {
-                // Threads come in id order, so of two equal titles the earlier id stays first.
+                if mission.archived {
+                    group.archived_thread_ids.push(id.clone());
+                    continue;
+                }
                 let is_first = group
                     .first
-                    .and_then(|ix| missions.get(&group.thread_ids[ix]))
-                    .is_none_or(|first| mission.title < first.title);
+                    .and_then(|ix| {
+                        let first_id = &group.thread_ids[ix];
+                        missions.get(first_id).map(|first| {
+                            rank(&recency, id, mission) < rank(&recency, first_id, first)
+                        })
+                    })
+                    .unwrap_or(true);
                 if is_first {
                     group.first = Some(group.thread_ids.len());
                 }
@@ -269,6 +303,7 @@ impl ProjectIndex {
             active,
             archived,
             missions,
+            recency,
         }
     }
 
@@ -285,6 +320,7 @@ impl ProjectThreads {
             project: Arc::new(project),
             env_id,
             thread_ids: Vec::new(),
+            archived_thread_ids: Vec::new(),
             first: None,
         }
     }
@@ -292,6 +328,11 @@ impl ProjectThreads {
     #[doc(hidden)]
     pub fn thread_count(&self) -> usize {
         self.thread_ids.len()
+    }
+
+    #[doc(hidden)]
+    pub fn archived_thread_count(&self) -> usize {
+        self.archived_thread_ids.len()
     }
 
     fn holds(&self, index: &ProjectIndex, id: &str) -> bool {
@@ -327,13 +368,15 @@ impl ProjectThreads {
             return Some(order.active_id);
         }
         if order.busy_only {
-            let first = self.listed(index, order).min_by_key(|(_, m)| &m.title);
+            let first = self
+                .listed(index, order)
+                .min_by_key(|(id, m)| rank(&index.recency, id, m));
             return first.map(|(id, _)| id);
         }
         self.first.map(|ix| self.thread_ids[ix].as_str())
     }
 
-    /// The threads to list: the active one, then by title and id.
+    /// The threads to list: the active one, then latest activity, then title and id.
     #[doc(hidden)]
     pub fn ordered<'a>(
         &'a self,
@@ -341,7 +384,25 @@ impl ProjectThreads {
         order: ThreadOrder<'a>,
     ) -> Vec<(&'a str, &'a v1::Mission)> {
         let mut threads: Vec<_> = self.listed(index, order).collect();
-        threads.sort_by_key(|(id, mission)| (*id != order.active_id, &mission.title, *id));
+        threads.sort_by_key(|(id, mission)| {
+            (*id != order.active_id, rank(&index.recency, id, mission))
+        });
+        threads
+    }
+
+    /// The archived threads of this project, in the same activity order.
+    #[doc(hidden)]
+    pub fn archived_ordered<'a>(
+        &'a self,
+        index: &'a ProjectIndex,
+        active_id: &'a str,
+    ) -> Vec<(&'a str, &'a v1::Mission)> {
+        let mut threads: Vec<_> = self
+            .archived_thread_ids
+            .iter()
+            .filter_map(|id| Some((id.as_str(), index.mission(id)?)))
+            .collect();
+        threads.sort_by_key(|(id, mission)| (*id != active_id, rank(&index.recency, id, mission)));
         threads
     }
 
@@ -396,5 +457,7 @@ pub fn project_index(session: &DesktopSession) -> Arc<ProjectIndex> {
     })
 }
 
+#[cfg(test)]
+mod sidebar_thread_tests;
 #[cfg(test)]
 mod tests;

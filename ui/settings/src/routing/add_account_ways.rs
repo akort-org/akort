@@ -13,8 +13,10 @@ use akort_ui_session::providers::{account_providers, descriptor, hooks, provider
 
 const FIELD_MIN_W: f32 = 220.0;
 
-const fn copy(way: Way, takes_key: bool) -> (&'static str, &'static str) {
+const fn copy(way: Way, takes_key: bool, two_keys: bool) -> (&'static str, &'static str) {
     match way {
+        Way::Keyless => ("Without a sign-in", "Needs no login and no key."),
+        Way::Proxy if two_keys => ("CLIProxy", "A proxy address and the proxy's two keys."),
         Way::Folder => (
             "Use an existing sign-in folder",
             "For a login that is already on this machine.",
@@ -47,13 +49,27 @@ pub(super) fn render_ways(
             Some(bound) => takes_key(snapshot, way, bound),
             None => account_providers(snapshot).any(|p| way.connects(p) && way.takes_key(p)),
         };
-        let (title, detail) = copy(way, takes_key);
+        let two_keys = binding.is_some_and(|bound| way.takes_two_keys(&bound.provider));
+        let (title, detail) = copy(way, takes_key, two_keys);
+        let title = match keyless_label(snapshot, binding).filter(|_| way == Way::Keyless) {
+            Some(label) => label.to_owned(),
+            None => title.to_owned(),
+        };
         disclosure_row(way.row(), title, Some(detail.into()), "", bump, cx, |cx| {
             render_way(session, binding, way, bump, cx)
         })
         .into_any_element()
     });
     Some(section("OTHER WAYS TO CONNECT", rows_card(rows)))
+}
+
+/// The host's name for the account the chosen provider offers without a login.
+fn keyless_label<'a>(
+    snapshot: &'a StoreSnapshot,
+    binding: Option<&ProviderBinding>,
+) -> Option<&'a str> {
+    let provider = descriptor(snapshot, &binding?.provider)?;
+    Some(provider.keyless_label.as_str()).filter(|label| !label.is_empty())
 }
 
 fn takes_key(snapshot: &StoreSnapshot, way: Way, binding: &ProviderBinding) -> bool {
@@ -74,6 +90,10 @@ fn render_way(
     };
     let named = with_form(cx.entity_id(), |form| form.named());
     let joins = match named {
+        _ if way == Way::Keyless => {
+            let label = keyless_label(&session.snapshot, Some(binding)).unwrap_or_default();
+            format!("Joins your list as {label}. The name in step 2 is not used.")
+        }
         Some(named) => format!("Joins your list as {}.", named.label),
         None => "Enter a name in step 2 first. The account joins your list under it.".to_owned(),
     };
@@ -86,6 +106,7 @@ fn render_way(
     };
     let fields = row().flex_wrap().items_start().gap(px(12.0));
     let fields = match way {
+        Way::Keyless => fields,
         Way::Folder => fields
             .child(input("Short id", Field::FolderId, cx))
             .child(input("Signed in as", Field::SignedInAs, cx))
@@ -93,7 +114,9 @@ fn render_way(
         Way::Proxy | Way::Custom => {
             let address = input("Address", Field::Address(way), cx);
             let fields = fields.child(address.flex_none().w_full());
-            if takes_key(&session.snapshot, way, binding) {
+            if way.takes_two_keys(&binding.provider) {
+                fields.child(proxy_keys::render_fields(&binding.provider, bump, cx))
+            } else if takes_key(&session.snapshot, way, binding) {
                 fields.child(render_schemes(way, bump, cx)).child(input(
                     "Secret reference",
                     Field::SecretRef(way),
@@ -110,7 +133,7 @@ fn render_way(
     let submission = add_source_submission_state(cx.entity_id());
     let pending = matches!(submission, AddSourceSubmissionState::Pending { .. });
     let outcome = with_form(cx.entity_id(), |form| form.sent == Some(way))
-        .then(|| render_outcome(&session.snapshot, submission, bump, cx))
+        .then(|| render_outcome(&session.snapshot, way, submission, bump, cx))
         .flatten();
     body.child(hint(joins))
         .child(fields)
@@ -145,6 +168,7 @@ fn render_schemes(way: Way, bump: f32, cx: &mut Context<DesktopSession>) -> Div 
 
 fn render_outcome(
     snapshot: &StoreSnapshot,
+    way: Way,
     submission: AddSourceSubmissionState,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -168,7 +192,8 @@ fn render_outcome(
             let can_sign_in = descriptor(snapshot, &provider)
                 .is_some_and(|d| hooks(d).browser_login && d.login_blocker.is_empty());
             let mut actions = row().flex_none().gap(px(8.0));
-            if kind == v1::AccountSourceKind::Local && can_sign_in {
+            let has_login = kind == v1::AccountSourceKind::Local && way != Way::Keyless;
+            if has_login && can_sign_in {
                 let provider = provider.clone();
                 actions = actions.child(
                     components::ghost_button("add-source-post-cli-login", "Sign in again")
@@ -209,13 +234,14 @@ fn render_actions(
             }
         })),
     };
+    let clear = (way != Way::Keyless).then(|| {
+        components::ghost_button(SharedString::from(clear_id.clone()), "Clear")
+            .debug_selector(move || clear_id)
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| clear_way(way, cx)))
+    });
     row()
         .flex_wrap()
         .gap(px(8.0))
         .child(submit.debug_selector(move || submit_id))
-        .child(
-            components::ghost_button(SharedString::from(clear_id.clone()), "Clear")
-                .debug_selector(move || clear_id)
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| clear_way(way, cx))),
-        )
+        .children(clear)
 }

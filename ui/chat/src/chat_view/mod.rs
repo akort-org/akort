@@ -16,6 +16,11 @@ mod older;
 mod older_search;
 #[doc(hidden)]
 pub mod registry;
+mod replies;
+mod reply_rows;
+#[cfg(test)]
+mod reply_rows_tests;
+mod reply_start;
 mod route_switch;
 mod rows;
 mod splice;
@@ -32,6 +37,8 @@ mod view;
 pub(crate) use model::{ChatModel, ChatStyle, CoordinatorModel, RouteSwitch};
 pub(crate) use older::load_ahead;
 pub(crate) use older_search::{cancel_searches, follow_citation, render_search};
+pub(crate) use replies::ReplySource;
+pub(crate) use reply_rows::ReplyStart;
 pub(crate) use route_switch::switch_index;
 #[cfg(test)]
 pub(crate) use rows::Row;

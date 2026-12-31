@@ -89,7 +89,7 @@ pub(super) fn header_nav_visibility(presentation: AgentPresentation) -> HeaderNa
     }
 }
 
-fn header_button(
+pub(super) fn header_button(
     id: &'static str,
     icon: &'static str,
     label: &'static str,
@@ -126,6 +126,7 @@ pub(super) fn render_header(
     route_pill: Option<String>,
     stop_spec: StopButtonSpec,
     compact: bool,
+    path: ChatPath,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -144,22 +145,8 @@ pub(super) fn render_header(
         .overflow_hidden()
         .gap(px(if compact { 6.0 } else { 8.0 }));
 
-    if nav.show_back_to_tree {
-        left = left
-            .child(
-                header_button("agent-chat-back", "arrow-left", "Tree", bump)
-                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.back_to_tree(cx))),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(1.0))
-                    .h(px(16.0))
-                    .bg(theme::hairline_rgba()),
-            );
-    }
-
     left = left
+        .children(path.render(nav.show_back_to_tree, bump, cx))
         .child(components::role_tile(role_key))
         .child(
             components::text(theme::size::CHROME + bump, theme::INK, title.to_owned())

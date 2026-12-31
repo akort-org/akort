@@ -41,16 +41,8 @@ impl DraftCitation {
     }
 }
 
-fn citations_equal(a: &v1::MessageCitation, b: &v1::MessageCitation) -> bool {
-    a.id == b.id
-        && a.source_item_id == b.source_item_id
-        && a.quoted_text == b.quoted_text
-        && a.comment == b.comment
-        && a.start_offset == b.start_offset
-        && a.end_offset == b.end_offset
-        && a.prefix == b.prefix
-        && a.suffix == b.suffix
-}
+/// How a quote is named in its draft: this, then its number.
+const QUOTE_ID_PREFIX: &str = "assistant-quote-";
 
 pub struct ThreadDraftCitations {
     pub next_seq: u32,
@@ -79,7 +71,7 @@ impl ComposerCitationsState {
         if entry.items.len() >= MAX_CITATIONS_PER_MESSAGE {
             return None;
         }
-        let id = format!("assistant-quote-{}", entry.next_seq);
+        let id = format!("{QUOTE_ID_PREFIX}{}", entry.next_seq);
         entry.next_seq = entry.next_seq.saturating_add(1);
         entry.items.push(DraftCitation {
             id: id.clone(),
@@ -93,6 +85,30 @@ impl ComposerCitationsState {
             comment_input: None,
         });
         Some(id)
+    }
+
+    /// Puts a quote back under its own ID, which the message text may name, unless that is taken.
+    pub(crate) fn restore(&mut self, thread_id: &str, c: v1::MessageCitation) {
+        let entry = self.by_thread.entry(thread_id.to_owned()).or_default();
+        if entry.items.iter().any(|item| item.id == c.id) {
+            self.attach_citation(thread_id, c);
+            return;
+        }
+        let number = c.id.strip_prefix(QUOTE_ID_PREFIX);
+        if let Some(number) = number.and_then(|number| number.parse::<u32>().ok()) {
+            entry.next_seq = entry.next_seq.max(number.saturating_add(1));
+        }
+        entry.items.push(DraftCitation {
+            id: c.id,
+            source_item_id: c.source_item_id,
+            quoted_text: c.quoted_text,
+            comment: c.comment,
+            start_offset: c.start_offset,
+            end_offset: c.end_offset,
+            prefix: c.prefix,
+            suffix: c.suffix,
+            comment_input: None,
+        });
     }
 
     pub fn remove_citation(&mut self, thread_id: &str, citation_id: &str) -> bool {
@@ -149,33 +165,51 @@ pub fn snapshot_proto_citations_for_thread(thread_id: &str, cx: &App) -> Vec<v1:
         .collect()
 }
 
-pub fn remove_matching_citations(thread_id: &str, submitted: &[v1::MessageCitation], cx: &mut App) {
-    if submitted.is_empty() || !cx.has_global::<ComposerCitationsState>() {
+pub(crate) fn restore(thread_id: &str, citations: Vec<v1::MessageCitation>, cx: &mut App) {
+    if citations.is_empty() {
         return;
     }
-    let keep: Vec<bool> = cx
-        .global::<ComposerCitationsState>()
-        .citations_for_thread(thread_id)
-        .iter()
-        .map(|draft| {
-            let live = draft.current_proto(cx);
-            !submitted.iter().any(|sent| citations_equal(&live, sent))
-        })
-        .collect();
-    if let Some(e) = cx
-        .global_mut::<ComposerCitationsState>()
-        .by_thread
-        .get_mut(thread_id)
-    {
-        let mut iter = keep.into_iter();
-        e.items.retain(|_| iter.next().unwrap_or(true));
+    let state = cx.default_global::<ComposerCitationsState>();
+    for citation in citations {
+        state.restore(thread_id, citation);
     }
 }
 
-pub fn take_proto_citations_for_thread(thread_id: &str, cx: &mut App) -> Vec<v1::MessageCitation> {
-    let protos = snapshot_proto_citations_for_thread(thread_id, cx);
-    remove_matching_citations(thread_id, &protos, cx);
-    protos
+pub(crate) fn clear_thread(thread_id: &str, cx: &mut App) {
+    if cx.has_global::<ComposerCitationsState>() {
+        cx.global_mut::<ComposerCitationsState>()
+            .clear_thread(thread_id);
+    }
+}
+
+fn quoted_threads(cx: &App) -> impl Iterator<Item = (&String, &ThreadDraftCitations)> {
+    let state = cx.try_global::<ComposerCitationsState>();
+    let threads = state.into_iter().flat_map(|state| &state.by_thread);
+    threads.filter(|(_, draft)| !draft.items.is_empty())
+}
+
+pub(crate) fn threads_with_quotes(cx: &App) -> impl Iterator<Item = &String> {
+    quoted_threads(cx).map(|(thread_id, _)| thread_id)
+}
+
+/// The comment input of every quote that was drawn, with its thread.
+pub(crate) fn comment_inputs(cx: &App) -> Vec<(String, Entity<TextInput>)> {
+    let quotes = quoted_threads(cx)
+        .flat_map(|(thread_id, draft)| draft.items.iter().map(move |item| (thread_id, item)));
+    quotes
+        .filter_map(|(thread_id, item)| Some((thread_id.clone(), item.comment_input.clone()?)))
+        .collect()
+}
+
+/// Takes the quotes of a message that was saved as sent out of its composer.
+pub(crate) fn remove_sent_citations(thread_id: &str, sent: &[v1::MessageCitation], cx: &mut App) {
+    if sent.is_empty() {
+        return;
+    }
+    let state = cx.default_global::<ComposerCitationsState>();
+    for citation in sent {
+        state.remove_citation(thread_id, &citation.id);
+    }
 }
 
 #[doc(hidden)]

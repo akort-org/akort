@@ -106,6 +106,26 @@ fn approval_details(approval: &v1::ApprovalBody, bump: f32) -> AnyElement {
     .into_any_element()
 }
 
+fn has_provider_request_ref(body: &v1::ApprovalBody) -> bool {
+    body.provider_request_ref
+        .as_deref()
+        .is_some_and(|raw| !raw.is_empty())
+}
+
+fn approval_scope_label(body: &v1::ApprovalBody) -> String {
+    let tool = body
+        .summary
+        .trim()
+        .strip_prefix("Allow ")
+        .and_then(|rest| rest.strip_suffix('?'))
+        .map(str::trim)
+        .filter(|tool| !tool.is_empty());
+    match tool {
+        Some(tool) => format!("Always allow {tool} in this session"),
+        None => "Always allow this in this session".to_owned(),
+    }
+}
+
 fn approval_card(
     req: &v1::OwnerRequest,
     source: SourceInfo,
@@ -153,6 +173,22 @@ fn approval_card(
         .on_click(answer(&req_id, approval(v1::ApprovalDecision::Deny), cx))
         .into_any_element(),
     );
+    if has_provider_request_ref(body) {
+        let id = format!("approval-allow-scope-{req_id}");
+        actions.push(
+            components::secondary_button(
+                SharedString::from(id.clone()),
+                approval_scope_label(body),
+            )
+            .debug_selector(move || id)
+            .on_click(answer(
+                &req_id,
+                approval(v1::ApprovalDecision::AllowScope),
+                cx,
+            ))
+            .into_any_element(),
+        );
+    }
     actions.push(
         confirm_button(format!("approval-approve-{req_id}"), "Allow", mark)
             .on_click(answer(
@@ -468,3 +504,7 @@ pub(super) fn render_failback_card(
     }
     .render(bump, cx)
 }
+
+#[cfg(test)]
+#[path = "permission_card_tests.rs"]
+mod tests;

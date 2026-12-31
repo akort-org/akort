@@ -13,7 +13,7 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px, size,
 };
 
-use crate::paged_client::{Page, PagedClient, PagedHost, Thread, message_id};
+use crate::paged_client::{Page, PagedClient, PagedHost, Thread};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -30,6 +30,7 @@ pub const LONG: Thread = Thread {
     page: 50,
     is_blank: false,
     quote: None,
+    make: None,
 };
 
 pub struct Screen {
@@ -51,6 +52,16 @@ fn leak(name: String) -> &'static str {
 impl Screen {
     /// Shows the end of `thread`; the session has no shadow controls, so no thread is the scripted demo.
     pub fn open(surface: Surface, thread: Thread, cx: &mut TestAppContext) -> Self {
+        Self::open_planned(surface, thread, [], cx)
+    }
+
+    /// `open`, with plans for the first older pages, which the first frame may ask for.
+    pub fn open_planned(
+        surface: Surface,
+        thread: Thread,
+        pages: impl IntoIterator<Item = Page>,
+        cx: &mut TestAppContext,
+    ) -> Self {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -91,6 +102,9 @@ impl Screen {
             .lock()
             .unwrap()
             .insert(target.thread_id.clone(), thread);
+        for page in pages {
+            host.plan(&target.thread_id, page);
+        }
         let (root, main) = cx.add_window_view(|w, cx| RootView::new(session.clone(), w, cx));
         let main = main.clone();
         main.simulate_resize(size(px(1440.0), px(900.0)));
@@ -146,7 +160,7 @@ impl Screen {
     }
 
     pub fn plan(&self, page: Page) {
-        self.host.next.lock().unwrap().push_back(page);
+        self.host.plan(self.thread_id(), page);
     }
 
     /// The next older page waits until the sender is used.
@@ -197,12 +211,16 @@ impl Screen {
         self.y(selector).is_some()
     }
 
+    pub fn id_of(&self, ordinal: u64) -> String {
+        self.host.id_of(self.thread_id(), ordinal)
+    }
+
     pub fn row(&self, ordinal: u64) -> String {
         let kind = match self.surface {
             Surface::Coordinator => "conversation-row",
             Surface::Inline | Surface::Popout => "agent-chat-row",
         };
-        format!("{kind}-{}", message_id(self.thread_id(), ordinal))
+        format!("{kind}-{}", self.id_of(ordinal))
     }
 
     pub fn has_row(&mut self, ordinal: u64) -> bool {
@@ -308,12 +326,17 @@ impl Screen {
 
     /// What a click on "Jump to source" does.
     pub fn jump(&mut self, ordinal: u64) {
+        self.jump_to(ordinal, 0);
+    }
+
+    /// The same for a quote that begins at `offset` of the message's text.
+    pub fn jump_to(&mut self, ordinal: u64, offset: usize) {
         use akort_gpui::views::agent_chat::citations::TranscriptCitationUiState;
         let thread_id = self.thread_id().to_owned();
-        let item = message_id(&thread_id, ordinal);
+        let item = self.id_of(ordinal);
         self.vcx.update(|window, cx| {
             cx.default_global::<TranscriptCitationUiState>()
-                .request_jump(&thread_id, &item);
+                .request_jump(&thread_id, &item, offset);
             window.refresh();
         });
         self.vcx.run_until_parked();

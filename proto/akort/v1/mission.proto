@@ -308,7 +308,9 @@ message MessageCitation {
   string source_item_id = 2;
   string quoted_text = 3;
   string comment = 4;
+  // Counts bytes in the text of source_item_id, where the quote begins.
   uint32 start_offset = 5;
+  // Counted like start_offset; beyond the end of that text when the quote runs on into the next item.
   uint32 end_offset = 6;
   string prefix = 7;
   string suffix = 8;

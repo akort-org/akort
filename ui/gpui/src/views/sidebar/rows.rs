@@ -21,6 +21,8 @@ pub(crate) struct MissionRow {
     pub(crate) status: ThreadStatus,
     /// How the thread's host is reached, when that is not this machine.
     pub(crate) route: Option<&'static str>,
+    pub(crate) archived: bool,
+    pub(crate) revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +42,11 @@ pub(crate) enum RailRow {
         archived: bool,
     },
     Mission(MissionRow),
+    ArchivedThreadsToggle {
+        project_id: String,
+        count: usize,
+        expanded: bool,
+    },
     ArchivedToggle {
         count: usize,
         expanded: bool,
@@ -72,6 +79,7 @@ impl RailRow {
             Self::ArchivedToggle { .. } => (6, ""),
             Self::Truncated => (7, ""),
             Self::LoadFailed { reason } => (8, reason),
+            Self::ArchivedThreadsToggle { project_id, .. } => (9, project_id),
         }
     }
 
@@ -80,7 +88,7 @@ impl RailRow {
         match self {
             Self::Header { .. } => 10.0,
             Self::Project { project, .. } if project.archived => 4.0,
-            Self::Empty { .. } | Self::Mission(_) => 1.0,
+            Self::Empty { .. } | Self::Mission(_) | Self::ArchivedThreadsToggle { .. } => 1.0,
             Self::NewProject
             | Self::Project { .. }
             | Self::ArchivedToggle { .. }
@@ -125,6 +133,7 @@ struct Inputs {
     folded: bool,
     filter_active: bool,
     archived_expanded: bool,
+    archived_threads: HashSet<String>,
     collapsed: HashSet<String>,
 }
 
@@ -147,6 +156,7 @@ impl Inputs {
             folded,
             filter_active: ui.is_some_and(|ui| ui.filter_active_missions),
             archived_expanded: ui.is_some_and(|ui| ui.archived_projects_expanded),
+            archived_threads: ui.map_or_else(HashSet::new, |ui| ui.archived_threads.clone()),
             collapsed: ui.map_or_else(HashSet::new, |ui| ui.collapsed_projects.clone()),
         }
     }
@@ -182,7 +192,10 @@ impl Inputs {
             .archived
             .iter()
             .filter(|group| {
-                !self.filter_active || group.first_thread(index, self.order()).is_some()
+                !self.filter_active
+                    || group.first_thread(index, self.order()).is_some()
+                    || (group.archived_thread_count() > 0
+                        && self.archived_threads.contains(&group.project.id))
             })
             .collect();
         if !archived.is_empty() {
@@ -215,12 +228,15 @@ impl Inputs {
     ) {
         let index = &self.index;
         let first = group.first_thread(index, self.order());
-        if self.filter_active && first.is_none() {
+        let project = &group.project;
+        let archived_count = group.archived_thread_count();
+        let archived_expanded = self.archived_threads.contains(&project.id);
+        let show_archived = archived_count > 0 && (!self.filter_active || archived_expanded);
+        if self.filter_active && first.is_none() && !show_archived {
             return;
         }
         let env_id = group.env_id(index, first, session);
         let is_remote = !is_local_env(session, env_id);
-        let project = &group.project;
         let collapsed = self.collapsed.contains(&project.id);
         rows.push(RailRow::Project {
             project: Arc::clone(project),
@@ -230,25 +246,49 @@ impl Inputs {
         if collapsed {
             return;
         }
-        if first.is_none() {
-            rows.push(RailRow::Empty {
-                project_id: project.id.clone(),
-                archived: project.archived,
-            });
-            return;
-        }
         let route = is_remote
             .then(|| route_kind_label(session, env_id))
             .filter(|label| *label != "Local");
-        let threads = group.ordered(index, self.order());
-        rows.extend(threads.into_iter().map(|(id, mission)| {
-            RailRow::Mission(MissionRow {
-                id: id.to_owned().into(),
-                title: mission.title.clone().into(),
-                status: ThreadStatus::of(mission),
-                route,
-            })
-        }));
+        if first.is_none() {
+            if !self.filter_active {
+                rows.push(RailRow::Empty {
+                    project_id: project.id.clone(),
+                    archived: project.archived,
+                });
+            }
+        } else {
+            let threads = group.ordered(index, self.order());
+            rows.extend(threads.into_iter().map(|(id, mission)| {
+                RailRow::Mission(MissionRow {
+                    id: id.to_owned().into(),
+                    title: mission.title.clone().into(),
+                    status: ThreadStatus::of(mission),
+                    route,
+                    archived: false,
+                    revision: mission.r#ref.as_ref().map_or(0, |r| r.revision),
+                })
+            }));
+        }
+        if show_archived {
+            rows.push(RailRow::ArchivedThreadsToggle {
+                project_id: project.id.clone(),
+                count: archived_count,
+                expanded: archived_expanded,
+            });
+            if archived_expanded {
+                let archived_threads = group.archived_ordered(index, &self.active_id);
+                rows.extend(archived_threads.into_iter().map(|(id, mission)| {
+                    RailRow::Mission(MissionRow {
+                        id: id.to_owned().into(),
+                        title: mission.title.clone().into(),
+                        status: ThreadStatus::of(mission),
+                        route,
+                        archived: true,
+                        revision: mission.r#ref.as_ref().map_or(0, |r| r.revision),
+                    })
+                }));
+            }
+        }
     }
 }
 
@@ -265,6 +305,7 @@ impl PartialEq for Inputs {
             folded,
             filter_active,
             archived_expanded,
+            archived_threads,
             collapsed,
         } = self;
         Arc::ptr_eq(index, &other.index)
@@ -277,6 +318,7 @@ impl PartialEq for Inputs {
             && *folded == other.folded
             && *filter_active == other.filter_active
             && *archived_expanded == other.archived_expanded
+            && *archived_threads == other.archived_threads
             && *collapsed == other.collapsed
     }
 }

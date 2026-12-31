@@ -5,9 +5,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, px,
 };
 
+use super::super::attach::{render_preview_actions, render_step_picker};
 use super::super::findings::{Finding, of_design, render_findings, sorted};
 use super::super::sections::render_inspector_pane;
 use super::super::selection::active_artboard;
+use super::super::steps::steps;
 use super::super::viewer::{Viewed, render_no_artboards, render_problem, render_stage, show};
 use super::super::{col, render_split, render_status_line, row};
 use super::*;
@@ -64,8 +66,8 @@ fn render_header(
         _ => source.map_or_else(|| "Design".into(), AkDesignSource::display_title),
     };
     let kind = source.map_or(".akdesign", AkDesignSource::pill_label);
-    let has_reviews =
-        !session.snapshot.design_gates.is_empty() || !session.snapshot.design_artifacts.is_empty();
+    let steps = steps(&session.snapshot, &session.active_mission_id);
+    let has_reviews = !steps.is_empty();
     let close_label = if has_reviews {
         "Back to reviews"
     } else {
@@ -79,6 +81,7 @@ fn render_header(
     let close = components::ghost_button("akdesign-close", close_label)
         .debug_selector(|| "akdesign-close".to_owned())
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| close_akdesign_source(cx)));
+    let attach = render_preview_actions(session, state, cx);
     let left = row(8.0)
         .flex_1()
         .child(title(size::NODE_TITLE + bump, name).truncate())
@@ -96,10 +99,15 @@ fn render_header(
         .border_b_1()
         .border_color(theme::HAIRLINE)
         .child(
-            row(12.0)
-                .child(left)
-                .child(row(4.0).flex_none().child(close).child(refresh)),
+            row(12.0).child(left).child(
+                row(4.0)
+                    .flex_none()
+                    .child(close)
+                    .child(refresh)
+                    .children(attach),
+            ),
         )
+        .children(render_step_picker(&steps, bump, cx))
         .children(render_status_line(bump, cx))
         .into_any_element()
 }
@@ -113,16 +121,18 @@ fn render_preview_findings(
     let reported = resp.diagnostics.iter().map(Finding::from);
     let engine = design.into_iter().flat_map(|design| of_design(design, cx));
     let findings = sorted(reported.chain(engine));
-    let remark = (!resp.unavailable_reason.is_empty()).then(|| {
+    let remark = if !resp.unavailable_reason.is_empty() {
         let reason = &resp.unavailable_reason;
-        format!("The host could not draw this design: {reason}")
-    });
-    let empty = if resp.check_passed {
-        "Every design check passed."
+        Some(format!("The host could not draw this design: {reason}"))
+    } else if !findings.is_empty() {
+        None
+    } else if resp.check_passed {
+        Some("Every design check passed.".to_owned())
     } else {
-        "The checks failed without listing a reason."
+        Some("The checks failed without listing a reason.".to_owned())
     };
-    render_findings("akdesign-diagnostics-card", &findings, remark, empty, bump)
+    let remarks = remark.into_iter().collect();
+    render_findings("akdesign-diagnostics-card", &findings, remarks, None, bump)
 }
 
 fn render_message(

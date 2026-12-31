@@ -149,8 +149,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
         assert!(!ui.is_expanded(sent_id, "assistant-quote-1"));
         ui.toggle_expanded(sent_id, "assistant-quote-1");
         assert!(ui.is_expanded(sent_id, "assistant-quote-1"));
-        ui.request_jump(&target.thread_id, &src_id);
-        assert!(ui.is_highlighted(&target.thread_id, &src_id));
+        ui.request_jump(&target.thread_id, &src_id, 0);
         w.refresh();
     });
     h.vcx.run_until_parked();
@@ -522,6 +521,7 @@ fn in_flight_attachment_and_comment_edits_preserve_citations(cx: &mut TestAppCon
             .unwrap()
     });
     send_inline(&mut h, &target, "Message with edited quote", false);
+    h.vcx.run_until_parked();
     assert!(
         quote_texts(&mut h, tid).is_empty(),
         "the quote leaves with the message, so its comment cannot be edited in flight"

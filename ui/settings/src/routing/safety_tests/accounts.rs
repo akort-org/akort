@@ -25,6 +25,17 @@ fn fill_form(h: &mut Harness, name: &str) {
         input.update(&mut h.vcx, |input, cx| input.set_text(value, cx));
     }
     h.vcx.run_until_parked();
+    if bound_provider(h).as_deref() == Some("claude") {
+        for (paste, key) in [
+            ("add-proxy-management-key-paste", "manage-1"),
+            ("add-proxy-client-key-paste", "client-1"),
+        ] {
+            let item = gpui::ClipboardItem::new_string(key.to_owned());
+            h.vcx.write_to_clipboard(item);
+            h.click(paste);
+        }
+        return;
+    }
     let id = h.session.entity_id();
     if add_source::with_form(id, |form| form.scheme(Way::Proxy)).is_none() {
         h.click("add-proxy-keychain");

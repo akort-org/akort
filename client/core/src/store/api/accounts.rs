@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use zeroize::Zeroizing;
+
 use crate::client::{Rpc, get_model_approval_policy_request, list_account_sources_request};
 use crate::command::Command;
 use crate::store::account_listing::list_account_sources;
@@ -218,6 +220,52 @@ impl AkortStore {
             source,
             import_source_path,
         ))
+    }
+
+    /// Adds the account `provider_key` offers without a login; the host gives it its id and its home.
+    pub fn add_keyless_account(
+        &self,
+        provider_key: &str,
+        label: &str,
+        priority: u32,
+    ) -> Rpc<v1::Receipt> {
+        let source = v1::AccountSource {
+            kind: Some(v1::AccountSourceKind::Local as i32),
+            harness_key: provider_key.to_owned(),
+            label: label.to_owned(),
+            priority,
+            enabled: true,
+            upstream_identity: format!("local:{provider_key}:keyless"),
+            refresh_owner: Some(v1::AccountRefreshOwner::LocalHarness as i32),
+            generation: 1,
+            ..Default::default()
+        };
+        let meta = self.meta(self.target(), 0);
+        let command = Command::add_account_source_with_import(meta, source, None);
+        self.submit_built(command.map(|mut command| {
+            if let Command::AddAccountSource(request) = &mut command {
+                request.keyless = true;
+            }
+            command
+        }))
+    }
+
+    /// Stores one key of a CLIProxy account and gives its reference. Not a `Command`: a key must reach no outbox, log or draft.
+    pub fn store_account_secret(
+        &self,
+        provider_key: &str,
+        source_id: &str,
+        kind: v1::AccountSecretKind,
+        mut secret: Zeroizing<Vec<u8>>,
+    ) -> Rpc<String> {
+        let request = v1::StoreAccountSecretRequest {
+            provider_key: provider_key.to_owned(),
+            source_id: source_id.to_owned(),
+            kind: Some(kind as i32),
+            secret: std::mem::take(&mut *secret),
+        };
+        let stored = self.inner.client.store_account_secret(request);
+        Box::pin(async move { Ok(stored.await?.secret_ref) })
     }
 
     pub fn update_account_source(&self, source: v1::AccountSource) -> Rpc<v1::Receipt> {

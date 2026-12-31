@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use akort_client::{
-    ActivityMarks, AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState,
-    PendingIntent, Rpc,
+    ActivityMarks, AppliedCursor, ClientError, DeviceScope, DeviceStorage, DraftFence, LocalBatch,
+    LocalState, PendingIntent, Rpc,
 };
 
 use crate::handoff::fsutil::{
@@ -16,11 +16,14 @@ use crate::handoff::fsutil::{
 use crate::handoff::json::{Value, escape_string, parse as parse_json};
 use crate::supervisor::SESSION_TOKEN_FILE;
 
+mod drafts;
+
 pub const DEVICE_STORAGE_FILE: &str = "desktop-device.json";
 pub const BRIDGE_TOKEN_FILE: &str = "bridge.token";
 pub const BRIDGE_TOKEN_PREFIX: &str = "akort-bridge:";
 
-const STORAGE_SCHEMA_VERSION: u32 = 2;
+const STORAGE_SCHEMA_VERSION: u32 = 3;
+const OLDER_BUILD: &str = "This file is from an older development build. Delete it to continue. Unsent messages in it are lost.";
 /// Settled request ids whose first use is remembered, as on mobile; the oldest go first.
 const MAX_SETTLED_IDENTITIES: usize = 1024;
 const MAX_STORAGE_BYTES: u64 = 16 * 1024 * 1024;
@@ -40,6 +43,7 @@ struct StorageState {
     scopes: Option<PersistedScopes>,
     /// Last accepted marks save sequence per scope, kept even when the scope entry is removed.
     marks_seq: BTreeMap<DeviceScope, u64>,
+    draft_fences: BTreeMap<DeviceScope, DraftFence>,
 }
 
 /// Ensures `dir` exists as a real non-symlink directory, using mode `0700` on Unix when creating it.
@@ -252,7 +256,8 @@ impl FileDeviceStorage {
         }
         let mut next = guard.scopes.as_ref().cloned().unwrap_or_default();
         let mut next_seq = guard.marks_seq.clone();
-        let changed = apply_batch(&mut next, &mut next_seq, batch);
+        let mut next_fences = guard.draft_fences.clone();
+        let changed = apply_batch(&mut next, &mut next_seq, &mut next_fences, batch)?;
         if changed {
             let encoded = encode_scopes(&next);
             if encoded.len() as u64 > MAX_STORAGE_BYTES {
@@ -265,6 +270,7 @@ impl FileDeviceStorage {
         }
         guard.scopes = Some(next);
         guard.marks_seq = next_seq;
+        guard.draft_fences = next_fences;
         Ok(())
     }
 }
@@ -296,11 +302,13 @@ async fn run_blocking<T: Send + 'static>(
 fn apply_batch(
     scopes: &mut PersistedScopes,
     marks_seq: &mut BTreeMap<DeviceScope, u64>,
+    draft_fences: &mut BTreeMap<DeviceScope, DraftFence>,
     batch: LocalBatch,
-) -> bool {
-    let mut changed = false;
-    let scope = batch.scope;
+) -> Result<bool, ClientError> {
+    let scope = batch.scope.clone();
     let entry = scopes.entry(scope.clone()).or_default();
+    let fence = draft_fences.entry(scope.clone()).or_default();
+    let mut changed = entry.state.move_messages(fence, &batch)?;
     for cursor in batch.put_cursors {
         if entry.state.cursors.get(&cursor.interest_id) != Some(&cursor) {
             entry
@@ -353,7 +361,7 @@ fn apply_batch(
     if entry.state == LocalState::default() && entry.raw_activity_marks.is_none() {
         scopes.remove(&scope);
     }
-    changed
+    Ok(changed)
 }
 
 fn drop_oldest_identities(state: &mut LocalState) -> bool {
@@ -423,6 +431,7 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
             out.push('}');
         }
         out.push(']');
+        drafts::encode(&mut out, state);
         if state.setup_skipped {
             out.push_str(",\"setup_skipped\":true");
         }
@@ -442,6 +451,9 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
 fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
     let mut root = take_object(parse_json(raw)?, "device storage")?;
     let version: u32 = take_u32(&mut root, "schema_version")?;
+    if version < STORAGE_SCHEMA_VERSION {
+        return Err(OLDER_BUILD.to_owned());
+    }
     if version != STORAGE_SCHEMA_VERSION {
         return Err(format!("unsupported schema_version `{version}`"));
     }
@@ -515,6 +527,7 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
                 return Err(format!("duplicate identity `{client_request_id}`"));
             }
         }
+        drafts::decode(&mut obj, &mut state)?;
         let entry = PersistedScope {
             state,
             raw_activity_marks,

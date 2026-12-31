@@ -1,10 +1,14 @@
 //! Where each row of a conversation stands, computed from sparse marks and never from an entry per message.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use akort_client::ThreadWindow;
 use gpui::{ElementId, SharedString};
+
+use super::replies::Replies;
 
 /// Identity of a row that survives any change of its position or content.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -378,6 +382,8 @@ fn message_row(window: &ThreadWindow, index: usize) -> Option<Row> {
 pub struct ChatRows {
     pub(super) window: Arc<ThreadWindow>,
     pub(super) map: RowMap,
+    /// Shared with every copy, so an older one sees the replies of the newest.
+    pub(super) replies: Rc<RefCell<Replies>>,
 }
 
 impl ChatRows {

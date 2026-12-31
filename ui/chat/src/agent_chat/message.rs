@@ -2,8 +2,9 @@
 
 use gpui::{Div, Entity};
 
+use super::copy_button::CopyButton;
 use super::*;
-use crate::chat_view::ChatView;
+use crate::chat_view::{ChatView, RowScope};
 use akort_ui_kit::theme::radius;
 
 pub(crate) enum AuthorIdentity<'a> {
@@ -171,6 +172,7 @@ pub(crate) fn time_label(time: &str, bump: f32) -> Option<Div> {
 #[derive(Default)]
 pub(crate) struct TurnExtras {
     pub(crate) quote_pill: Option<AnyElement>,
+    pub(crate) copy: Option<AnyElement>,
     pub(crate) citations: Option<AnyElement>,
     pub(crate) footer: Option<AnyElement>,
 }
@@ -209,7 +211,16 @@ pub(crate) fn render_turn(
                 )
                 .children(time_label(time, bump)),
         )
-        .children(extras.quote_pill);
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .children(extras.quote_pill)
+                .children(extras.copy),
+        );
 
     div()
         .flex()
@@ -268,8 +279,34 @@ pub(crate) struct TurnScope<'a> {
     pub(crate) window_id: Option<WindowId>,
     /// The conversation that keeps the selection and the sideways scroll of code.
     pub(crate) view: &'a Entity<ChatView>,
+    /// The row of the conversation; `None` for a turn that is drawn outside of its rows.
+    pub(crate) row: Option<&'a RowScope>,
 }
 
+/// More of the text right above, in line with it. The quote pill lies over it, so that nothing moves.
+fn render_continued_turn(body: AnyElement, extras: TurnExtras) -> AnyElement {
+    let pill = extras.quote_pill.map(|pill| {
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .occlude()
+            .debug_selector(|| "continued-quote-pill".to_owned())
+            .child(pill)
+    });
+    let turn = div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .children(extras.citations)
+        .child(body)
+        .children(extras.footer)
+        .children(pill);
+    inset(turn)
+}
+
+/// `None` for a row that shows nothing: an earlier one draws its text, or it is held back.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_text_turn(
     session: &DesktopSession,
@@ -280,19 +317,27 @@ pub(crate) fn render_text_turn(
     time: &str,
     bump: f32,
     cx: &mut Context<DesktopSession>,
-) -> AnyElement {
+) -> Option<AnyElement> {
     let TurnScope {
         target,
         agent,
         thread_id,
         window_id,
         view,
+        row,
     } = scope;
+    let replies = row.map(|row| row.rows.replies());
+    let text = match &replies {
+        Some(replies) if replies.is_drawn_above(item_key) => return None,
+        Some(replies) => replies.body(item_key, &seg.text)?,
+        None => (&seg.text).into(),
+    };
+    let goes_on = row.is_some_and(|row| row.goes_on);
     let identity = resolve_text_author(session, target, agent, seg);
-    let is_assistant = !matches!(identity, AuthorIdentity::Owner);
+    let is_reply = !matches!(identity, AuthorIdentity::Owner);
     let color = body_color(&identity);
 
-    let show_quote_pill = is_assistant
+    let show_quote_pill = is_reply
         && view.read(cx).selection().is_some_and(|a| {
             a.thread_id == thread_id && a.source_item_id == item_key && a.selected_range().is_some()
         });
@@ -316,18 +361,31 @@ pub(crate) fn render_text_turn(
             .map(IntoElement::into_any_element);
 
     let message_key = format!("{thread_id}:{}:{item_key}", seg.author_id);
-    let row = rich_text::BodyRow {
+    let body_row = rich_text::BodyRow {
         view,
         thread_id,
         item_key,
-        is_selectable: is_assistant,
     };
+    let is_in_reply = replies.as_ref().is_some_and(|r| r.part(item_key).is_some());
+    let has_words = text.goes_on || !seg.text.trim().is_empty();
+    let copy = (has_words && !goes_on).then(|| {
+        let id = format!("copy-message-{message_key}");
+        let button = if is_in_reply {
+            let (view, item) = (view.clone(), item_key.to_owned());
+            let whole_reply = move |cx: &App| view.read(cx).rows().reply_source(&item);
+            CopyButton::looking_up(id, whole_reply, bump)
+        } else {
+            let source = rich_text::message_source(&message_key, &seg.text, cx);
+            CopyButton::new(id, source, bump)
+        };
+        button.into_any_element()
+    });
     let body = rich_text::render_body_in_row(
         session,
         target,
         &message_key,
-        row,
-        &seg.text,
+        body_row,
+        text,
         color,
         bump,
         window_id,
@@ -335,8 +393,13 @@ pub(crate) fn render_text_turn(
     );
     let extras = TurnExtras {
         quote_pill,
+        copy,
         citations,
         footer: None,
     };
-    render_turn(&identity, time, body, extras, bump)
+    Some(if goes_on {
+        render_continued_turn(body, extras)
+    } else {
+        render_turn(&identity, time, body, extras, bump)
+    })
 }

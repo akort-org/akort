@@ -1,7 +1,9 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
+mod chat_path;
 pub mod citations;
 pub(crate) mod composer;
+mod copy_button;
 pub mod design_card;
 pub(crate) mod draft_quotes;
 mod handoff;
@@ -25,6 +27,7 @@ pub mod selectable_text;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+pub(crate) mod tool_detail;
 mod tool_row;
 mod transcript;
 mod verification;
@@ -57,6 +60,7 @@ use gpui::{
     WindowId, div, px,
 };
 
+use crate::chat_view::registry;
 use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::LayoutRects;
@@ -68,6 +72,7 @@ use akort_ui_session::session::{
     operational_stop_kind, resolve_agent_route_view,
 };
 
+use chat_path::ChatPath;
 use header::{agent_route_pill_in_snapshot, render_header};
 use message::{GROUP_GAP, TURN_GAP, TurnScope};
 use queue::{render_queue_section, render_status_banner};
@@ -81,11 +86,13 @@ pub(crate) const QUOTE_SHORTCUT_HINT: &str = "⌘⇧Q";
 pub(crate) const QUOTE_SHORTCUT_HINT: &str = "Ctrl+⇧+Q";
 
 pub fn quote_active_assistant_selection(window: &mut Window, cx: &mut App) -> bool {
-    let Some(active) = selectable_text::active_selection(cx) else {
+    let Some((view, active)) = registry::active_selection(cx) else {
         return false;
     };
-    let Some(citation) = selectable_text::build_citation_from_selection(&active, String::new())
-    else {
+    let rows = view.read(cx).rows();
+    let place_of = |position| rows.place_of(&active.source_item_id, position);
+    let citation = selectable_text::build_citation_from_selection(&active, String::new(), place_of);
+    let Some(citation) = citation else {
         return false;
     };
     let thread_id = active.thread_id.clone();
@@ -179,6 +186,7 @@ pub fn render_agent_chat_for_window(
         route_pill.filter(|_| layout.panel.w >= input::ROOMY_PANEL_W),
         stop,
         compact,
+        ChatPath::of(session, target, window_id),
         bump,
         cx,
     );
@@ -264,6 +272,8 @@ pub fn render_agent_chat_for_window(
         .into_any_element()
 }
 
+#[cfg(test)]
+mod markdown_tests;
 #[cfg(test)]
 mod reader_tests;
 #[cfg(test)]

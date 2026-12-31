@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::v1;
-use crate::views::shell::ShellUiState;
+use crate::views::shell::{ShellUiState, ThreadMenu};
 use akort_ui_kit::components;
 use akort_ui_kit::project_icon::project_wants_favicon;
 use akort_ui_kit::theme::{self, AgentState};
@@ -19,6 +19,7 @@ mod project_row;
 mod rows;
 mod scroll;
 mod section;
+mod thread_menu;
 mod tiles;
 mod truncated_notice;
 
@@ -127,6 +128,9 @@ pub(crate) struct ProjectsModel {
     pub(crate) active_project: Option<String>,
     /// Icons load after the rows are drawn; a loaded one changes this.
     pub(crate) icons: u64,
+    pub(crate) thread_menu: Option<ThreadMenu>,
+    pub(crate) thread_menu_selected: usize,
+    pub(crate) renaming_thread: Option<String>,
 }
 
 impl ProjectsModel {
@@ -140,6 +144,12 @@ impl ProjectsModel {
         let mission = session
             .active_mission()
             .filter(|_| !session.full_page_open());
+        let thread_menu = ui.and_then(|ui| ui.thread_menu.clone());
+        let thread_menu_selected = if thread_menu.is_some() {
+            thread_menu::selected_menu_index(cx)
+        } else {
+            0
+        };
         Self {
             content: memo.content(session, ui, folded),
             active_thread: mission.map(|_| session.active_mission_id.clone()),
@@ -149,6 +159,9 @@ impl ProjectsModel {
             icons: cx
                 .try_global::<FaviconCache>()
                 .map_or(0, FaviconCache::revision),
+            thread_menu,
+            thread_menu_selected,
+            renaming_thread: thread_menu::renaming_thread_id(cx),
         }
     }
 }

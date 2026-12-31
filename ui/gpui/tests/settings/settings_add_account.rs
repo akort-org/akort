@@ -446,9 +446,9 @@ fn a_sign_in_folder_is_added_under_the_name(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_proxy_keeps_the_name_and_never_echoes_a_secret(cx: &mut TestAppContext) {
     const RAW: &str = "sk-live-abc123";
-    let mut page = open(cx, Some("claude"));
+    let mut page = open(cx, Some("codex"));
     let session_id = page.session.entity_id();
-    let id = "claude-office-proxy";
+    let id = "codex-office-proxy";
     page.write(NAME, "Office proxy");
     page.click("add-way-proxy");
     page.write("add-proxy-address", "https://gateway.example/v1");
@@ -473,7 +473,7 @@ fn a_proxy_keeps_the_name_and_never_echoes_a_secret(cx: &mut TestAppContext) {
     assert_eq!(source.label, "Office proxy");
     assert_eq!(
         source.secret_ref,
-        Some(format!("keychain:akort/account/claude/{id}/api-key"))
+        Some(format!("keychain:akort/account/codex/{id}/api-key"))
     );
     assert_eq!(page.host.added.lock().len(), 1);
 }

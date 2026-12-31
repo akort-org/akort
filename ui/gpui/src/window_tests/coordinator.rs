@@ -64,7 +64,7 @@ impl Reader {
         let item_id = item_id.to_owned();
         self.0.act(move |_, cx| {
             cx.default_global::<TranscriptCitationUiState>()
-                .request_jump(&thread_id(0), &item_id);
+                .request_jump(&thread_id(0), &item_id, 0);
             cx.notify();
         });
     }

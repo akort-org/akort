@@ -12,8 +12,8 @@ use akort_gpui::views::agent_chat::design_card::{AkDesignCardStatus, cached_card
 use akort_gpui::views::agent_chat::media::render_item_attachments_for_window;
 use akort_gpui::views::agent_chat::rich_text::render_rich_message_body_for_target;
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    VisualTestContext, Window, div,
+    AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement, Render, Styled,
+    TestAppContext, VisualTestContext, Window, div,
 };
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
@@ -64,6 +64,11 @@ impl InterceptClient {
             .preview_replies
             .lock()
             .push_back(PreviewReply::Immediate(Ok(reply)));
+    }
+
+    pub fn push_preview_err(&self, error: ClientError) {
+        let mut replies = self.state.preview_replies.lock();
+        replies.push_back(PreviewReply::Immediate(Err(error)));
     }
 
     pub fn push_deferred_preview(
@@ -287,4 +292,30 @@ pub fn drive_card(rt: &tokio::runtime::Runtime, cx: &mut VisualTestContext, cach
         }
     }
     panic!("akdesign chat card did not settle for key {cache_key}");
+}
+
+pub fn draw(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+pub fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = cx.debug_bounds(selector);
+    let bounds = bounds.unwrap_or_else(|| panic!("{selector} is not on screen"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    draw(cx);
+}
+
+/// A preview that passed its checks, with a picture behind `png-1`.
+pub fn passed(title: &str) -> v1::RenderDesignPreviewResponse {
+    v1::RenderDesignPreviewResponse {
+        title: title.to_owned(),
+        png_artifact_id: "png-1".to_owned(),
+        png_sha256: sha('d'),
+        png_byte_len: PNG_4X3.len() as u32,
+        width: 4,
+        height: 3,
+        check_passed: true,
+        ..Default::default()
+    }
 }

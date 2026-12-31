@@ -6,6 +6,7 @@ mod keys;
 mod page;
 mod recovery;
 mod stop;
+mod stop_fence;
 mod sync;
 mod toasts;
 mod trigger;

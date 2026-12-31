@@ -110,6 +110,9 @@ fn blocked(
     if let Some(waiting) = draft.save_wait() {
         return Some(waiting.to_owned());
     }
+    if let Some(reason) = role_effort::unsupported_effort(&session.snapshot, draft) {
+        return Some(reason);
+    }
     (draft.dirty && draft.chain.is_empty()).then(|| "Add a model before saving".to_owned())
 }
 

@@ -1,5 +1,6 @@
 //! Sending a new account source and tracking the host's answer.
 
+use akort_client::Rpc;
 use akort_ui_session::providers::provider_title;
 use akort_ui_session::session::{AccountCopyFailure, AccountCopyState};
 
@@ -103,115 +104,200 @@ fn refusal_text(
     .to_owned()
 }
 
+/// Why the host did not add an account that needs no login, for the answer to one.
+fn keyless_refusal_text(
+    snapshot: &StoreSnapshot,
+    provider: &str,
+    label: &str,
+    receipt: &v1::Receipt,
+) -> String {
+    let kind = v1::AccountSourceKind::Local;
+    match AccountCopyState::of_receipt(snapshot, provider, kind, String::new(), receipt) {
+        AccountCopyState::AlreadyConnected { .. }
+        | AccountCopyState::Failed(AccountCopyFailure::NameTaken) => {
+            format!("{label} is already added.")
+        }
+        AccountCopyState::Failed(AccountCopyFailure::NotAllowed) => {
+            "This device is not allowed to add accounts.".to_owned()
+        }
+        _ => format!("The host could not add {label}. Its folder may already hold a login."),
+    }
+}
+
+/// Marks a submission as running; what answers it later must still be the current one.
+pub(super) fn begin(session_id: EntityId, source_id: &str) -> u64 {
+    let mut st = ui_state().lock();
+    let entry = st.add_source_submissions.entry(session_id).or_default();
+    entry.req_seq = entry.req_seq.wrapping_add(1);
+    entry.state = AddSourceSubmissionState::Pending {
+        request_seq: entry.req_seq,
+        source_id: source_id.to_owned(),
+    };
+    entry.req_seq
+}
+
+pub(super) fn is_current(session_id: EntityId, seq: u64) -> bool {
+    let st = ui_state().lock();
+    let entry = st.add_source_submissions.get(&session_id);
+    entry.is_some_and(|entry| entry.req_seq == seq)
+}
+
+pub(super) fn build_source(
+    snapshot: &StoreSnapshot,
+    draft: &AddSourceDraft,
+    next_priority: u32,
+) -> Result<v1::AccountSource, String> {
+    let provider = account_setup::account_provider(snapshot, &draft.harness_key)?;
+    let source = build_new_account_source(draft, next_priority)?;
+    add_source_draft::ensure_usable_endpoint(provider, source)
+}
+
+/// An account on its way to the host, as the page tells of it.
+struct Adding {
+    seq: u64,
+    source_id: String,
+    harness_key: String,
+    kind: v1::AccountSourceKind,
+    label: String,
+    /// What the form held; `None` for a keyless account, which has no form.
+    typed: Option<AddSourceDraft>,
+}
+
+fn settle_added(
+    session: &mut DesktopSession,
+    adding: Adding,
+    receipt: &v1::Receipt,
+    cx: &mut Context<DesktopSession>,
+) {
+    let Adding {
+        source_id,
+        harness_key,
+        kind,
+        label,
+        typed,
+        ..
+    } = adding;
+    match classify_receipt("add account source", receipt) {
+        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+            if add_source_draft::holds_two_keys(kind, &harness_key) {
+                client_key::forget(&client_key::KeyOwner::new_account(&harness_key), cx);
+            }
+            {
+                let mut st = ui_state().lock();
+                let entry = st.add_source_submissions.entry(cx.entity_id()).or_default();
+                entry.state = AddSourceSubmissionState::Succeeded {
+                    source_id,
+                    harness_key,
+                    kind,
+                    message: format!("{label} is added."),
+                };
+            }
+            if let Some(typed) = typed {
+                add_source::clear_sent_draft(&typed, &session.snapshot, cx);
+            }
+            session.refresh_account_sources(cx);
+        }
+        ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_) => {
+            let snapshot = &session.snapshot;
+            let message = match typed {
+                Some(_) => refusal_text(snapshot, &harness_key, kind, &source_id, receipt),
+                None => keyless_refusal_text(snapshot, &harness_key, &label, receipt),
+            };
+            fail_add_source(message, cx);
+        }
+    }
+}
+
+fn send(
+    session: &mut DesktopSession,
+    rpc: Rpc<v1::Receipt>,
+    adding: Adding,
+    cx: &mut Context<DesktopSession>,
+) {
+    let session_id = cx.entity_id();
+    let handle = session.rt.spawn(rpc);
+    cx.spawn(async move |this, cx| {
+        let outcome = handle.await;
+        this.update(cx, |session, cx| {
+            if !is_current(session_id, adding.seq) {
+                return;
+            }
+            match outcome {
+                Ok(Ok(receipt)) => settle_added(session, adding, &receipt, cx),
+                Ok(Err(error)) => fail_add_source(format!("add account source: {error}"), cx),
+                Err(join) => fail_add_source(format!("add account source: {join}"), cx),
+            }
+            cx.notify();
+        })
+        .ok();
+    })
+    .detach();
+    cx.notify();
+}
+
+/// Sends `source` as the submission `seq`, made from what the form held as `typed`.
+pub(super) fn send_source(
+    session: &mut DesktopSession,
+    source: v1::AccountSource,
+    typed: AddSourceDraft,
+    seq: u64,
+    cx: &mut Context<DesktopSession>,
+) {
+    let adding = Adding {
+        seq,
+        source_id: typed.source_id.trim().to_owned(),
+        harness_key: source.harness_key.clone(),
+        kind: account_source_kind(&source),
+        label: source.label.clone(),
+        typed: Some(typed),
+    };
+    let rpc = session.store.add_account_source(source);
+    send(session, rpc, adding, cx);
+}
+
 pub fn submit_add_account_source(
     session: &mut DesktopSession,
     draft: AddSourceDraft,
     next_priority: u32,
     cx: &mut Context<DesktopSession>,
 ) {
-    let session_id = cx.entity_id();
-    let source = account_setup::account_provider(&session.snapshot, &draft.harness_key).and_then(
-        |provider| {
-            let source = build_new_account_source(&draft, next_priority)?;
-            add_source_draft::ensure_usable_endpoint(provider, source)
-        },
-    );
-    match source {
+    match build_source(&session.snapshot, &draft, next_priority) {
         Ok(source) => {
-            let source_id = source
-                .r#ref
-                .as_ref()
-                .map(|r| r.id.clone())
-                .unwrap_or_else(|| draft.source_id.trim().to_owned());
-            let harness_key = source.harness_key.clone();
-            let kind = account_source_kind(&source);
-            let seq = {
-                let mut st = ui_state().lock();
-                let entry = st.add_source_submissions.entry(session_id).or_default();
-                entry.req_seq = entry.req_seq.wrapping_add(1);
-                let seq = entry.req_seq;
-                entry.state = AddSourceSubmissionState::Pending {
-                    request_seq: seq,
-                    source_id: source_id.clone(),
-                };
-                seq
-            };
-            let rpc = session.store.add_account_source(source);
-            let handle = session.rt.spawn(rpc);
-            cx.spawn(async move |this, cx| {
-                let outcome = handle.await;
-                this.update(cx, |session, cx| {
-                    let is_current = ui_state()
-                        .lock()
-                        .add_source_submissions
-                        .get(&session_id)
-                        .is_some_and(|entry| entry.req_seq == seq);
-                    if !is_current {
-                        return;
-                    }
-                    match outcome {
-                        Ok(Ok(receipt)) => match classify_receipt("add account source", &receipt) {
-                            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                                {
-                                    let mut st = ui_state().lock();
-                                    let entry =
-                                        st.add_source_submissions.entry(session_id).or_default();
-                                    entry.state = AddSourceSubmissionState::Succeeded {
-                                        source_id: source_id.clone(),
-                                        harness_key,
-                                        kind,
-                                        message: format!("{} is added.", draft.label.trim()),
-                                    };
-                                }
-                                add_source::clear_sent_draft(&draft, &session.snapshot, cx);
-                                session.refresh_account_sources(cx);
-                            }
-                            ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_) => {
-                                let message = refusal_text(
-                                    &session.snapshot,
-                                    &harness_key,
-                                    kind,
-                                    &source_id,
-                                    &receipt,
-                                );
-                                ui_state()
-                                    .lock()
-                                    .add_source_submissions
-                                    .entry(session_id)
-                                    .or_default()
-                                    .state = AddSourceSubmissionState::Failed { message };
-                            }
-                        },
-                        Ok(Err(error)) => {
-                            ui_state()
-                                .lock()
-                                .add_source_submissions
-                                .entry(session_id)
-                                .or_default()
-                                .state = AddSourceSubmissionState::Failed {
-                                message: format!("add account source: {error}"),
-                            };
-                        }
-                        Err(join) => {
-                            ui_state()
-                                .lock()
-                                .add_source_submissions
-                                .entry(session_id)
-                                .or_default()
-                                .state = AddSourceSubmissionState::Failed {
-                                message: format!("add account source: {join}"),
-                            };
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-            cx.notify();
+            let seq = begin(cx.entity_id(), draft.source_id.trim());
+            send_source(session, source, draft, seq, cx);
         }
         Err(message) => fail_add_source(message, cx),
     }
+}
+
+/// Adds the account `provider` offers without a login, under the host's name for it.
+pub(super) fn submit_keyless(
+    session: &mut DesktopSession,
+    provider: &str,
+    next_priority: u32,
+    cx: &mut Context<DesktopSession>,
+) {
+    let offered = akort_ui_session::providers::descriptor(&session.snapshot, provider);
+    let Some(offered) = offered.filter(|offered| !offered.keyless_label.is_empty()) else {
+        fail_add_source(
+            "This provider no longer offers an account without a sign-in.".to_owned(),
+            cx,
+        );
+        return;
+    };
+    let (key, label) = (offered.provider_key.clone(), offered.keyless_label.clone());
+    let rpc = session
+        .store
+        .add_keyless_account(&key, &label, next_priority);
+    let adding = Adding {
+        seq: begin(cx.entity_id(), ""),
+        source_id: String::new(),
+        harness_key: key,
+        kind: v1::AccountSourceKind::Local,
+        label,
+        typed: None,
+    };
+    send(session, rpc, adding, cx);
 }
 
 #[cfg(test)]
@@ -302,6 +388,7 @@ mod tests {
             base_url: String::new(),
             secret_scheme: None,
             secret_ref_override: String::new(),
+            client_key_ref: None,
             home_path: "/Users/me/.akort/accounts/codex/twice".to_owned(),
         };
         for refused in [false, true] {

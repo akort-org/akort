@@ -166,10 +166,8 @@ fn activation_history_is_bounded_and_lexical_validation_avoids_filesystem() {
 }
 
 #[gpui::test]
-fn workspace_root_state_override_and_activation(cx: &mut gpui::TestAppContext) {
+fn activation_history_drops_the_oldest_links(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
-        set_workspace_root_for_test(Some(PathBuf::from("/tmp/ws")), cx);
-        assert_eq!(workspace_root(cx), PathBuf::from("/tmp/ws"));
         let link = resolve_workspace_file_link(&PathBuf::from("/tmp/ws"), "a.rs:2").unwrap();
         activate_workspace_link(link.clone(), cx);
         let state = cx.try_global::<FileLinkState>().expect("state created");
@@ -183,8 +181,6 @@ fn workspace_root_state_override_and_activation(cx: &mut gpui::TestAppContext) {
         }
         let state = cx.try_global::<FileLinkState>().expect("state created");
         assert_eq!(state.activation_history.len(), MAX_LINK_HISTORY);
-        set_workspace_root_for_test(None, cx);
-        assert_ne!(workspace_root(cx), PathBuf::from("/tmp/ws"));
     });
 }
 

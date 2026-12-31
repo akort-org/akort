@@ -6,12 +6,15 @@ mod ephemeral;
 mod fs;
 #[cfg(windows)]
 mod fs_win;
+mod hosting;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_ephemeral;
 #[cfg(test)]
 mod tests_git;
+#[cfg(test)]
+mod tests_hosting;
 #[cfg(test)]
 mod tests_scratch;
 
@@ -26,6 +29,7 @@ pub use self::ephemeral::{
     is_agent_scratch_workspace, is_ephemeral_worktree_path, resolve_workspace_path,
     workspace_basename,
 };
+pub use self::hosting::{Hosting, worktree_hosting};
 
 const MAX_GIT_META_BYTES: usize = 8 * 1024;
 const MAX_GIT_CONFIG_BYTES: usize = 256 * 1024;

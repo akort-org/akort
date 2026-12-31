@@ -12,7 +12,14 @@ pub struct AddSourceDraft {
     pub base_url: String,
     pub secret_scheme: Option<String>,
     pub secret_ref_override: String,
+    /// The host's reference to the stored client key, never the key.
+    pub client_key_ref: Option<String>,
     pub home_path: String,
+}
+
+/// Whether accounts added this way hold a management and a client key, which the host stores itself.
+pub(super) fn holds_two_keys(kind: v1::AccountSourceKind, provider: &str) -> bool {
+    kind == v1::AccountSourceKind::Cliproxy && akort_accounts::runs_through_cliproxy(provider)
 }
 
 fn single_path_component(value: &str) -> bool {
@@ -192,10 +199,15 @@ fn resolve_secret_ref(
     Ok(Some(override_ref.to_owned()))
 }
 
-pub fn build_new_account_source(
-    draft: &AddSourceDraft,
-    next_priority: u32,
-) -> Result<v1::AccountSource, String> {
+/// The checked id, name, identity and provider of a draft.
+struct Named<'a> {
+    source_id: &'a str,
+    label: &'a str,
+    upstream_identity: &'a str,
+    harness_key: String,
+}
+
+fn check_names(draft: &AddSourceDraft) -> Result<Named<'_>, String> {
     let source_id = draft.source_id.trim();
     if !single_path_component(source_id) {
         return Err(
@@ -217,6 +229,34 @@ pub fn build_new_account_source(
     if harness_key.is_empty() {
         return Err("Pick a provider first.".to_owned());
     }
+    Ok(Named {
+        source_id,
+        label,
+        upstream_identity,
+        harness_key,
+    })
+}
+
+/// What can be said against a proxy draft before its keys are stored.
+pub(super) fn check_before_keys(draft: &AddSourceDraft) -> Result<(), String> {
+    check_names(draft)?;
+    validate_source_base_url(&draft.base_url)
+}
+
+pub fn build_new_account_source(
+    draft: &AddSourceDraft,
+    next_priority: u32,
+) -> Result<v1::AccountSource, String> {
+    let Named {
+        source_id,
+        label,
+        upstream_identity,
+        harness_key,
+    } = check_names(draft)?;
+    let client_key_ref = match holds_two_keys(draft.kind, &harness_key) {
+        true => draft.client_key_ref.clone(),
+        false => None,
+    };
 
     let (refresh_owner, base_url, secret_ref, home_path) = match draft.kind {
         v1::AccountSourceKind::Local => {
@@ -245,6 +285,9 @@ pub fn build_new_account_source(
                     "Choose where the secret is kept, or enter a keychain: or vault: reference."
                         .to_owned()
                 })?;
+            if client_key_ref.is_none() && holds_two_keys(draft.kind, &harness_key) {
+                return Err("Paste the client API key first.".to_owned());
+            }
             (
                 v1::AccountRefreshOwner::Cliproxy,
                 Some(draft.base_url.trim().to_owned()),
@@ -282,6 +325,6 @@ pub fn build_new_account_source(
         refresh_owner: Some(refresh_owner as i32),
         home_path,
         generation: 1,
-        client_key_ref: None,
+        client_key_ref,
     })
 }

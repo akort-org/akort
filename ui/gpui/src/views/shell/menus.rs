@@ -14,6 +14,7 @@ use akort_ui_session::session::DesktopSession;
 
 use super::ShellUiState;
 use super::models::header::MenuModel;
+use super::stop;
 use super::thread_header::pause_right_inset;
 
 const MENU_W: f32 = 240.0;
@@ -24,9 +25,8 @@ pub(super) fn render_shell_dropdowns(
     shell_ui: &Entity<ShellUiState>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let MenuModel {
-        stop_armed, paused, ..
-    } = *model;
+    let paused = model.paused;
+    let stop_armed = model.stop_title.is_some();
     let bump = layout.type_bump;
     let dismiss_ui = shell_ui.clone();
 
@@ -166,6 +166,7 @@ pub(super) fn render_shell_dropdowns(
     menu = menu.child(components::hairline_h().my(px(4.0))).child(
         div()
             .id("menu-stop-all")
+            .debug_selector(|| "menu-stop-all".to_owned())
             .flex()
             .flex_row()
             .items_center()
@@ -186,18 +187,17 @@ pub(super) fn render_shell_dropdowns(
                     .child("Stop all agents"),
             )
             .child(components::keycap(shift_chord(".")))
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                ui_stop.update(cx, |u, cx| {
-                    u.stop_all_armed = true;
-                    cx.notify();
-                });
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                stop::arm_open_thread(s, &ui_stop, cx);
             })),
     );
 
-    if stop_armed {
+    if let Some(title) = &model.stop_title {
+        let label = format!("Stop all agents in \"{title}\"");
         menu = menu.child(
             div()
                 .id("menu-stop-all-confirm")
+                .debug_selector(|| "menu-stop-all-confirm".to_owned())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -207,20 +207,15 @@ pub(super) fn render_shell_dropdowns(
                 .rounded(px(radius::BTN))
                 .bg(theme::STATUS_RED)
                 .cursor_pointer()
+                .tooltip(components::text_tooltip(label.clone()))
                 .child(
-                    components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        theme::DANGER,
-                        "Confirm stop all active agents",
-                    )
-                    .font_weight(FontWeight::MEDIUM),
+                    components::text(theme::size::CHROME_SMALL + bump, theme::DANGER, label)
+                        .min_w_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate(),
                 )
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.stop_all_agents(cx);
-                    ui_confirm.update(cx, |u, cx| {
-                        u.close_menus();
-                        cx.notify();
-                    });
+                    stop::confirm(s, &ui_confirm, cx);
                 })),
         );
     }

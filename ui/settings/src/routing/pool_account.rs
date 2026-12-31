@@ -1,6 +1,6 @@
 //! One account row: quota, status and lifecycle actions.
 
-use super::accounts_model::{AccountRow, Quota, reset_text};
+use super::accounts_model::{AccountRow, Quota, rejection, reset_text};
 use super::frame::quota_color;
 use super::pools::PoolAccount;
 use super::provider::{count, named};
@@ -138,7 +138,8 @@ pub(super) fn render_account(
     let selector = format!("acct-row-{id}");
     let block = col()
         .debug_selector(move || selector)
-        .child(line.min_h(px(60.0)).px(px(16.0)).py(px(10.0)));
+        .child(line.min_h(px(60.0)).px(px(16.0)).py(px(10.0)))
+        .children(key_repair::render(data, bump, cx));
     let Some(account) = data.account.filter(|_| open) else {
         return block;
     };
@@ -217,27 +218,33 @@ fn render_actions(
             })),
         );
     }
+    safe = safe.children(key_repair::render_replace(data, cx));
     if let Some(rate) = account.cache_rate {
         safe = safe.child(components::metadata(
             theme::size::CHROME_SMALL + bump,
             format!("{}% cached", (rate * 100.0).round() as u32),
         ));
     }
-    let connection = if disconnected {
+    let connection = if !disconnected {
+        let button = named(format!("disconnect-{id}"), |id| danger(id, "Disconnect"));
+        let next = Status::AccountStatusDisconnected;
+        Some(status_button(button, id, account, next, cx))
+    } else if rejection(account).is_none() {
         let button = named(format!("reconnect-{id}"), |id| {
             components::secondary_button(id, "Reconnect")
         });
-        status_button(button, id, account, Status::AccountStatusActive, cx)
+        let next = Status::AccountStatusActive;
+        Some(status_button(button, id, account, next, cx))
     } else {
-        let button = named(format!("disconnect-{id}"), |id| danger(id, "Disconnect"));
-        status_button(button, id, account, Status::AccountStatusDisconnected, cx)
+        // The row itself offers what can clear the rejection.
+        None
     };
     row()
         .gap(px(8.0))
         .px(px(16.0))
         .pb(px(12.0))
         .child(safe)
-        .child(connection.flex_none())
+        .children(connection.map(|button| button.flex_none()))
 }
 
 fn render_force_confirm(

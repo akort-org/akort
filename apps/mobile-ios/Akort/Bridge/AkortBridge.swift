@@ -758,6 +758,7 @@ public struct AccountSourceInput: Equatable, Codable, Sendable {
     public let refreshOwner: AccountRefreshOwner
     public let homePath: String?
     public let generation: UInt64
+    public let clientKeyRef: String?
 
     public init(
         id: String? = nil,
@@ -772,7 +773,8 @@ public struct AccountSourceInput: Equatable, Codable, Sendable {
         upstreamIdentity: String = "",
         refreshOwner: AccountRefreshOwner,
         homePath: String? = nil,
-        generation: UInt64 = 0
+        generation: UInt64 = 0,
+        clientKeyRef: String? = nil
     ) {
         self.id = id
         self.revision = revision
@@ -787,6 +789,7 @@ public struct AccountSourceInput: Equatable, Codable, Sendable {
         self.refreshOwner = refreshOwner
         self.homePath = homePath
         self.generation = generation
+        self.clientKeyRef = clientKeyRef
     }
 
     public init(record: AccountSourceRecord) {
@@ -7334,7 +7337,8 @@ public final class FfiAkortMobileClient: AkortMobileClient, @unchecked Sendable 
             upstreamIdentity: input.upstreamIdentity,
             refreshOwner: owner,
             homePath: input.homePath,
-            generation: input.generation
+            generation: input.generation,
+            clientKeyRef: input.clientKeyRef
         )
     }
 

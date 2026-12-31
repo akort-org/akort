@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod composer;
 #[path = "chat_media/decode.rs"]
 mod decode;
+#[path = "chat_media/files.rs"]
+mod files;
 #[path = "chat_media/host.rs"]
 mod host;
 #[path = "chat_media/overlays.rs"]

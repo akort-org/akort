@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use akort_client::{
-    ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage, Rpc,
+    ClientError, DeviceScope, DeviceStorage, DraftOp, LocalBatch, LocalState, MemoryDeviceStorage,
+    Rpc,
 };
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
@@ -15,6 +16,9 @@ pub enum Write {
     Intent,
     Cursors,
     Cleanup,
+    Draft,
+    BeginSend,
+    EndSend,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +28,11 @@ pub enum Step {
     /// Cursors became durable, as `(interest, cursor)`.
     Saved(Vec<(String, u64)>),
     Cleaned(String),
+    /// Drafts of these threads became durable.
+    DraftsSaved(Vec<String>),
+    /// A message left its composer, or ended unsent.
+    SendBegun(String),
+    SendEnded(String),
     Refused(Write),
     /// The host received the command.
     Dispatched(String),
@@ -102,6 +111,26 @@ impl TestStorage {
     }
 }
 
+/// The store writes saves together, but every send on its own.
+fn draft_step(first: &DraftOp, ops: &[DraftOp]) -> (Write, Step) {
+    match first {
+        DraftOp::BeginSend { message, .. } => (
+            Write::BeginSend,
+            Step::SendBegun(message.request_id.clone()),
+        ),
+        DraftOp::EndSend { request_id, .. } => {
+            (Write::EndSend, Step::SendEnded(request_id.clone()))
+        }
+        DraftOp::Save { .. } => {
+            let threads = ops.iter().filter_map(|op| match op {
+                DraftOp::Save { thread_id, .. } => Some(thread_id.clone()),
+                _ => None,
+            });
+            (Write::Draft, Step::DraftsSaved(threads.collect()))
+        }
+    }
+}
+
 impl DeviceStorage for TestStorage {
     fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
         self.0.memory.load(scope)
@@ -113,6 +142,8 @@ impl DeviceStorage for TestStorage {
             (Write::Intent, Step::Recorded(id))
         } else if let Some(id) = batch.remove_intents.first() {
             (Write::Cleanup, Step::Cleaned(id.clone()))
+        } else if let Some(op) = batch.draft_ops.first() {
+            draft_step(op, &batch.draft_ops)
         } else {
             let cursors = batch.put_cursors.iter();
             let cursors = cursors.map(|c| (c.interest_id.clone(), c.cursor));

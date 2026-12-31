@@ -49,13 +49,25 @@ struct Rows {
     stale: bool,
 }
 
+/// Per-mission feed state for one session.
+#[derive(Default)]
+struct MissionGateState {
+    slot: Slot<Rows>,
+    /// True after Run ready ran for this mission until cleared or unblocked.
+    run_ready_notice: bool,
+    run_ready_toasted: bool,
+}
+
 /// By session, then by mission; dropped with the session.
 #[derive(Default)]
-struct Gates(HashMap<EntityId, HashMap<String, Slot<Rows>>>);
+struct Gates(HashMap<EntityId, HashMap<String, MissionGateState>>);
 
 impl Global for Gates {}
 
-fn slot<'a>(mission_id: &str, cx: &'a mut Context<DesktopSession>) -> &'a mut Slot<Rows> {
+fn mission_state<'a>(
+    mission_id: &str,
+    cx: &'a mut Context<DesktopSession>,
+) -> &'a mut MissionGateState {
     let id = cx.entity_id();
     if !cx.default_global::<Gates>().0.contains_key(&id) {
         cx.on_release(move |_, cx| {
@@ -64,9 +76,13 @@ fn slot<'a>(mission_id: &str, cx: &'a mut Context<DesktopSession>) -> &'a mut Sl
         .detach();
     }
     let missions = cx.default_global::<Gates>().0.entry(id).or_default();
-    let slot = missions.entry(mission_id.to_owned()).or_default();
-    slot.show(mission_id);
-    slot
+    let entry = missions.entry(mission_id.to_owned()).or_default();
+    entry.slot.show(mission_id);
+    entry
+}
+
+fn slot<'a>(mission_id: &str, cx: &'a mut Context<DesktopSession>) -> &'a mut Slot<Rows> {
+    &mut mission_state(mission_id, cx).slot
 }
 
 /// Call once per frame from a surface that shows gates; fetches when one is due.
@@ -114,10 +130,10 @@ fn fetch(session: &DesktopSession, mission_id: &str, epoch: u64, cx: &mut Contex
             Ok(result) => result,
             Err(error) => Err(ClientError::Transport(error.to_string())),
         };
-        this.update(cx, |_, cx| {
+        this.update(cx, |session, cx| {
             let now = cx.background_executor().now();
-            let slot = slot(&mission_id, cx);
-            let last = slot.rows.as_deref().copied().unwrap_or_default();
+            let entry = mission_state(&mission_id, cx);
+            let last = entry.slot.rows.as_deref().copied().unwrap_or_default();
             // No event announces that the host answers again or that the gates came to rest.
             let is_unfinished = match &result {
                 Ok(read) => read.stale,
@@ -131,6 +147,7 @@ fn fetch(session: &DesktopSession, mission_id: &str, epoch: u64, cx: &mut Contex
                     "design gates not read; the last list stays"
                 );
             }
+            let settled_ok = result.is_ok();
             let rows = result.map(|read| {
                 if read.stale {
                     Rows {
@@ -145,8 +162,31 @@ fn fetch(session: &DesktopSession, mission_id: &str, epoch: u64, cx: &mut Contex
                     }
                 }
             });
-            if slot.settle(ticket, rows.map_err(|error| error.to_string()), now) {
-                slot.polling = is_unfinished;
+            if entry
+                .slot
+                .settle(ticket, rows.map_err(|error| error.to_string()), now)
+            {
+                entry.slot.polling = is_unfinished;
+                let should_toast = if settled_ok && entry.run_ready_notice {
+                    let steps = blocked(&session.snapshot, &mission_id);
+                    if steps.is_empty() {
+                        entry.run_ready_notice = false;
+                        entry.run_ready_toasted = false;
+                        None
+                    } else if !entry.run_ready_toasted {
+                        entry.run_ready_toasted = true;
+                        Some(steps)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(steps) = should_toast {
+                    let heading = blocked_steps_heading(steps.len());
+                    let titles = blocked_steps_titles(&steps);
+                    session.push_info_toast(heading, Some(titles.into()), cx);
+                }
                 cx.notify();
             }
         })
@@ -169,10 +209,132 @@ fn shown(slot: &Slot<Rows>, epoch: u64) -> GateList {
     }
 }
 
+/// Last known list status for `mission_id`, without starting a fetch.
+pub fn status(
+    session: &DesktopSession,
+    mission_id: &str,
+    cx: &Context<DesktopSession>,
+) -> GateList {
+    if mission_id.is_empty() {
+        return GateList {
+            load: GateLoad::Loaded,
+            cut: false,
+            stale: false,
+        };
+    }
+    let epoch = session.snapshot.design_gate_epoch;
+    let Some(entry) = cx
+        .try_global::<Gates>()
+        .and_then(|gates| gates.0.get(&cx.entity_id()))
+        .and_then(|missions| missions.get(mission_id))
+    else {
+        return GateList {
+            load: GateLoad::Loading,
+            cut: false,
+            stale: false,
+        };
+    };
+    shown(&entry.slot, epoch)
+}
+
 /// Reads the list again at once, or right after the read in flight.
 pub fn reload(mission_id: &str, cx: &mut Context<DesktopSession>) {
     slot(mission_id, cx).force();
     cx.notify();
+}
+
+/// Records that Run ready finished for `mission_id` and reloads its gate list right away.
+pub fn note_run_ready(
+    session: &DesktopSession,
+    mission_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if mission_id.is_empty() {
+        return;
+    }
+    let has_blocked_now = !blocked(&session.snapshot, mission_id).is_empty();
+    let epoch = session.snapshot.design_gate_epoch;
+    let now = cx.background_executor().now();
+    let should_fetch = {
+        let entry = mission_state(mission_id, cx);
+        entry.run_ready_notice = true;
+        entry.run_ready_toasted = has_blocked_now;
+        entry.slot.force();
+        entry.slot.due(epoch, now) == Due::Fetch
+    };
+    if should_fetch {
+        fetch(session, mission_id, epoch, cx);
+    }
+    cx.notify();
+}
+
+/// Blocked steps of `mission_id` when Run ready has a pending design-gate notice for it.
+pub fn run_ready_blocked(
+    snapshot: &StoreSnapshot,
+    mission_id: &str,
+    cx: &Context<DesktopSession>,
+) -> Vec<BlockedStep> {
+    if mission_id.is_empty() {
+        return Vec::new();
+    }
+    let active = cx
+        .try_global::<Gates>()
+        .and_then(|gates| gates.0.get(&cx.entity_id()))
+        .and_then(|missions| missions.get(mission_id))
+        .is_some_and(|entry| entry.run_ready_notice);
+    if !active {
+        return Vec::new();
+    }
+    blocked(snapshot, mission_id)
+}
+
+/// Clears the Run ready design-gate notice for `mission_id`.
+pub fn clear_run_ready_notice(mission_id: &str, cx: &mut Context<DesktopSession>) {
+    if mission_id.is_empty() {
+        return;
+    }
+    let entry = mission_state(mission_id, cx);
+    if entry.run_ready_notice {
+        entry.run_ready_notice = false;
+        entry.run_ready_toasted = false;
+        cx.notify();
+    }
+}
+
+/// How many steps of `mission_id` are blocked on a design gate (`block` is set).
+pub fn waiting_count(snapshot: &StoreSnapshot, mission_id: &str) -> usize {
+    snapshot
+        .design_gate_needs
+        .values()
+        .filter(|need| {
+            (mission_id.is_empty() || need.mission_id == mission_id) && need.block.is_some()
+        })
+        .count()
+}
+
+pub fn blocked_steps_heading(count: usize) -> String {
+    match count {
+        1 => "1 step waits for a design".to_owned(),
+        _ => format!("{count} steps wait for a design"),
+    }
+}
+
+pub fn blocked_steps_titles(steps: &[BlockedStep]) -> String {
+    const MAX_NAMED: usize = 3;
+    if steps.len() <= MAX_NAMED {
+        steps
+            .iter()
+            .map(|step| step.title.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        let head = steps[..MAX_NAMED]
+            .iter()
+            .map(|step| step.title.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{head}, and {} more", steps.len() - MAX_NAMED)
+    }
 }
 
 /// Steps of the mission that may not start because of their design (`block` is set), in plan order.

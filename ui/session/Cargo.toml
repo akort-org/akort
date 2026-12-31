@@ -27,6 +27,7 @@ akort-ui-kit.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 parking_lot.workspace = true
+semver.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true

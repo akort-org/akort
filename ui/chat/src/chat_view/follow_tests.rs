@@ -10,7 +10,7 @@ use gpui::SharedString;
 use super::model::{ChatModel, CoordinatorModel, RouteSwitch};
 use super::registry::Surface;
 use super::rows::RowId;
-use super::test_rows::{Random, TestThread, text};
+use super::test_rows::{REPLY_ROWS_BEFORE, Random, TestThread, text};
 use super::view::ChatView;
 use crate::coordinator::JumpFilter;
 use crate::v1::{self, transcript_item::Body};
@@ -245,4 +245,49 @@ fn a_view_follows_random_changes_like_a_new_one() {
     }
     assert_eq!(kinds.len(), 5, "every kind of row was compared: {kinds:?}");
     assert!(kinds.values().all(|count| *count > 500), "{kinds:?}");
+}
+
+/// A trim is left out: the rows after it stay as they were, and a new view would wait for their start.
+#[test]
+fn a_view_follows_a_reply_like_a_new_one() {
+    let (mut waited, mut resolved) = (0, 0);
+    for seed in 0..80 {
+        let mut fixture = Fixture::new(seed);
+        fixture.thread = TestThread::of_reply();
+        let mut view = new_view();
+        let mut was_waiting = false;
+        for step in 0..30 {
+            let Fixture { thread, random, .. } = &mut fixture;
+            let count = 1 + random.below(12);
+            let first = thread.ordinals.front().copied().unwrap_or(1_000_000);
+            let before = first + REPLY_ROWS_BEFORE - 1_000_000;
+            let older = count.min(usize::try_from(before).expect("small"));
+            let last = thread.ordinals.back().copied();
+            match (random.below(4), last) {
+                (0, _) | (_, None) => thread.append(count, |_| reply_row(random)),
+                (1, Some(last)) => thread.put(last, reply_row(random)),
+                (_, Some(_)) => thread.prepend(older, |_| reply_row(random)),
+            }
+            let mut model = fixture.model(JumpFilter::Latest);
+            if seed % 2 == 0 {
+                model.coordinator = None;
+            }
+            let expected = synced(&mut new_view(), &model, JumpFilter::Latest);
+            let followed = synced(&mut view, &model, JumpFilter::Latest);
+            assert_eq!(followed, expected, "seed {seed}, step {step}");
+            let is_waiting = view.rows().replies().waiting() > 0;
+            waited += usize::from(is_waiting);
+            resolved += usize::from(was_waiting && !is_waiting);
+            was_waiting = is_waiting;
+        }
+    }
+    assert!(waited > 100 && resolved > 20, "{waited}, {resolved}");
+}
+
+fn reply_row(random: &mut Random) -> v1::TranscriptItem {
+    let mut item = text("words ");
+    if random.one_in(15) {
+        item.body = Some(Body::Tool(v1::ToolSummary::default()));
+    }
+    item
 }

@@ -1,6 +1,7 @@
 //! Pop-out window: one surface of the shared session in its own OS window; closing it never stops work.
 
 mod breadcrumb;
+mod follow;
 mod open;
 
 use akort_ui_work::popout_state::PopoutLocalState;
@@ -107,18 +108,6 @@ impl PopoutView {
             page_size: 200,
         });
 
-        let (agent_target, thread_interests) = {
-            let s = session.read(cx);
-            if let Some(target) = resolve_session_popout_agent_target(s, &key) {
-                let prefix = next_popout_interest_prefix();
-                let interests =
-                    s.open_thread_interests(&prefix, &target.mission_id, &target.thread_id);
-                (Some(target), Some(interests))
-            } else {
-                (None, None)
-            }
-        };
-
         let window_id = window.window_handle().window_id();
         let surfaces = repaint::Surfaces {
             panel: cx.entity_id(),
@@ -139,22 +128,26 @@ impl PopoutView {
                     .read(cx)
                     .close_thread_interests(&transcript_id, &queue_id);
             }
+            view.session
+                .update(cx, |s, _| s.close_popout_chat(window_id));
         })
         .detach();
 
-        Self {
+        let mut view = Self {
             session,
             store,
             key,
             local,
             focus,
             tree_interest_id,
-            agent_target,
-            thread_interests,
+            agent_target: None,
+            thread_interests: None,
             _observe: observe,
             _observe_store: observe_store,
             _observe_local: observe_local,
-        }
+        };
+        view.follow_target(window, cx);
+        view
     }
 
     pub fn key(&self) -> &WindowKey {
@@ -183,7 +176,7 @@ pub fn popout_interest_id(key: &WindowKey) -> String {
     format!("popout-{}-tree", key.interest_suffix())
 }
 
-/// Resolves a detached agent target strictly from its immutable `WindowKey`.
+/// The agent a chat window opens with, from its immutable `WindowKey`.
 pub fn resolve_popout_agent_target(
     snapshot: &StoreSnapshot,
     key: &WindowKey,
@@ -209,20 +202,7 @@ fn resolve_session_popout_agent_target(
 
 impl Render for PopoutView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if matches!(self.key.surface, PopoutSurface::Agent) && self.thread_interests.is_none() {
-            let s = self.session.read(cx);
-            if let Some(target) = self
-                .agent_target
-                .clone()
-                .or_else(|| resolve_session_popout_agent_target(s, &self.key))
-            {
-                let prefix = next_popout_interest_prefix();
-                let interests =
-                    s.open_thread_interests(&prefix, &target.mission_id, &target.thread_id);
-                self.agent_target = Some(target);
-                self.thread_interests = Some(interests);
-            }
-        }
+        self.follow_target(window, cx);
 
         let viewport = window.viewport_size();
         let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -274,6 +254,7 @@ impl Render for PopoutView {
             .track_focus(&self.focus)
             .size_full()
             .bg(theme::BG)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let handled = this.session.update(cx, |s, cx| {
                     overlays::handle_context_menu_key_for_window(s, event, false, window, cx)
@@ -337,8 +318,11 @@ fn return_to_main(
     } else {
         None
     };
-    if key.mission_id != session.active_mission_id {
-        session.select_mission(key.mission_id.clone(), cx);
+    let mission_id = resolved_agent
+        .as_ref()
+        .map_or(&key.mission_id, |target| &target.mission_id);
+    if *mission_id != session.active_mission_id {
+        session.select_mission(mission_id.clone(), cx);
     }
     match key.surface {
         PopoutSurface::Tree => session.set_tab(PanelTab::Tree, cx),
@@ -373,7 +357,8 @@ fn render_popout_chrome(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let breadcrumb = breadcrumb::label(session, key);
+    let shown_key = agent_target.map(AgentTarget::popout_key);
+    let breadcrumb = breadcrumb::label(session, shown_key.as_ref().unwrap_or(key));
     let return_key = key.clone();
     let return_target = agent_target.cloned();
     let return_local = local.clone();

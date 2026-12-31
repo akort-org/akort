@@ -1,10 +1,9 @@
 //! The state of one conversation, and the only place that edits its list.
 
-use std::cmp::Ordering;
-use std::ops::Range;
-use std::sync::Arc;
+mod apply;
 
-use akort_client::{ThreadWindow, WindowDiff};
+use std::cmp::Ordering;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, FollowMode, List, ListAlignment, ListOffset, ListState, ScrollHandle,
@@ -18,8 +17,8 @@ use super::model::{ChatModel, ChatStyle};
 use super::older::TopWatch;
 use super::older_search::Search;
 use super::registry::Surface;
-use super::rows::{ChatRows, Row, RowId, RowMap};
-use super::splice::{Alignment, hunks};
+use super::reply_start::StartLoad;
+use super::rows::{ChatRows, Row, RowId};
 use super::state::{CodeBlock, ReaderState};
 use crate::agent_chat::selectable_text::ActiveAssistantSelection;
 use crate::coordinator::JumpFilter;
@@ -36,6 +35,8 @@ pub(crate) type RowGap = fn(&ChatRows, usize, ChatStyle) -> f32;
 pub(crate) struct RowScope {
     pub(crate) rows: ChatRows,
     pub(crate) row: Row,
+    /// It shows more of the text right above it.
+    pub(crate) goes_on: bool,
 }
 
 /// Where the reader is after a sync.
@@ -58,8 +59,9 @@ pub struct ChatView {
     late: LateRows,
     /// The newest message when the reader was last at the end.
     last_seen: Option<String>,
-    reader: ReaderState,
+    pub(super) reader: ReaderState,
     pub(super) top: TopWatch,
+    pub(super) start: StartLoad,
     pub(super) search: Option<Search>,
 }
 
@@ -71,6 +73,7 @@ impl ChatView {
             surface,
             gap,
             top: TopWatch::of(&list),
+            start: StartLoad::default(),
             search: None,
             list,
             model: ChatModel::default(),
@@ -106,7 +109,7 @@ impl ChatView {
         let is_new = |id: &SharedString| !self.model.outgoing.contains(id);
         let is_sent_now = model.shows_tail() && model.outgoing.iter().any(is_new);
         let is_at_end = is_sent_now || self.is_at_end();
-        if !self.model.has_same_rows(model) {
+        if self.start.is_given_up || !self.model.has_same_rows(model) {
             self.apply(model, is_at_end);
         }
         // A sent message or a card changes height without a change of rows.
@@ -156,6 +159,7 @@ impl ChatView {
             akort_ui_kit::scale_counters::built(counted_as(surface));
             let id = row.id.clone();
             let scope = RowScope {
+                goes_on: rows.goes_on_from_above(position),
                 rows: rows.clone(),
                 row,
             };
@@ -306,148 +310,6 @@ impl ChatView {
         let first = seen.and_then(|id| self.model.window.index_of(id));
         self.rows.map.shown_from(first.map_or(0, |index| index + 1))
     }
-
-    fn apply(&mut self, model: &ChatModel, is_at_end: bool) {
-        let old = self.rows.clone();
-        let diff = model.window.diff(&old.window);
-        let rows = ChatRows {
-            window: Arc::clone(&model.window),
-            map: self.next_map(model, &diff),
-        };
-        let alignment = Alignment::of(&old.window, &rows.window, &diff);
-        #[cfg(any(test, feature = "test-support"))]
-        akort_ui_kit::scale_counters::visited(counted_as(self.surface), alignment.compared);
-        // A list of errors shares no run of rows with the full conversation.
-        let has_runs = self.model.shows_tail() == model.shows_tail();
-        let runs = if has_runs { &*alignment.runs } else { &[] };
-        let hunks = hunks(&old, &rows, runs);
-        let host_row = |id: &RowId| match id {
-            RowId::Outgoing(request) => {
-                let host = model.request_rows.get(request)?;
-                Some(RowId::Item(SharedString::from(host.to_owned())))
-            }
-            _ => None,
-        };
-        let kept = match (is_at_end, has_runs) {
-            (true, _) => None,
-            (false, true) => self
-                .hold
-                .first_kept(&self.list, &old, &rows, &hunks, host_row),
-            (false, false) => self.hold.first_listed(&self.list, &old, &rows),
-        };
-        let kept = kept.map(|kept| {
-            let before = kept
-                .old
-                .map(|position| (self.gap)(&old, position, self.model.style));
-            let after = (self.gap)(&rows, kept.new, model.style);
-            (kept, kept.y + px(before.unwrap_or(after) - after))
-        });
-        let kept = kept.filter(|(kept, y)| {
-            *y != kept.y || !self.hold.is_kept_by_list(&self.list, *kept, &hunks)
-        });
-        for hunk in hunks.iter().rev() {
-            self.list.splice(hunk.old.clone(), hunk.new.len());
-        }
-        debug_assert_eq!(self.list.item_count(), rows.len());
-        for range in &alignment.changed {
-            self.remeasure(rows.map.cell_start(range.start)..rows.map.cell_start(range.end));
-        }
-        self.remeasure_changed_groups(model, &rows);
-        if let Some((kept, y)) = kept
-            && let Some(row) = rows.row(kept.new)
-        {
-            let padding_top = model.style.padding.top;
-            self.hold.keep(&self.list, kept.new, row.id, y, padding_top);
-        }
-        if is_reset(&diff) {
-            self.last_seen = self
-                .last_seen
-                .take()
-                .and_then(|id| last_common(&id, &old.window, &rows.window));
-        }
-        if loses_rows(&diff) {
-            self.reader.retain_loaded(&rows.window);
-        }
-        self.late.retain(|row| rows.position_of(row).is_some());
-        self.rows = rows;
-    }
-
-    fn next_map(&mut self, model: &ChatModel, diff: &WindowDiff) -> RowMap {
-        let old = &self.rows;
-        let signed =
-            |rows: usize| i64::try_from(rows).expect("a window has fewer rows than i64 counts");
-        let origin = match diff {
-            WindowDiff::Reset => 0,
-            WindowDiff::Delta {
-                trimmed_front,
-                prepended,
-                ..
-            } => old.map.origin() + signed(*trimmed_front) - signed(*prepended),
-        };
-        let sparse = match &model.coordinator {
-            None => {
-                self.groups = None;
-                Arc::default()
-            }
-            Some(coordinator) => {
-                let held = self.model.coordinator.as_ref();
-                let is_same = held.is_some_and(|held| held.has_same_rows(coordinator));
-                // New groups have to read every message once.
-                let is_new = self.groups.is_none();
-                let seen = if is_new { &WindowDiff::Reset } else { diff };
-                let groups = self.groups.get_or_insert_default();
-                let switch = coordinator.route_switch.as_ref();
-                let is_moved = groups.update(&old.window, model, switch, seen);
-                if is_moved || !is_same || is_reset(diff) {
-                    Arc::new(groups.rows(&model.window, coordinator, origin))
-                } else {
-                    Arc::clone(old.map.sparse())
-                }
-            }
-        };
-        let mut tail: Vec<RowId> = Vec::new();
-        if model.shows_tail() {
-            tail.extend(model.outgoing.iter().cloned().map(RowId::Outgoing));
-            tail.extend(model.verification.clone().map(RowId::Verification));
-        }
-        RowMap::new(
-            model.window.len(),
-            origin,
-            model.shows_older(),
-            sparse,
-            tail.into(),
-        )
-    }
-
-    fn remeasure(&self, range: Range<usize>) {
-        if !range.is_empty() {
-            self.list.remeasure_items(range);
-        }
-    }
-
-    /// Cards and dividers show agents and batches, which change without any message.
-    fn remeasure_changed_groups(&self, model: &ChatModel, rows: &ChatRows) {
-        let (Some(old), Some(new)) = (&self.model.coordinator, &model.coordinator) else {
-            return;
-        };
-        let has_same_agents = Arc::ptr_eq(&old.agents, &new.agents);
-        let has_same_waves = Arc::ptr_eq(&old.waves, &new.waves);
-        if has_same_agents && has_same_waves {
-            return;
-        }
-        for id in rows.map.sparse().extra_ids() {
-            let is_same = match id {
-                RowId::Worker(id) => {
-                    has_same_agents || old.agents.get(&**id) == new.agents.get(&**id)
-                }
-                RowId::Batch(id) => has_same_waves || old.waves.get(&**id) == new.waves.get(&**id),
-                _ => true,
-            };
-            if !is_same && let Some(position) = rows.position_of(id) {
-                self.remeasure(position..position + 1);
-            }
-        }
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -456,27 +318,6 @@ fn counted_as(surface: Surface) -> akort_ui_kit::scale_counters::Surface {
         Surface::Coordinator => akort_ui_kit::scale_counters::Surface::Coordinator,
         Surface::InlineAgent | Surface::Popout => akort_ui_kit::scale_counters::Surface::AgentChat,
     }
-}
-
-fn is_reset(diff: &WindowDiff) -> bool {
-    matches!(diff, WindowDiff::Reset)
-}
-
-fn loses_rows(diff: &WindowDiff) -> bool {
-    !matches!(
-        diff,
-        WindowDiff::Delta {
-            trimmed_front: 0,
-            ..
-        }
-    )
-}
-
-/// The last message at `id` or before it that both windows hold.
-fn last_common(id: &str, old: &ThreadWindow, new: &ThreadWindow) -> Option<String> {
-    let index = old.index_of(id)?;
-    let mut ids = (0..=index).rev().filter_map(|index| old.id(index));
-    ids.find(|id| new.index_of(id).is_some()).cloned()
 }
 
 #[cfg(test)]

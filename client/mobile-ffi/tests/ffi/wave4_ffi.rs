@@ -694,6 +694,7 @@ fn source_input(id: &str, identity: &str, priority: u32) -> MobileAccountSourceI
         refresh_owner: MobileAccountRefreshOwner::None,
         home_path: None,
         generation: 1,
+        client_key_ref: None,
     }
 }
 

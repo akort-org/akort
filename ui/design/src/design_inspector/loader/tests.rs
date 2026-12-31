@@ -94,7 +94,7 @@ async fn a_bundle_becomes_a_scene_and_pictures() {
 /// `1:2` is the id of a record in a `.fig` file, which may name library parts that it lacks.
 #[cfg(unix)]
 #[tokio::test]
-async fn document_notes_name_what_a_picture_is_silent_about() {
+async fn the_report_names_what_a_picture_is_silent_about() {
     let source = concat!(
         "design \"D\" version=1 {\n",
         "artboard \"A\" id=\"a\" x=0 y=0 w=40 h=30 layout=none fill=#ffffff {\n",
@@ -106,14 +106,14 @@ async fn document_notes_name_what_a_picture_is_silent_about() {
     let is_lost = |note: &CapabilityDiagnostic| note.code == "ComponentNotInFile";
     assert!(!drawn.diagnostics.iter().any(is_lost));
 
-    let notes = design.document_notes().await.unwrap();
+    let notes = design.document_report().await.unwrap().notes.unwrap();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(is_lost(&notes[0]) && notes[0].node_id.as_deref() == Some("a.box"));
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn hidden_artboards_still_have_document_notes() {
+async fn hidden_artboards_still_have_a_report() {
     let source = concat!(
         "design \"D\" version=1 {\n",
         "artboard \"A\" id=\"a\" w=40 h=30 visible=false {\n",
@@ -122,9 +122,26 @@ async fn hidden_artboards_still_have_document_notes() {
     let (bytes, sha256) = bundle(source);
     let design = load_design(bytes, sha256, None).await.unwrap();
     assert!(design.scene.artboards.is_empty() && design.first.is_none());
-    let notes = design.document_notes().await.unwrap();
+    let notes = design.document_report().await.unwrap().notes.unwrap();
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].code, "ComponentNotInFile");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_report_holds_what_the_checks_found() {
+    let source = concat!(
+        "design \"D\" version=1 {\n",
+        "artboard \"Home\" id=\"a\" w=200 h=100 layout=none fill=#ffffff {\n",
+        "text \"Too faint\" id=\"faint\" x=8 y=8 w=120 h=24 size=16 color=#eeeeee\n}\n}\n",
+    );
+    let (bytes, sha256) = bundle(source);
+    let design = load_design(bytes, sha256, None).await.unwrap();
+    let report = design.document_report().await.unwrap();
+    assert!(report.is_whole());
+    let checks = report.checks.unwrap();
+    let is_error = |item: &CheckItem| item.severity == akort_design::ir::LintSeverity::Error;
+    assert!(checks.iter().any(is_error), "{checks:?}");
 }
 
 #[cfg(unix)]

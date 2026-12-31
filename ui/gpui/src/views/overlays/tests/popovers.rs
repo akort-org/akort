@@ -111,7 +111,7 @@ fn new_thread_popover_auto_focuses_dismisses_on_scrim_and_creates_thread(cx: &mu
         assert_eq!(worktrees.len(), 2);
         assert_eq!(worktrees[0].label, "New worktree");
         assert_eq!(worktrees[0].policy, v1::WorktreePolicy::IsolatedPerLane);
-        assert_eq!(worktrees[1].label, "Current branch");
+        assert_eq!(worktrees[1].label, "Project folder");
         assert_eq!(worktrees[1].policy, v1::WorktreePolicy::SharedCheckout);
         let envs = new_thread::available_environments(s);
         assert_eq!(envs.len(), 1);

@@ -1,64 +1,99 @@
-//! Paragraphs with inline code, file links and design cards.
+//! Prose with inline marks, web links, file links and design cards.
 
+use super::link_tooltip::link_tooltip;
 use super::*;
 
-pub(super) fn inline_code_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`'
-            && let Some(rel) = text[i + 1..].find('`')
-        {
-            let end = i + 1 + rel;
-            if end > i + 1 {
-                ranges.push(i + 1..end);
-            }
-            i = end + 1;
-            continue;
-        }
-        i += text[i..].chars().next().unwrap().len_utf8();
-    }
-    ranges
+/// Deeper list items stand no further to the right.
+const MAX_ITEM_DEPTH: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct BodyStyle {
+    pub(super) body_color: theme::Token,
+    pub(super) bump: f32,
 }
 
-fn activate_paragraph_link(
-    raw: &str,
-    resolve_root: Option<&Path>,
-    click_target: Option<&akort_ui_session::session::AgentTarget>,
-    entity: &Entity<DesktopSession>,
-    cx: &mut App,
-) {
-    if let Some(rel_path) = links::normalize_design_rel_path_for_root(resolve_root, raw) {
-        let target_for_click = click_target.cloned();
-        entity.update(cx, |session, cx| {
-            let (scoped_target, project_id) =
-                session.build_preview_target_for_agent(target_for_click.as_ref());
-            akort_ui_design::design_inspector::open::open_design_inspector_akdesign_with_target(
-                session,
-                AkDesignSource::WorkspaceFile {
-                    project_id,
-                    rel_path,
-                },
-                Some(scoped_target),
-                cx,
-            );
-        });
-        return;
+impl BodyStyle {
+    fn text_box(self) -> gpui::Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .text_size(px(14.0 + self.bump))
+            .line_height(px(21.7 + self.bump))
+            .text_color(self.body_color)
     }
-    let Some(root) = resolve_root else {
-        return;
-    };
-    let root = root.to_path_buf();
-    let raw = raw.to_owned();
-    entity.update(cx, |_, cx| link_open::open_verified_link(root, raw, cx));
+
+    fn heading_box(self, level: usize) -> gpui::Div {
+        let size = match level {
+            1 => 18.0,
+            2 => 16.0,
+            _ => 14.0,
+        };
+        self.text_box()
+            .text_size(px(size + self.bump))
+            .line_height(px(size + 7.7 + self.bump))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::INK)
+    }
+}
+
+/// Opens what a click in a message names: a web page, a design, or a file of the workspace.
+struct LinkOpener {
+    /// `None` in text from outside a conversation, where only web links open.
+    session: Option<Entity<DesktopSession>>,
+    target: Option<akort_ui_session::session::AgentTarget>,
+    root: Option<PathBuf>,
+}
+
+impl LinkOpener {
+    fn new(live: Option<&LiveScope<'_>>) -> Self {
+        Self {
+            session: live.map(|live| live.entity.clone()),
+            target: live.and_then(|live| live.target.cloned()),
+            root: live.and_then(|live| live.root.clone()),
+        }
+    }
+
+    fn open(&self, raw: &str, cx: &mut App) {
+        if markdown::web_url(raw).is_some() {
+            return markdown::open_web_link(raw, cx);
+        }
+        if let Some(session) = &self.session {
+            self.open_in_workspace(raw, session, cx);
+        }
+    }
+
+    fn open_in_workspace(&self, raw: &str, session: &Entity<DesktopSession>, cx: &mut App) {
+        let root = self.root.as_deref();
+        if let Some(rel_path) = links::normalize_design_rel_path_for_root(root, raw) {
+            session.update(cx, |session, cx| {
+                let (scoped_target, project_id) =
+                    session.build_preview_target_for_agent(self.target.as_ref());
+                akort_ui_design::design_inspector::open::open_design_inspector_akdesign_with_target(
+                    session,
+                    AkDesignSource::WorkspaceFile {
+                        project_id,
+                        rel_path,
+                    },
+                    Some(scoped_target),
+                    cx,
+                );
+            });
+            return;
+        }
+        let Some(root) = root.map(Path::to_path_buf) else {
+            return;
+        };
+        let raw = raw.to_owned();
+        session.update(cx, |_, cx| link_open::open_verified_link(root, raw, cx));
+    }
 }
 
 pub(super) fn build_selectable_text(
     sel: BodyRow<'_>,
     block_id: String,
     styled: StyledText,
-    full_text: &str,
+    full_text: &SourceText,
 ) -> selectable_text::SelectableText {
     let eid = ElementId::Name(SharedString::from(format!(
         "selectable-text-{}-{block_id}",
@@ -71,186 +106,186 @@ pub(super) fn build_selectable_text(
         sel.item_key,
         block_id,
         styled,
-        full_text,
+        full_text.clone(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_paragraph(
-    live: Option<&LiveScope<'_>>,
+/// A message of one paragraph that has nothing but words.
+pub(super) fn render_plain(
     message_key: &str,
-    block_idx: usize,
-    text: &str,
-    body_color: theme::Token,
-    bump: f32,
+    text: &SourceText,
+    style: BodyStyle,
     selection: Option<BodyRow<'_>>,
-    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let code_ranges = inline_code_ranges(text);
-    let mut clickable: Vec<(Range<usize>, String)> = Vec::new();
-    let mut design_paths: Vec<String> = Vec::new();
-    let root = live.and_then(|live| live.root.as_deref());
-    if let Some(root) = root {
-        for (range, token) in links::extract_file_line_tokens(text) {
-            if code_ranges
-                .iter()
-                .any(|code| code.start < range.end && range.start < code.end)
+    let body = style
+        .text_box()
+        .debug_selector(|| format!("rich-plain-{message_key}"));
+    let Some(sel) = selection else {
+        return body.child(text.shown().clone()).into_any_element();
+    };
+    let styled = StyledText::new(text.shown().clone());
+    let block_id = format!("{}:p:0", sel.item_key);
+    body.child(build_selectable_text(sel, block_id, styled, text))
+        .into_any_element()
+}
+
+/// The links of a text by their place in it, and the designs it names.
+struct FoundLinks {
+    links: Vec<(Range<usize>, String)>,
+    /// Which of `links` have no mark of their own.
+    workspace: Vec<Range<usize>>,
+    designs: Vec<String>,
+}
+
+fn overlaps<'a>(range: &Range<usize>, mut others: impl Iterator<Item = &'a Range<usize>>) -> bool {
+    others.any(|other| other.start < range.end && range.start < other.end)
+}
+
+fn find_links(live: Option<&LiveScope<'_>>, text: &ProseText) -> FoundLinks {
+    let mut found = FoundLinks {
+        links: text.inline.web_links(),
+        workspace: Vec::new(),
+        designs: Vec::new(),
+    };
+    let Some(live) = live else {
+        return found;
+    };
+    let is_code = |mark: &&Mark| mark.kind == MarkKind::Code;
+    let code = text.inline.marks.iter().filter(is_code);
+    let code: Vec<Range<usize>> = code.map(|mark| mark.range.clone()).collect();
+    let web: Vec<Range<usize>> = found.links.iter().map(|(range, _)| range.clone()).collect();
+    if let Some(root) = live.root.as_deref() {
+        for (range, token) in &text.files {
+            if !overlaps(range, code.iter().chain(&web))
+                && links::validate_workspace_file_link_lexical(root, token).is_ok()
             {
-                continue;
-            }
-            if links::validate_workspace_file_link_lexical(root, &token).is_ok() {
-                clickable.push((range, token));
+                found.workspace.push(range.clone());
+                found.links.push((range.clone(), token.clone()));
             }
         }
     }
-    let design_tokens = live
-        .map(|_| links::extract_design_file_tokens_for_root(text, root))
-        .unwrap_or_default();
-    for (range, token) in design_tokens {
+    if !text.may_name_design {
+        return found;
+    }
+    let root = live.root.as_deref();
+    for (range, token) in links::extract_design_file_tokens_for_root(&text.inline.text, root) {
         let Some(rel) = links::normalize_design_rel_path_for_root(root, &token) else {
             continue;
         };
-        if !design_paths.contains(&rel) {
-            design_paths.push(rel);
+        if overlaps(&range, web.iter()) {
+            continue;
         }
-        let overlaps_code = code_ranges
-            .iter()
-            .any(|code| code.start < range.end && range.start < code.end);
-        let overlaps_click = clickable
-            .iter()
-            .any(|(existing, _)| existing.start < range.end && range.start < existing.end);
-        if !overlaps_code && !overlaps_click {
-            clickable.push((range, token));
+        if !found.designs.contains(&rel) {
+            found.designs.push(rel);
+        }
+        if !overlaps(&range, code.iter().chain(&found.workspace)) {
+            found.workspace.push(range.clone());
+            found.links.push((range, token));
         }
     }
+    found
+}
 
-    let wrapper = div()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .text_size(px(14.0 + bump))
-        .line_height(px(21.7 + bump))
-        .text_color(body_color);
-
-    if code_ranges.is_empty() && clickable.is_empty() && design_paths.is_empty() {
-        if let Some(sel) = selection {
-            let styled = StyledText::new(SharedString::from(text.to_owned()));
-            return selectable_paragraph_element(
-                sel,
-                format!("{}:p:{block_idx}", sel.item_key),
-                styled,
-                text,
-                body_color,
-                bump,
-            );
-        }
-        return wrapper.child(text.to_owned()).into_any_element();
-    }
-
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    for range in &code_ranges {
-        highlights.push((
-            range.clone(),
-            HighlightStyle {
-                color: Some(theme::INK.hsla()),
-                background_color: Some(theme::RAISED.hsla()),
-                ..Default::default()
-            },
-        ));
-    }
-    for (range, _) in &clickable {
-        highlights.push((
-            range.clone(),
-            HighlightStyle {
-                color: Some(theme::ACCENT.hsla()),
-                underline: Some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(theme::ACCENT.hsla()),
-                    wavy: false,
-                }),
-                ..Default::default()
-            },
-        ));
-    }
-    highlights.sort_by_key(|(range, _)| range.start);
-
-    let styled = StyledText::new(SharedString::from(text.to_owned())).with_highlights(highlights);
-    let styled = if code_ranges.is_empty() {
-        styled
-    } else {
-        styled.with_font_family_overrides(
-            code_ranges
-                .iter()
-                .cloned()
-                .map(|range| (range, SharedString::from(theme::FONT_MONO))),
-        )
-    };
-
-    let Some(live) = live else {
-        return wrapper.child(styled).into_any_element();
-    };
-    let paragraph_el = if clickable.is_empty() {
-        if let Some(sel) = selection {
-            selectable_paragraph_element(
-                sel,
-                format!("{}:p:{block_idx}", sel.item_key),
-                styled,
-                text,
-                body_color,
-                bump,
-            )
-        } else {
-            wrapper.child(styled).into_any_element()
-        }
-    } else {
-        let entity = live.entity.clone();
-        let click_target = live.target.cloned();
-        let resolve_root = root.map(Path::to_path_buf);
-        if let Some(sel) = selection {
+pub(super) fn render_prose(
+    scope: BlockScope<'_>,
+    kind: &ProseKind,
+    text: &ProseText,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let BlockScope {
+        live,
+        message_key,
+        block_idx,
+        style,
+    } = scope;
+    let found = find_links(live, text);
+    let styled = markdown::styled_text(&text.inline, &found.workspace);
+    let opener = LinkOpener::new(live);
+    let words = match scope.selection() {
+        Some(sel) => {
             let block_id = format!("{}:p:{block_idx}", sel.item_key);
-            let selectable = build_selectable_text(sel, block_id, styled, text).with_links(
-                clickable,
-                move |raw, _window, cx| {
-                    activate_paragraph_link(
-                        raw,
-                        resolve_root.as_deref(),
-                        click_target.as_ref(),
-                        &entity,
-                        cx,
-                    );
-                },
-            );
-            wrapper.child(selectable).into_any_element()
-        } else {
-            let click_ranges: Vec<Range<usize>> =
-                clickable.iter().map(|(range, _)| range.clone()).collect();
-            let linked: Vec<String> = clickable.into_iter().map(|(_, raw)| raw).collect();
-            let element_id = ElementId::Name(SharedString::from(format!(
-                "rich-link-{message_key}-{block_idx}"
-            )));
-            let interactive = InteractiveText::new(element_id, styled).on_click(
-                click_ranges,
-                move |index, _window, cx| {
-                    let Some(raw) = linked.get(index).cloned() else {
-                        return;
-                    };
-                    activate_paragraph_link(
-                        &raw,
-                        resolve_root.as_deref(),
-                        click_target.as_ref(),
-                        &entity,
-                        cx,
-                    );
-                },
-            );
-            wrapper.child(interactive).into_any_element()
+            let web_links = text.inline.web_links();
+            let tooltip = (!web_links.is_empty()).then(|| {
+                let id = format!("rich-link-tooltip-{message_key}-{block_idx}");
+                link_tooltip(id, styled.layout().clone(), web_links)
+            });
+            let words = build_selectable_text(sel, block_id, styled, &text.inline.text)
+                .with_links(found.links, move |raw, _, cx| opener.open(raw, cx));
+            div()
+                .relative()
+                .w_full()
+                .min_w_0()
+                .child(words)
+                .children(tooltip)
+                .into_any_element()
+        }
+        None if found.links.is_empty() => styled.into_any_element(),
+        None => {
+            let id = SharedString::from(format!("rich-link-{message_key}-{block_idx}"));
+            let open = move |raw: &str, _: &mut gpui::Window, cx: &mut App| opener.open(raw, cx);
+            markdown::linked_text(id, styled, found.links, open).into_any_element()
         }
     };
-
-    if design_paths.is_empty() {
-        return paragraph_el;
+    let body = lay_out(kind, words, style).debug_selector(|| {
+        let name = match kind {
+            ProseKind::Paragraph => "paragraph",
+            ProseKind::Heading { .. } => "heading",
+            ProseKind::Item { .. } => "item",
+            ProseKind::Quote => "quote",
+        };
+        format!("rich-{name}-{message_key}-{block_idx}")
+    });
+    match live.filter(|_| !found.designs.is_empty()) {
+        Some(live) => with_design_cards(
+            live,
+            &format!("link-{message_key}-{block_idx}"),
+            body.into_any_element(),
+            found.designs,
+            style.bump,
+            cx,
+        ),
+        None => body.into_any_element(),
     }
+}
 
+fn lay_out(kind: &ProseKind, words: AnyElement, style: BodyStyle) -> gpui::Div {
+    match kind {
+        ProseKind::Paragraph => style.text_box().child(words),
+        ProseKind::Heading { level } => style.heading_box(*level).child(words),
+        ProseKind::Quote => style
+            .text_box()
+            .pl(px(14.0))
+            .border_l_2()
+            .border_color(theme::EDGE)
+            .text_color(theme::MUTED)
+            .child(words),
+        ProseKind::Item { depth, marker } => {
+            let depth = (*depth).min(MAX_ITEM_DEPTH) as f32;
+            let marker = div()
+                .flex_none()
+                .min_w(px(14.0))
+                .text_color(theme::TERTIARY)
+                .child(marker.clone());
+            style
+                .text_box()
+                .flex()
+                .flex_row()
+                .gap(px(8.0))
+                .pl(px(4.0 + 20.0 * depth))
+                .child(marker)
+                .child(div().flex_1().min_w_0().child(words))
+        }
+    }
+}
+
+fn with_design_cards(
+    live: &LiveScope<'_>,
+    key: &str,
+    body: AnyElement,
+    designs: Vec<String>,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     let (_, project_id) = live.session.build_preview_target_for_agent(live.target);
     let mut stack = div()
         .w_full()
@@ -258,9 +293,8 @@ pub(super) fn render_paragraph(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(paragraph_el);
-    for (link_idx, rel_path) in design_paths.into_iter().take(4).enumerate() {
-        let card_key = format!("link-{message_key}-{block_idx}-{link_idx}");
+        .child(body);
+    for (link_idx, rel_path) in designs.into_iter().take(4).enumerate() {
         let source = AkDesignSource::WorkspaceFile {
             project_id: project_id.clone(),
             rel_path,
@@ -269,7 +303,7 @@ pub(super) fn render_paragraph(
             live.session,
             &live.entity,
             live.target,
-            card_key,
+            format!("{key}-{link_idx}"),
             live.row_ref(),
             &source,
             bump,

@@ -14,11 +14,16 @@ use akort_ui_kit::shortcuts::{
 };
 use akort_ui_kit::text_input::{TextInputConfig, input_for};
 use akort_ui_session::composer::inputs;
-use akort_ui_session::session::{ManagementView, PanelTab, WindowKey};
+use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab, WindowKey};
 use akort_ui_settings::settings::{search, search_field};
 
 use super::chrome::panel_toggle_available;
-use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
+use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for, stop};
+
+/// Whether the thread page is open, not a page that replaces it.
+fn shows_thread(session: &DesktopSession) -> bool {
+    !session.full_page_open() && session.active_mission().is_some()
+}
 
 impl RootView {
     /// Whether a layer lies over the page, so that no shortcut may move the focus there.
@@ -449,6 +454,16 @@ impl RootView {
                         cx.stop_propagation();
                     }
                 }
+                "b" => {
+                    if !event.is_held && !self.is_page_covered(cx) {
+                        self.session.update(cx, |s, cx| {
+                            if shows_thread(s) {
+                                s.go_back(Some(window_id), cx);
+                            }
+                        });
+                    }
+                    cx.stop_propagation();
+                }
                 "g" => {
                     self.session.update(cx, |s, cx| {
                         let target_agent = s
@@ -540,10 +555,14 @@ impl RootView {
                     .update(cx, |session, cx| session.pause_or_resume_tree(cx));
             }
             "." | ">" => {
-                self.shell_ui.update(cx, |ui, cx| {
-                    ui.pause_menu_open = true;
-                    ui.stop_all_armed = true;
-                    cx.notify();
+                if self.is_page_covered(cx) {
+                    return;
+                }
+                let shell_ui = self.shell_ui.clone();
+                self.session.update(cx, |session, cx| {
+                    if shows_thread(session) {
+                        stop::arm_open_thread(session, &shell_ui, cx);
+                    }
                 });
             }
             _ => {}

@@ -6,6 +6,7 @@ use super::cards::{
     render_inert_html_card, security_card,
 };
 use super::*;
+use akort_ui_design::design_inspector::attachment_design_kind;
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_item_attachments_for_window(
@@ -163,13 +164,14 @@ pub fn render_item_attachments_for_window(
                     cx,
                 )),
             }
-        } else if super::super::design_card::is_akdesign_attachment(attachment) {
+        } else if let Some(kind) = attachment_design_kind(attachment) {
             cards.push(super::super::design_card::render_attachment_design_card(
                 session,
                 &session_entity,
                 target,
                 item,
                 attachment,
+                kind,
                 format!("att-{item_key}-{}", attachment.id),
                 Some(RowRef::new(&target.thread_id, item_key)),
                 bump,

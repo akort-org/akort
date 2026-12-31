@@ -7,6 +7,10 @@ use crate::client::Rpc;
 use crate::store::ActivityMarks;
 use crate::v1;
 
+mod drafts;
+
+pub use drafts::{DraftFence, MAX_DRAFT_BYTES};
+
 /// Binds local state to one environment, paired principal and device.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceScope {
@@ -31,6 +35,50 @@ pub struct AppliedCursor {
     pub cursor: u64,
 }
 
+/// What one composer holds: text, quotes and files together.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftContent {
+    pub text: String,
+    pub citations: Vec<v1::MessageCitation>,
+    pub attachments: Vec<DraftAttachment>,
+    pub edited_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftAttachment {
+    pub name: String,
+    /// `None` if the upload had not finished.
+    pub uploaded: Option<v1::Attachment>,
+}
+
+/// A message that left its composer, kept until the host has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldMessage {
+    pub request_id: String,
+    pub thread_id: String,
+    pub content: DraftContent,
+}
+
+/// `seq` comes from `next_draft_seq`; storage ignores a draft that is not newer than the thread's last one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftOp {
+    /// `None` removes the draft.
+    Save {
+        thread_id: String,
+        seq: u64,
+        content: Option<DraftContent>,
+    },
+    /// The message leaves the composer: adds it to `sending` and removes the thread's draft.
+    BeginSend { seq: u64, message: HeldMessage },
+    /// Put back or dismissed: removes it from `sending`, and saves `draft` if there is one.
+    EndSend {
+        seq: u64,
+        thread_id: String,
+        request_id: String,
+        draft: Option<DraftContent>,
+    },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LocalState {
     pub cursors: BTreeMap<String, AppliedCursor>,
@@ -41,6 +89,12 @@ pub struct LocalState {
     pub activity_marks_refused: Option<String>,
     /// What a caller's own request ids were first used for, by id; kept after the request settles.
     pub identities: BTreeMap<String, String>,
+    /// By thread: what the composer holds.
+    pub drafts: BTreeMap<String, DraftContent>,
+    /// By request: left the composer, not yet in the outbox.
+    pub sending: BTreeMap<String, HeldMessage>,
+    /// By request: the outbox has it; kept in case the host refuses it.
+    pub handed_over: BTreeMap<String, HeldMessage>,
 }
 
 /// One atomic local write.
@@ -61,6 +115,7 @@ pub struct LocalBatch {
     pub activity_marks: Option<ActivityMarks>,
     /// Monotonic save sequence assigned by the caller; `0` applies unconditionally.
     pub activity_marks_seq: u64,
+    pub draft_ops: Vec<DraftOp>,
 }
 
 impl LocalBatch {
@@ -75,6 +130,7 @@ impl LocalBatch {
             setup_skipped: None,
             activity_marks: None,
             activity_marks_seq: 0,
+            draft_ops: Vec::new(),
         }
     }
 }
@@ -90,6 +146,7 @@ pub trait DeviceStorage: Send + Sync + 'static {
 pub struct MemoryDeviceStorage {
     states: Arc<Mutex<BTreeMap<DeviceScope, LocalState>>>,
     marks_seq: Arc<Mutex<BTreeMap<DeviceScope, u64>>>,
+    draft_fences: Arc<Mutex<BTreeMap<DeviceScope, DraftFence>>>,
     commits: Arc<Mutex<u64>>,
 }
 
@@ -117,8 +174,13 @@ impl DeviceStorage for MemoryDeviceStorage {
         {
             let mut states = self.states.lock();
             let mut seqs = self.marks_seq.lock();
-            let scope = batch.scope;
+            let mut fences = self.draft_fences.lock();
+            let scope = batch.scope.clone();
             let state = states.entry(scope.clone()).or_default();
+            let fence = fences.entry(scope.clone()).or_default();
+            if let Err(error) = state.move_messages(fence, &batch) {
+                return Box::pin(async move { Err(error) });
+            }
             for cursor in batch.put_cursors {
                 state.cursors.insert(cursor.interest_id.clone(), cursor);
             }

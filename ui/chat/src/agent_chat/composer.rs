@@ -58,6 +58,24 @@ pub(crate) fn composer_stack(
         .into_any_element()
 }
 
+/// What the owner should know about a draft, a line each, above its composer.
+pub(crate) fn draft_notices(notices: Vec<SharedString>, bump: f32) -> Option<AnyElement> {
+    if notices.is_empty() {
+        return None;
+    }
+    let lines = notices.into_iter().map(|notice| {
+        components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, notice).min_w_0()
+    });
+    let stack = div()
+        .debug_selector(|| "composer-draft-notices".to_owned())
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(2.0))
+        .children(lines);
+    Some(stack.into_any_element())
+}
+
 pub(crate) fn effort_label(effort_key: &str) -> Option<String> {
     let mut chars = effort_key.trim().chars();
     let first = chars.next()?;
@@ -146,14 +164,15 @@ pub(crate) fn context_pill(snapshot: &StoreSnapshot, agent_id: &str, bump: f32) 
 /// The composer's one action; `primary` is false while another surface owns the filled button.
 pub(crate) fn send_button(
     id: &'static str,
+    label: &'static str,
     enabled: bool,
     primary: bool,
     tooltip: &'static str,
     bump: f32,
 ) -> Stateful<Div> {
     let button = match (enabled, primary) {
-        (true, true) => components::primary_button(id, "Send"),
-        (true, false) => components::secondary_button(id, "Send"),
+        (true, true) => components::primary_button(id, label),
+        (true, false) => components::secondary_button(id, label),
         (false, _) => div()
             .id(id)
             .flex()
@@ -165,7 +184,7 @@ pub(crate) fn send_button(
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme::DISABLED)
             .cursor_not_allowed()
-            .child("Send"),
+            .child(label),
     };
     button
         .debug_selector(|| id.to_owned())
@@ -247,7 +266,16 @@ pub(crate) fn mode_control(
     .map(IntoElement::into_any_element)
 }
 
+/// Opens the file picker; `composer` is the ID of the composer's Send button.
+pub(crate) fn attach_button(composer: &'static str) -> Stateful<Div> {
+    let id = format!("{composer}-attach");
+    components::icon_button(id.clone(), "paperclip", false)
+        .debug_selector(move || id)
+        .tooltip(components::text_tooltip("Attach files"))
+}
+
 pub(crate) struct ComposerFooter {
+    pub(crate) attach: Option<AnyElement>,
     pub(crate) route: AnyElement,
     pub(crate) context: Option<AnyElement>,
     pub(crate) stop: Option<AnyElement>,
@@ -274,6 +302,7 @@ impl ComposerFooter {
                     .items_center()
                     .overflow_hidden()
                     .gap(px(8.0))
+                    .children(self.attach)
                     .child(self.route)
                     .children(self.context),
             )

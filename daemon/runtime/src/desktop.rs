@@ -21,6 +21,8 @@ use crate::mesh::policy::Rpc;
 use crate::server::AkortService;
 
 #[cfg(test)]
+mod containment_tests;
+#[cfg(test)]
 mod tests;
 
 /// How long a managed akortd waits for a desktop to come back after the last one left.
@@ -132,6 +134,7 @@ impl DesktopHub {
             instance_id,
             generation,
             state_dir: String::new(),
+            allows_uncontained_workers: None,
         })
     }
 
@@ -261,12 +264,14 @@ pub struct DesktopEvents {
     instance_id: String,
     generation: u64,
     state_dir: String,
+    allows_uncontained_workers: Option<bool>,
 }
 
 impl DesktopEvents {
-    /// Names `state_dir` in every supervision event.
-    fn of(mut self, state_dir: String) -> Self {
+    /// Describes the akortd in every supervision event: its state directory, and whether agents run without a sandbox.
+    fn of(mut self, state_dir: String, allows_uncontained_workers: bool) -> Self {
         self.state_dir = state_dir;
+        self.allows_uncontained_workers = Some(allows_uncontained_workers);
         self
     }
 }
@@ -293,7 +298,7 @@ impl Stream for DesktopEvents {
                 managed: state.managed,
                 tray: Some(state.tray as i32),
                 state_dir: self.state_dir.clone(),
-                allows_uncontained_workers: None,
+                allows_uncontained_workers: self.allows_uncontained_workers,
             })
         } else if std::mem::take(&mut entry.raise) {
             Event::Raise(v1::RaiseDesktop {})
@@ -363,7 +368,11 @@ impl DesktopService for AkortService {
             )));
         }
         let state_dir = canonical(self.daemon.state_dir())?;
-        let events = self.daemon.desktop().attach(instance_id)?.of(state_dir);
+        let events = self
+            .daemon
+            .desktop()
+            .attach(instance_id)?
+            .of(state_dir, self.daemon.allow_uncontained_local_workers());
         Ok(Response::new(mesh::revocable(authz, events)))
     }
 }

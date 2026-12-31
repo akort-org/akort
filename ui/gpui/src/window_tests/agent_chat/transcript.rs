@@ -248,7 +248,7 @@ fn a_citation_jump_shows_and_marks_a_message_far_above(cx: &mut TestAppContext) 
     let source = row_id(1, 7);
     chat.app.vcx.update(|window, cx| {
         cx.default_global::<citations::TranscriptCitationUiState>()
-            .request_jump(&thread_id(1), &source);
+            .request_jump(&thread_id(1), &source, 0);
         window.refresh();
     });
     chat.app.vcx.run_until_parked();

@@ -1,5 +1,6 @@
 //! The composer of one thread, configured by the surface that shows it.
 
+mod picker;
 mod send_gate;
 
 use gpui::prelude::FluentBuilder as _;
@@ -104,13 +105,12 @@ impl Binding {
         }
     }
 
-    /// Stages pasted or dropped items on the live target.
-    fn attach(
+    /// Like `act`, for what needs a thread to hold files.
+    fn act_on_files(
         &self,
         session: &mut DesktopSession,
-        items: Vec<IncomingAttachment>,
-        rejected_title: &'static str,
         cx: &mut Context<DesktopSession>,
+        act: impl FnOnce(&AgentTarget, &mut Context<DesktopSession>),
     ) {
         self.act(session, cx, |session, target, cx| {
             if target.thread_id.is_empty() {
@@ -118,6 +118,19 @@ impl Binding {
                 session.push_error_toast(reason, None, cx);
                 return;
             }
+            act(target, cx);
+        });
+    }
+
+    /// Stages pasted, dropped or picked items on the live target.
+    fn attach(
+        &self,
+        session: &mut DesktopSession,
+        items: Vec<IncomingAttachment>,
+        rejected_title: &'static str,
+        cx: &mut Context<DesktopSession>,
+    ) {
+        self.act_on_files(session, cx, |target, cx| {
             stage_in_background(target, items, rejected_title, cx);
         });
     }
@@ -232,6 +245,7 @@ impl ComposerConfig<'_> {
         let has_attachments = !staged.is_empty() || !reading.is_empty();
 
         let footer = chrome::ComposerFooter {
+            attach: blocked.is_none().then(|| self.render_attach(cx)),
             route: match blocked {
                 Some(_) => div().into_any_element(),
                 None => self.render_route(session, cx),
@@ -274,6 +288,10 @@ impl ComposerConfig<'_> {
                 let items = paths.map(IncomingAttachment::File).collect();
                 drop_binding.attach(s, items, "Dropped attachment rejected", cx);
             }))
+            .children(chrome::draft_notices(
+                session.draft_notices(thread_id),
+                bump,
+            ))
             .children(quote_chips)
             .children(citation_strip)
             .children(staged_strip)
@@ -313,6 +331,11 @@ impl ComposerConfig<'_> {
         let input = input.clone();
         let button = chrome::send_button(
             self.ids.send,
+            if session.is_saving_message(thread_id) {
+                "Sending…"
+            } else {
+                "Send"
+            },
             enabled,
             self.send_is_primary,
             tooltip,
@@ -351,6 +374,15 @@ impl ComposerConfig<'_> {
             }),
         );
         Some(button.into_any_element())
+    }
+
+    fn render_attach(&self, cx: &mut Context<DesktopSession>) -> AnyElement {
+        let binding = self.binding();
+        chrome::attach_button(self.ids.send)
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                picker::open(&binding, s, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_route(

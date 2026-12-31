@@ -17,8 +17,8 @@ use akort_ui_kit::theme::{self, Token, radius};
 use akort_ui_session::composer::citations::clamp_comment;
 
 pub use akort_ui_session::composer::citations::{
-    ComposerCitationsState, DraftCitation, ThreadDraftCitations, remove_matching_citations,
-    snapshot_proto_citations_for_thread, take_proto_citations_for_thread,
+    ComposerCitationsState, DraftCitation, ThreadDraftCitations,
+    snapshot_proto_citations_for_thread,
 };
 
 pub(super) const HIGHLIGHT_DURATION: Duration = Duration::from_secs(2);
@@ -54,10 +54,17 @@ fn redraw_thread(thread_id: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Where a quote begins: a message, and the byte in its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotedPlace {
+    pub item: String,
+    pub offset: usize,
+}
+
 #[derive(Default)]
 pub struct TranscriptCitationUiState {
     pub expanded_cards: HashSet<(String, String)>,
-    pub pending_jump: Option<(String, String)>,
+    pub pending_jump: Option<(String, QuotedPlace)>,
     /// The conversation that was clicked; without one, the first of the thread to draw jumps.
     jumps_in: Option<EntityId>,
     pub highlighted_item: Option<(String, String, Instant)>,
@@ -78,25 +85,29 @@ impl TranscriptCitationUiState {
             .contains(&(item_id.to_owned(), citation_id.to_owned()))
     }
 
-    pub fn request_jump(&mut self, thread_id: &str, source_item_id: &str) {
-        let (t, s) = (thread_id.to_owned(), source_item_id.to_owned());
-        self.highlighted_item = Some((t.clone(), s.clone(), Instant::now() + HIGHLIGHT_DURATION));
-        self.pending_jump = Some((t, s));
+    /// The conversation that jumps finds the row that shows the place, and highlights it.
+    pub fn request_jump(&mut self, thread_id: &str, source_item_id: &str, offset: usize) {
+        let place = QuotedPlace {
+            item: source_item_id.to_owned(),
+            offset,
+        };
+        self.highlighted_item = None;
+        self.pending_jump = Some((thread_id.to_owned(), place));
         self.jumps_in = None;
     }
 
     /// The jump that waits for the conversation `view` of `thread_id`.
-    pub(crate) fn take_jump_of(&mut self, thread_id: &str, view: EntityId) -> Option<String> {
+    pub(crate) fn take_jump_of(&mut self, thread_id: &str, view: EntityId) -> Option<QuotedPlace> {
         let is_here = self.jumps_in.is_none_or(|clicked| clicked == view);
         is_here.then(|| self.take_pending_jump(thread_id)).flatten()
     }
 
-    pub fn take_pending_jump(&mut self, thread_id: &str) -> Option<String> {
+    pub fn take_pending_jump(&mut self, thread_id: &str) -> Option<QuotedPlace> {
         let hit = self
             .pending_jump
             .as_ref()
             .is_some_and(|(t, _)| t == thread_id);
-        hit.then(|| self.pending_jump.take().map(|(_, id)| id))
+        hit.then(|| self.pending_jump.take().map(|(_, place)| place))
             .flatten()
     }
 
@@ -251,6 +262,7 @@ pub(crate) fn render_message_citations(
             c.source_item_id.clone(),
         );
         let toggle_thread = thread_id.to_owned();
+        let offset = c.start_offset as usize;
         let view = view.clone();
         let body = if exp {
             c.quoted_text.clone()
@@ -282,7 +294,7 @@ pub(crate) fn render_message_citations(
                 highlight_changed(cx);
                 cancel_searches(cx);
                 let ui = cx.default_global::<TranscriptCitationUiState>();
-                ui.request_jump(&jt, &js);
+                ui.request_jump(&jt, &js, offset);
                 ui.jumps_in = Some(view.entity_id());
                 view.update(cx, |_, cx| cx.notify());
             })

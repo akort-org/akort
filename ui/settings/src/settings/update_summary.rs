@@ -105,7 +105,7 @@ pub fn update_banner_summary(status: Option<&v1::UpdateStatus>) -> UpdateBannerS
             ..say(
                 "Update ready",
                 format!(
-                    "{} is downloaded and verified. Restarting the app leaves your agents running.",
+                    "{} is downloaded and verified. It replaces the app and the host together.",
                     named(status.staged.as_ref().or(status.available.as_ref()))
                 ),
             )

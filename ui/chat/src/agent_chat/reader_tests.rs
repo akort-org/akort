@@ -41,7 +41,6 @@ impl Render for RichView {
             view: &view,
             thread_id: "t-rich",
             item_key: "item-rich",
-            is_selectable: true,
         };
         let body = self.session.update(cx, |session, cx| {
             let color = theme::BODY;

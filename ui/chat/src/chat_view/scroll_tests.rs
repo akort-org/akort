@@ -1,10 +1,13 @@
 //! Where rows stand on screen, in the first frame after each change.
 
+use std::sync::Arc;
+
 use gpui::{Pixels, TestAppContext};
 
 use super::super::model::CoordinatorModel;
+use super::super::reply_rows::ReplyStart;
 use super::super::test_host::{Screen, older, sent, sized, style, tool, varied};
-use super::super::test_rows::id;
+use super::super::test_rows::{REPLY_ROWS_BEFORE, TestThread, id};
 use super::*;
 use crate::coordinator::JumpFilter;
 use crate::v1::{self, transcript_item::Body};
@@ -120,6 +123,54 @@ fn a_trim_moves_nothing_and_a_trimmed_top_gives_way_to_the_first_message_left(
         .y(&first)
         .expect("the first message left is on screen");
     assert!(y >= px(0.0) && y < px(100.0), "{y:?}");
+}
+
+#[gpui::test]
+fn the_held_back_rows_of_a_reply_come_above_the_reader(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(0, Surface::InlineAgent, cx);
+    screen.thread = TestThread::of_reply();
+    screen.thread.append(10, |ordinal| sized(varied(ordinal)));
+    screen.thread.append(1, |_| tool(40));
+    screen.thread.append(40, |ordinal| sized(varied(ordinal)));
+    screen.show();
+    let start = |screen: &Screen| {
+        let view = &screen.view;
+        view.read_with(&screen.vcx, |view, _| view.rows().reply_start())
+    };
+    assert_eq!(start(&screen), ReplyStart::Awaited);
+    let waiting = (screen.thread.name)(screen.thread.ordinals[9]);
+    for offset in [0.0, 9.0, 60.0] {
+        screen.scroll_to_top(offset);
+        assert_eq!(screen.y(&waiting), None, "it is held back");
+    }
+    let before = screen.visible();
+    let call = (screen.thread.name)(screen.thread.ordinals[10]);
+    assert_eq!(before[0].0, call, "the first row that shows");
+    let page = usize::try_from(REPLY_ROWS_BEFORE).expect("small");
+    load_older(&mut screen, page, false);
+    screen.show();
+    assert_eq!(start(&screen), ReplyStart::Loaded);
+    assert_still(&before, &mut screen, "the start came");
+    screen.scroll(200.0);
+    assert!(screen.y(&waiting).is_some(), "right above the reader");
+}
+
+#[gpui::test]
+fn a_trim_inside_a_reply_moves_nothing(cx: &mut TestAppContext) {
+    let mut screen = Screen::new(0, Surface::InlineAgent, cx);
+    screen.thread = TestThread::of_reply();
+    screen.thread.append(40, |ordinal| sized(varied(ordinal)));
+    let page = usize::try_from(REPLY_ROWS_BEFORE).expect("small");
+    load_older(&mut screen, page, false);
+    screen.show();
+    screen.scroll(2_345.0);
+    let before = screen.visible();
+    let is_first = |ordinal: &u64| (screen.thread.name)(*ordinal) == before[0].0;
+    let first = screen.thread.ordinals.iter().position(is_first);
+    // The row at the top edge and the one above it stay.
+    screen.thread.trim(first.expect("loaded") - 2);
+    screen.show();
+    assert_still(&before, &mut screen, "right above the reader");
 }
 
 #[gpui::test]

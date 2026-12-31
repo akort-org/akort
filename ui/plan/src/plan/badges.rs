@@ -30,7 +30,127 @@ pub struct PlanNodeBadge {
     pub fg: Token,
 }
 
+pub(super) fn is_node_design_blocked(
+    snapshot: &StoreSnapshot,
+    mission_id: &str,
+    node_id: &str,
+) -> bool {
+    snapshot.design_gate_needs.get(node_id).is_some_and(|need| {
+        (mission_id.is_empty() || need.mission_id == mission_id) && need.block.is_some()
+    })
+}
+
+fn design_gate_badge(
+    snapshot: &StoreSnapshot,
+    mission_id: &str,
+    node_id: &str,
+    stale: bool,
+) -> Option<PlanNodeBadge> {
+    let need = snapshot
+        .design_gate_needs
+        .get(node_id)
+        .filter(|need| mission_id.is_empty() || need.mission_id == mission_id);
+    let gate = snapshot.design_gates.get(node_id).filter(|gate| {
+        if mission_id.is_empty() {
+            return true;
+        }
+        if let Some(gate_mission) = gate
+            .target
+            .as_ref()
+            .and_then(|target| target.mission_id.as_deref())
+            .filter(|id| !id.is_empty())
+        {
+            return gate_mission == mission_id;
+        }
+        need.is_some()
+    });
+    let (base, bg, fg) = if let Some(block) = need.and_then(|need| need.block) {
+        match block {
+            v1::DesignGateBlock::NoDesign => (
+                "Needs a design",
+                theme::STATUS_WARN,
+                AgentState::NeedsYou.color(),
+            ),
+            v1::DesignGateBlock::AwaitingReview => (
+                "Design to review",
+                theme::STATUS_WARN,
+                AgentState::NeedsYou.color(),
+            ),
+            v1::DesignGateBlock::ChangesRequested => (
+                "Changes requested",
+                theme::STATUS_RED,
+                AgentState::Failed.color(),
+            ),
+            v1::DesignGateBlock::StepChanged => (
+                "Step changed",
+                theme::STATUS_WARN,
+                AgentState::NeedsYou.color(),
+            ),
+            v1::DesignGateBlock::FilesChanged => (
+                "Files changed",
+                theme::STATUS_RED,
+                AgentState::Failed.color(),
+            ),
+            v1::DesignGateBlock::RecordMismatch => (
+                "Attach again",
+                theme::STATUS_RED,
+                AgentState::Failed.color(),
+            ),
+        }
+    } else if let Some(gate) = gate {
+        match gate
+            .state
+            .and_then(|raw| v1::DesignGateState::try_from(raw).ok())
+        {
+            Some(v1::DesignGateState::Approved) => (
+                "Design approved",
+                theme::STATUS_POSITIVE,
+                AgentState::Running.color(),
+            ),
+            Some(v1::DesignGateState::Waived) => (
+                "Review skipped",
+                theme::STATUS_BLUE,
+                AgentState::Waiting.color(),
+            ),
+            Some(v1::DesignGateState::Revise) => (
+                "Changes requested, optional",
+                theme::STATUS_BLUE,
+                AgentState::Waiting.color(),
+            ),
+            Some(v1::DesignGateState::Pending) | None => (
+                "Design to review, optional",
+                theme::STATUS_BLUE,
+                AgentState::Waiting.color(),
+            ),
+        }
+    } else {
+        return None;
+    };
+    let mut label = base.to_owned();
+    if need.is_some_and(|need| need.unverified) {
+        label.push_str(" · files not checked");
+    }
+    if stale {
+        label.push_str(" · updating");
+    }
+    Some(PlanNodeBadge {
+        kind: PlanBadgeKind::DesignGate,
+        label,
+        bg,
+        fg,
+    })
+}
+
 pub fn node_wave4_badges(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> Vec<PlanNodeBadge> {
+    node_wave4_badges_for_mission(snapshot, "", node, false)
+}
+
+pub fn node_wave4_badges_for_mission(
+    snapshot: &StoreSnapshot,
+    mission_id: &str,
+    node: &v1::PlanNode,
+    stale: bool,
+) -> Vec<PlanNodeBadge> {
     let mut badges = Vec::new();
 
     if let Some(adoption) = snapshot.plan_adoption(&node.id) {
@@ -84,38 +204,8 @@ pub fn node_wave4_badges(snapshot: &StoreSnapshot, node: &v1::PlanNode) -> Vec<P
         });
     }
 
-    if let Some(gate) = snapshot.design_gate(&node.id) {
-        let (label, bg, fg) = match gate
-            .state
-            .and_then(|raw| v1::DesignGateState::try_from(raw).ok())
-        {
-            Some(v1::DesignGateState::Approved) => (
-                "Design · Approved",
-                theme::STATUS_POSITIVE,
-                AgentState::Running.color(),
-            ),
-            Some(v1::DesignGateState::Revise) => (
-                "Design · Revise",
-                theme::STATUS_RED,
-                AgentState::Failed.color(),
-            ),
-            Some(v1::DesignGateState::Waived) => (
-                "Design · Waived",
-                theme::STATUS_BLUE,
-                AgentState::Waiting.color(),
-            ),
-            Some(v1::DesignGateState::Pending) | None => (
-                "Design · Pending",
-                theme::STATUS_WARN,
-                AgentState::NeedsYou.color(),
-            ),
-        };
-        badges.push(PlanNodeBadge {
-            kind: PlanBadgeKind::DesignGate,
-            label: label.to_owned(),
-            bg,
-            fg,
-        });
+    if let Some(badge) = design_gate_badge(snapshot, mission_id, &node.id, stale) {
+        badges.push(badge);
     }
 
     if node.requires_pr == Some(true) {
@@ -211,7 +301,7 @@ mod tests {
         assert_eq!(badges[0].label, "Adopted · abcdef1");
         assert_eq!(badges[1].kind, PlanBadgeKind::CrossReadGrant);
         assert_eq!(badges[1].label, "Cross-read · 1");
-        assert_eq!(badges[2].label, "Design · Revise");
+        assert_eq!(badges[2].label, "Changes requested, optional");
         for state in AgentState::ALL {
             let expected = if state == AgentState::NeedsYou {
                 theme::BORDER_AMBER

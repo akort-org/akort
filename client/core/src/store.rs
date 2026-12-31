@@ -17,6 +17,7 @@ mod bounded;
 mod bounded_rows;
 mod cursor_flush;
 mod design_gates;
+mod draft_flush;
 mod fetch;
 mod history;
 mod hot_tail;
@@ -45,7 +46,7 @@ mod types;
 mod validate;
 
 pub use activity::ActivityFeed;
-pub use api::{ActivityMarks, ResumedRecovery};
+pub use api::{ActivityMarks, ResumedRecovery, StoredDrafts, next_draft_seq};
 pub use design_gates::{DesignGateNeed, DesignGatesRead};
 pub use hot_tail::ThreadPin;
 pub use limits::*;
@@ -210,6 +211,7 @@ struct Inner {
     setup: api::SetupChoice,
     marks: api::MarksState,
     flush_cursors_now: Arc<Notify>,
+    drafts: draft_flush::DraftWrites,
     pinned_threads: Arc<PinnedThreads>,
 }
 

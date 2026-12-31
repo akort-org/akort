@@ -1,37 +1,44 @@
 //! Takes the reader to the message that a citation quotes.
 
-use gpui::{App, Entity, SharedString};
+use gpui::{App, Entity};
 
 use super::registry;
 use super::rows::RowId;
 use super::view::ChatView;
-use crate::agent_chat::citations::{TranscriptCitationUiState, schedule_highlight_expiry_refresh};
+use crate::agent_chat::citations::{
+    QuotedPlace, TranscriptCitationUiState, schedule_highlight_expiry_refresh,
+};
 
-/// The message to jump to in this view, if a jump waits for it.
+/// The place to jump to in this view, if a jump waits for it.
 pub(super) fn take_jump(
     thread_id: &str,
     view: &Entity<ChatView>,
     cx: &mut App,
-) -> Option<SharedString> {
+) -> Option<QuotedPlace> {
     if !cx.has_global::<TranscriptCitationUiState>() {
         return None;
     }
     let ui = cx.global_mut::<TranscriptCitationUiState>();
     ui.take_jump_of(thread_id, view.entity_id())
-        .map(SharedString::from)
 }
 
-/// Puts the message at the top of the next layout and highlights it; false when the conversation has no row for it.
+/// Puts the row that shows the place at the top of the next layout and highlights it; false when there is none.
 ///
 /// It notifies the view after this draw, because only a layout tells whether the end is still on screen.
 pub(super) fn show_message(
     thread_id: &str,
     view: &Entity<ChatView>,
-    item: &SharedString,
+    place: &QuotedPlace,
     cx: &mut App,
 ) -> bool {
-    let row = RowId::Item(item.clone());
-    if !view.read(cx).scroll_to_row(&row) {
+    let held = view.read(cx);
+    let Some(row) = held.rows().row_showing(&place.item, place.offset) else {
+        return false;
+    };
+    let RowId::Item(item) = &row else {
+        return false;
+    };
+    if !held.scroll_to_row(&row) {
         return false;
     }
     cx.default_global::<TranscriptCitationUiState>()

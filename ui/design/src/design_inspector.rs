@@ -13,11 +13,17 @@ use akort_ui_kit::components;
 use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use akort_ui_kit::theme::{self, AgentState, radius};
+use akort_ui_session::design_gates;
 use akort_ui_session::session::DesktopSession;
 use scene::ArtifactSource;
 
+mod actions;
 pub mod akdesign;
+mod attach;
+mod block;
 pub mod decision;
+mod design_files;
+mod digests;
 pub mod fetch;
 mod findings;
 mod gate;
@@ -35,8 +41,10 @@ mod sections;
 mod selection;
 pub mod state;
 pub mod steer;
+mod steps;
 #[cfg(test)]
 mod test_support;
+mod thread_designs;
 mod tokens;
 mod viewer;
 
@@ -45,10 +53,15 @@ pub use akdesign::{
     refresh_akdesign_source,
 };
 
+pub use attach::refusal as attach_refusal;
 pub use decision::{
-    GateDecision, PendingDecision, trigger_approve, trigger_revise, trigger_revoke_waiver,
-    trigger_waive,
+    GateDecision, PendingDecision, trigger_approve, trigger_attach, trigger_revise,
+    trigger_revoke_waiver, trigger_waive,
 };
+pub use design_files::{
+    attached_design, attachment_design_kind, infer_inline_design_title, suffix_of,
+};
+pub use digests::{latest_digest, publish_digest};
 pub use fetch::{DesignProblem, ProblemKind};
 pub use pin::trigger_pin_note;
 pub use review::{
@@ -217,7 +230,7 @@ fn render_center_pane(
     let Some(DisplayedDesign { key, artifact }) = shown else {
         return empty(
             "No design attached",
-            "The agent has not attached a design to this step yet.".to_owned(),
+            "Attach one above, or wait until an agent does.".to_owned(),
         );
     };
     match ArtifactSource::of(artifact) {
@@ -293,49 +306,75 @@ fn render_body(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    if cx
-        .try_global::<DesignInspectorUiState>()
-        .and_then(DesignInspectorUiState::akdesign_source)
-        .is_some()
-    {
-        return akdesign::render_akdesign_inspector(session, bump, cx);
-    }
-    if session.snapshot.design_gates.is_empty() && session.snapshot.design_artifacts.is_empty() {
-        return components::empty_state(
-            "drafting-compass",
-            "No designs to review yet",
-            "When an agent attaches a design to a step in the plan, you can inspect and approve it here.",
-        )
-        .into_any_element();
-    }
-    let Some(node_id) = sync_selected_node(session, cx) else {
-        return components::empty_state(
-            "drafting-compass",
-            "Nothing selected",
-            "Pick a step in the plan to see its design.",
-        )
-        .into_any_element();
+    state::sync_mission(session, cx);
+    let mission_id = &session.active_mission_id;
+    let list = design_gates::watch(session, mission_id, cx);
+    let steps = steps::steps(&session.snapshot, mission_id);
+    let thread = thread_designs::of_open_thread(session, cx);
+    let preview = cx
+        .default_global::<DesignInspectorUiState>()
+        .akdesign_source()
+        .cloned();
+    let selected = if preview.is_none() {
+        sync_selected_node(session, cx)
+    } else {
+        None
     };
+    let current = match (&preview, &selected) {
+        (Some(source), _) => steps::Current::Preview(source),
+        (None, Some(node_id)) => steps::Current::Step(node_id),
+        (None, None) => steps::Current::Nothing,
+    };
+    let has_designs = !thread.designs.is_empty();
+    let body = match current {
+        steps::Current::Preview(_) => akdesign::render_akdesign_inspector(session, bump, cx),
+        steps::Current::Step(node_id) => render_review(session, node_id, &thread, bump, cx),
+        steps::Current::Nothing => steps::render_nothing_open(&list, has_designs, cx),
+    };
+    // An empty pane says by itself what is wrong with the list.
+    let is_empty = matches!(current, steps::Current::Nothing) && !has_designs;
+    if is_empty {
+        return body;
+    }
+    let switcher = steps::render_switcher(&list, &steps, &thread, current, bump, cx);
+    with_switcher(switcher, body)
+}
 
-    let shown = sync_displayed_design(session, &node_id, cx);
+fn with_switcher(switcher: Option<AnyElement>, body: AnyElement) -> AnyElement {
+    col(0.0)
+        .size_full()
+        .children(switcher)
+        .child(div().flex().flex_col().flex_1().min_h_0().child(body))
+        .into_any_element()
+}
+
+/// The gate header and the panes of one step.
+fn render_review(
+    session: &DesktopSession,
+    node_id: &str,
+    thread: &thread_designs::Listed,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let shown = sync_displayed_design(session, node_id, cx);
     if let Some(shown) = shown.as_ref().filter(|shown| is_native(&shown.artifact)) {
-        ensure_artifact_loaded(session, &node_id, &shown.artifact, cx);
+        ensure_artifact_loaded(session, node_id, &shown.artifact, cx);
     }
     let ui = cx.default_global::<DesignInspectorUiState>();
     let (fetch_state, selected) = (ui.fetch_state.clone(), ui.selected_artboard_id.clone());
-    let document_notes = ui.document_notes.clone();
+    let report = ui.document_report.clone();
     let viewed = viewed_design(shown.as_ref(), &fetch_state, selected.as_deref());
     if let Some(viewed) = viewed {
         viewer::show(session, viewed, cx);
     }
-    let header = gate::render_gate_header(session, &node_id, shown.as_ref(), bump, cx);
+    let header = gate::render_gate_header(session, node_id, shown.as_ref(), thread, bump, cx);
     let center = render_center_pane(session, shown.as_ref(), &fetch_state, viewed, bump, cx);
     let is_shown_native = shown
         .as_ref()
         .is_some_and(|shown| is_native(&shown.artifact));
     let design = fetch_state.design().filter(|_| is_shown_native);
     let right = design.map(|design| {
-        let findings = findings::render_review_findings(design, document_notes.as_ref(), bump, cx);
+        let findings = findings::render_review_findings(node_id, design, report.as_ref(), bump, cx);
         sections::render_inspector_pane(findings, viewed, bump, cx)
     });
     render_split(header, center, right)
@@ -399,6 +438,8 @@ mod tests {
             "info",
             "layers",
             "x",
+            "clock",
+            "triangle-alert",
         ] {
             let path = components::icon_path(name);
             assert!(
@@ -423,8 +464,11 @@ mod tests {
         let running = format!("{}_icon(", "running");
         for source in [
             include_str!("design_inspector.rs"),
+            include_str!("design_inspector/actions.rs"),
             include_str!("design_inspector/akdesign.rs"),
             include_str!("design_inspector/akdesign/view.rs"),
+            include_str!("design_inspector/attach.rs"),
+            include_str!("design_inspector/block.rs"),
             include_str!("design_inspector/decision.rs"),
             include_str!("design_inspector/findings.rs"),
             include_str!("design_inspector/gate.rs"),
@@ -435,6 +479,7 @@ mod tests {
             include_str!("design_inspector/review.rs"),
             include_str!("design_inspector/sections.rs"),
             include_str!("design_inspector/state.rs"),
+            include_str!("design_inspector/steps.rs"),
             include_str!("design_inspector/tokens.rs"),
             include_str!("design_inspector/viewer.rs"),
         ] {

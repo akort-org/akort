@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui::{App, RenderImage};
+use gpui::{App, RenderImage, SharedString};
 
 use super::OpenRequests;
 use crate::v1;
@@ -251,7 +251,8 @@ impl ThreadHeader {
 /// What the open thread menu draws; the overlay region holds it above the other parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MenuModel {
-    pub(crate) stop_armed: bool,
+    /// The thread that the second click on Stop would stop.
+    pub(crate) stop_title: Option<SharedString>,
     pub(crate) paused: bool,
     pub(crate) mission_id: Option<String>,
     /// The thread whose context the menu clears.
@@ -267,7 +268,7 @@ impl MenuModel {
     /// `None` while the menu is closed.
     pub(crate) fn of(session: &DesktopSession, ui: &ShellUiState) -> Option<Self> {
         ui.pause_menu_open.then(|| Self {
-            stop_armed: ui.stop_all_armed,
+            stop_title: ui.stop.as_ref().map(|target| target.title().clone()),
             paused: session.is_paused(),
             mission_id: Some(session.active_mission_id.clone()).filter(|id| !id.is_empty()),
             thread_id: session

@@ -1319,7 +1319,8 @@ private fun mobileAccountSourceInput(input: AccountSourceInput): MobileAccountSo
         AccountRefreshOwner.None -> MobileAccountRefreshOwner.NONE
     },
     homePath = input.homePath,
-    generation = input.generation.toWireULong()
+    generation = input.generation.toWireULong(),
+    clientKeyRef = input.clientKeyRef
 )
 
 private fun mapNeedsYouRequests(snapshot: MobileSnapshot): List<NeedsYouItem> = mapNeedsYouRows(snapshot.needsYou, snapshot)

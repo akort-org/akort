@@ -252,7 +252,7 @@ fn copy_in_the_queue_editor_takes_the_editor_text(cx: &mut TestAppContext) {
             block_id: "p-0".into(),
             anchor_offset: 0,
             head_offset: full_text.len(),
-            full_text: full_text.clone(),
+            full_text: full_text.as_str().into(),
             dragging: false,
         };
         assert!(selectable_text::select_in_thread(selection, cx));

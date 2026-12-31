@@ -23,6 +23,7 @@ pub fn open_design_inspector(
     node_id: Option<String>,
     cx: &mut Context<DesktopSession>,
 ) {
+    state::sync_mission(session, cx);
     if node_id.is_some() {
         state::select_node(node_id, cx);
     }

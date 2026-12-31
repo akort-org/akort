@@ -1,7 +1,10 @@
 use super::*;
 
 fn search() -> Search {
-    Search::new("m-1".into())
+    Search::new(QuotedPlace {
+        item: "m-1".to_owned(),
+        offset: 0,
+    })
 }
 
 fn failed() -> OlderStatus {

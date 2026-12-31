@@ -1,13 +1,15 @@
-//! Turns dropped and pasted files into staged attachments off the UI thread, with a "Reading…" chip meanwhile.
+//! Turns dropped, pasted and picked files into staged attachments off the UI thread, with a "Reading…" chip meanwhile.
 
-use std::io::Read as _;
-use std::path::Path;
-
+use akort_ui_kit::images::decode::{DecodeError, SupportedImageFormat};
 use tokio::sync::oneshot;
 
+use super::kind::{check_image, read_file};
 use super::*;
 
-/// One dropped or pasted item that has not been read yet.
+/// Fewer than the toasts shown at once, so no refusal pushes another out.
+const MAX_REFUSAL_TOASTS: usize = 4;
+
+/// One dropped, pasted or picked item that has not been read yet.
 #[derive(Debug, Clone)]
 pub enum IncomingAttachment {
     Image(gpui::Image),
@@ -28,17 +30,6 @@ pub(super) struct ReadingEntry {
     _wanted: oneshot::Sender<()>,
 }
 
-struct ReadImage {
-    image: decode::ValidatedImage,
-    name: String,
-}
-
-fn path_format(path: &Path) -> Option<SupportedImageFormat> {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(SupportedImageFormat::from_extension)
-}
-
 fn gpui_format_to_supported(format: gpui::ImageFormat) -> Option<SupportedImageFormat> {
     match format {
         gpui::ImageFormat::Png => Some(SupportedImageFormat::Png),
@@ -53,81 +44,23 @@ fn pasted_image_name(image: &gpui::Image) -> String {
     format!("pasted-image.{}", image.format.extension())
 }
 
-fn read_image(image: &gpui::Image) -> Result<ReadImage, DecodeError> {
+fn read_image(image: &gpui::Image) -> Result<CheckedContent, RefusalReason> {
     let format = gpui_format_to_supported(image.format).ok_or_else(|| {
-        DecodeError::UnsupportedFormat(format!("{:?}", image.format).to_ascii_lowercase())
+        let format = image.format.extension().to_owned();
+        RefusalReason::Image(DecodeError::UnsupportedFormat(format))
     })?;
-    Ok(ReadImage {
-        image: decode::validate_image_bytes(format, &image.bytes)?,
-        name: pasted_image_name(image),
-    })
-}
-
-fn read_bounded_file(path: &Path) -> Result<Vec<u8>, DecodeError> {
-    let file = std::fs::File::open(path)
-        .map_err(|err| DecodeError::DecodeFailed(format!("{}: {err}", path.display())))?;
-    let mut buf = Vec::new();
-    file.take((MAX_IMAGE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|err| DecodeError::DecodeFailed(format!("{}: {err}", path.display())))?;
-    if buf.len() > MAX_IMAGE_BYTES {
-        return Err(DecodeError::ByteCapExceeded {
-            actual: buf.len(),
-            max: MAX_IMAGE_BYTES,
-        });
-    }
-    Ok(buf)
-}
-
-/// `Ok(None)` for a folder or an unreadable file that does not look like an image.
-fn read_file(path: &Path) -> Result<Option<ReadImage>, DecodeError> {
-    if path.is_dir() {
-        return Ok(None);
-    }
-    let extension_format = path_format(path);
-    let bytes = match read_bounded_file(path) {
-        Ok(bytes) => bytes,
-        Err(_) if extension_format.is_none() => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let format = extension_format
-        .or_else(|| SupportedImageFormat::sniff_magic(&bytes))
-        .ok_or_else(|| {
-            DecodeError::UnsupportedFormat(path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().to_string(),
-            ))
-        })?;
-    let cap = max_bytes_for_format(format);
-    if bytes.len() > cap {
-        return Err(DecodeError::ByteCapExceeded {
-            actual: bytes.len(),
-            max: cap,
-        });
-    }
-    let name = path.file_name().map_or_else(
-        || format!("image.{}", format.to_gpui_format().extension()),
-        |n| n.to_string_lossy().to_string(),
-    );
-    Ok(Some(ReadImage {
-        image: decode::validate_image_bytes(format, &bytes)?,
-        name,
-    }))
+    check_image(format, &image.bytes)
 }
 
 impl IncomingAttachment {
-    /// What a clipboard item offers as attachments, judged by name only; empty for plain text.
+    /// What a clipboard item offers as attachments, unchecked; empty for plain text.
     pub fn from_clipboard(item: gpui::ClipboardItem) -> Vec<Self> {
         item.into_entries()
             .flat_map(|entry| match entry {
                 ClipboardEntry::Image(image) => vec![Self::Image(image)],
-                ClipboardEntry::ExternalPaths(paths) => paths
-                    .paths()
-                    .iter()
-                    .filter(|path| path_format(path).is_some())
-                    .cloned()
-                    .map(Self::File)
-                    .collect(),
+                ClipboardEntry::ExternalPaths(paths) => {
+                    paths.paths().iter().cloned().map(Self::File).collect()
+                }
                 ClipboardEntry::String(_) => Vec::new(),
             })
             .collect()
@@ -143,10 +76,10 @@ impl IncomingAttachment {
         }
     }
 
-    fn read(&self) -> Result<Option<ReadImage>, DecodeError> {
+    fn read(&self, name: &str) -> Result<CheckedContent, RefusalReason> {
         match self {
-            Self::Image(image) => read_image(image).map(Some),
-            Self::File(path) => read_file(path),
+            Self::Image(image) => read_image(image),
+            Self::File(path) => read_file(path, name),
         }
     }
 }
@@ -156,9 +89,12 @@ pub fn stage_pasted_image(
     thread_id: &str,
     image: &gpui::Image,
     cx: &mut App,
-) -> Result<StagedComposerAttachment, DecodeError> {
-    let read = read_image(image)?;
-    push_staged_attachment(thread_id, read.image, read.name, cx)
+) -> Result<StagedComposerAttachment, AttachmentRefusal> {
+    let name = pasted_image_name(image);
+    match read_image(image) {
+        Ok(content) => push_staged_attachment(thread_id, name, content, cx),
+        Err(reason) => Err(AttachmentRefusal { name, reason }),
+    }
 }
 
 pub fn reading_attachments(thread_id: &str, cx: &App) -> Vec<ReadingAttachment> {
@@ -183,34 +119,25 @@ pub fn remove_reading_attachment(thread_id: &str, reading_id: &str, cx: &mut App
     removed
 }
 
-/// What came of one drop or paste, reported once all of it is read.
-#[derive(Default)]
-struct IntakeOutcome {
-    staged: usize,
-    skipped: usize,
-    errors: Vec<DecodeError>,
-}
-
-impl IntakeOutcome {
-    fn report(
-        self,
-        rejected_title: &'static str,
-        session: &mut DesktopSession,
-        cx: &mut Context<DesktopSession>,
-    ) {
-        if let Some(first) = self.errors.first() {
-            let detail = match self.errors.len() {
-                1 => first.to_string(),
-                n => format!("{first} (and {} more)", n - 1),
-            };
-            session.push_error_toast(rejected_title, Some(detail.into()), cx);
-        } else if self.staged == 0 && self.skipped > 0 {
-            session.push_info_toast(
-                "Nothing to attach",
-                Some("Folders and unreadable files are skipped".into()),
-                cx,
-            );
-        }
+/// Shows a message per refused file; past the first few, one message names all the others.
+fn report_refusals(
+    refusals: &[AttachmentRefusal],
+    rejected_title: &'static str,
+    session: &mut DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) {
+    let own = match refusals.len() {
+        0..=MAX_REFUSAL_TOASTS => refusals.len(),
+        _ => MAX_REFUSAL_TOASTS - 1,
+    };
+    let (own, others) = refusals.split_at(own);
+    for refusal in own {
+        session.push_error_toast(rejected_title, Some(refusal.to_string().into()), cx);
+    }
+    if !others.is_empty() {
+        let named: Vec<String> = others.iter().map(ToString::to_string).collect();
+        let detail = format!("{} more files: {}", others.len(), named.join("; "));
+        session.push_error_toast(rejected_title, Some(detail.into()), cx);
     }
 }
 
@@ -229,15 +156,16 @@ pub fn stage_in_background(
         .map(|item| {
             let (wanted, removed) = oneshot::channel();
             let id = next_staged_id();
+            let name = item.display_name();
             let chip = ReadingAttachment {
                 id: id.clone(),
-                name: item.display_name(),
+                name: name.clone(),
             };
             let entry = ReadingEntry {
                 chip,
                 _wanted: wanted,
             };
-            (entry, (id, item, removed))
+            (entry, (id, name, item, removed))
         })
         .unzip();
     cx.default_global::<ComposerAttachmentsState>()
@@ -249,35 +177,35 @@ pub fn stage_in_background(
 
     let target = target.clone();
     cx.spawn(async move |this, cx| {
-        let mut outcome = IntakeOutcome::default();
-        let ids: Vec<String> = queue.iter().map(|(id, ..)| id.clone()).collect();
-        for (id, item, removed) in queue {
-            let read = async {
-                cx.background_executor()
-                    .spawn(async move { item.read() })
-                    .await
+        let mut refusals = Vec::new();
+        for (id, name, item, removed) in queue {
+            let thread_id = &target.thread_id;
+            let Ok(has_room) = this.update(cx, |_, cx| has_room(thread_id, cx)) else {
+                return;
             };
-            let Some(read) = unless_removed(removed, read).await else {
-                continue;
+            let read = if has_room {
+                let file_name = name.clone();
+                let reading = cx
+                    .background_executor()
+                    .spawn(async move { item.read(&file_name) });
+                match unless_removed(removed, reading).await {
+                    Some(read) => read,
+                    None => continue,
+                }
+            } else {
+                Err(RefusalReason::LimitReached)
             };
             let landed = this.update(cx, |session, cx| {
                 if remove_reading_attachment(&target.thread_id, &id, cx) {
-                    land(session, &target, read, &mut outcome, cx)
-                } else {
-                    Landing::Continue
+                    refusals.extend(land(session, &target, name, read, cx));
                 }
             });
-            match landed {
-                Ok(Landing::Continue) => {}
-                Ok(Landing::Full) => break,
-                Err(_) => return,
+            if landed.is_err() {
+                return;
             }
         }
         let _ = this.update(cx, |session, cx| {
-            for id in &ids {
-                remove_reading_attachment(&target.thread_id, id, cx);
-            }
-            outcome.report(rejected_title, session, cx);
+            report_refusals(&refusals, rejected_title, session, cx);
             cx.notify();
         });
     })
@@ -296,41 +224,25 @@ async fn unless_removed<T>(
     }
 }
 
-enum Landing {
-    Continue,
-    /// The thread holds as many attachments as it may; the rest of the batch is not read.
-    Full,
-}
-
+/// Stages what was read and starts its upload, or says why not.
 fn land(
     session: &DesktopSession,
     target: &AgentTarget,
-    read: Result<Option<ReadImage>, DecodeError>,
-    outcome: &mut IntakeOutcome,
+    name: String,
+    read: Result<CheckedContent, RefusalReason>,
     cx: &mut Context<DesktopSession>,
-) -> Landing {
+) -> Option<AttachmentRefusal> {
     cx.notify();
-    let read = match read {
-        Ok(Some(read)) => read,
-        Ok(None) => {
-            outcome.skipped += 1;
-            return Landing::Continue;
-        }
-        Err(error) => {
-            outcome.errors.push(error);
-            return Landing::Continue;
-        }
+    let staged = match read {
+        Ok(content) => push_staged_attachment(&target.thread_id, name, content, cx),
+        Err(reason) => Err(AttachmentRefusal { name, reason }),
     };
-    match push_staged_attachment(&target.thread_id, read.image, read.name, cx) {
+    match staged {
         Ok(_) => {
-            outcome.staged += 1;
             StagedComposerAttachment::start_uploads_for_target(session, target, cx);
-            Landing::Continue
+            None
         }
-        Err(limit) => {
-            outcome.errors.push(limit);
-            Landing::Full
-        }
+        Err(refusal) => Some(refusal),
     }
 }
 

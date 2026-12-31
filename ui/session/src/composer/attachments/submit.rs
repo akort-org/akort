@@ -1,7 +1,7 @@
 //! Turns a composer draft into one submission: slash commands, attachment uploads, then the shared send path.
 
 use super::*;
-use crate::session::OutgoingExtras;
+use crate::session::ComposerSubmission;
 
 impl StagedComposerAttachment {
     pub fn submit_for_target(
@@ -35,12 +35,6 @@ impl StagedComposerAttachment {
         if session.retry_unanswered(thread_id, cx) {
             return;
         }
-        let stored = session.thread_draft(thread_id);
-        let expected = if stored.trim() == draft.trim() {
-            stored
-        } else {
-            draft.to_owned()
-        };
         let outbound = draft_quotes::outbound_text(draft);
         let command = delivery::parse_slash_command(&outbound);
         if command.is_some() && mode == v1::SendDeliveryMode::Steer {
@@ -51,7 +45,7 @@ impl StagedComposerAttachment {
         let (body, fresh_context) = match command {
             Some(delivery::ComposerSlashCommand::ClearOnly) => {
                 delivery::set_slash_popup_dismissed(thread_id, false, cx);
-                session.clear_context_from_composer(thread_id, expected, cx);
+                session.clear_context_from_composer(thread_id, draft.to_owned(), cx);
                 return;
             }
             Some(delivery::ComposerSlashCommand::SendFresh { body }) => (body, true),
@@ -88,27 +82,43 @@ impl StagedComposerAttachment {
             report_upload_failure(session, detail.to_owned(), cx);
             return;
         }
-        let Some(mut submission) = session.begin_submission(thread_id, expected, cx) else {
+        let Some(submission) = session.begin_submission(thread_id, cx) else {
             return;
         };
         delivery::set_slash_popup_dismissed(thread_id, false, cx);
-        let citations = citations::take_proto_citations_for_thread(thread_id, cx);
-        let extras = OutgoingExtras {
-            citations: citations.clone(),
-            attachments: take_staged_attachments(thread_id, cx),
-        };
-        session.publish_outgoing(&mut submission, body.clone(), extras, cx);
-        let mut options = akort_client::SendOptions {
-            citations,
+        session.show_as_draft(thread_id, draft, cx);
+        let message = session.compose_all(thread_id, body.clone(), cx);
+        let options = akort_client::SendOptions {
+            citations: message.citations().to_vec(),
             delivery_mode: Some(mode),
             fresh_context,
             ..Default::default()
         };
+        let target = target.clone();
+        session.save_then_send(
+            submission,
+            message,
+            cx,
+            move |session, submission, files, cx| {
+                Self::upload_and_dispatch(session, &target, submission, body, options, files, cx);
+            },
+        );
+    }
+
+    /// Runs only for a message that is saved as sent, so a stop in between loses nothing.
+    fn upload_and_dispatch(
+        session: &mut DesktopSession,
+        target: &AgentTarget,
+        submission: ComposerSubmission,
+        body: String,
+        mut options: akort_client::SendOptions,
+        staged: Vec<Self>,
+        cx: &mut Context<DesktopSession>,
+    ) {
         if staged.is_empty() {
             session.dispatch_submission(submission, body, options, cx);
             return;
         }
-
         let thread_id = target.thread_id.clone();
         let mission_id = resolve_upload_mission_id(session, target);
         let request_id = submission.request_id.clone();
@@ -161,8 +171,8 @@ async fn upload_all(
         let handle = session
             .update(cx, |session, _| {
                 let rpc = session.store.upload_artifact(
-                    attachment.format.media_type(),
-                    &sanitize_upload_filename(&attachment.name, attachment.format),
+                    attachment.kind.media_type(),
+                    &sanitize_upload_filename(&attachment.name, &attachment.kind),
                     attachment.bytes().to_vec(),
                     Some(thread_id.to_owned()),
                     mission_id.clone(),

@@ -26,6 +26,8 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceEvent {
     Host(BackgroundHost),
+    /// Whether the running akortd lets agents run without a sandbox; sent when it changes.
+    Containment(Option<bool>),
     Raise,
     Quit,
 }
@@ -139,6 +141,12 @@ async fn stay_attached<A, S, E>(
             tracing::debug!(?event, "the window is gone already");
         }
     };
+    let mut applied = None;
+    let mut tell_containment = |next: Option<bool>| {
+        if std::mem::replace(&mut applied, next) != next {
+            tell(PresenceEvent::Containment(next));
+        }
+    };
     let mut retry = RETRY_INITIAL;
     let (mut failure_reported, mut incompatible_reported) = (false, false);
     loop {
@@ -174,11 +182,13 @@ async fn stay_attached<A, S, E>(
                                 let error = "its supervision report names no state directory";
                                 tracing::error!(code = "akortd_state_dir_missing", "{error}");
                                 tell(PresenceEvent::Host(BackgroundHost::Unknown));
+                                tell_containment(None);
                                 contact.send_replace(Contact::Incompatible(error.to_owned()));
                                 continue;
                             }
                             let host = host_of(&supervision, fence.owner().get());
                             tell(PresenceEvent::Host(host));
+                            tell_containment(supervision.allows_uncontained_workers);
                             contact.send_replace(Contact::Settled);
                         }
                         Some(Event::Raise(_)) => tell(PresenceEvent::Raise),
@@ -204,6 +214,7 @@ async fn stay_attached<A, S, E>(
                         "this akortd does not serve desktops; its background setting is locked"
                     );
                     tell(PresenceEvent::Host(BackgroundHost::Unknown));
+                    tell_containment(None);
                 }
                 contact.send_replace(Contact::Incompatible(error));
             }
@@ -264,6 +275,11 @@ fn apply(event: PresenceEvent, session: &Entity<DesktopSession>, cx: &mut App) {
         PresenceEvent::Host(host) => {
             session.update(cx, |session, cx| session.set_background_host(host, cx));
         }
+        PresenceEvent::Containment(applied) => {
+            session.update(cx, |session, cx| {
+                session.set_applied_containment(applied, cx);
+            });
+        }
         PresenceEvent::Raise => raise(session, cx),
         PresenceEvent::Quit => {
             tracing::info!("the owner quit Akort; closing the desktop");
@@ -294,5 +310,7 @@ fn raise(session: &Entity<DesktopSession>, cx: &mut App) {
     }
 }
 
+#[cfg(test)]
+mod containment_tests;
 #[cfg(test)]
 mod tests;

@@ -14,7 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::command_center::{Action, Jump};
 use crate::session::{
     CommandCenterView, DesktopSession, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
-    bootstrap_store,
+    StopTarget, bootstrap_store,
 };
 use crate::test_support::{test_runtime, test_session};
 use crate::v1;
@@ -457,7 +457,9 @@ fn thread_pause_resume_and_stop_target_named_mission_without_switching(cx: &mut 
         assert_eq!(s.active_mission_id, MISSION_LIVE);
         s.run_action(Action::Pause(MISSION_SEARCH.to_owned()), cx);
         s.run_action(Action::Resume(MISSION_SEARCH.to_owned()), cx);
-        s.run_action(Action::Stop(MISSION_SEARCH.to_owned()), cx);
+        let now = cx.background_executor().now();
+        let target = StopTarget::arm(MISSION_SEARCH, &s.snapshot, now).expect("it is loaded");
+        s.stop_mission(target, cx);
     });
     settle(cx, &rt);
     assert_eq!(

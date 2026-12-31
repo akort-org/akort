@@ -13,6 +13,7 @@ pub mod format;
 #[doc(hidden)]
 pub mod images;
 pub mod layout;
+pub mod markdown;
 pub mod perf;
 pub mod project_icon;
 pub mod project_palette;

@@ -1,3 +1,6 @@
+mod effort_row;
+#[cfg(test)]
+mod effort_tests;
 mod view;
 
 pub(super) use view::render_route_picker;
@@ -13,6 +16,7 @@ use crate::v1;
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme::{self, AgentState};
+use akort_ui_session::effort;
 use akort_ui_session::session::{
     DesktopSession, HandoffContextMode, HandoffTiming, StagedHandoff, default_context_mode,
     resolve_agent_route_view,
@@ -25,6 +29,7 @@ const COMPOSER_CARD_H: f32 = 104.0;
 const HEADER_H: f32 = 42.0;
 const SEARCH_H: f32 = 36.0;
 const FOOTER_H: f32 = 112.0;
+const EFFORT_H: f32 = 40.0;
 const LIST_PAD: f32 = 8.0;
 const LABEL_H: f32 = 26.0;
 const ROW_H: f32 = 33.0;
@@ -38,6 +43,8 @@ pub(super) struct RoutePickerState {
     pub(super) selected_index: usize,
     pub(super) timing: HandoffTiming,
     pub(super) context_mode: HandoffContextMode,
+    /// Kept when the route changes; one its model does not publish is marked and blocks the switch.
+    pub(super) effort: Option<String>,
     pub(super) open_gen: u64,
     pub(super) scroll_handle: ScrollHandle,
     pub(super) sub: Option<(EntityId, Subscription)>,
@@ -52,6 +59,7 @@ impl Default for RoutePickerState {
             selected_index: 0,
             timing: HandoffTiming::default(),
             context_mode: HandoffContextMode::default(),
+            effort: None,
             open_gen: 0,
             scroll_handle: ScrollHandle::new(),
             sub: None,
@@ -71,6 +79,7 @@ pub(super) struct RouteCandidate {
     pub(super) pool_key: String,
     pub(super) environment_id: String,
     pub(super) execution_mode: v1::RouteExecutionMode,
+    pub(super) effort_key: Option<String>,
     pub(super) quota_remaining_pct: Option<u8>,
     pub(super) quota_label: String,
     pub(super) env_badge: Option<String>,
@@ -88,13 +97,20 @@ impl RouteCandidate {
         }
     }
 
+    fn with_effort(&self, effort: Option<&str>) -> Self {
+        Self {
+            effort_key: effort.map(str::to_owned),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn to_route_target(&self) -> v1::RouteTarget {
         v1::RouteTarget {
             environment_id: self.environment_id.clone(),
             harness_key: self.harness_key.clone(),
             model_key: self.model_key.clone(),
             pool_key: self.pool_key.clone(),
-            effort_key: None,
+            effort_key: self.effort_key.clone(),
             execution_mode: Some(self.execution_mode as i32),
         }
     }
@@ -163,7 +179,11 @@ pub(super) fn clamped_route_picker_rect(layout: &LayoutRects) -> Rect {
 }
 
 /// Sizes the picker to its unfiltered list, growing upward, so rows are only cut when the window is too short.
-fn fitted_route_picker_rect(layout: &LayoutRects, routes: &[RouteCandidate]) -> Rect {
+fn fitted_route_picker_rect(
+    layout: &LayoutRects,
+    routes: &[RouteCandidate],
+    effort_h: f32,
+) -> Rect {
     let base = clamped_route_picker_rect(layout);
     let Some(last_child) = route_list_child_index(routes, routes.len().saturating_sub(1)) else {
         return base;
@@ -171,7 +191,7 @@ fn fitted_route_picker_rect(layout: &LayoutRects, routes: &[RouteCandidate]) -> 
     let labels = (last_child + 1 - routes.len()) as f32;
     let list_h = labels * LABEL_H + routes.len() as f32 * ROW_H + 2.0 * LIST_PAD;
     let borders = 2.0;
-    let wanted = HEADER_H + SEARCH_H + FOOTER_H + list_h + borders;
+    let wanted = HEADER_H + SEARCH_H + effort_h + FOOTER_H + list_h + borders;
     let available = base.bottom() - layout.chrome.bottom() - 12.0;
     let h = wanted.min(available).max(280.0);
     Rect::new(base.x, base.bottom() - h, base.w, h)
@@ -317,6 +337,14 @@ pub(super) fn build_route_candidates(
         });
 
         for model in models {
+            // The same model on another host is another route.
+            let route_key = if [snapshot.environment_id.as_str(), ""]
+                .contains(&model.host_environment_id.as_str())
+            {
+                model.model_key.clone()
+            } else {
+                format!("{}@{}", model.model_key, model.host_environment_id)
+            };
             let m_label = if model.label.is_empty() {
                 model.model_key.as_str()
             } else {
@@ -355,7 +383,7 @@ pub(super) fn build_route_candidates(
                 .to_ascii_lowercase();
                 if terms.iter().all(|t| haystack.contains(t.as_str())) {
                     out.push(RouteCandidate {
-                        id: format!("route-{h_key}-{}-none", model.model_key),
+                        id: format!("route-{h_key}-{route_key}-none"),
                         harness_key: h_key.to_owned(),
                         harness_label: h_label.to_owned(),
                         model_key: model.model_key.clone(),
@@ -365,6 +393,7 @@ pub(super) fn build_route_candidates(
                         pool_key: pool_key.to_owned(),
                         environment_id: env_id.to_owned(),
                         execution_mode,
+                        effort_key: None,
                         quota_remaining_pct: None,
                         quota_label: "No account linked".to_owned(),
                         env_badge: env_badge.clone(),
@@ -415,7 +444,7 @@ pub(super) fn build_route_candidates(
                 });
 
                 out.push(RouteCandidate {
-                    id: format!("route-{h_key}-{}-{acc_key}", model.model_key),
+                    id: format!("route-{h_key}-{route_key}-{acc_key}"),
                     harness_key: h_key.to_owned(),
                     harness_label: h_label.to_owned(),
                     model_key: model.model_key.clone(),
@@ -425,6 +454,7 @@ pub(super) fn build_route_candidates(
                     pool_key: pool_key.to_owned(),
                     environment_id: env_id.to_owned(),
                     execution_mode,
+                    effort_key: None,
                     quota_remaining_pct,
                     quota_label,
                     env_badge: env_badge.clone(),
@@ -639,6 +669,7 @@ pub(super) fn sync_route_picker_lifecycle(
         st.selected_index = 0;
         st.timing = HandoffTiming::AfterCurrentTurn;
         st.context_mode = initial_mode;
+        st.effort = None;
         st.open_gen = st.open_gen.wrapping_add(1);
         if let Some(child_ix) = route_list_child_index(&candidates, 0) {
             st.scroll_handle.scroll_to_item(child_ix);
@@ -679,6 +710,10 @@ pub(super) fn confirm_candidate(
         );
         return;
     }
+    if let Some(refusal) = effort::refusal(&session.snapshot, &candidate.to_route_target()) {
+        session.push_error_toast(refusal, None, cx);
+        return;
+    }
     let session_id = cx.entity_id();
     let input = route_picker_input(cx);
     input.update(cx, |i, cx| i.sync_external("", cx));
@@ -704,7 +739,7 @@ pub(super) fn confirm_candidate(
 
 fn confirm_selected_route(session: &mut DesktopSession, cx: &mut Context<DesktopSession>) {
     let session_id = cx.entity_id();
-    let (query, selected_idx, timing, context_mode) = {
+    let (query, selected_idx, timing, context_mode, effort) = {
         let store = cx.default_global::<OverlayUiStore>();
         let st = &store.sessions.entry(session_id).or_default().route_picker;
         (
@@ -712,11 +747,13 @@ fn confirm_selected_route(session: &mut DesktopSession, cx: &mut Context<Desktop
             st.selected_index,
             st.timing,
             st.context_mode,
+            st.effort.clone(),
         )
     };
     let (target_id, _) = target_agent_and_harness(session);
     let candidates = build_route_candidates(&session.snapshot, target_id.as_deref(), &query);
     if let Some(candidate) = candidates.get(selected_idx.min(candidates.len().saturating_sub(1))) {
-        confirm_candidate(session, candidate, timing, context_mode, cx);
+        let candidate = candidate.with_effort(effort.as_deref());
+        confirm_candidate(session, &candidate, timing, context_mode, cx);
     }
 }

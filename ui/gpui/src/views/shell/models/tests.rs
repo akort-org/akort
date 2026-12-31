@@ -13,7 +13,9 @@ use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::window_tests::scale::ScaleApp;
 use akort_ui_kit::theme::AgentState;
-use akort_ui_session::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::session::{
+    AgentTarget, DesktopSession, ManagementView, PanelTab, StopTarget,
+};
 use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, thread_id};
 
 fn open(cx: &mut TestAppContext) -> ScaleApp {
@@ -257,9 +259,14 @@ fn the_menu_model_follows_the_menu_and_its_thread(cx: &mut TestAppContext) {
     let opened = menu(&app, &ui).expect("the menu is open");
     assert_eq!(opened.mission_id, Some(mission_id(0)));
     assert_eq!(opened.thread_id, Some(thread_id(0)));
-    ui.stop_all_armed = true;
+    let target = app.session.read_with(&app.vcx, |s, cx| {
+        let now = cx.background_executor().now();
+        StopTarget::arm(&mission_id(0), &s.snapshot, now)
+    });
+    ui.stop = Some(target.expect("the thread is loaded"));
     let armed = menu(&app, &ui).expect("the menu is open");
-    assert!(armed.stop_armed && armed != opened);
+    assert_eq!(armed.stop_title.as_deref(), Some("Thread 0000"));
+    assert!(armed != opened);
     app.publish(|s| mission(s).pause_phase = Some(v1::PausePhase::Paused as i32));
     assert!(menu(&app, &ui).expect("the menu is open").paused);
 }

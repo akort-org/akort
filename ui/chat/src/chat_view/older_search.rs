@@ -6,6 +6,7 @@ use gpui::{AnyElement, App, Context, Entity, Role, SharedString, div, px};
 use super::jump::{show_message, take_jump};
 use super::registry;
 use super::view::ChatView;
+use crate::agent_chat::citations::QuotedPlace;
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
 use akort_ui_session::session::DesktopSession;
@@ -16,7 +17,7 @@ const PAGE_LIMIT: usize = 20;
 /// The search of one conversation for one message; it ends with the message on screen or with a `Miss`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Search {
-    item: SharedString,
+    place: QuotedPlace,
     /// Pages asked for so far.
     pages: usize,
     state: State,
@@ -42,9 +43,9 @@ enum Miss {
 }
 
 impl Search {
-    pub(super) fn new(item: SharedString) -> Self {
+    pub(super) fn new(place: QuotedPlace) -> Self {
         Self {
-            item,
+            place,
             pages: 0,
             state: State::Due,
         }
@@ -107,23 +108,28 @@ pub(crate) fn follow_citation(
     view: &Entity<ChatView>,
     cx: &mut Context<DesktopSession>,
 ) -> bool {
-    if let Some(item) = take_jump(thread_id, view, cx) {
-        view.update(cx, |view, _| view.search = Some(Search::new(item)));
+    if let Some(place) = take_jump(thread_id, view, cx) {
+        view.update(cx, |view, _| view.search = Some(Search::new(place)));
     }
     let running = view.read(cx).search.as_ref();
-    let Some(item) = running.filter(|s| s.is_running()).map(|s| s.item.clone()) else {
+    let Some(place) = running.filter(|s| s.is_running()).map(|s| s.place.clone()) else {
         return false;
     };
-    if show_message(thread_id, view, &item, cx) {
+    if show_message(thread_id, view, &place, cx) {
         view.update(cx, |view, _| view.search = None);
         return true;
     }
-    let status = session.older_status(thread_id);
+    let (status, item) = (session.older_status(thread_id), &place.item);
     let is_due = view.update(cx, |view, _| {
-        let window = view.rows().window();
-        let (loaded, is_hidden) = (window.len(), window.index_of(&item).is_some());
+        let rows = view.rows();
+        let (loaded, is_loaded) = (rows.window().len(), rows.window().index_of(item).is_some());
+        let is_hidden = rows.row_showing(item, place.offset).is_some();
         let search = view.search.as_mut()?;
-        let is_due = if is_hidden {
+        // A row that waits for the start of its reply shows soon, as text or as plain source.
+        let is_waiting = is_loaded && !is_hidden && status != OlderStatus::More;
+        let is_due = if is_waiting {
+            false
+        } else if is_hidden {
             search.state = State::Missed(Miss::Hidden);
             false
         } else {

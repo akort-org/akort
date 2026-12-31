@@ -2,6 +2,7 @@ use akort_client::v1;
 
 use super::*;
 
+mod drafts;
 mod receipts;
 mod scopes;
 

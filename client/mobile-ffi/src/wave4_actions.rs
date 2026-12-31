@@ -7,14 +7,15 @@ use crate::records::{
 };
 use crate::session::{MobileSession, thread_transcript_interest};
 use crate::wave4::{
-    MOBILE_CAPABILITY_KEYS, MobileAccountSourceInput, MobileAccountSourcesPage, MobileApplyTiming,
-    MobileArtifactBytes, MobileCapabilitySupport, MobileContextPolicy, MobileDesignGate,
-    MobileHandoffNotice, MobileLaneInspection, MobileMissionRoiSummary, MobileModelApprovalBinding,
-    MobileModelApprovalPolicy, MobileRef, MobileRouteTarget, MobileTabBindingsPage,
-    MobileThreadReadGranteeKind, MobileThreadReadGrantsPage, MobileTranscriptItem,
-    MobileUpdateApplyTarget, MobileUpdateDrainMode, MobileUpdatePolicy, MobileUpdateStatus,
-    capability_columns, project_account_source, project_design_gate, project_lane_inspection,
-    project_roi, project_transcript_item,
+    MOBILE_CAPABILITY_KEYS, MobileAccountSourceInput, MobileAccountSourceKind,
+    MobileAccountSourcesPage, MobileApplyTiming, MobileArtifactBytes, MobileCapabilitySupport,
+    MobileContextPolicy, MobileDesignGate, MobileHandoffNotice, MobileLaneInspection,
+    MobileMissionRoiSummary, MobileModelApprovalBinding, MobileModelApprovalPolicy, MobileRef,
+    MobileRouteTarget, MobileTabBindingsPage, MobileThreadReadGranteeKind,
+    MobileThreadReadGrantsPage, MobileTranscriptItem, MobileUpdateApplyTarget,
+    MobileUpdateDrainMode, MobileUpdatePolicy, MobileUpdateStatus, capability_columns,
+    project_account_source, project_design_gate, project_lane_inspection, project_roi,
+    project_transcript_item,
 };
 
 #[uniffi::export]
@@ -62,6 +63,13 @@ impl MobileSession {
         input: MobileAccountSourceInput,
     ) -> Result<MobileReceipt, MobileError> {
         self.ensure_online("add_account_source")?;
+        if is_claude_cliproxy_missing_client_key(&input) {
+            return Err(MobileError::InvalidArgument {
+                message:
+                    "Add this account on your computer. A phone cannot store its client API key."
+                        .to_owned(),
+            });
+        }
         self.receipt(self.store.add_account_source(input.into()))
     }
 
@@ -558,6 +566,15 @@ impl MobileSession {
         self.block(rpc)
             .and_then(|receipt| project_receipt(&receipt))
     }
+}
+
+fn is_claude_cliproxy_missing_client_key(input: &MobileAccountSourceInput) -> bool {
+    input.kind == MobileAccountSourceKind::CliProxy
+        && input.harness_key.trim().eq_ignore_ascii_case("claude")
+        && input
+            .client_key_ref
+            .as_deref()
+            .is_none_or(|r| r.trim().is_empty())
 }
 
 /// Classifies an error raised while streaming an opened artifact; the peer reports integrity faults as protocol errors.

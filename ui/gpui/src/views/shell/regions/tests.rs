@@ -39,6 +39,18 @@ pub(super) fn open(cx: &mut TestAppContext) -> ScaleApp {
     app
 }
 
+/// Opens the thread menu over whatever the window shows.
+pub(super) fn open_pause_menu(app: &mut ScaleApp) {
+    let shell_ui = app
+        .root
+        .read_with(&app.vcx, |root, _| root.shell_ui.clone());
+    shell_ui.update(&mut app.vcx, |ui, cx| {
+        ui.pause_menu_open = true;
+        cx.notify();
+    });
+    app.vcx.run_until_parked();
+}
+
 /// Everything the last frame painted that has an edge or a fill; the test text system paints no glyphs.
 pub(super) fn picture(app: &mut ScaleApp) -> Vec<Quad> {
     app.vcx.run_until_parked();

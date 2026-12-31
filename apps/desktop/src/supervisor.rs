@@ -194,6 +194,8 @@ pub trait SupervisorOps {
     fn now(&self) -> Instant;
     /// Whether the tray's Quit came after this process started.
     fn quit_requested(&self) -> bool;
+    /// Whether the owner lets agents run without a sandbox, as saved right now.
+    fn local_trust(&self) -> bool;
     /// Whose akortd answers, or answered last, at the endpoint.
     fn ownership(&self) -> Ownership;
     /// akortd answered; `own_child` when the one we started is still running.
@@ -405,11 +407,9 @@ impl<O: SupervisorOps> Supervisor<O> {
             }
             None => {
                 self.set(SupervisorState::Spawning);
-                // No opt-in is stored yet, so no host may run agents without a sandbox.
-                match self.ops.spawn_daemon(
-                    &self.program,
-                    &self.args.clone().with_local_trust(false).current(),
-                ) {
+                // Read at every start: the owner may have changed it since the last one.
+                let args = self.args.clone().with_local_trust(self.ops.local_trust());
+                match self.ops.spawn_daemon(&self.program, &args.current()) {
                     Ok(child) => {
                         self.child = Some(child);
                         self.set(SupervisorState::Starting);
@@ -602,6 +602,10 @@ impl SupervisorOps for SystemSupervisorOps {
 
     fn quit_requested(&self) -> bool {
         self.fence.quit_requested()
+    }
+
+    fn local_trust(&self) -> bool {
+        crate::local_trust_pref::load(&self.state_dir).0
     }
 
     fn ownership(&self) -> Ownership {

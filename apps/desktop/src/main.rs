@@ -6,6 +6,7 @@ mod background_pref;
 mod capture;
 mod cli;
 mod handoff;
+mod local_trust_pref;
 mod ownership;
 mod presence;
 mod quit_fence;
@@ -35,6 +36,7 @@ use gpui::{
 };
 
 use crate::background_pref::BackgroundPref;
+use crate::local_trust_pref::LocalTrustPref;
 use crate::ownership::Ownership;
 use crate::presence::Presence;
 use crate::quit_fence::QuitFence;
@@ -331,6 +333,8 @@ async fn open_backend(
             tracing::warn!("timed out reconciling persisted outbox intents");
         }
     }
+    // Restoring the outbox can still move messages, so drafts are read after it, and always.
+    store.load_drafts().await.map_err(|e| e.to_string())?;
     if may_mint_bridge_token
         && let Err(error) =
             supervisor::bootstrap_bridge_token_if_missing(&mode, state_dir, &store).await
@@ -410,9 +414,15 @@ fn run_app(
                 .screenshot
                 .is_none()
                 .then(|| WorkflowStagesPref::restore(&session, state_dir.clone(), cx));
-            let mut background = None;
+            let (mut background, mut local_trust) = (None, None);
             if let Some(attendance) = attendance {
                 background = Some(BackgroundPref::follow(&session, state_dir.clone(), cx));
+                if cfg!(target_os = "macos") {
+                    local_trust = Some(LocalTrustPref::follow(&session, state_dir.clone(), cx));
+                }
+                session.update(cx, |session, cx| {
+                    session.set_app_version(env!("CARGO_PKG_VERSION"), cx);
+                });
                 presence::follow(attendance.presence, session.clone(), cx);
                 end_with_watch(attendance.watch, attendance.fence, cx);
             }
@@ -459,6 +469,9 @@ fn run_app(
             let task = cx.open_window(options, move |window, cx| {
                 if let Some(background) = background {
                     background.reread_on_activation(&session, window, cx);
+                }
+                if let Some(local_trust) = local_trust {
+                    local_trust.reread_on_activation(&session, window, cx);
                 }
                 cx.new(|cx| RootView::new(session, window, cx))
             });

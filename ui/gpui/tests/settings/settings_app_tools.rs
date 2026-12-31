@@ -222,8 +222,8 @@ fn every_phase_offers_its_own_next_step(cx: &mut TestAppContext) {
         (
             Phase::Staged,
             "Update ready",
-            Some("apply-desktop"),
-            &["apply-daemon", "apply-hibernate", "check", "cancel"],
+            Some("apply"),
+            &["apply-hibernate", "check", "cancel"],
         ),
         (Phase::Draining, "Waiting for agents", None, &["cancel"]),
         (Phase::Applying, "Installing", None, &["cancel"]),
@@ -239,8 +239,7 @@ fn every_phase_offers_its_own_next_step(cx: &mut TestAppContext) {
         "refresh",
         "check",
         "stage",
-        "apply-desktop",
-        "apply-daemon",
+        "apply",
         "apply-hibernate",
         "cancel",
     ];
@@ -283,8 +282,7 @@ fn each_update_step_calls_its_rpc(cx: &mut TestAppContext) {
     let steps = [
         (Phase::Idle, "check", "check for update"),
         (Phase::Available, "stage", "stage update"),
-        (Phase::Staged, "apply-desktop", "apply update"),
-        (Phase::Staged, "apply-daemon", "apply update"),
+        (Phase::Staged, "apply", "apply update"),
         (Phase::Staged, "apply-hibernate", "apply update"),
         (Phase::Staged, "cancel", "cancel update"),
     ];
@@ -464,8 +462,7 @@ fn nothing_is_cut_off_at_620(cx: &mut TestAppContext) {
         status.available = Some(candidate("9.10.0"));
     });
     for id in [
-        "apply-desktop",
-        "apply-daemon",
+        "apply",
         "apply-hibernate",
         "stage",
         "check",

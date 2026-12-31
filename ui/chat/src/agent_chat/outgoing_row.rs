@@ -42,14 +42,12 @@ pub(crate) fn render_outgoing_row(
         bump,
         cx,
     );
-    let files = (!message.attachments.is_empty()).then(|| {
-        let names: Vec<&str> = message
-            .attachments
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect();
-        message::inset(small_text(bump, theme::MUTED, names.join(", ")).truncate())
-    });
+    let files = message.attachments.iter().map(|a| a.name.as_str());
+    let names: Vec<&str> = files
+        .chain(message.lost_files.iter().map(String::as_str))
+        .collect();
+    let files = (!names.is_empty())
+        .then(|| message::inset(small_text(bump, theme::MUTED, names.join(", ")).truncate()));
     div()
         .id(SharedString::from(key.clone()))
         .debug_selector(|| key)
@@ -58,7 +56,7 @@ pub(crate) fn render_outgoing_row(
         .w_full()
         .min_w_0()
         .gap(px(4.0))
-        .child(body)
+        .children(body)
         .children(files)
         .child(message::inset(render_status(session, message, bump, cx)))
         .into_any_element()
@@ -78,7 +76,8 @@ fn render_status(
         OutgoingPhase::Sending => return small_text(bump, theme::TERTIARY, "Sending…"),
         OutgoingPhase::AwaitingReply => return small_text(bump, theme::MUTED, "No reply yet"),
         OutgoingPhase::Sent => return small_text(bump, theme::TERTIARY, "Sent"),
-        OutgoingPhase::Failed(reason) => reason,
+        OutgoingPhase::Failed(reason) => format!("Not sent: {reason}"),
+        OutgoingPhase::Unsent => "This message was not sent".to_owned(),
     };
     let (put_back, dismiss) = (message.request_id.clone(), message.request_id.clone());
     div()
@@ -88,7 +87,7 @@ fn render_status(
         .items_center()
         .min_w_0()
         .gap(px(6.0))
-        .child(small_text(bump, theme::DANGER, format!("Not sent: {reason}")).min_w_0())
+        .child(small_text(bump, theme::DANGER, reason).min_w_0())
         .child(
             components::ghost_button(
                 SharedString::from(format!("outgoing-put-back-{put_back}")),

@@ -164,7 +164,7 @@ fn a_scope_that_only_holds_a_skipped_setup_survives_reopen_until_it_is_cleared()
 #[test]
 fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
     let dir = TempDir::new("storage-before-setup");
-    let old = br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":7}],"intents":[],"identities":[]}]}"#;
+    let old = br#"{"schema_version":3,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":7}],"intents":[],"identities":[],"drafts":[],"sending":[],"handed_over":[]}]}"#;
     std::fs::write(dir.path().join(DEVICE_STORAGE_FILE), old).unwrap();
     let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
     let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
@@ -272,7 +272,7 @@ fn malformed_or_oversized_activity_marks_are_refused_and_preserved_across_other_
 
     for (name, marks_json) in cases {
         let raw = format!(
-            "{{\"schema_version\":2,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[{{\"client_request_id\":\"req-1\",\"method\":\"send\",\"payload_hex\":\"0102\"}}],\"identities\":[{{\"client_request_id\":\"req-1\",\"identity\":\"first-use\"}}],\"setup_skipped\":true,\"activity_marks\":{marks_json}}}]}}"
+            "{{\"schema_version\":3,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[{{\"client_request_id\":\"req-1\",\"method\":\"send\",\"payload_hex\":\"0102\"}}],\"identities\":[{{\"client_request_id\":\"req-1\",\"identity\":\"first-use\"}}],\"drafts\":[],\"sending\":[],\"handed_over\":[],\"setup_skipped\":true,\"activity_marks\":{marks_json}}}]}}"
         );
         let dir = TempDir::new(&format!("storage-bad-marks-{name}"));
         let path = dir.path().join(DEVICE_STORAGE_FILE);
@@ -461,14 +461,14 @@ fn atomic_write_enforces_0600_perms_and_leaves_no_temp_files() {
 #[test]
 fn corrupt_or_truncated_json_fails_closed_without_overwriting() {
     let cases: &[(&str, &[u8])] = &[
-        ("truncated", b"{\"schema_version\":2,\"scopes\":["),
+        ("truncated", b"{\"schema_version\":3,\"scopes\":["),
         ("bad_version", b"{\"schema_version\":99,\"scopes\":[]}"),
-        ("bad_hex", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"zz\"}],\"identities\":[]}]}"),
-        ("odd_hex", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"abc\"}],\"identities\":[]}]}"),
-        ("bad_setup_skipped", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[],\"setup_skipped\":1}]}"),
-        ("missing_identities", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]}]}"),
+        ("bad_hex", b"{\"schema_version\":3,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"zz\"}],\"identities\":[],\"drafts\":[],\"sending\":[],\"handed_over\":[]}]}"),
+        ("odd_hex", b"{\"schema_version\":3,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"abc\"}],\"identities\":[],\"drafts\":[],\"sending\":[],\"handed_over\":[]}]}"),
+        ("bad_setup_skipped", b"{\"schema_version\":3,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[],\"drafts\":[],\"sending\":[],\"handed_over\":[],\"setup_skipped\":1}]}"),
+        ("missing_identities", b"{\"schema_version\":3,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]}]}"),
         ("non_utf8", &[0xff, 0xfe, 0x00]),
-        ("duplicate_scope", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[]},{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[]}]}"),
+        ("duplicate_scope", b"{\"schema_version\":3,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[],\"drafts\":[],\"sending\":[],\"handed_over\":[]},{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[],\"drafts\":[],\"sending\":[],\"handed_over\":[]}]}"),
     ];
     for (name, bytes) in cases {
         let dir = TempDir::new(&format!("storage-corrupt-{name}"));
@@ -506,7 +506,7 @@ fn symlink_target_and_symlink_parent_are_refused() {
 
     let dir = TempDir::new("storage-symlink");
     let real_file = dir.path().join("outside.json");
-    std::fs::write(&real_file, b"{\"schema_version\":2,\"scopes\":[]}").unwrap();
+    std::fs::write(&real_file, b"{\"schema_version\":3,\"scopes\":[]}").unwrap();
     let linked_target = dir.path().join(DEVICE_STORAGE_FILE);
     symlink(&real_file, &linked_target).unwrap();
     assert!(FileDeviceStorage::in_state_dir(dir.path()).is_err());

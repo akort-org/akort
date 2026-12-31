@@ -275,7 +275,19 @@ fn build_new_account_source_validates_daemon_rules_without_echoing_secrets() {
         Some("keychain:akort/account/claude/src-proxy/api-key")
     );
     assert_eq!(proxy.home_path, None);
+    assert_eq!(
+        proxy.client_key_ref.as_deref(),
+        Some("vault:akort/account/claude/src-proxy/client-key/a")
+    );
     assert!(akort_client::Command::add_account_source(None, proxy.clone()).is_ok());
+    let mut one_key = valid_cliproxy_draft("src-proxy", "proxy-up");
+    one_key.client_key_ref = None;
+    assert_eq!(
+        build_new_account_source(&one_key, 1),
+        Err("Paste the client API key first.".to_owned())
+    );
+    one_key.harness_key = "codex".to_owned();
+    assert!(build_new_account_source(&one_key, 1).is_ok());
 
     let custom = build_new_account_source(&valid_custom_draft("src-custom", "custom-up"), 2)
         .expect("valid custom source");

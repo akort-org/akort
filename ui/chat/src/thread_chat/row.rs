@@ -6,8 +6,8 @@ use gpui::{AnyElement, Context, Entity, WindowId, div, prelude::*, px};
 
 use crate::agent_chat::citations::TranscriptCitationUiState;
 use crate::agent_chat::message::{self, TurnScope};
-use crate::agent_chat::{self, media, rows};
-use crate::chat_view::ChatView;
+use crate::agent_chat::{self, media, rows, tool_detail};
+use crate::chat_view::{ChatView, RowScope};
 use crate::coordinator::resolve_composer_target;
 use crate::v1::{self, transcript_item::Body};
 use akort_ui_kit::theme;
@@ -30,6 +30,8 @@ pub(crate) struct RowContext<'a> {
     pub(crate) window_id: Option<WindowId>,
     /// Keeps the selection and the sideways scroll of code.
     pub(crate) view: &'a Entity<ChatView>,
+    /// `None` for an item that is drawn outside of the conversation's rows.
+    pub(crate) row: Option<&'a RowScope>,
     pub(crate) bump: f32,
 }
 
@@ -49,6 +51,15 @@ impl<'a> RowContext<'a> {
             thread_id: self.thread_id,
             window_id: self.window_id,
             view: self.view,
+            row: self.row,
+        }
+    }
+
+    /// The agent whose thread the items belong to.
+    pub(crate) fn target(&self) -> Cow<'a, AgentTarget> {
+        match self.surface {
+            RowSurface::Agent(target) => Cow::Borrowed(target),
+            RowSurface::Coordinator(id) => Cow::Owned(resolve_composer_target(self.session, id)),
         }
     }
 
@@ -108,8 +119,8 @@ impl<'a> RowContext<'a> {
                 &time,
                 bump,
                 cx,
-            ),
-            Body::Tool(tool) => rows::render_tool_item(tool, &time, bump),
+            )?,
+            Body::Tool(tool) => rows::render_tool_item(self, key, item, tool, &time, cx),
             Body::Spawn(notice) => match self.surface {
                 RowSurface::Agent(_) => {
                     rows::render_spawn_item(session, notice, key, bump, self.window_id, cx)
@@ -138,18 +149,15 @@ impl<'a> RowContext<'a> {
         item: &v1::TranscriptItem,
         cx: &mut Context<DesktopSession>,
     ) -> Option<AnyElement> {
+        let item = tool_detail::without_output(item);
         // Most rows have none, and the Coordinator's target takes lookups.
         if item.attachments.is_empty() {
             return None;
         }
-        let target = match self.surface {
-            RowSurface::Agent(target) => Cow::Borrowed(target),
-            RowSurface::Coordinator(id) => Cow::Owned(resolve_composer_target(self.session, id)),
-        };
         media::render_item_attachments_for_window(
             self.session,
-            &target,
-            item,
+            &self.target(),
+            &item,
             key,
             self.bump,
             self.window_id,

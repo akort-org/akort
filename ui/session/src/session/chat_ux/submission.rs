@@ -12,8 +12,8 @@ use super::super::{
     AgentTarget, DesktopSession, ReceiptOutcome, StagedHandoff, classify_receipt, failures::Failure,
 };
 use super::follow::Retry;
-use super::outgoing::OutgoingExtras;
 use super::request::{Delivery, MessageRequest, RouteSwitch};
+use super::saving::ComposedMessage;
 use super::settlement::{self, Delivered, Outcome};
 use crate::composer::delivery::{self, TurnState};
 use crate::v1;
@@ -111,8 +111,8 @@ impl SubmissionStatus {
 pub(crate) struct ComposerSubmission {
     guard: SubmissionGuard,
     pub(crate) request_id: String,
-    /// Text the composer keeps until the request is accepted; `publish_outgoing` takes it out at once.
-    pub(super) draft: Option<String>,
+    /// Set for a command without a message: the draft it is, which goes once the host accepted it.
+    clears: Option<u64>,
     /// The turn a Restart or Steer of this message acts on.
     turn: TurnState,
     was_running: bool,
@@ -122,6 +122,12 @@ pub(crate) struct ComposerSubmission {
 impl ComposerSubmission {
     pub(crate) fn thread_id(&self) -> &str {
         &self.guard.thread_id
+    }
+
+    /// The composer keeps its command until that is accepted, and for good if it changed since `generation`.
+    pub(super) fn clearing(mut self, generation: u64) -> Self {
+        self.clears = Some(generation);
+        self
     }
 }
 
@@ -265,14 +271,18 @@ impl DesktopSession {
         );
     }
 
-    /// Claims `thread_id` for one send of `draft`; while an earlier one is unanswered, that one is retried.
+    /// Claims `thread_id` for one send; while an earlier one is unanswered, that one is retried.
     pub(crate) fn begin_submission(
         &mut self,
         thread_id: &str,
-        draft: String,
         cx: &mut Context<Self>,
     ) -> Option<ComposerSubmission> {
         if self.retry_unanswered(thread_id, cx) {
+            return None;
+        }
+        // A message on its way back would otherwise be saved twice, in the draft and as sent.
+        if self.draft_book.is_moving(thread_id) && !is_submitting(thread_id, cx) {
+            self.push_info_toast("Still putting a message back…", None, cx);
             return None;
         }
         let Some(guard) = SubmissionGuard::acquire(thread_id, cx) else {
@@ -284,7 +294,7 @@ impl DesktopSession {
         Some(ComposerSubmission {
             guard,
             request_id: akort_proto::new_request_id(),
-            draft: Some(draft),
+            clears: None,
             turn: self.restart_turn(thread_id),
             was_running: self.is_thread_running(thread_id),
             selection,
@@ -375,11 +385,28 @@ impl DesktopSession {
         } else {
             None
         };
-        let draft = self.expected_draft_snapshot(thread_id, text);
-        let Some(mut submission) = self.begin_submission(thread_id, draft, cx) else {
+        let Some(submission) = self.begin_submission(thread_id, cx) else {
             return;
         };
-        self.publish_outgoing(&mut submission, body.clone(), OutgoingExtras::default(), cx);
+        self.show_as_draft(thread_id, text, cx);
+        let message = ComposedMessage::text_only(self.thread_draft(thread_id), body.clone());
+        self.save_then_send(
+            submission,
+            message,
+            cx,
+            move |session, submission, _, cx| {
+                session.launch_pane_message(submission, body, turn_id, cx);
+            },
+        );
+    }
+
+    fn launch_pane_message(
+        &mut self,
+        submission: ComposerSubmission,
+        body: String,
+        turn_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let outgoing = match turn_id {
             Some(turn_id) => Outgoing {
                 label: "steer",
@@ -399,7 +426,7 @@ impl DesktopSession {
                 label: "send",
                 body,
                 delivery: Delivery::send_or_queue(),
-                handoff: self.take_handoff_for(thread_id),
+                handoff: self.take_handoff_for(submission.thread_id()),
                 accepted_notice: None,
             },
         };
@@ -566,8 +593,8 @@ impl DesktopSession {
         if let Some(selection) = &submission.selection {
             delivery::consume_selection(thread_id, selection, cx);
         }
-        if let Some(draft) = &submission.draft {
-            self.clear_sent_draft(thread_id, draft, cx);
+        if let Some(generation) = submission.clears {
+            self.clear_accepted_command(thread_id, generation, cx);
         }
         self.accept_outgoing(&submission.request_id, receipt.clone(), cx);
     }

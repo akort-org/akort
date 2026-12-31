@@ -163,7 +163,9 @@ impl Scale {
             (0..self.threads)
                 .map(|thread| {
                     let mission = v1::Mission {
-                        r#ref: row_ref("missions", &mission_id(thread)),
+                        // Every thread of a real host has a revision, and Stop needs one.
+                        r#ref: row_ref("missions", &mission_id(thread))
+                            .map(|r| v1::Ref { revision: 1, ..r }),
                         project_id: format!("proj-{:03}", thread % self.projects),
                         root_id: coordinator_id(thread),
                         title: format!("Thread {thread:04}"),

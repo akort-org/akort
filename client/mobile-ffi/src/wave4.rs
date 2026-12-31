@@ -250,6 +250,7 @@ pub struct MobileAccountSourceInput {
     pub refresh_owner: MobileAccountRefreshOwner,
     pub home_path: Option<String>,
     pub generation: u64,
+    pub client_key_ref: Option<String>,
 }
 
 pub(crate) const ACCOUNT_SOURCE_REF_KIND: &str = "account_sources";
@@ -274,7 +275,7 @@ impl From<MobileAccountSourceInput> for v1::AccountSource {
             refresh_owner: Some(v1::AccountRefreshOwner::from(input.refresh_owner) as i32),
             home_path: input.home_path,
             generation: input.generation,
-            client_key_ref: None,
+            client_key_ref: input.client_key_ref,
         }
     }
 }

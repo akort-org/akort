@@ -29,6 +29,9 @@ pub struct InterceptState {
     pub approvals: Mutex<Vec<v1::ApproveDesignRequest>>,
     pub revisions: Mutex<Vec<v1::ReviseDesignRequest>>,
     pub waivers: Mutex<Vec<v1::WaiveDesignGateRequest>>,
+    pub attaches: Mutex<Vec<v1::AttachDesignRequest>>,
+    /// Refuses to list the steps that need a design.
+    pub refuse_gates: AtomicBool,
     pub messages: AtomicUsize,
     pub refuse_messages: AtomicBool,
     /// Answers change requests itself; the shadow backend has no such design.
@@ -175,6 +178,22 @@ macro_rules! delegate_client {
                 self.inner.waive_design_gate(request)
             }
 
+            fn attach_design(&self, request: v1::AttachDesignRequest) -> Rpc<v1::Receipt> {
+                self.state.attaches.lock().push(request.clone());
+                self.inner.attach_design(request)
+            }
+
+            fn list_design_gates(
+                &self,
+                request: v1::ListDesignGatesRequest,
+            ) -> Rpc<v1::ListDesignGatesResponse> {
+                if self.state.refuse_gates.load(Ordering::SeqCst) {
+                    let refused = ClientError::OwnerOnly("not for this device".to_owned());
+                    return Box::pin(async { Err(refused) });
+                }
+                self.inner.list_design_gates(request)
+            }
+
             fn render_design_preview(
                 &self,
                 request: v1::RenderDesignPreviewRequest,
@@ -294,7 +313,6 @@ delegate_client! {
     compact_plan(CompactPlanRequest) -> Receipt;
     update_scope(UpdateScopeRequest) -> Receipt;
     adopt_agent(AdoptAgentRequest) -> Receipt;
-    attach_design(AttachDesignRequest) -> Receipt;
     get_design_gate(Target) -> DesignGate;
     list_prs(ListPrsRequest) -> ListPrsResponse;
     list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse;

@@ -192,10 +192,8 @@ fn render_staged_chip(
                         theme::size::MONO_COUNTER + bump - 1.0,
                         theme::MUTED,
                         format!(
-                            "{} · {}×{} · {}",
-                            attachment.format.label(),
-                            attachment.width,
-                            attachment.height,
+                            "{} · {}",
+                            attachment.kind.summary(),
                             format_staged_byte_size(attachment.byte_size)
                         ),
                     )

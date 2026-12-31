@@ -479,7 +479,7 @@ fn node_badges_and_card_borders_cover_wave4_states() {
             .iter()
             .find(|b| b.kind == PlanBadgeKind::DesignGate)
             .map(|b| b.label.as_str()),
-        Some("Design · Pending")
+        Some("Design to review, optional")
     );
 
     // Without dirty snapshot the adoption badge omits the dirty suffix.

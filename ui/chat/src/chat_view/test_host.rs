@@ -12,7 +12,7 @@ use gpui::{
 use super::model::{ChatModel, ChatStyle};
 use super::registry::Surface;
 use super::rows::{ChatRows, RowId};
-use super::test_rows::{THREAD, TestThread, id, text};
+use super::test_rows::{THREAD, TestThread, text};
 use super::view::{ChatView, RowScope, Tail};
 use crate::v1::{self, transcript_item::Body};
 
@@ -225,7 +225,12 @@ impl Screen {
 
     /// The messages in the viewport, top to bottom, each with the y of its content.
     pub(super) fn visible(&mut self) -> Vec<(String, Pixels)> {
-        let ids: Vec<String> = self.thread.ordinals.iter().map(|o| id(*o)).collect();
+        let ids: Vec<String> = self
+            .thread
+            .ordinals
+            .iter()
+            .map(|o| (self.thread.name)(*o))
+            .collect();
         let mut rows: Vec<(String, Pixels)> = ids
             .into_iter()
             .filter_map(|id| Some((id.clone(), self.y(&id)?)))

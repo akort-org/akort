@@ -3,7 +3,7 @@
 use super::frame::quota_color;
 use super::provider::named;
 use super::*;
-use akort_ui_kit::components::{Tone, switch};
+use akort_ui_kit::components::{Tone, switch, switch_locked};
 use akort_ui_kit::format::shorten_home_path;
 
 /// Outcome of the last CLI sign-in, shown until dismissed.
@@ -214,14 +214,18 @@ fn render_source(
         next.enabled = !next.enabled;
         next
     });
-    let toggle = named(format!("source-toggle-{source_id}"), |id| {
-        switch(id, source.enabled)
-    })
-    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-        if let Some(next) = toggled.clone() {
-            s.update_account_source(next, cx);
+    let own = cx.entity_id();
+    let locked = stored.and_then(|stored| key_repair::lock_reason(own, stored, cx));
+    let toggle = named(format!("source-toggle-{source_id}"), |id| match locked {
+        Some(reason) => switch_locked(id, source.enabled, reason),
+        None => {
+            switch(id, source.enabled).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if let Some(next) = toggled.clone() {
+                    s.update_account_source(next, cx);
+                }
+            }))
         }
-    }));
+    });
     let top = row()
         .gap(px(10.0))
         .child(handle)

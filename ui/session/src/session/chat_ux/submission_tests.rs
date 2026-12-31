@@ -47,7 +47,7 @@ fn restart_submitted_for_a_turn_that_ended_during_uploads_is_queued(cx: &mut gpu
     let (rt, store, session) = running_coordinator(cx);
     let submission = session.update(cx, |s, cx| {
         let submission = s
-            .begin_submission(THREAD_COORDINATOR, "again".to_owned(), cx)
+            .begin_submission(THREAD_COORDINATOR, cx)
             .expect("free thread");
         for mode in [Mode::Restart, Mode::Queue] {
             assert_eq!(s.mode_at_dispatch(&submission, mode, cx), mode);

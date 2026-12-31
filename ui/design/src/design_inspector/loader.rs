@@ -7,8 +7,8 @@ use std::time::Duration;
 use akort_design::ir::CapabilityDiagnostic;
 use akort_design::{DesignLimits, ErrorCode, NodeId};
 use akort_design_host::{
-    ArtboardPicture, DesignBundle, DesignHostError, DesignJobs, DesignStage, StageMode,
-    StagedDocument, scratch_outside,
+    ArtboardPicture, CheckItem, DesignBundle, DesignHostError, DesignJobs, DesignStage, StageMode,
+    StagedDocument, check_items, scratch_outside,
 };
 
 use super::scene::DesignScene;
@@ -160,6 +160,20 @@ pub struct FirstPicture {
     pub result: Result<ArtboardPicture, DesignLoadError>,
 }
 
+/// What the engine says about a whole design; either half can fail without the other.
+#[derive(Debug, Clone)]
+pub struct DocumentReport {
+    /// Library parts, tokens, styles and reduced images that the design names but does not hold.
+    pub notes: Result<Vec<CapabilityDiagnostic>, DesignLoadError>,
+    pub checks: Result<Vec<CheckItem>, DesignLoadError>,
+}
+
+impl DocumentReport {
+    pub fn is_whole(&self) -> bool {
+        self.notes.is_ok() && self.checks.is_ok()
+    }
+}
+
 /// The document is first, because it reads its assets from the folder that the stage deletes.
 struct StagedDesign {
     document: StagedDocument,
@@ -217,26 +231,29 @@ impl LoadedDesign {
         }
     }
 
-    /// Library parts, tokens, styles and reduced images that the design names but does not hold.
+    /// Runs the checks and collects the notes on the whole design.
     ///
-    /// They depend neither on the size nor on what is visible, so a tiny render tells them. Must run on the session's tokio runtime.
-    pub fn document_notes(
+    /// The notes depend neither on the size nor on what is visible, so a tiny render tells them. Must run on the session's tokio runtime.
+    pub fn document_report(
         &self,
-    ) -> impl Future<Output = Result<Vec<CapabilityDiagnostic>, DesignLoadError>> + Send + use<>
-    {
+    ) -> impl Future<Output = Result<DocumentReport, DesignLoadError>> + Send + use<> {
         let staged = Arc::clone(&self.staged);
         let artboard = self.scene.artboards.first().map(|board| board.id.clone());
         async move {
             let key = staged.sha256.clone();
             let job = move || {
                 let edge = Some(DOCUMENT_NOTES_EDGE);
-                let mut notes = staged
-                    .stage
-                    .render(artboard.as_deref(), 1.0, edge)?
-                    .output
-                    .diagnostics;
-                notes.retain(|note| DOCUMENT_CODES.contains(&note.code.as_str()));
-                Ok(notes)
+                let drawn = staged.stage.render(artboard.as_deref(), 1.0, edge);
+                let notes = drawn.map(|drawn| {
+                    let mut notes = drawn.output.diagnostics;
+                    notes.retain(|note| DOCUMENT_CODES.contains(&note.code.as_str()));
+                    notes
+                });
+                let checks = staged.stage.check().map(|report| check_items(&report));
+                Ok(DocumentReport {
+                    notes: notes.map_err(DesignLoadError::from),
+                    checks: checks.map_err(DesignLoadError::from),
+                })
             };
             Ok(JOBS.run(key, job).await?)
         }

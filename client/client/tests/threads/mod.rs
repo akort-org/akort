@@ -4,6 +4,7 @@ mod busy_host_load;
 #[path = "publishing/client.rs"]
 pub(crate) mod client;
 mod cursors;
+mod drafts;
 #[path = "hot_tail/events.rs"]
 pub(crate) mod events;
 mod history;

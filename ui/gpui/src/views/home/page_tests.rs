@@ -1,7 +1,6 @@
 //! What the page tells the session about its cards, its project filter, and Stop's first click.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui::{
     ClickEvent, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
@@ -10,11 +9,11 @@ use gpui::{
 
 use super::{page_state, work};
 use crate::v1;
-use crate::views::command_center::arming::STOP_WAITS;
 use crate::window_tests::scale::ScaleApp;
+use akort_client::StoreSnapshot;
 use akort_client::shadow::atlas::MISSION_LIVE;
 use akort_ui_session::command_center::Action;
-use akort_ui_session::session::{CommandCenterView, ManagementView};
+use akort_ui_session::session::{CommandCenterView, ManagementView, STOP_WAITS};
 use akort_ui_session::test_support::scale::{Scale, mission_id};
 use akort_ui_session::test_support::{shadow_session, wait_until};
 
@@ -125,7 +124,7 @@ fn the_first_click_on_stop_ends_with_time_and_with_any_key(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn stop_is_sent_once_and_only_for_the_work_that_was_shown(cx: &mut TestAppContext) {
+fn stop_is_sent_once_also_when_the_thread_changed_between_the_clicks(cx: &mut TestAppContext) {
     let (rt, store, session) = shadow_session(cx);
     wait_until(cx, &rt, &session, |s| {
         s.snapshot.missions.contains_key(MISSION_LIVE)
@@ -149,36 +148,20 @@ fn stop_is_sent_once_and_only_for_the_work_that_was_shown(cx: &mut TestAppContex
         })
         .count()
     };
-    let revision = || {
-        let mission = store.snapshot().missions[MISSION_LIVE].clone();
-        mission.r#ref.map(|r| r.revision)
+    let revision = |s: &StoreSnapshot| {
+        let mission = s.missions[MISSION_LIVE].r#ref.as_ref();
+        mission.map(|r| r.revision)
     };
 
     click(vcx);
-    let shown = revision();
+    assert_eq!(stops(), 0, "the first click only arms");
+    let shown = revision(&store.snapshot());
     rt.block_on(store.pause_tree(MISSION_LIVE)).expect("pauses");
-    let changed = store.wait_for(move |s| {
-        let mission = &s.missions[MISSION_LIVE];
-        mission.r#ref.as_ref().map(|r| r.revision) != shown
-    });
-    rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), changed).await })
-        .expect("in time")
-        .expect("the store is open");
+    wait_until(vcx, &rt, &session, |s| revision(&s.snapshot) != shown);
     click(vcx);
-    assert_eq!(
-        stops(),
-        0,
-        "the thread has changed, though the session has not seen it"
-    );
-
-    let store_revision = store.snapshot().revision;
-    wait_until(vcx, &rt, &session, |s| {
-        s.snapshot.revision >= store_revision
-    });
+    assert_eq!(stops(), 1, "whether it still may is for the host to say");
     click(vcx);
-    assert_eq!(stops(), 0, "Stop was back at its first step");
-    click(vcx);
-    assert_eq!(stops(), 1);
+    assert_eq!(stops(), 1, "Stop was back at its first step");
 }
 
 #[gpui::test]

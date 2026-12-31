@@ -7,6 +7,7 @@ use gpui::{
     IntoElement, MouseButton, ParentElement, StatefulInteractiveElement, div, px,
 };
 
+use super::effort_row::{offers_effort, render_effort_row};
 use super::*;
 use crate::views::overlays::{AutoFocusSlot, auto_focus_hook, footer_hint, overlay_keycap};
 use akort_ui_kit::components;
@@ -34,7 +35,7 @@ pub(in crate::views::overlays) fn render_route_picker(
         .map(|a| a.title.clone())
         .unwrap_or_else(|| "Active agent".to_owned());
 
-    let (query, raw_selected, timing, context_mode, open_gen, scroll_handle) = {
+    let (query, raw_selected, timing, context_mode, effort, open_gen, scroll_handle) = {
         let store = cx.default_global::<OverlayUiStore>();
         let st = &store.sessions.entry(session_id).or_default().route_picker;
         (
@@ -42,20 +43,40 @@ pub(in crate::views::overlays) fn render_route_picker(
             st.selected_index,
             st.timing,
             st.context_mode,
+            st.effort.clone(),
             st.open_gen,
             st.scroll_handle.clone(),
         )
     };
 
     let all_routes = build_route_candidates(&session.snapshot, target_id.as_deref(), "");
-    let rect = fitted_route_picker_rect(layout, &all_routes);
+    let has_effort = effort.is_some() || offers_effort(&session.snapshot, &all_routes);
+    let effort_h = if has_effort { EFFORT_H } else { 0.0 };
+    let rect = fitted_route_picker_rect(layout, &all_routes, effort_h);
     let candidates = build_route_candidates(&session.snapshot, target_id.as_deref(), &query);
     let selected_idx = if candidates.is_empty() {
         0
     } else {
         raw_selected.min(candidates.len() - 1)
     };
-    let selected_candidate = candidates.get(selected_idx).cloned();
+    let selected_candidate = candidates
+        .get(selected_idx)
+        .map(|candidate| candidate.with_effort(effort.as_deref()));
+    let effort_refusal = selected_candidate
+        .as_ref()
+        .and_then(|cand| effort::refusal(&session.snapshot, &cand.to_route_target()));
+    let effort_row = has_effort.then(|| {
+        let route = selected_candidate
+            .as_ref()
+            .map(RouteCandidate::to_route_target);
+        render_effort_row(
+            &session.snapshot,
+            route.as_ref(),
+            effort.as_deref(),
+            bump,
+            cx,
+        )
+    });
 
     let header = div()
         .flex()
@@ -161,12 +182,10 @@ pub(in crate::views::overlays) fn render_route_picker(
                     let next_mode =
                         default_context_mode(&cur_harness_for_click, &cand_for_click.harness_key);
                     if was_selected {
-                        let (cur_timing, cur_mode) = {
-                            let store = cx.default_global::<OverlayUiStore>();
-                            let st = &store.sessions.entry(session_id).or_default().route_picker;
-                            (st.timing, st.context_mode)
-                        };
-                        confirm_candidate(s, &cand_for_click, cur_timing, cur_mode, cx);
+                        let st = picker_state(session_id, cx);
+                        let (cur_timing, cur_mode) = (st.timing, st.context_mode);
+                        let candidate = cand_for_click.with_effort(st.effort.as_deref());
+                        confirm_candidate(s, &candidate, cur_timing, cur_mode, cx);
                     } else {
                         let store = cx.default_global::<OverlayUiStore>();
                         let st = &mut store.sessions.entry(session_id).or_default().route_picker;
@@ -293,7 +312,16 @@ pub(in crate::views::overlays) fn render_route_picker(
                         ),
                 )
                 .child(if let Some(cand) = selected_candidate {
-                    if cand.selectable {
+                    if let Some(refusal) = effort_refusal {
+                        components::disabled_cta(
+                            "route-picker-confirm-effort",
+                            confirm_label,
+                            refusal,
+                        )
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .into_any_element()
+                    } else if cand.selectable {
                         components::primary_button("route-picker-confirm", confirm_label)
                             .h(px(28.0))
                             .px(px(12.0))
@@ -337,6 +365,7 @@ pub(in crate::views::overlays) fn render_route_picker(
         .child(header)
         .child(search_bar)
         .child(list)
+        .children(effort_row)
         .child(controls_band);
 
     let card_body = if cx.reduce_motion() {
@@ -474,9 +503,9 @@ fn render_route_row(
     }
 }
 
-fn segment_button(
-    id: &'static str,
-    label: &'static str,
+pub(super) fn segment_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
     active: bool,
     bump: f32,
 ) -> gpui::Stateful<gpui::Div> {
@@ -485,7 +514,7 @@ fn segment_button(
         .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
 }
 
-fn picker_state(session_id: EntityId, cx: &mut App) -> &mut RoutePickerState {
+pub(super) fn picker_state(session_id: EntityId, cx: &mut App) -> &mut RoutePickerState {
     &mut cx
         .default_global::<OverlayUiStore>()
         .sessions

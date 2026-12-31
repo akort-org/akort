@@ -101,7 +101,7 @@ pub(crate) fn outbound_text(draft: &str) -> String {
     join_draft(&markers, body.trim())
 }
 
-/// The complete draft for what the input shows, verbatim: receipts compare it, `outbound_text` sends it.
+/// The complete draft for what the input shows, verbatim; `outbound_text` is what is sent.
 #[doc(hidden)]
 pub fn full_draft(session: &DesktopSession, thread_id: &str, input_text: &str) -> String {
     let draft = session.thread_draft(thread_id);

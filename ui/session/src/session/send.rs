@@ -1,9 +1,9 @@
-//! Steering a queued item, stopping thread turns and uploading artifacts.
+//! Steering a queued item and uploading artifacts.
 
-use akort_client::{Command, Rpc};
+use akort_client::Rpc;
 use gpui::Context;
 
-use super::{AgentTarget, DesktopSession, agent, failures::Failure};
+use super::{AgentTarget, DesktopSession, failures::Failure};
 use crate::v1;
 
 impl DesktopSession {
@@ -36,24 +36,6 @@ impl DesktopSession {
             cx,
             |_, _, _| {},
         );
-    }
-
-    pub fn stop_thread(
-        &mut self,
-        target: &AgentTarget,
-        stop_subtree: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if stop_subtree {
-            let agent_ref = self.agent(&target.agent_id).and_then(|a| a.r#ref.clone());
-            let request = agent::build_stop_subtree_request(&self.store, target, agent_ref);
-            let rpc = self.store.submit(Command::StopSubtree(request));
-            self.run_receipt("stop subtree", rpc, cx, |_, _, _| {});
-            return;
-        }
-        let turn = self.current_turn(&target.thread_id).unwrap_or_default();
-        let rpc = self.store.stop_agent(&target.agent_id, &turn);
-        self.run_receipt("stop", rpc, cx, |_, _, _| {});
     }
 
     /// Uploads raw artifact bytes for a view to attach; upload responses never enter the snapshot.

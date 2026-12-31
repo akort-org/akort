@@ -67,6 +67,7 @@ impl AkortStore {
                 setup: Default::default(),
                 marks: Default::default(),
                 flush_cursors_now: Arc::new(Notify::new()),
+                drafts: Default::default(),
                 pinned_threads,
             }),
         }
@@ -116,6 +117,7 @@ impl AkortStore {
             std::mem::replace(&mut link.supervising, true)
         };
         self.inner.resume_cursors();
+        self.inner.ensure_draft_flusher();
         if is_supervised {
             return;
         }

@@ -36,6 +36,7 @@ impl Render for Host {
                     thread_id: THREAD,
                     window_id: None,
                     view: &self.view,
+                    row: None,
                     bump: 0.0,
                 };
                 row.render_item(KEY, &self.item, None, cx)

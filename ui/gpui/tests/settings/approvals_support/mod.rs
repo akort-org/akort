@@ -163,6 +163,7 @@ pub fn valid_local_draft(source_id: &str, upstream: &str) -> AddSourceDraft {
         base_url: String::new(),
         secret_scheme: None,
         secret_ref_override: String::new(),
+        client_key_ref: None,
         home_path: format!("/srv/akort-state/accounts/claude/{source_id}"),
     }
 }
@@ -177,6 +178,9 @@ pub fn valid_cliproxy_draft(source_id: &str, upstream: &str) -> AddSourceDraft {
         base_url: "https://proxy.example".to_owned(),
         secret_scheme: Some("keychain".to_owned()),
         secret_ref_override: String::new(),
+        client_key_ref: Some(format!(
+            "vault:akort/account/claude/{source_id}/client-key/a"
+        )),
         home_path: String::new(),
     }
 }
@@ -191,6 +195,7 @@ pub fn valid_custom_draft(source_id: &str, upstream: &str) -> AddSourceDraft {
         base_url: "https://gateway.example/v1".to_owned(),
         secret_scheme: None,
         secret_ref_override: String::new(),
+        client_key_ref: None,
         home_path: String::new(),
     }
 }

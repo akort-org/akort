@@ -9,8 +9,9 @@ use gpui::TestAppContext;
 use super::counters::take_sparse_built;
 use super::model::{ChatModel, CoordinatorModel, RouteSwitch};
 use super::registry::Surface;
+use super::replies::counters::take_computed;
 use super::test_host::{Screen, sized, style};
-use super::test_rows::{TestThread, text};
+use super::test_rows::{REPLY_ROWS_BEFORE, TestThread, text};
 use super::view::ChatView;
 use crate::coordinator::JumpFilter;
 use crate::v1::{self, transcript_item::Body};
@@ -173,6 +174,52 @@ fn a_change_costs_the_same_at_a_thousand_and_a_hundred_thousand_messages() {
             "agents are not in messages"
         );
     }
+}
+
+/// The most text that one row lays out: its own 8 KiB and 2 KiB of the row before it.
+const MAX_SHOWN: usize = 10 * 1_024;
+
+#[test]
+fn a_change_to_a_long_reply_reads_and_computes_only_the_rows_it_reaches() {
+    let full = |_: u64| text(&"Some words, **bold** ones too. ".repeat(300)[..8 * 1_024]);
+    let mut thread = TestThread::of_reply();
+    let mut view = ChatView::new(Surface::InlineAgent, |_, _, _| 0.0);
+    let mut cost = |thread: &TestThread| {
+        scale_counters::take();
+        take_computed();
+        let model = ChatModel {
+            window: thread.window(),
+            ..Default::default()
+        };
+        view.sync(&model);
+        for (id, item) in model.window.ids().zip(model.window.rows()) {
+            let Some(Body::Text(own)) = &item.body else {
+                panic!("only text");
+            };
+            let replies = view.rows().replies();
+            let shown = replies.body(id, &own.text);
+            assert!(shown.is_none_or(|body| body.moved.len() + body.own.len() <= MAX_SHOWN));
+        }
+        let read = scale_counters::take().rows(scale_counters::Surface::AgentChat);
+        (read.visited, take_computed())
+    };
+    thread.append(10, full);
+    assert_eq!(cost(&thread), (10, 0), "its start is not loaded");
+    thread.prepend(64, full);
+    assert_eq!(cost(&thread), (64, 0), "a page without the start");
+    let left = REPLY_ROWS_BEFORE as usize - 64;
+    thread.prepend(left, full);
+    let rows = thread.ordinals.len();
+    assert_eq!(cost(&thread), (left, rows), "each row behind it once");
+
+    let last = *thread.ordinals.back().expect("a row");
+    thread.append(1, |_| text("The next row "));
+    assert_eq!(cost(&thread), (1, 2), "the row before it is cut");
+    thread.put(last + 1, text("The next row grows"));
+    assert_eq!(cost(&thread), (1, 1), "a delta");
+    thread.trim(30);
+    assert_eq!(cost(&thread), (0, 0), "a trim");
+    assert_eq!(cost(&thread), (0, 0), "no change");
 }
 
 #[gpui::test]

@@ -14,6 +14,7 @@ use akort_gpui::views::agent_chat::{
 };
 use akort_gpui::views::coordinator::resolve_composer_target;
 use akort_ui_kit::images::{decode, sanitize};
+use akort_ui_session::composer::attachments::{RefusalReason, StagedKind};
 use akort_ui_session::test_support::shadow_session;
 use gpui::{ClipboardEntry, ClipboardItem, ExternalPaths, Image, ImageFormat, TestAppContext};
 
@@ -27,8 +28,12 @@ fn composer_paste_stages_valid_media_and_rejects_unsafe_or_oversized(cx: &mut Te
     cx.update(|cx| {
         let png_image = Image::from_bytes(ImageFormat::Png, PNG_4X3.to_vec());
         let staged = stage_pasted_image("thread-paste", &png_image, cx).expect("valid png staged");
-        assert_eq!(staged.format, decode::SupportedImageFormat::Png);
-        assert_eq!((staged.width, staged.height), (4, 3));
+        let png = StagedKind::Image {
+            format: decode::SupportedImageFormat::Png,
+            width: 4,
+            height: 3,
+        };
+        assert_eq!(staged.kind, png);
         assert_eq!(staged.byte_size, PNG_4X3.len());
         let list = staged_attachments("thread-paste", cx);
         assert_eq!(list.len(), 1);
@@ -43,8 +48,12 @@ fn composer_paste_stages_valid_media_and_rejects_unsafe_or_oversized(cx: &mut Te
         stage_pasted_image("thread-paste", &svg_image, cx).expect("svg staged");
         let list = staged_attachments("thread-paste", cx);
         assert_eq!(list.len(), 2);
-        assert_eq!(list[1].format, decode::SupportedImageFormat::Svg);
-        assert_eq!((list[1].width, list[1].height), (32, 24));
+        let svg = StagedKind::Image {
+            format: decode::SupportedImageFormat::Svg,
+            width: 32,
+            height: 24,
+        };
+        assert_eq!(list[1].kind, svg);
 
         let plain = ClipboardItem::new_string("just text".to_owned());
         assert!(IncomingAttachment::from_clipboard(plain).is_empty());
@@ -55,29 +64,34 @@ fn composer_paste_stages_valid_media_and_rejects_unsafe_or_oversized(cx: &mut Te
             ImageFormat::Svg,
             br#"<svg><script>alert(1)</script></svg>"#.to_vec(),
         );
-        assert!(matches!(
-            stage_pasted_image("thread-reject", &unsafe_svg, cx),
-            Err(decode::DecodeError::SanitizeDenied(
-                sanitize::SanitizeViolation::ScriptElement
-            ))
-        ));
+        let mut refused = |image: &Image| {
+            let refusal = stage_pasted_image("thread-reject", image, cx).expect_err("refused");
+            match refusal.reason {
+                RefusalReason::Image(error) => error,
+                other => panic!("{}: {other}", refusal.name),
+            }
+        };
+        assert_eq!(
+            refused(&unsafe_svg),
+            decode::DecodeError::SanitizeDenied(sanitize::SanitizeViolation::ScriptElement)
+        );
 
         let pixel_bomb = Image::from_bytes(ImageFormat::Png, mk_png(6000, 6000));
         assert!(matches!(
-            stage_pasted_image("thread-reject", &pixel_bomb, cx),
-            Err(decode::DecodeError::PixelCapExceeded { .. })
+            refused(&pixel_bomb),
+            decode::DecodeError::PixelCapExceeded { .. }
         ));
 
         let animated = Image::from_bytes(ImageFormat::Webp, mk_vp8x(4, 4, true));
         assert!(matches!(
-            stage_pasted_image("thread-reject", &animated, cx),
-            Err(decode::DecodeError::AnimatedMediaDisallowed(_))
+            refused(&animated),
+            decode::DecodeError::AnimatedMediaDisallowed(_)
         ));
 
         let oversized = Image::from_bytes(ImageFormat::Png, vec![0u8; decode::MAX_IMAGE_BYTES + 1]);
         assert!(matches!(
-            stage_pasted_image("thread-reject", &oversized, cx),
-            Err(decode::DecodeError::ByteCapExceeded { .. })
+            refused(&oversized),
+            decode::DecodeError::ByteCapExceeded { .. }
         ));
         assert!(staged_attachments("thread-reject", cx).is_empty());
 
@@ -90,10 +104,8 @@ fn composer_paste_stages_valid_media_and_rejects_unsafe_or_oversized(cx: &mut Te
             MAX_STAGED_ATTACHMENTS
         );
         let over_limit = stage_pasted_image("thread-limit", &valid_png, cx).expect_err("limit");
-        assert!(matches!(
-            over_limit,
-            decode::DecodeError::DecodeFailed(ref message) if message.contains("attachment limit")
-        ));
+        assert_eq!(over_limit.reason, RefusalReason::LimitReached);
+        assert_eq!(over_limit.name, "pasted-image.png");
         agent_chat::clear_staged_attachments("thread-limit", cx);
     });
 }
@@ -148,16 +160,22 @@ fn composer_drop_reads_bounded_files_and_rejects_unsafe_or_oversized(cx: &mut Te
         (vec!["ok.png".to_owned(), "ok.svg".to_owned()], None)
     );
     let denied = decode::DecodeError::SanitizeDenied(sanitize::SanitizeViolation::ScriptElement);
-    assert_eq!(stage(dropped(&bad_svg)), (vec![], Some(denied.to_string())));
-    let too_big = decode::DecodeError::ByteCapExceeded {
-        actual: decode::MAX_IMAGE_BYTES + 1,
-        max: decode::MAX_IMAGE_BYTES,
-    };
+    assert_eq!(
+        stage(dropped(&bad_svg)),
+        (vec![], Some(format!("bad.svg: {denied}")))
+    );
     assert_eq!(
         stage(dropped(&oversized_png)),
-        (vec![], Some(too_big.to_string()))
+        (vec![], Some("huge.png: larger than 16 MB".to_owned()))
     );
-    assert_eq!(stage(dropped(temp.path())), (vec![], None));
+    let folder = temp.path().file_name().expect("name").to_string_lossy();
+    assert_eq!(
+        stage(dropped(temp.path())),
+        (
+            vec![],
+            Some(format!("{folder}: folders cannot be attached"))
+        )
+    );
 
     let mut paths = ExternalPaths::default();
     paths.0.push(ok_png);
@@ -217,17 +235,42 @@ fn coordinator_composer_target_stays_on_coordinator_under_selection_and_inline(
     assert_eq!(after_inline, expected);
 }
 
-#[test]
-fn non_image_clipboard_paths_are_ignored_without_error() {
-    let temp = TempDir::new("non-image-clip");
-    let txt = temp.path().join("notes.txt");
-    std::fs::write(&txt, "plain text").expect("write txt");
+#[gpui::test]
+fn a_pasted_file_that_is_refused_says_which_and_why(cx: &mut TestAppContext) {
+    let temp = TempDir::new("refused-clip");
+    let binary = temp.path().join("tool.bin");
+    std::fs::write(&binary, b"\x7fELF\0\0").expect("write binary");
     let mut paths = ExternalPaths::default();
-    paths.0.push(txt);
+    paths.0.push(binary);
     let item = ClipboardItem {
         entries: vec![ClipboardEntry::ExternalPaths(paths)],
     };
-    assert!(IncomingAttachment::from_clipboard(item).is_empty());
+    let items = IncomingAttachment::from_clipboard(item);
+    assert_eq!(
+        items.len(),
+        1,
+        "a paste is judged by its content, not its name"
+    );
+
+    let (.., session) = shadow_session(cx);
+    let target = AgentTarget {
+        mission_id: MISSION_LIVE.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        thread_id: "thread-refused-clip".to_owned(),
+    };
+    session.update(cx, |_, cx| {
+        stage_in_background(&target, items, "Rejected", cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.read(|cx| staged_attachments(&target.thread_id, cx).is_empty()));
+    let details: Vec<String> = session.read_with(cx, |s, _| {
+        let details = s.toasts.iter().filter_map(|toast| toast.detail.as_ref());
+        details.map(ToString::to_string).collect()
+    });
+    assert_eq!(
+        details,
+        ["tool.bin: not an image, PDF, design or text file"]
+    );
 }
 
 #[gpui::test]

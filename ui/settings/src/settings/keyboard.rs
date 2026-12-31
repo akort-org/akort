@@ -101,6 +101,10 @@ fn navigation_shortcuts(bindings: &[KeyBinding]) -> Vec<Shortcut> {
             ),
             ..bound(bindings, "Close or go back", &[&DismissTopLayer])
         },
+        Shortcut {
+            detail: Some("In an agent's chat, also in its own window."),
+            ..shortcut("Previous agent chat", vec![shortcuts::shift_chord("B")])
+        },
         bound(bindings, "Show or hide the sidebar", &[&ToggleSidebar]),
         bound(bindings, "Show or hide the side panel", &[&TogglePanel]),
         tabs,
@@ -214,6 +218,7 @@ mod tests {
             keys("Quote the selected reply text"),
             [shortcuts::shift_chord("Q")]
         );
+        assert_eq!(keys("Previous agent chat"), [shortcuts::shift_chord("B")]);
         assert_eq!(keys("Search settings"), ["/"]);
         assert_eq!(keys("Close or go back"), ["Esc"]);
         assert_eq!(keys("Settings"), [shortcuts::chord(",")]);

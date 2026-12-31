@@ -14,7 +14,7 @@ pub(super) const ONE_LINE_MIN_W: f32 = 720.0;
 type ChainEdit = fn(&StoreSnapshot, &str, &mut PolicyDraft, usize) -> bool;
 
 /// Runs a chain edit on the role's draft; edits that the stored order rules out change nothing.
-fn edit_chain(
+pub(super) fn edit_chain(
     session: &DesktopSession,
     role_key: &str,
     edit: impl FnOnce(&StoreSnapshot, &str, &mut PolicyDraft) -> bool,
@@ -160,7 +160,11 @@ pub(super) fn render_routes(
         let only = is_only_stored_route(draft).then_some("A role needs at least one model");
         let first = (idx == 0).then_some("Already the first model");
         let end = (idx == last).then_some("Already the last model");
-        let mut actions = vec![
+        let mut actions: Vec<AnyElement> =
+            role_effort::render_effort(session, role_key, draft, idx, blocked, bump, cx)
+                .into_iter()
+                .collect();
+        actions.extend([
             chain_action(
                 ("up", "arrow-up", "Move up"),
                 try_move_fallback_up,
@@ -185,7 +189,7 @@ pub(super) fn render_routes(
                 blocked.or(only),
                 cx,
             ),
-        ];
+        ]);
         if has_rule {
             actions.extend(rule_menu(session, &rule, bump, cx).map(IntoElement::into_any_element));
         }

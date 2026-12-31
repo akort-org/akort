@@ -29,7 +29,7 @@ pub(crate) fn available_worktrees(_session: &DesktopSession) -> Vec<WorktreeChoi
             policy: v1::WorktreePolicy::IsolatedPerLane,
         },
         WorktreeChoice {
-            label: "Current branch".to_owned(),
+            label: "Project folder".to_owned(),
             policy: v1::WorktreePolicy::SharedCheckout,
         },
     ]
@@ -157,9 +157,8 @@ pub(crate) fn available_starting_routes(
     }
 
     for model in connected_models {
-        if default_model
-            .is_some_and(|d| d.harness_key == model.harness_key && d.model_key == model.model_key)
-        {
+        // The same model on another host is another route.
+        if default_model.is_some_and(|default| std::ptr::eq(default, model)) {
             continue;
         }
         let model_label = if model.label.is_empty() {
@@ -174,9 +173,15 @@ pub(crate) fn available_starting_routes(
             .map(|h| h.label.as_str())
             .filter(|l| !l.is_empty())
             .unwrap_or(model.harness_key.as_str());
+        let route = build_target(model);
+        let host = route
+            .as_ref()
+            .filter(|route| route.environment_id != session.snapshot.environment_id)
+            .and_then(|route| session.snapshot.environments.get(&route.environment_id))
+            .map_or_else(String::new, |env| format!(" · {}", env.name));
         choices.push(StartingRouteChoice {
-            label: format!("{model_label} · {harness_label}"),
-            route: build_target(model),
+            label: format!("{model_label} · {harness_label}{host}"),
+            route,
         });
     }
     choices

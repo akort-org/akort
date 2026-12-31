@@ -1,8 +1,11 @@
-//! The row of one tool call.
+//! The row of one tool call; a click shows its input and output.
 
 use super::message::{inset, time_label};
+use super::row_height::RowRef;
 use super::rows::{row_shell, row_side};
+use super::tool_detail::{input_of, render_tool_detail};
 use super::*;
+use crate::thread_chat::row::RowContext;
 use akort_ui_kit::components::Tone;
 
 fn tool_icon_name(tool_key: &str) -> &'static str {
@@ -28,12 +31,21 @@ pub(super) fn tool_outcome_pill(outcome: Option<i32>) -> Option<(&'static str, T
     match outcome.and_then(|raw| v1::ToolOutcome::try_from(raw).ok()) {
         Some(v1::ToolOutcome::Succeeded) => None,
         Some(v1::ToolOutcome::Failed) => Some(("Failed", Tone::Danger)),
-        Some(v1::ToolOutcome::Ambiguous) => Some(("Ambiguous", Tone::Warn)),
-        Some(v1::ToolOutcome::Pending) | None => Some(("Pending", Tone::Info)),
+        Some(v1::ToolOutcome::Ambiguous) => Some(("No result", Tone::Warn)),
+        Some(v1::ToolOutcome::Pending) | None => Some(("Running", Tone::Info)),
     }
 }
 
-pub(crate) fn render_tool_item(tool: &v1::ToolSummary, time: &str, bump: f32) -> AnyElement {
+pub(crate) fn render_tool_item(
+    row: &RowContext<'_>,
+    key: &str,
+    item: &v1::TranscriptItem,
+    tool: &v1::ToolSummary,
+    time: &str,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = row.bump;
+    let is_open = row.view.read(cx).is_tool_open(key);
     let outcome = match tool_outcome_pill(tool.outcome) {
         Some((label, tone)) => {
             components::state_pill(label, tone.fg(), tone.fill()).into_any_element()
@@ -73,24 +85,54 @@ pub(crate) fn render_tool_item(tool: &v1::ToolSummary, time: &str, bump: f32) ->
             .line_height(line_height),
         );
     }
-    if !tool.summary.is_empty() && tool.summary != tool.tool_key {
-        left = left.child(
-            components::text(
-                theme::size::NODE_TITLE + bump,
-                theme::BODY,
-                tool.summary.clone(),
-            )
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .line_height(line_height),
-        );
+    if let Some(input) = input_of(tool) {
+        let summary = components::text(
+            theme::size::NODE_TITLE + bump,
+            theme::BODY,
+            input.to_owned(),
+        )
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .line_height(line_height);
+        // An open row has the whole input below.
+        left = left.child(if is_open { summary.truncate() } else { summary });
+    }
+    let chevron = if is_open {
+        "chevron-down"
+    } else {
+        "chevron-right"
+    };
+    let side = row_side(bump)
+        .children(time_label(time, bump))
+        .child(outcome)
+        .child(components::icon(chevron, 12.0, theme::TERTIARY));
+    let (view, item_key) = (row.view.clone(), SharedString::from(key.to_owned()));
+    let height = RowRef::new(row.thread_id, key);
+    let id = format!("tool-row-{key}");
+    let header = row_shell()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(|| id)
+        .cursor_pointer()
+        .hover(|style| style.border_color(theme::HOVER_EDGE))
+        .child(left)
+        .child(side)
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            view.update(cx, |view, _| view.toggle_tool(&item_key));
+            height.height_changed(cx);
+            cx.notify();
+        }));
+    if !is_open {
+        return inset(header);
     }
     inset(
-        row_shell().child(left).child(
-            row_side(bump)
-                .children(time_label(time, bump))
-                .child(outcome),
-        ),
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .child(header)
+            .child(render_tool_detail(row, key, item, tool, cx)),
     )
 }

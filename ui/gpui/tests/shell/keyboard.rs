@@ -1154,6 +1154,7 @@ fn ctrl_m_route_picker_searches_auto_selects_context_mode_and_dispatches_handoff
     h.session.update(&mut h.vcx, |s, cx| {
         StagedComposerAttachment::submit_for_target(s, &coord_target, "Continue on Codex", cx);
     });
+    h.vcx.run_until_parked();
     rt.block_on(async {
         tokio::time::timeout(
             Duration::from_secs(5),

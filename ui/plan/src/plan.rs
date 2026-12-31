@@ -28,6 +28,7 @@ use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div, px};
 
 use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::theme;
+use akort_ui_session::design_gates;
 use akort_ui_session::session::{DesktopSession, PlanSubView};
 use canvas::render_canvas;
 use dag::layout_plan_dag_from_snapshot;
@@ -76,7 +77,8 @@ pub fn render_plan_for_mission(
         layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
     let (vp_w, vp_h, _) = plan_canvas_viewport(layout);
     dag.spread_rows(vp_w, vp_h - PLAN_FIT_BOTTOM);
-    let summary = compute_plan_summary_with_dag(&session.snapshot, &dag);
+    let gate_list = design_gates::watch(session, mission_id, cx);
+    let summary = compute_plan_summary_with_dag(&session.snapshot, mission_id, &dag);
     pipelining::watch(session, mission_id, cx);
     let body = match session.plan_sub_view {
         PlanSubView::Canvas => {
@@ -98,10 +100,12 @@ pub fn render_plan_for_mission(
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
         .child(render_toolbar(session, &summary, bump, cx))
-        .child(render_plan_summary_strip(&summary, bump, cx))
+        .child(render_plan_summary_strip(&summary, &gate_list, bump, cx))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
         .into_any_element()
 }
 
+#[cfg(test)]
+mod design_gate_tests;
 #[cfg(test)]
 mod source_tests;

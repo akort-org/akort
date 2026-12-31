@@ -4,8 +4,9 @@ use akort_client::{Rpc, StoreSnapshot};
 use gpui::Context;
 
 use super::{
-    AccountCopyFailure, AccountCopyRequest, AccountCopyState, DesktopSession, ManagementView,
-    OnboardingStep, ReceiptOutcome, classify_receipt, sorted_account_sources,
+    AccountCopyFailure, AccountCopyRequest, AccountCopyState, DesktopSession, Failure,
+    ManagementView, OnboardingStep, ReceiptOutcome, account_keys, classify_receipt,
+    sorted_account_sources,
 };
 use crate::providers::{descriptor, hooks};
 use crate::v1;
@@ -244,9 +245,31 @@ impl DesktopSession {
         self.run_account_source_receipt("add account source", rpc, cx);
     }
 
-    pub fn update_account_source(&mut self, source: v1::AccountSource, cx: &mut Context<Self>) {
-        let rpc = self.store.update_account_source(source);
-        self.run_account_source_receipt("update account source", rpc, cx);
+    /// An update never names the client key, which only storing a new one switches. A change made elsewhere is read, not overwritten.
+    pub fn update_account_source(&mut self, mut source: v1::AccountSource, cx: &mut Context<Self>) {
+        source.client_key_ref = None;
+        let handle = self.rt.spawn(self.store.update_account_source(source));
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                let is_stale =
+                    matches!(&outcome, Ok(Ok(receipt)) if account_keys::is_conflict(receipt));
+                let failure = move |message: String| match is_stale {
+                    true => Failure::action(account_keys::ACCOUNT_CHANGED, None),
+                    false => Failure::action(message, None),
+                };
+                let label = "update account source";
+                let settled = session.settle_receipt_outcome(label, outcome, failure, cx);
+                if settled.is_ok() {
+                    session.refresh_account_sources(cx);
+                } else if is_stale {
+                    session.reload_account_sources(cx, |_, _, _| {});
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn remove_account_source(&mut self, source_id: &str, cx: &mut Context<Self>) {

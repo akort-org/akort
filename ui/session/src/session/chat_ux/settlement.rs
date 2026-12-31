@@ -136,6 +136,27 @@ fn retire_pending(store: &AkortStore) {
     });
 }
 
+/// An answer that no attempt of this app has returned yet. A refused message goes back to its composer, so the device's outbox lets go of it first.
+async fn released(store: &AkortStore, id: &str, receipt: Box<v1::Receipt>) -> Outcome {
+    if !is_accepted(&receipt) {
+        let settled = tokio::time::timeout(LOOKUP_LIMIT, store.reconcile_request(id)).await;
+        match settled {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(code = "refusal_not_settled", %error, request = id, "the outbox may still hold a refused request");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    code = "refusal_not_settled",
+                    request = id,
+                    "settling a refused request timed out"
+                );
+            }
+        }
+    }
+    Outcome::Answered(receipt)
+}
+
 async fn settle(store: &AkortStore, command: Command, attempts: &mut Attempts) -> Outcome {
     let id = command
         .meta()
@@ -151,7 +172,7 @@ async fn settle(store: &AkortStore, command: Command, attempts: &mut Attempts) -
     let settled = loop {
         let snapshot = store.snapshot();
         if let Some(receipt) = recorded(&snapshot, &id) {
-            break Outcome::Answered(receipt);
+            break released(store, &id, receipt).await;
         }
         let live = snapshot.connection == ConnectionState::Live;
         if live && !was_live {
@@ -188,8 +209,10 @@ async fn settle(store: &AkortStore, command: Command, attempts: &mut Attempts) -
             }
             () = tokio::time::sleep_until(next_lookup) => {
                 if let Some(receipt) = look_up(store, &id).await {
-                    retire_pending(store);
-                    break Outcome::Answered(Box::new(receipt));
+                    if is_accepted(&receipt) {
+                        retire_pending(store);
+                    }
+                    break released(store, &id, Box::new(receipt)).await;
                 }
                 pause = (pause * 2).min(MAX_LOOKUP_PAUSE);
                 next_lookup = Instant::now() + pause;

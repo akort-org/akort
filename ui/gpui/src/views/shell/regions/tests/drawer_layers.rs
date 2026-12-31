@@ -105,7 +105,7 @@ fn the_pause_menu_takes_the_keys_and_goes_before_the_drawer(cx: &mut TestAppCont
     let row = RowKey::Need(question());
     assert_eq!(highlight(&app), Some(row));
 
-    press(&mut app, "ctrl-shift-.");
+    open_pause_menu(&mut app);
     assert!(menu_open(&app));
     press(&mut app, "ctrl-enter");
     assert!(!is_answering(&app), "the drawer has no keys under the menu");
@@ -129,7 +129,7 @@ fn a_click_on_the_pause_menu_reaches_no_row_of_the_drawer(cx: &mut TestAppContex
         });
     }
     open_drawer(&mut app);
-    press(&mut app, "ctrl-shift-.");
+    open_pause_menu(&mut app);
     let menu = app.vcx.debug_bounds("thread-menu").expect("the menu");
     let drawer = app.vcx.debug_bounds("cc-drawer-body").expect("the drawer");
     assert!(menu.intersects(&drawer), "the menu lies over the rows");

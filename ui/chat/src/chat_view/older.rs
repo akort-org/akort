@@ -6,6 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{Context, Entity, ListState, Pixels, SharedString, canvas, px};
 
+use super::reply_start::StartStep;
 use super::rows::RowId;
 use super::view::{ChatView, OVERDRAW};
 use akort_ui_session::session::DesktopSession;
@@ -14,7 +15,7 @@ use akort_ui_session::session::older_pages::{OlderStatus, OlderTrigger};
 /// The reader is near the top when fewer viewports than this are above.
 const VIEWPORTS_AHEAD: f32 = 2.0;
 /// Pages in a row that may leave the viewport unfilled, such as those of messages that draw nothing.
-const FILL_LIMIT: usize = 5;
+pub(super) const PAGES_BY_ITSELF: usize = 5;
 
 /// Remembers what was asked for, so that one arrival at the top is one request.
 #[derive(Default)]
@@ -53,13 +54,13 @@ impl TopWatch {
             return None;
         }
         let trigger = if !top.is_filled {
-            if self.fills == FILL_LIMIT {
+            if self.fills == PAGES_BY_ITSELF {
                 return None;
             }
             self.fills += 1;
-            if self.fills == FILL_LIMIT {
+            if self.fills == PAGES_BY_ITSELF {
                 tracing::info!(
-                    pages = FILL_LIMIT,
+                    pages = PAGES_BY_ITSELF,
                     "older messages do not fill the conversation; the rest is left to the button"
                 );
             }
@@ -140,8 +141,20 @@ pub(crate) fn load_ahead(
         move |_, _, cx| {
             let held = session.read(cx);
             let due = held.due_older_request(&thread_id);
-            let can_load = held.older_status(&thread_id) == OlderStatus::More;
-            let trigger = view.update(cx, |view, _| view.older_trigger(can_load));
+            let status = held.older_status(&thread_id);
+            let step = view.update(cx, |view, _| view.start_step(&status));
+            let trigger = match step {
+                StartStep::Nothing => {
+                    let can_load = status == OlderStatus::More;
+                    view.update(cx, |view, _| view.older_trigger(can_load))
+                }
+                StartStep::Load => Some(OlderTrigger::Fill),
+                StartStep::GiveUp => {
+                    let view = view.clone();
+                    cx.defer(move |cx| view.update(cx, ChatView::give_up_on_start));
+                    None
+                }
+            };
             if let Some(trigger) = due.or(trigger) {
                 // A change made while gpui draws would not be drawn.
                 cx.defer(move |cx| {

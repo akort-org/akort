@@ -378,68 +378,6 @@ pub fn format_receipt_issue(label: &str, receipt: &v1::Receipt) -> String {
     format!("{label}: {code_text}")
 }
 
-/// Clears `thread_id`'s draft only if it still matches `submitted`, preserving newer edits and other threads.
-pub fn clear_thread_draft_if_unchanged(
-    store: &AkortStore,
-    thread_id: &str,
-    submitted: &str,
-    coordinator_thread: Option<&str>,
-    composer_draft: &mut String,
-) -> bool {
-    let is_coordinator = coordinator_thread == Some(thread_id);
-    let current = if is_coordinator {
-        composer_draft.clone()
-    } else {
-        store
-            .snapshot()
-            .drafts
-            .get(thread_id)
-            .cloned()
-            .unwrap_or_default()
-    };
-    if current != submitted {
-        return false;
-    }
-    store.set_draft(thread_id, "");
-    if is_coordinator {
-        composer_draft.clear();
-    }
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn apply_receipt_outcome(
-    store: &AkortStore,
-    label: &str,
-    receipt: &v1::Receipt,
-    submitted: Option<(&str, &str)>,
-    coordinator_thread: Option<&str>,
-    composer_draft: &mut String,
-    last_error: &mut Option<String>,
-    status_notice: &mut Option<String>,
-) -> bool {
-    match classify_receipt(label, receipt) {
-        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-            *last_error = None;
-            if let Some((thread_id, expected_draft)) = submitted {
-                clear_thread_draft_if_unchanged(
-                    store,
-                    thread_id,
-                    expected_draft,
-                    coordinator_thread,
-                    composer_draft,
-                );
-            }
-            true
-        }
-        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-            *status_notice = None;
-            *last_error = Some(message);
-            false
-        }
-    }
-}
-
 fn open_named_thread_interests(
     store: &AkortStore,
     transcript_id: &str,

@@ -146,6 +146,9 @@ impl ScopedBlob {
             activity_marks: Default::default(),
             activity_marks_refused: None,
             identities: self.identities.clone(),
+            drafts: BTreeMap::new(),
+            sending: BTreeMap::new(),
+            handed_over: BTreeMap::new(),
             cursors: self
                 .cursors
                 .iter()
@@ -602,6 +605,10 @@ impl DeviceStorage for MobileDeviceStorage {
     }
 
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+        if !batch.draft_ops.is_empty() {
+            let refused = "this device does not store composer drafts".to_owned();
+            return Box::pin(async move { Err(ClientError::DeviceStorage(refused)) });
+        }
         let scope = batch.scope;
         let projected: Result<Vec<MobileReceipt>, MobileError> =
             batch.settled.iter().map(project_receipt).collect();

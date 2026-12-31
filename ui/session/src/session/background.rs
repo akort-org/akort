@@ -14,6 +14,23 @@ pub enum TrayIcon {
     Unavailable,
 }
 
+impl TrayIcon {
+    /// How the owner replaces the running host, to follow a "To do this, "; without a visible icon there is no Quit.
+    pub fn new_host_steps(self) -> &'static str {
+        match self {
+            Self::Visible if cfg!(target_os = "macos") => {
+                "choose Quit Akort in the menu bar and open Akort again. This stops running agents."
+            }
+            Self::Visible => {
+                "choose Quit Akort in the system tray and open Akort again. This stops running agents."
+            }
+            Self::Pending | Self::Unavailable => {
+                "turn off Keep running in background, close all Akort windows, and open Akort again after a few seconds. This stops running agents."
+            }
+        }
+    }
+}
+
 /// Who runs the akortd behind this window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackgroundHost {

@@ -57,19 +57,32 @@ impl DesktopSession {
     pub fn run_ready_lanes(&mut self, node_ids: Vec<String>, cx: &mut Context<Self>) {
         let mission_id = self.active_mission_id.clone();
         let rpc = self.store.run_ready(&mission_id, node_ids);
-        self.run_receipt_with_toast("run ready lanes", rpc, None, cx, |session, receipt, cx| {
-            let left = left_over_budget(&receipt);
-            if left == 0 || receipt.revision > 0 {
-                session.push_info_toast("Started ready lanes", None, cx);
-            }
-            if left > 0 {
-                session.push_info_toast(
-                    not_started_title(left),
-                    Some("The design check limit was reached. Run again to continue.".into()),
-                    cx,
-                );
-            }
-        });
+        self.run_receipt_with_toast(
+            "run ready lanes",
+            rpc,
+            None,
+            cx,
+            move |session, receipt, cx| {
+                crate::design_gates::note_run_ready(session, &mission_id, cx);
+                let left = left_over_budget(&receipt);
+                let blocked = crate::design_gates::blocked(&session.snapshot, &mission_id);
+                if !blocked.is_empty() {
+                    let heading = crate::design_gates::blocked_steps_heading(blocked.len());
+                    let titles = crate::design_gates::blocked_steps_titles(&blocked);
+                    session.push_info_toast(heading, Some(titles.into()), cx);
+                }
+                if (left == 0 && blocked.is_empty()) || receipt.revision > 0 {
+                    session.push_info_toast("Started ready lanes", None, cx);
+                }
+                if left > 0 {
+                    session.push_info_toast(
+                        not_started_title(left),
+                        Some("The design check limit was reached. Run again to continue.".into()),
+                        cx,
+                    );
+                }
+            },
+        );
     }
 
     pub fn restart_agent_fresh(&mut self, target: &AgentTarget, cx: &mut Context<Self>) {

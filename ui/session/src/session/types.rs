@@ -2,7 +2,7 @@
 
 use gpui::SharedString;
 
-use super::{AgentTarget, MenuAnchor};
+use super::{AgentTarget, MenuAnchor, StopTarget};
 use crate::v1;
 
 /// Control Panel tabs in Cmd/Ctrl+1–6 order.
@@ -208,9 +208,17 @@ pub enum ToastKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToastUndoAction {
-    CancelStagedHandoff { agent_id: String },
-    RepinGrid { agent_id: String },
-    OpenThread { mission_id: String },
+    CancelStagedHandoff {
+        agent_id: String,
+    },
+    RepinGrid {
+        agent_id: String,
+    },
+    OpenThread {
+        mission_id: String,
+    },
+    /// Stops the thread with the work that a person started after the first Stop.
+    StopNewerWork(StopTarget),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
-use akort_design::ir::CapabilityDiagnostic;
+use akort_design::ir::{CapabilityDiagnostic, LintSeverity};
+use akort_design_host::CheckItem;
 
 use super::fetch::DesignProblem;
-use super::loader::LoadedDesign;
+use super::loader::{DocumentReport, LoadedDesign};
 use super::picture_canvas::PictureCanvasState;
 use super::*;
 use components::{Tone, count_pill, mono, state_pill, text};
@@ -68,6 +69,21 @@ impl<'a> From<&'a CapabilityDiagnostic> for Finding<'a> {
     }
 }
 
+impl<'a> From<&'a CheckItem> for Finding<'a> {
+    fn from(item: &'a CheckItem) -> Self {
+        Self {
+            severity: match item.severity {
+                LintSeverity::Error => Severity::Error,
+                LintSeverity::Warning => Severity::Warning,
+                LintSeverity::Info => Severity::Note,
+            },
+            rule: &item.rule,
+            node_id: item.node_id.as_deref().unwrap_or(""),
+            message: &item.message,
+        }
+    }
+}
+
 /// Each finding once, the most severe first.
 pub(super) fn sorted<'a>(all: impl IntoIterator<Item = Finding<'a>>) -> Vec<Finding<'a>> {
     let mut findings: Vec<_> = all.into_iter().collect();
@@ -96,6 +112,11 @@ fn finding_row(finding: &Finding<'_>, bump: f32) -> gpui::Div {
     } else {
         finding.message
     };
+    let selector = match finding.severity {
+        Severity::Error => "design-finding-error",
+        Severity::Warning => "design-finding-warning",
+        Severity::Note => "design-finding-note",
+    };
     let mut origin = finding.rule.to_owned();
     if !finding.node_id.is_empty() {
         if !origin.is_empty() {
@@ -104,6 +125,7 @@ fn finding_row(finding: &Finding<'_>, bump: f32) -> gpui::Div {
         origin.push_str(&format!("#{}", finding.node_id));
     }
     col(6.0)
+        .debug_selector(move || selector.to_owned())
         .py(px(10.0))
         .border_t_1()
         .border_color(theme::HAIRLINE)
@@ -120,21 +142,20 @@ fn finding_row(finding: &Finding<'_>, bump: f32) -> gpui::Div {
         )
 }
 
-/// `remark` stands above the list; without one, `empty` says that there is nothing to list.
+/// The `remarks` and what to do about them stand above the list.
 pub(super) fn render_findings(
     selector: &'static str,
     findings: &[Finding<'_>],
-    remark: Option<String>,
-    empty: &'static str,
+    remarks: Vec<String>,
+    action: Option<AnyElement>,
     bump: f32,
 ) -> AnyElement {
     let total = findings.len();
     let badge = (total > 0).then(|| count_pill(total, Tone::Neutral).into_any_element());
-    let is_silent = total == 0 && remark.is_none();
     section_card_with("Findings", badge, bump)
         .debug_selector(move || selector.to_owned())
-        .children(remark.map(|remark| quiet(remark, bump)))
-        .when(is_silent, |card| card.child(quiet(empty, bump)))
+        .children(remarks.into_iter().map(|remark| quiet(remark, bump)))
+        .children(action.map(|action| row(0.0).child(action)))
         .children(
             findings
                 .iter()
@@ -148,29 +169,79 @@ pub(super) fn render_findings(
         .into_any_element()
 }
 
-/// The findings on the design under review.
-pub(super) fn render_review_findings(
-    design: &Arc<LoadedDesign>,
-    document_notes: Option<&Result<Vec<CapabilityDiagnostic>, DesignProblem>>,
-    bump: f32,
-    cx: &App,
-) -> AnyElement {
-    let (notes, remark) = match document_notes {
-        Some(Ok(notes)) => (notes.as_slice(), None),
+type Report = Result<DocumentReport, DesignProblem>;
+
+/// How many errors the checks found, each counted once; 0 while they have not answered.
+pub(super) fn error_count(report: Option<&Report>) -> usize {
+    let checks = report.and_then(|report| report.as_ref().ok()?.checks.as_ref().ok());
+    let findings = sorted(checks.into_iter().flatten().map(Finding::from));
+    let errors = findings.iter().filter(|f| f.severity == Severity::Error);
+    errors.count()
+}
+
+/// What has to be said about the report itself, and whether asking again can help.
+fn remarks(report: Option<&Report>) -> (Vec<String>, bool) {
+    let report = match report {
+        None => return (vec!["Checking the whole design…".to_owned()], false),
         Some(Err(problem)) => {
             let detail = problem.detail();
-            let remark = format!("This list may be incomplete: {detail}. Refresh to try again.");
-            (&[][..], Some(remark))
+            return (vec![format!("The checks could not run: {detail}.")], true);
         }
-        None => (&[][..], Some("Checking the whole design…".to_owned())),
+        Some(Ok(report)) => report,
     };
-    let findings = sorted(of_design(design, cx).chain(notes.iter().map(Finding::from)));
-    let empty = "The engine reported nothing about this design.";
-    render_findings("design-findings-card", &findings, remark, empty, bump)
+    let mut remarks = Vec::new();
+    match &report.checks {
+        Ok(items) if items.is_empty() => {
+            remarks.push("The checks found no problems.".to_owned());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let detail = DesignProblem::from(error).detail();
+            remarks.push(format!("The checks could not run: {detail}."));
+        }
+    }
+    if let Err(error) = &report.notes {
+        let detail = DesignProblem::from(error).detail();
+        remarks.push(format!("Missing parts may not be listed: {detail}."));
+    }
+    (remarks, !report.is_whole())
+}
+
+/// The findings on the design under review of `node_id`.
+pub(super) fn render_review_findings(
+    node_id: &str,
+    design: &Arc<LoadedDesign>,
+    report: Option<&Report>,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let (remarks, is_partial) = remarks(report);
+    let retry = is_partial.then(|| {
+        let node_id = node_id.to_owned();
+        components::secondary_button("design-checks-retry", "Retry")
+            .debug_selector(|| "design-checks-retry".to_owned())
+            .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                retry_artifact_fetch(session, &node_id, cx);
+            }))
+            .into_any_element()
+    });
+    let whole = report.and_then(|report| report.as_ref().ok());
+    let notes = whole.and_then(|report| report.notes.as_ref().ok());
+    let checks = whole.and_then(|report| report.checks.as_ref().ok());
+    let findings = sorted(
+        checks
+            .into_iter()
+            .flatten()
+            .map(Finding::from)
+            .chain(of_design(design, cx))
+            .chain(notes.into_iter().flatten().map(Finding::from)),
+    );
+    render_findings("design-findings-card", &findings, remarks, retry, bump)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::loader::DesignLoadError;
     use super::*;
 
     #[test]
@@ -203,5 +274,48 @@ mod tests {
                 (Severity::Note, "render"),
             ]
         );
+    }
+
+    #[test]
+    fn a_clean_bill_needs_checks_that_ran() {
+        let item = |severity, rule: &str| CheckItem {
+            rule: rule.to_owned(),
+            severity,
+            message: "why".to_owned(),
+            node_id: None,
+        };
+        let failed = || DesignLoadError::Task("gone".to_owned());
+        let report = |checks| {
+            Ok(DocumentReport {
+                notes: Ok(Vec::new()),
+                checks,
+            })
+        };
+        let clean = report(Ok(Vec::new()));
+        let (said, can_retry) = remarks(Some(&clean));
+        assert_eq!(said, ["The checks found no problems."]);
+        assert!(!can_retry);
+
+        let broken = report(Err(failed()));
+        let missing = Err(DesignProblem::from(&failed()));
+        for report in [&broken, &missing] {
+            let (said, can_retry) = remarks(Some(report));
+            assert!(said[0].starts_with("The checks could not run"), "{said:?}");
+            assert!(can_retry);
+            assert_eq!(error_count(Some(report)), 0);
+        }
+        assert_eq!(
+            remarks(None),
+            (vec!["Checking the whole design…".to_owned()], false)
+        );
+
+        let errors = report(Ok(vec![
+            item(LintSeverity::Error, "contrast"),
+            item(LintSeverity::Warning, "spacing"),
+            item(LintSeverity::Error, "contrast"),
+            item(LintSeverity::Error, "names"),
+        ]));
+        assert_eq!(error_count(Some(&errors)), 2);
+        assert_eq!(remarks(Some(&errors)), (Vec::new(), false));
     }
 }

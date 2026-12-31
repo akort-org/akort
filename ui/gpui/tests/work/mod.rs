@@ -9,6 +9,7 @@ mod details_live_rows;
 mod details_live_stages_watcher;
 pub(crate) mod details_support;
 mod live_data_parity;
+mod plan_design_gates;
 mod plan_pipelining;
 pub(crate) mod plan_pipelining_support;
 mod project_edge_cases;

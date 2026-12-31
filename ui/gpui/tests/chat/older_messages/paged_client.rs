@@ -30,13 +30,15 @@ pub struct Thread {
     pub is_blank: bool,
     /// The first message quotes the second.
     pub quote: Option<(u64, u64)>,
+    /// Makes the message of a thread at an ordinal, in place of the usual words.
+    pub make: Option<fn(&str, u64) -> v1::TranscriptItem>,
 }
 
 #[derive(Default)]
 pub struct PagedHost {
     pub threads: Mutex<HashMap<String, Thread>>,
-    /// Plans for the next older pages; served when there is none.
-    pub next: Mutex<VecDeque<Page>>,
+    /// Plans for the next older pages of each thread; served when there is none.
+    pub next: Mutex<HashMap<String, VecDeque<Page>>>,
     /// Requests for older pages, each as the thread and the message that it precedes.
     pub asked: Mutex<Vec<(String, u64)>>,
 }
@@ -46,6 +48,9 @@ pub fn message_id(thread_id: &str, ordinal: u64) -> String {
 }
 
 fn message(thread_id: &str, ordinal: u64, thread: Thread) -> v1::TranscriptItem {
+    if let Some(make) = thread.make {
+        return make(thread_id, ordinal);
+    }
     let lines = (0..ordinal % 4).map(|line| format!("\n\nLine {line} of {ordinal}"));
     let text = format!("Message {ordinal}{}", lines.collect::<String>());
     v1::TranscriptItem {
@@ -79,6 +84,25 @@ fn message(thread_id: &str, ordinal: u64, thread: Thread) -> v1::TranscriptItem 
 }
 
 impl PagedHost {
+    /// The ID that a thread's message at `ordinal` has.
+    pub fn id_of(&self, thread_id: &str, ordinal: u64) -> String {
+        let make = self
+            .threads
+            .lock()
+            .unwrap()
+            .get(thread_id)
+            .and_then(|t| t.make);
+        let made = make.and_then(|make| make(thread_id, ordinal).r#ref);
+        made.map_or_else(|| message_id(thread_id, ordinal), |made| made.id)
+    }
+
+    pub fn plan(&self, thread_id: &str, page: Page) {
+        let mut next = self.next.lock().unwrap();
+        next.entry(thread_id.to_owned())
+            .or_default()
+            .push_back(page);
+    }
+
     pub fn asked_for(&self, thread_id: &str) -> usize {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|(id, _)| id == thread_id).count()
@@ -106,8 +130,9 @@ impl PagedClient {
             .then(|| asked.page_token.parse().expect("a token of this host"));
         let plan = before.map(|before| {
             self.host.asked.lock().unwrap().push((id.clone(), before));
-            let next = self.host.next.lock().unwrap().pop_front();
-            next.unwrap_or(Page::Serve)
+            let mut next = self.host.next.lock().unwrap();
+            let planned = next.get_mut(&id).and_then(VecDeque::pop_front);
+            planned.unwrap_or(Page::Serve)
         });
         if let Some(page) = request.window.as_mut().and_then(|w| w.page.as_mut()) {
             page.page_token.clear();

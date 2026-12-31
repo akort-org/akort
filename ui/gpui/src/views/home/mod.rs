@@ -38,6 +38,7 @@ use akort_ui_session::command_center::{OngoingItem, PulseCache, needs_items};
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconSurface};
 use akort_ui_session::project_index::{ProjectIndex, project_index};
 use akort_ui_session::session::{CommandCenterView, DesktopSession};
+use akort_ui_session::worktree_offer::WorktreeForm;
 use akort_ui_work::needs_you;
 
 use cards::Cards;
@@ -60,7 +61,7 @@ struct HomeState {
     composer_project: Option<String>,
     /// The project shown when the draft was typed, so a changing default cannot move it.
     draft_project: Option<String>,
-    shared_checkout: bool,
+    worktree: WorktreeForm,
     thread_mode: ThreadMode,
     error: Option<String>,
     expanded_projects: Rc<HashSet<String>>,

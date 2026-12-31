@@ -10,6 +10,7 @@ use crate::settings::widgets::{is_open, toggle_open};
 use account_setup::ProviderBinding;
 use akort_ui_session::providers::{account_providers, descriptor, hooks};
 use akort_ui_session::session::{NamedSignIn, NamedSignInPhase};
+use client_key::KeyOwner;
 
 /// How an account is connected without its provider's own sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,16 +18,19 @@ pub(super) enum Way {
     Folder,
     Proxy,
     Custom,
+    /// The account a provider offers without any sign-in.
+    Keyless,
 }
 
 impl Way {
-    pub(super) const ALL: [Self; 3] = [Self::Folder, Self::Proxy, Self::Custom];
+    pub(super) const ALL: [Self; 4] = [Self::Keyless, Self::Folder, Self::Proxy, Self::Custom];
 
     pub(super) const fn key(self) -> &'static str {
         match self {
             Self::Folder => "folder",
             Self::Proxy => "proxy",
             Self::Custom => "custom",
+            Self::Keyless => "keyless",
         }
     }
 
@@ -36,12 +40,13 @@ impl Way {
             Self::Folder => "add-way-folder",
             Self::Proxy => "add-way-proxy",
             Self::Custom => "add-way-custom",
+            Self::Keyless => "add-way-keyless",
         }
     }
 
     const fn kind(self) -> v1::AccountSourceKind {
         match self {
-            Self::Folder => v1::AccountSourceKind::Local,
+            Self::Folder | Self::Keyless => v1::AccountSourceKind::Local,
             Self::Proxy => v1::AccountSourceKind::Cliproxy,
             Self::Custom => v1::AccountSourceKind::Custom,
         }
@@ -65,13 +70,19 @@ impl Way {
             Self::Folder => hooks.auth_import || hooks.isolated_home,
             Self::Proxy => true,
             Self::Custom => hooks.endpoint,
+            Self::Keyless => !provider.keyless_label.is_empty(),
         }
+    }
+
+    /// Whether the way asks for the two keys of a CLIProxy account instead of a reference.
+    pub(super) fn takes_two_keys(self, provider_key: &str) -> bool {
+        self != Self::Keyless && add_source_draft::holds_two_keys(self.kind(), provider_key)
     }
 
     /// Whether the way can carry a stored key for the provider.
     pub(super) fn takes_key(self, provider: &v1::ProviderDescriptor) -> bool {
         match self {
-            Self::Folder => false,
+            Self::Folder | Self::Keyless => false,
             Self::Proxy => true,
             Self::Custom => hooks(provider).endpoint_accepts_stored_key,
         }
@@ -87,7 +98,11 @@ impl Way {
             Some(chosen) => chosen.into_iter().collect(),
             None => account_providers(snapshot).collect(),
         };
-        let connects = |way: &Self| providers.iter().any(|provider| way.connects(provider));
+        // A keyless account is named by its provider, so it needs one.
+        let connects = |way: &Self| {
+            (*way != Self::Keyless || binding.is_some())
+                && providers.iter().any(|provider| way.connects(provider))
+        };
         Self::ALL.into_iter().filter(connects).collect()
     }
 }
@@ -119,7 +134,7 @@ impl ProviderDraft {
     fn remote(&mut self, way: Way) -> &mut RemoteDraft {
         match way {
             Way::Custom => &mut self.custom,
-            Way::Folder | Way::Proxy => &mut self.proxy,
+            Way::Folder | Way::Proxy | Way::Keyless => &mut self.proxy,
         }
     }
 }
@@ -203,6 +218,7 @@ impl AddSourceForm {
             match way {
                 Way::Folder => draft.folder = FolderDraft::default(),
                 Way::Proxy | Way::Custom => *draft.remote(way) = RemoteDraft::default(),
+                Way::Keyless => {}
             }
         }
     }
@@ -210,7 +226,8 @@ impl AddSourceForm {
     /// What `way` would send; `None` until a provider is chosen.
     fn draft(&self, way: Way, snapshot: &StoreSnapshot) -> Option<AddSourceDraft> {
         let provider = &self.binding.as_ref()?.provider;
-        let takes_key = descriptor(snapshot, provider).is_some_and(|d| way.takes_key(d));
+        let takes_key = !way.takes_two_keys(provider)
+            && descriptor(snapshot, provider).is_some_and(|d| way.takes_key(d));
         let mut typed = self.provider_draft();
         let mut draft = AddSourceDraft {
             source_id: String::new(),
@@ -221,6 +238,7 @@ impl AddSourceForm {
             base_url: String::new(),
             secret_scheme: None,
             secret_ref_override: String::new(),
+            client_key_ref: None,
             home_path: String::new(),
         };
         if way == Way::Folder {
@@ -376,7 +394,7 @@ pub(super) fn text_input(
 }
 
 /// Forgets the last outcome; a request still running keeps its slot so its result is handled.
-fn drop_settled_outcome(session_id: EntityId) {
+pub(super) fn drop_settled_outcome(session_id: EntityId) {
     let pending = matches!(
         add_source_submission_state(session_id),
         AddSourceSubmissionState::Pending { .. }
@@ -460,7 +478,13 @@ pub(super) fn close_form(session: &mut DesktopSession, cx: &mut Context<DesktopS
 /// Clears what was typed for `way`; the name stays.
 pub(super) fn clear_way(way: Way, cx: &mut Context<DesktopSession>) {
     drop_settled_outcome(cx.entity_id());
-    with_form(cx.entity_id(), |form| form.clear_way(way));
+    let binding = with_form(cx.entity_id(), |form| {
+        form.clear_way(way);
+        form.binding()
+    });
+    if let Some(bound) = binding.filter(|bound| way.takes_two_keys(&bound.provider)) {
+        client_key::forget(&KeyOwner::new_account(&bound.provider), cx);
+    }
     cx.notify();
 }
 
@@ -510,10 +534,20 @@ pub(super) fn submit_way(session: &mut DesktopSession, way: Way, cx: &mut Contex
     let (Some(binding), Some(draft)) = (form.binding, draft) else {
         return;
     };
+    let next_priority = account_setup::next_source_priority(snapshot, &binding.provider);
     let refusal = binding.refusal(snapshot).or_else(|| {
         let offered = Way::offered(snapshot, Some(&binding)).contains(&way);
         (!offered).then(|| "This provider no longer takes accounts this way.".to_owned())
     });
+    if way == Way::Keyless {
+        match refusal {
+            Some(reason) => fail_add_source(reason, cx),
+            None => {
+                add_source_submit::submit_keyless(session, &binding.provider, next_priority, cx)
+            }
+        }
+        return;
+    }
     let refusal = refusal.or_else(|| {
         named_account(&binding.provider, &form.name)
             .err()
@@ -527,6 +561,9 @@ pub(super) fn submit_way(session: &mut DesktopSession, way: Way, cx: &mut Contex
         fail_add_source(reason, cx);
         return;
     }
-    let next_priority = account_setup::next_source_priority(snapshot, &binding.provider);
-    submit_add_account_source(session, draft, next_priority, cx);
+    if way.takes_two_keys(&binding.provider) {
+        proxy_keys::save(session, draft, next_priority, cx);
+    } else {
+        submit_add_account_source(session, draft, next_priority, cx);
+    }
 }

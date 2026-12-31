@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::AkortStore;
@@ -76,9 +78,29 @@ impl AkortStore {
         }
     }
 
+    /// Carries no revision that a person has seen; the desktop must use `stop_agent_fenced`.
     pub fn stop_agent(&self, agent_id: &str, turn_id: &str) -> Rpc<v1::Receipt> {
+        self.stop_agent_at(agent_id, turn_id, 0)
+    }
+
+    /// Stops what the owner saw at `revision` of the agent's mission; the host refuses if a person started work after it.
+    pub fn stop_agent_fenced(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        revision: NonZeroU64,
+    ) -> Rpc<v1::Receipt> {
+        self.stop_agent_at(agent_id, turn_id, revision.get())
+    }
+
+    fn stop_agent_at(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        expected_revision: u64,
+    ) -> Rpc<v1::Receipt> {
         let request = v1::StopAgentRequest {
-            meta: self.meta(self.agent_target(agent_id), 0),
+            meta: self.meta(self.agent_target(agent_id), expected_revision),
             turn_id: turn_id.to_owned(),
         };
         self.submit(Command::StopAgent(request))
@@ -236,8 +258,17 @@ impl AkortStore {
         self.submit(Command::SetWatcher(request))
     }
 
+    /// Reads the newest revision itself, not one that a person has seen; the desktop must use `stop_all_fenced`.
     pub fn stop_all(&self, mission_id: &str) -> Rpc<v1::Receipt> {
-        let revision = self.mission_revision(mission_id);
+        self.stop_all_at(mission_id, self.mission_revision(mission_id))
+    }
+
+    /// Stops what the owner saw at `revision`; the host refuses if a person started work after it.
+    pub fn stop_all_fenced(&self, mission_id: &str, revision: NonZeroU64) -> Rpc<v1::Receipt> {
+        self.stop_all_at(mission_id, revision.get())
+    }
+
+    fn stop_all_at(&self, mission_id: &str, revision: u64) -> Rpc<v1::Receipt> {
         let request = v1::StopAllRequest {
             meta: self.meta(self.mission_target(mission_id), revision),
             scope_ref: Some(v1::Ref {

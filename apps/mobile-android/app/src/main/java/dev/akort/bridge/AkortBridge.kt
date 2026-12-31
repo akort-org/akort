@@ -547,7 +547,8 @@ data class AccountSourceInput(
     val upstreamIdentity: String = "",
     val refreshOwner: AccountRefreshOwner,
     val homePath: String? = null,
-    val generation: Long = 0L
+    val generation: Long = 0L,
+    val clientKeyRef: String? = null
 )
 
 enum class NeedsYouKind(val wireName: String) {

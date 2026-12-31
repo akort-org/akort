@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{AGENT_COORDINATOR, ENV_LOCAL, MISSION_LIVE, THREAD_COORDINATOR};
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, DeviceScope, DeviceStorage, MemoryDeviceStorage, connect,
+    AkortClient, AkortStore, BackendMode, DeviceScope, DeviceStorage, MemoryDeviceStorage,
+    ShadowControls, connect,
 };
 use akort_gpui::RootView;
 use akort_gpui::session::{AgentTarget, DesktopSession, bootstrap_store};
@@ -66,6 +67,17 @@ pub fn open_harness_on(
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
         (store, connected.shadow, mission_id)
     });
+    show(cx, rt, store, shadow, mission_id)
+}
+
+/// Opens the main window on a store that is loaded already.
+pub fn show(
+    cx: &mut TestAppContext,
+    rt: Arc<tokio::runtime::Runtime>,
+    store: AkortStore,
+    shadow: Option<ShadowControls>,
+    mission_id: String,
+) -> Harness {
     cx.update(register_keybindings);
     let session = cx
         .new(|cx| DesktopSession::new(rt.clone(), store, shadow, "shadow", mission_id, false, cx));

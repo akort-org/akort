@@ -48,7 +48,7 @@ fn supervision(rig: &Rig, managed: bool, tray: v1::DesktopTrayState) -> Event {
         managed,
         tray: Some(tray as i32),
         state_dir: state_dir.to_str().expect("utf8").to_owned(),
-        ..Default::default()
+        allows_uncontained_workers: Some(false),
     })
 }
 

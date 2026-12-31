@@ -33,7 +33,7 @@ fn is_in_sight(app: &mut ScaleApp) -> bool {
 
 fn check_pushed_away(on_page: bool, cx: &mut TestAppContext) {
     let (mut app, thread) = open_inbox(on_page, cx);
-    press(&mut app, "ctrl-shift-.");
+    open_pause_menu(&mut app);
     app.publish(|snapshot| put_blocking(snapshot, thread));
     press(&mut app, "escape");
     assert!(!is_in_sight(&mut app));
@@ -57,7 +57,7 @@ fn a_card_pushed_away_under_the_pause_menu_is_shown_first_on_the_page(cx: &mut T
 
 fn check_still_in_sight(on_page: bool, cx: &mut TestAppContext) {
     let (mut app, thread) = open_inbox(on_page, cx);
-    press(&mut app, "ctrl-shift-.");
+    open_pause_menu(&mut app);
     app.publish(|snapshot| {
         let requests = Arc::make_mut(&mut snapshot.requests);
         requests.insert("two".to_owned(), question("two", thread));
@@ -101,7 +101,7 @@ fn change_question(app: &mut ScaleApp, thread: Option<usize>) {
 fn check_changed_question(under_menu: bool, on_page: bool, cx: &mut TestAppContext) {
     let (mut app, thread) = open_inbox(on_page, cx);
     if under_menu {
-        press(&mut app, "ctrl-shift-.");
+        open_pause_menu(&mut app);
     }
     change_question(&mut app, thread);
     if under_menu {

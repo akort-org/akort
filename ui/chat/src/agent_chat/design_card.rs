@@ -1,4 +1,4 @@
-//! Inline `.akdesign` OLED visual cards for agent chat transcripts (fenced blocks, workspace links, attachments).
+//! Cards for designs in a transcript: fenced blocks, links to project files, and attachments.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -7,19 +7,26 @@ use std::sync::Arc;
 use gpui::{App, Context, Global, RenderImage};
 
 use super::decode::{MAX_IMAGE_BYTES, SupportedImageFormat, decode_image_off_thread};
-use super::media::build_transcript_attachment_target;
 use crate::chat_view::late;
 use crate::v1::{
     self, Attachment, RenderDesignPreviewRequest, RenderDesignPreviewResponse, TranscriptItem,
 };
+use akort_proto::{DesignFileKind, MAX_RAW_DESIGN_BYTES, validate_sha256};
 use akort_ui_design::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
 use akort_ui_design::design_inspector::state::canonical_expected_sha256;
 use akort_ui_design::design_inspector::steer::collect_artifact_bytes;
+use akort_ui_design::design_inspector::{
+    attached_design, infer_inline_design_title, latest_digest, publish_digest,
+};
 use akort_ui_session::session::{AgentTarget, DesktopSession};
 
 mod render;
+mod source_text;
+#[cfg(test)]
+mod tests;
 pub use render::render_inert_design_card;
 pub(crate) use render::{render_attachment_design_card, render_inline_design_card};
+pub use source_text::CardText;
 
 pub const MAX_CACHED_DESIGN_CARDS: usize = 48;
 pub const MAX_CONCURRENT_DESIGN_CARD_LOADS: usize = 4;
@@ -69,7 +76,10 @@ impl fmt::Debug for AkDesignCardStatus {
     }
 }
 
-struct DesignCardEntry(AkDesignCardStatus, usize, Option<String>);
+struct DesignCardEntry {
+    status: AkDesignCardStatus,
+    decoded_bytes: usize,
+}
 
 #[derive(Default)]
 pub struct AkDesignCardCache {
@@ -77,6 +87,8 @@ pub struct AkDesignCardCache {
     lru: Vec<String>,
     in_flight: HashSet<String>,
     view_modes: HashMap<String, AkDesignCardViewMode>,
+    /// Sources of attachments by the key of their entry, and gone with it.
+    texts: HashMap<String, CardText>,
     generation: u64,
     total_decoded_bytes: usize,
 }
@@ -97,10 +109,10 @@ impl AkDesignCardCache {
         self.total_decoded_bytes
     }
 
-    fn get_and_touch(&mut self, key: &str) -> Option<(AkDesignCardStatus, Option<String>)> {
-        let out = self.entries.get(key).map(|e| (e.0.clone(), e.2.clone()))?;
+    fn get_and_touch(&mut self, key: &str) -> Option<AkDesignCardStatus> {
+        let status = self.entries.get(key)?.status.clone();
         self.touch(key);
-        Some(out)
+        Some(status)
     }
 
     fn evict(&mut self) {
@@ -115,37 +127,48 @@ impl AkDesignCardCache {
                 break;
             }
             let evicted = self.lru.remove(pos);
+            self.texts.remove(&evicted);
             if let Some(old) = self.entries.remove(&evicted) {
-                self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.1);
+                self.total_decoded_bytes =
+                    self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
             }
         }
     }
 
     fn insert_entry(&mut self, key: String, entry: DesignCardEntry) {
         if let Some(old) = self.entries.remove(&key) {
-            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.1);
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
         }
-        self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(entry.1);
+        self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(entry.decoded_bytes);
         self.entries.insert(key.clone(), entry);
         self.touch(&key);
         self.evict();
     }
 
-    fn begin_load(&mut self, key: &str) -> Result<u64, (AkDesignCardStatus, Option<String>)> {
+    fn begin_load(&mut self, key: &str) -> Result<u64, AkDesignCardStatus> {
         if let Some(existing) = self.get_and_touch(key) {
             return Err(existing);
         }
         if self.in_flight.len() >= MAX_CONCURRENT_DESIGN_CARD_LOADS {
-            return Err((AkDesignCardStatus::Loading { generation: 0 }, None));
+            return Err(AkDesignCardStatus::Loading { generation: 0 });
         }
         self.generation = self.generation.wrapping_add(1);
         let g = self.generation;
         self.in_flight.insert(key.to_owned());
         self.insert_entry(
             key.to_owned(),
-            DesignCardEntry(AkDesignCardStatus::Loading { generation: g }, 0, None),
+            DesignCardEntry {
+                status: AkDesignCardStatus::Loading { generation: g },
+                decoded_bytes: 0,
+            },
         );
         Ok(g)
+    }
+
+    fn is_loading(&self, key: &str, generation: u64) -> bool {
+        self.entries.get(key).is_some_and(|entry| {
+            matches!(entry.status, AkDesignCardStatus::Loading { generation: g } if g == generation)
+        })
     }
 
     fn commit_load(
@@ -154,15 +177,10 @@ impl AkDesignCardCache {
         generation: u64,
         status: AkDesignCardStatus,
         decoded_bytes: usize,
-        resolved_source: Option<String>,
     ) -> bool {
-        let ok = matches!(
-            self.entries.get(key),
-            Some(DesignCardEntry(AkDesignCardStatus::Loading { generation: g }, _, _))
-                if *g == generation
-        );
+        let ok = self.is_loading(key, generation);
         if ok {
-            self.insert_cached_for_bytes(key.to_owned(), status, decoded_bytes, resolved_source);
+            self.insert_cached_for_bytes(key.to_owned(), status, decoded_bytes);
         }
         ok
     }
@@ -172,16 +190,54 @@ impl AkDesignCardCache {
         key: String,
         status: AkDesignCardStatus,
         decoded_bytes: usize,
-        resolved_source: Option<String>,
     ) {
         self.in_flight.remove(&key);
-        self.insert_entry(key, DesignCardEntry(status, decoded_bytes, resolved_source));
+        let entry = DesignCardEntry {
+            status,
+            decoded_bytes,
+        };
+        self.insert_entry(key, entry);
     }
 
-    pub(super) fn remove(&mut self, key: &str) {
+    fn begin_text(&mut self, key: &str) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.texts
+            .insert(key.to_owned(), CardText::Loading { generation });
+        generation
+    }
+
+    /// Whether anybody still waited for this text.
+    fn commit_text(&mut self, key: &str, generation: u64, text: CardText) -> bool {
+        match self.texts.get_mut(key) {
+            Some(held) if *held == CardText::Loading { generation } => {
+                *held = text;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn forget_text(&mut self, key: &str) {
+        self.texts.remove(key);
+    }
+
+    /// The bundle that a ready card shows, if the host named it.
+    fn shown_digest(&self, key: &str) -> Option<&str> {
+        match &self.entries.get(key)?.status {
+            AkDesignCardStatus::Ready { response, .. } => {
+                Some(canonical_expected_sha256(&response.content_sha256))
+                    .filter(|digest| !digest.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
         self.in_flight.remove(key);
+        self.texts.remove(key);
         if let Some(old) = self.entries.remove(key) {
-            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.1);
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(old.decoded_bytes);
         }
         self.lru.retain(|k| k != key);
     }
@@ -198,12 +254,14 @@ pub fn clear_design_card_cache(cx: &mut App) {
 
 pub fn cached_card_status(cache_key: &str, cx: &App) -> Option<AkDesignCardStatus> {
     cx.try_global::<AkDesignCardCache>()
-        .and_then(|c| c.entries.get(cache_key).map(|e| e.0.clone()))
+        .and_then(|c| c.entries.get(cache_key).map(|e| e.status.clone()))
 }
 
-pub fn cached_card_resolved_source(cache_key: &str, cx: &App) -> Option<String> {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn cached_card_text(cache_key: &str, cx: &App) -> Option<CardText> {
     cx.try_global::<AkDesignCardCache>()
-        .and_then(|c| c.entries.get(cache_key)?.2.clone())
+        .and_then(|c| c.texts.get(cache_key).cloned())
 }
 
 pub fn card_view_mode(card_key: &str, cx: &App) -> AkDesignCardViewMode {
@@ -224,42 +282,6 @@ pub fn toggle_card_view_mode(card_key: &str, cx: &mut App) {
     c.view_modes.insert(card_key.to_owned(), next);
 }
 
-pub(super) fn attachment_design_ext(attachment: &Attachment) -> Option<&'static str> {
-    let name = attachment.name.trim().to_ascii_lowercase();
-    let mt = attachment.media_type.trim();
-    if name.ends_with(".akd")
-        || mt.eq_ignore_ascii_case("application/vnd.akort.akd")
-        || mt.eq_ignore_ascii_case("text/x-akd")
-    {
-        Some(".akd")
-    } else if name.ends_with(".akdesign")
-        || mt.eq_ignore_ascii_case("application/vnd.akort.akdesign")
-        || mt.eq_ignore_ascii_case("text/x-akdesign")
-    {
-        Some(".akdesign")
-    } else {
-        None
-    }
-}
-
-pub fn is_akdesign_attachment(attachment: &Attachment) -> bool {
-    attachment_design_ext(attachment).is_some()
-}
-
-pub(super) fn attachment_display_title(attachment: &Attachment) -> String {
-    let (n, i) = (attachment.name.trim(), attachment.id.trim());
-    if !n.is_empty() {
-        n.to_owned()
-    } else if !i.is_empty() {
-        i.to_owned()
-    } else {
-        format!(
-            "Attachment{}",
-            attachment_design_ext(attachment).unwrap_or(".akdesign")
-        )
-    }
-}
-
 pub fn source_card_cache_key(
     session: &DesktopSession,
     target: Option<&AgentTarget>,
@@ -270,26 +292,28 @@ pub fn source_card_cache_key(
     source.cache_key(&scope.environment_id, &scope.mission_id, &scope.project_id)
 }
 
-pub fn attachment_card_cache_key(
-    session: &DesktopSession,
-    target: &AgentTarget,
+/// The design in `attachment`, or why it cannot be asked for.
+pub fn attachment_design_source(
+    item: &TranscriptItem,
     attachment: &Attachment,
-) -> String {
-    let (proto_target, _) = session.build_preview_target_for_agent(Some(target));
-    let env_id = attachment
-        .artifact
-        .as_ref()
-        .map(|r| r.environment_id.trim())
-        .filter(|id| !id.is_empty())
-        .unwrap_or(proto_target.environment_id.trim());
-    let mission_id = proto_target.mission_id.as_deref().unwrap_or("").trim();
-    let att_id = if !attachment.id.trim().is_empty() {
-        attachment.id.trim()
-    } else {
-        attachment.artifact.as_ref().map_or("", |r| r.id.trim())
+    kind: DesignFileKind,
+) -> Result<AkDesignSource, String> {
+    let source = attached_design(item, attachment, kind)?;
+    let sha256 = canonical_expected_sha256(attachment.sha256.trim());
+    if validate_sha256("attachment.sha256", sha256).is_err() {
+        return Err("The attachment has no valid checksum".to_owned());
+    }
+    let max = match kind {
+        DesignFileKind::Akd | DesignFileKind::Akdesign => MAX_AKDESIGN_ATTACHMENT_BYTES,
+        DesignFileKind::Fig => MAX_RAW_DESIGN_BYTES,
     };
-    let sha = canonical_expected_sha256(attachment.sha256.trim());
-    format!("att:{env_id}:{mission_id}:{att_id}:{sha}")
+    if attachment.byte_size > max as u64 {
+        return Err(format!(
+            "This file has {} bytes, and the preview takes at most {max}",
+            attachment.byte_size
+        ));
+    }
+    Ok(source)
 }
 
 pub(super) fn fence_design_source(language: &str, source: String) -> AkDesignSource {
@@ -303,85 +327,6 @@ pub(super) fn fence_design_source(language: &str, source: String) -> AkDesignSou
         source,
         pill,
     }
-}
-
-pub fn attachment_inspector_source(
-    cache_key: &str,
-    attachment: &Attachment,
-    cx: &App,
-) -> Option<AkDesignSource> {
-    Some(AkDesignSource::Inline {
-        title: attachment_display_title(attachment),
-        source: cached_card_resolved_source(cache_key, cx)?,
-        pill: attachment_design_ext(attachment).unwrap_or(".akdesign"),
-    })
-}
-
-/// Extracts a human-readable title/artboard name from inline `.akdesign` source.
-pub fn infer_inline_design_title(source: &str) -> String {
-    fn quoted(s: &str) -> Option<&str> {
-        let a = s.find('"')? + 1;
-        let b = s[a..].find('"')? + a;
-        Some(s[a..b].trim()).filter(|c| !c.is_empty())
-    }
-    let clip = |raw: &str| {
-        let mut out: String = raw.chars().take(64).collect();
-        if raw.chars().count() > 64 {
-            out.push('…');
-        }
-        out
-    };
-    for line in source.lines().take(32).map(str::trim) {
-        if let Some(rest) = line
-            .strip_prefix("// @title")
-            .or_else(|| line.strip_prefix("# @title"))
-        {
-            let t = rest.trim().trim_matches('"');
-            if !t.is_empty() {
-                return clip(t);
-            }
-        }
-        if let Some(q) = ["artboard", "screen", "page", "frame", "doc", "component"]
-            .iter()
-            .find_map(|kw| {
-                line.strip_prefix(kw)
-                    .filter(|r| r.starts_with(char::is_whitespace))
-                    .and_then(quoted)
-            })
-            .or_else(|| {
-                line.strip_prefix("\"name\"")
-                    .and_then(|r| r.split_once(':'))
-                    .and_then(|(_, rhs)| quoted(rhs))
-            })
-        {
-            return clip(q);
-        }
-    }
-    "Inline design".to_owned()
-}
-
-fn validate_attachment_meta(attachment: &Attachment) -> Result<(String, String), String> {
-    let id = attachment
-        .artifact
-        .as_ref()
-        .map(|r| r.id.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "attachment is missing its artifact reference".to_owned())?;
-    let sha = canonical_expected_sha256(attachment.sha256.trim()).to_owned();
-    if sha.len() != 64
-        || !sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("attachment is missing a valid sha256 integrity digest".into());
-    }
-    let declared = usize::try_from(attachment.byte_size).unwrap_or(usize::MAX);
-    if declared > MAX_AKDESIGN_ATTACHMENT_BYTES {
-        return Err(format!(
-            "attachment is {declared} bytes; cap is {MAX_AKDESIGN_ATTACHMENT_BYTES}"
-        ));
-    }
-    Ok((id, sha))
 }
 
 fn preview_req(
@@ -408,6 +353,7 @@ struct PreviewJob {
     target: v1::Target,
     key: String,
     generation: u64,
+    is_project_file: bool,
 }
 
 pub(super) fn scoped_target_for_source(
@@ -426,6 +372,18 @@ pub(super) fn scoped_target_for_source(
     (target, scope)
 }
 
+/// Somebody else loaded newer content of this project file, so the card has to load it too.
+fn drop_if_outdated(key: &str, cx: &mut App) {
+    let shown = cx
+        .try_global::<AkDesignCardCache>()
+        .and_then(|cache| cache.shown_digest(key));
+    let is_outdated =
+        shown.is_some_and(|shown| latest_digest(key, cx).is_some_and(|latest| latest != shown));
+    if is_outdated {
+        cx.default_global::<AkDesignCardCache>().remove(key);
+    }
+}
+
 fn start_card_load_with_target(
     session: &DesktopSession,
     source: AkDesignSource,
@@ -434,9 +392,13 @@ fn start_card_load_with_target(
     cx: &mut Context<DesktopSession>,
 ) -> AkDesignCardStatus {
     let key = source.cache_key(&scope.environment_id, &scope.mission_id, &scope.project_id);
+    let is_project_file = matches!(source, AkDesignSource::WorkspaceFile { .. });
+    if is_project_file {
+        drop_if_outdated(&key, cx);
+    }
     let generation = match cx.default_global::<AkDesignCardCache>().begin_load(&key) {
         Ok(g) => g,
-        Err((status, _)) => return status,
+        Err(status) => return status,
     };
     let default_pid = if !scope.project_id.trim().is_empty() {
         scope.project_id.trim().to_owned()
@@ -459,9 +421,9 @@ fn start_card_load_with_target(
         AkDesignSource::Attachment { .. } => (default_pid, source.display_title()),
     };
     let req = preview_req(&target, pid, source.request_source(), title);
-    let job = PreviewJob::new(session, target, key, generation, cx);
+    let job = PreviewJob::new(session, target, key, generation, is_project_file, cx);
     let handle = job.rt.spawn(session.render_design_preview(req));
-    cx.spawn(async move |this, cx| job.finish(&this, handle, None, cx).await)
+    cx.spawn(async move |this, cx| job.finish(&this, handle, cx).await)
         .detach();
     AkDesignCardStatus::Loading { generation }
 }
@@ -495,6 +457,7 @@ impl PreviewJob {
         target: v1::Target,
         key: String,
         generation: u64,
+        is_project_file: bool,
         cx: &Context<DesktopSession>,
     ) -> Self {
         Self {
@@ -504,6 +467,7 @@ impl PreviewJob {
             target,
             key,
             generation,
+            is_project_file,
         }
     }
 
@@ -512,23 +476,37 @@ impl PreviewJob {
         this: &gpui::WeakEntity<DesktopSession>,
         status: AkDesignCardStatus,
         decoded_bytes: usize,
-        resolved_source: Option<String>,
         cx: &mut gpui::AsyncApp,
     ) {
         let _ = this.update(cx, |_, cx| {
             let c = cx.default_global::<AkDesignCardCache>();
-            let is_shown = c.commit_load(
-                &self.key,
-                self.generation,
-                status,
-                decoded_bytes,
-                resolved_source,
-            );
+            let is_shown = c.commit_load(&self.key, self.generation, status, decoded_bytes);
             late::ended(&self.key, cx);
             if is_shown {
                 cx.notify();
             }
         });
+    }
+
+    /// Before the picture is fetched, so that a newer digest from elsewhere is never overwritten.
+    fn publish(
+        &self,
+        this: &gpui::WeakEntity<DesktopSession>,
+        resp: &RenderDesignPreviewResponse,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let digest = canonical_expected_sha256(&resp.content_sha256);
+        if !self.is_project_file || digest.is_empty() {
+            return;
+        }
+        // Without a session nobody is left who could ask for it.
+        this.update(cx, |_, cx| {
+            let cache = cx.default_global::<AkDesignCardCache>();
+            if cache.is_loading(&self.key, self.generation) {
+                publish_digest(self.key.clone(), digest.to_owned(), cx);
+            }
+        })
+        .ok();
     }
 
     async fn finish(
@@ -537,7 +515,6 @@ impl PreviewJob {
         handle: tokio::task::JoinHandle<
             Result<RenderDesignPreviewResponse, akort_client::ClientError>,
         >,
-        resolved_source: Option<String>,
         cx: &mut gpui::AsyncApp,
     ) {
         let res = handle
@@ -547,20 +524,15 @@ impl PreviewJob {
         let resp = match res {
             Ok(r) => r,
             Err(message) => {
-                return self.commit(
-                    this,
-                    AkDesignCardStatus::Error { message },
-                    0,
-                    resolved_source,
-                    cx,
-                );
+                return self.commit(this, AkDesignCardStatus::Error { message }, 0, cx);
             }
         };
+        self.publish(this, &resp, cx);
         if !resp.unavailable_reason.is_empty() && resp.png_artifact_id.is_empty() {
             let st = AkDesignCardStatus::Unavailable {
                 reason: resp.unavailable_reason,
             };
-            return self.commit(this, st, 0, resolved_source, cx);
+            return self.commit(this, st, 0, cx);
         }
         let (image, bytes, image_error) = self.fetch_png(this, &resp, cx).await;
         let st = AkDesignCardStatus::Ready {
@@ -568,7 +540,7 @@ impl PreviewJob {
             image,
             image_error,
         };
-        self.commit(this, st, bytes, resolved_source, cx);
+        self.commit(this, st, bytes, cx);
     }
 
     async fn fetch_png(
@@ -578,12 +550,14 @@ impl PreviewJob {
         cx: &mut gpui::AsyncApp,
     ) -> (Option<Arc<RenderImage>>, usize, Option<String>) {
         if resp.png_artifact_id.is_empty() {
-            return (None, 0, None);
+            let reason = "The host sent no picture of this design".to_owned();
+            return (None, 0, Some(reason));
         }
         let sha = canonical_expected_sha256(&resp.png_sha256).to_owned();
         let (id, target) = (resp.png_artifact_id.clone(), self.target.clone());
         let Ok(rpc) = this.update(cx, |s, _| s.fetch_artifact(target, &id, &sha)) else {
-            return (None, 0, None);
+            let reason = "The conversation was closed".to_owned();
+            return (None, 0, Some(reason));
         };
         let fetch = self.rt.spawn(async move {
             let stream = rpc.await.map_err(|e| e.to_string())?;
@@ -610,66 +584,4 @@ impl PreviewJob {
             Err(e) => (None, 0, Some(e.to_string())),
         }
     }
-}
-
-pub(super) fn start_attachment_card_load(
-    session: &DesktopSession,
-    target: &AgentTarget,
-    item: &TranscriptItem,
-    attachment: &Attachment,
-    cx: &mut Context<DesktopSession>,
-) -> (AkDesignCardStatus, Option<String>) {
-    let key = attachment_card_cache_key(session, target, attachment);
-    if let Some(existing) = cx.default_global::<AkDesignCardCache>().get_and_touch(&key) {
-        return existing;
-    }
-    let (artifact_id, expected_sha) = match validate_attachment_meta(attachment) {
-        Ok(meta) => meta,
-        Err(message) => {
-            let status = AkDesignCardStatus::Error { message };
-            cx.default_global::<AkDesignCardCache>()
-                .insert_cached_for_bytes(key, status.clone(), 0, None);
-            return (status, None);
-        }
-    };
-    let generation = match cx.default_global::<AkDesignCardCache>().begin_load(&key) {
-        Ok(g) => g,
-        Err(existing) => return existing,
-    };
-    let artifact_target = build_transcript_attachment_target(session, target, item, attachment);
-    let (preview_target, resolved_pid) = session.build_preview_target_for_agent(Some(target));
-    let title = attachment_display_title(attachment);
-    let fetch_rpc = session.fetch_artifact(artifact_target, &artifact_id, &expected_sha);
-    let job = PreviewJob::new(session, preview_target, key, generation, cx);
-    let fetch_handle = job.rt.spawn(async move {
-        let stream = fetch_rpc.await.map_err(|e| e.to_string())?;
-        let bytes = collect_artifact_bytes(stream, MAX_AKDESIGN_ATTACHMENT_BYTES)
-            .await
-            .map_err(|e| e.to_string())?;
-        String::from_utf8(bytes).map_err(|e| format!("attachment is not valid UTF-8: {e}"))
-    });
-    cx.spawn(async move |this, cx| {
-        let fetched = fetch_handle
-            .await
-            .map_err(|j| format!("attachment fetch task failed: {j}"))
-            .and_then(|res| res);
-        let verified_source = match fetched {
-            Ok(src) => src,
-            Err(message) => {
-                return job.commit(&this, AkDesignCardStatus::Error { message }, 0, None, cx);
-            }
-        };
-        let req = preview_req(
-            &job.target,
-            resolved_pid,
-            v1::render_design_preview_request::Source::InlineSource(verified_source.clone()),
-            title,
-        );
-        if let Ok(preview_rpc) = this.update(cx, |s, _| s.render_design_preview(req)) {
-            let handle = job.rt.spawn(preview_rpc);
-            job.finish(&this, handle, Some(verified_source), cx).await;
-        }
-    })
-    .detach();
-    (AkDesignCardStatus::Loading { generation }, None)
 }

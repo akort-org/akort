@@ -344,6 +344,7 @@ fn render_no_sign_in(
         Way::Folder => "with a sign-in folder that is already on this machine",
         Way::Proxy => "through a proxy",
         Way::Custom => "by the address of your own server",
+        Way::Keyless => "without a sign-in",
     };
     col()
         .debug_selector(|| "add-account-no-sign-in".to_owned())

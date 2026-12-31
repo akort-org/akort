@@ -14,8 +14,7 @@ enum Step {
     Refresh,
     Check,
     Download(String),
-    RestartApp(String),
-    UpdateHost(String),
+    Update(String),
     PauseAndUpdate(String),
     Cancel(Option<String>),
 }
@@ -76,14 +75,11 @@ fn steps(status: Option<&v1::UpdateStatus>) -> Steps {
         },
         Phase::Staged => match current {
             Some(version) => {
-                let mut others = vec![
-                    Step::UpdateHost(version.clone()),
-                    Step::PauseAndUpdate(version.clone()),
-                ];
+                let mut others = vec![Step::PauseAndUpdate(version.clone())];
                 others.extend(newer.filter(|v| *v != version).map(Step::Download));
                 others.extend([Step::Check, Step::Cancel(Some(version.clone()))]);
                 Steps {
-                    primary: Some(Step::RestartApp(version)),
+                    primary: Some(Step::Update(version)),
                     others,
                 }
             }
@@ -105,8 +101,7 @@ impl Step {
             Self::Refresh => "settings-update-refresh",
             Self::Check => "settings-update-check",
             Self::Download(_) => "settings-update-stage",
-            Self::RestartApp(_) => "settings-update-apply-desktop",
-            Self::UpdateHost(_) => "settings-update-apply-daemon",
+            Self::Update(_) => "settings-update-apply",
             Self::PauseAndUpdate(_) => "settings-update-apply-hibernate",
             Self::Cancel(_) => "settings-update-cancel",
         }
@@ -117,9 +112,8 @@ impl Step {
             Self::Refresh => "Refresh".into(),
             Self::Check => "Check now".into(),
             Self::Download(version) => format!("Download {version}").into(),
-            Self::RestartApp(_) => "Restart app to update".into(),
-            Self::UpdateHost(_) => "Update host when agents finish".into(),
-            Self::PauseAndUpdate(_) => "Pause agents and update host now".into(),
+            Self::Update(_) => "Update when agents finish".into(),
+            Self::PauseAndUpdate(_) => "Pause agents and update now".into(),
             Self::Cancel(_) => "Cancel update".into(),
         }
     }
@@ -129,13 +123,12 @@ impl Step {
         !matches!(self, Self::Refresh | Self::Cancel(_))
     }
 
-    /// What an install step replaces, and how it treats running agents.
-    const fn install(&self) -> Option<(v1::UpdateApplyTarget, Option<v1::UpdateDrainMode>)> {
+    /// What an install step asks for; the host's target replaces the app and the host together.
+    const fn install(&self) -> Option<(v1::UpdateApplyTarget, v1::UpdateDrainMode)> {
         use v1::{UpdateApplyTarget as Target, UpdateDrainMode as Mode};
         match self {
-            Self::RestartApp(_) => Some((Target::DesktopOnly, None)),
-            Self::UpdateHost(_) => Some((Target::Daemon, Some(Mode::WaitActiveTurns))),
-            Self::PauseAndUpdate(_) => Some((Target::Daemon, Some(Mode::HibernateNow))),
+            Self::Update(_) => Some((Target::Daemon, Mode::WaitActiveTurns)),
+            Self::PauseAndUpdate(_) => Some((Target::Daemon, Mode::HibernateNow)),
             Self::Refresh | Self::Check | Self::Download(_) | Self::Cancel(_) => None,
         }
     }
@@ -146,12 +139,9 @@ impl Step {
             Self::Refresh => s.refresh_update_status(cx),
             Self::Check => s.check_for_update(None, cx),
             Self::Download(version) => s.stage_update(version, cx),
-            Self::RestartApp(version)
-            | Self::UpdateHost(version)
-            | Self::PauseAndUpdate(version) => {
+            Self::Update(version) | Self::PauseAndUpdate(version) => {
                 let (target, mode) = install.unzip();
-                let mode = mode.flatten();
-                s.apply_update(version, target, mode, mode.and(grace), cx);
+                s.apply_update(version, target, mode, grace, cx);
             }
             Self::Cancel(version) => s.cancel_update(version.clone(), cx),
         }
@@ -310,11 +300,15 @@ pub(super) fn render_status(
                 ),
         );
     }
+    let version_notice = session.version_notice().map(|text| {
+        notice(Tone::Warn, text, bump).debug_selector(|| "settings-version-notice".to_owned())
+    });
     let last_error = status
         .and_then(|s| s.last_error.as_deref())
         .map(str::trim)
         .filter(|error| !error.is_empty() && *error != detail);
     block
+        .children(version_notice)
         .children(last_error.map(|error| notice(Tone::Danger, error.to_owned(), bump)))
         .children(
             policy
@@ -348,7 +342,7 @@ mod tests {
     #[test]
     fn a_newer_version_can_be_downloaded_next_to_a_ready_one() {
         let steps = steps(Some(&status(v1::UpdatePhase::Staged, "2.1.0", "2.0.0")));
-        assert_eq!(steps.primary, Some(Step::RestartApp("2.0.0".to_owned())));
+        assert_eq!(steps.primary, Some(Step::Update("2.0.0".to_owned())));
         assert!(steps.others.contains(&Step::Download("2.1.0".to_owned())));
         assert!(
             steps
@@ -365,21 +359,22 @@ mod tests {
     }
 
     #[test]
-    fn only_the_host_steps_touch_the_host() {
-        use v1::{UpdateApplyTarget as Target, UpdateDrainMode as Mode};
-        let version = || "2.0.0".to_owned();
-        assert_eq!(
-            Step::RestartApp(version()).install(),
-            Some((Target::DesktopOnly, None))
-        );
-        assert_eq!(
-            Step::UpdateHost(version()).install(),
-            Some((Target::Daemon, Some(Mode::WaitActiveTurns)))
-        );
-        assert_eq!(
-            Step::PauseAndUpdate(version()).install(),
-            Some((Target::Daemon, Some(Mode::HibernateNow)))
-        );
+    fn every_install_replaces_the_app_and_the_host_together() {
+        use v1::{UpdateApplyTarget as Target, UpdateDrainMode as Mode, UpdatePhase as Phase};
+        let ready = steps(Some(&status(Phase::Staged, "", "2.0.0")));
+        let primary = ready.primary.expect("a ready update can be installed");
+        let waits = Some((Target::Daemon, Mode::WaitActiveTurns));
+        assert_eq!(primary.install(), waits);
+        assert_eq!(&*primary.label(), "Update when agents finish");
+        let pauses = Step::PauseAndUpdate("2.0.0".to_owned());
+        assert!(ready.others.contains(&pauses));
+        assert_eq!(pauses.install(), Some((Target::Daemon, Mode::HibernateNow)));
+        for phase in (0..=i32::from(u8::MAX)).filter_map(|raw| Phase::try_from(raw).ok()) {
+            let steps = steps(Some(&status(phase, "2.1.0", "2.0.0")));
+            let targets = steps.primary.iter().chain(&steps.others);
+            let mut targets = targets.filter_map(Step::install).map(|(target, _)| target);
+            assert!(targets.all(|target| target == Target::Daemon), "{phase:?}");
+        }
     }
 
     #[test]

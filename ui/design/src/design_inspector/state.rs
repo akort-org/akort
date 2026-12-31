@@ -3,20 +3,20 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use akort_client::StoreSnapshot;
-use akort_design::ir::CapabilityDiagnostic;
 use gpui::{App, Context, Global, Subscription, Task};
 
 use super::akdesign::{AkDesignPreviewState, AkDesignSource};
 use super::decision::PendingDecision;
 use super::fetch::{DesignProblem, Job, fetch_design};
 use super::is_native;
-use super::loader::LoadedDesign;
+use super::loader::{DocumentReport, LoadedDesign};
 use super::picture_canvas::{PictureCanvasState, clear_design, retry_picture};
 use super::pin::SendingPin;
 use super::review::DisplayedDesign;
 use super::scene::{LayerKind, PageRect};
 use super::selection::active_artboard;
+use super::steps::{is_open_to, steps};
+use super::thread_designs::ThreadDesigns;
 use crate::v1;
 use akort_ui_kit::text_input;
 use akort_ui_session::session::DesktopSession;
@@ -100,6 +100,8 @@ pub struct PendingPin {
 
 #[derive(Default)]
 pub struct DesignInspectorUiState {
+    /// The mission that everything below belongs to; `None` until the inspector was first used.
+    pub mission_id: Option<String>,
     pub selected_node_id: Option<String>,
     pub selected_artboard_id: Option<String>,
     pub selected_layer_id: Option<String>,
@@ -113,16 +115,24 @@ pub struct DesignInspectorUiState {
     pub feedback_mode: Option<GateFeedbackMode>,
     /// The revision the written change request is about.
     pub feedback_artifact: Option<ArtifactCacheKey>,
+    /// The structural revision of the step that was on screen when the form opened.
+    pub feedback_revision: Option<u64>,
+    /// The step that the owner is picking a design for.
+    pub attach_to: Option<String>,
+    /// The owner is picking the step for the previewed design.
+    pub choosing_step: bool,
+    pub(super) choosing_file: Option<Task<()>>,
+    pub(super) thread_designs: ThreadDesigns,
     /// Decisions the backend has not answered yet, by node; leaving a node does not release them.
     pub pending_decisions: HashMap<String, PendingDecision>,
     pub fetch_state: ArtifactFetchState,
     pub fetch_generation: u64,
     /// Dropping a task stops what it waits for.
     pub(super) fetching: Option<Task<()>>,
-    pub(super) reading_notes: Option<Task<()>>,
+    pub(super) reading_report: Option<Task<()>>,
     pub(super) previewing: Option<Task<()>>,
     /// What the engine says about the whole design under review; `None` until it has answered.
-    pub document_notes: Option<Result<Vec<CapabilityDiagnostic>, DesignProblem>>,
+    pub document_report: Option<Result<DocumentReport, DesignProblem>>,
     pub last_status: Option<String>,
     pub pin_input_sub: Option<Subscription>,
     pub gate_input_sub: Option<Subscription>,
@@ -141,6 +151,7 @@ impl DesignInspectorUiState {
         self.akdesign_state = AkDesignPreviewState::Idle;
         self.previewing = None;
         self.akdesign_target = None;
+        self.choosing_step = false;
     }
 }
 
@@ -150,57 +161,30 @@ pub fn canonical_expected_sha256(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
-fn node_is_known(snapshot: &StoreSnapshot, node_id: &str) -> bool {
-    snapshot.design_gates.contains_key(node_id)
-        || snapshot
-            .design_artifacts
-            .values()
-            .any(|artifact| artifact.node_id == node_id)
-        || snapshot.plan_nodes.contains_key(node_id)
-}
-
+/// The step the owner opened, else the selected agent's, else the first one that waits for a design.
 pub fn resolve_inspector_node_id(
     session: &DesktopSession,
     selected_override: Option<&str>,
 ) -> Option<String> {
-    let snapshot = &session.snapshot;
+    let (snapshot, mission_id) = (&session.snapshot, &session.active_mission_id);
     if let Some(selected) = selected_override.map(str::trim).filter(|id| !id.is_empty())
-        && node_is_known(snapshot, selected)
+        && is_open_to(snapshot, selected, mission_id)
     {
         return Some(selected.to_owned());
     }
-    if let Some(agent_id) = session
+    let steps = steps(snapshot, mission_id);
+    let agent_id = session
         .selected_agent_id
         .as_deref()
-        .filter(|id| !id.is_empty())
-        && let Some(node) = snapshot
-            .plan_nodes
-            .values()
-            .find(|node| node.owner == agent_id)
-    {
-        return Some(node.id.clone());
-    }
-    if let Some(node_id) = snapshot
-        .design_gates
-        .keys()
-        .find(|node_id| !node_id.is_empty())
-    {
-        return Some(node_id.clone());
-    }
-    if let Some(node_id) = snapshot
-        .design_artifacts
-        .values()
-        .map(|artifact| artifact.node_id.as_str())
-        .find(|node_id| !node_id.is_empty())
-    {
-        return Some(node_id.to_owned());
-    }
-    snapshot
-        .plan_nodes
-        .keys()
-        .next()
-        .filter(|node_id| !node_id.is_empty())
-        .cloned()
+        .filter(|id| !id.is_empty());
+    let owned = agent_id.and_then(|agent_id| {
+        steps.iter().find(|step| {
+            let node = snapshot.plan_nodes.get(&step.node_id);
+            node.is_some_and(|node| node.owner == agent_id)
+        })
+    });
+    // The blocked steps come first.
+    owned.or(steps.first()).map(|step| step.node_id.clone())
 }
 
 pub fn active_design_artifact<'a>(
@@ -239,7 +223,7 @@ pub fn ensure_artifact_loaded(
         }
         ui.fetch_generation = ui.fetch_generation.wrapping_add(1);
         ui.fetch_state = ArtifactFetchState::Loading { key: key.clone() };
-        ui.document_notes = None;
+        ui.document_report = None;
         ui.selected_layer_id = None;
         ui.hovered_layer_id = None;
         ui.last_status = None;
@@ -253,7 +237,7 @@ pub fn ensure_artifact_loaded(
         let result = fetched.await;
         this.update(cx, |session, cx| {
             if let Some(design) = apply_fetch_outcome(generation, key, result, cx) {
-                read_document_notes(session, design, cx);
+                read_document_report(session, design, cx);
             }
             cx.notify();
         })
@@ -261,39 +245,46 @@ pub fn ensure_artifact_loaded(
     });
     let ui = cx.default_global::<DesignInspectorUiState>();
     ui.fetching = Some(fetching);
-    ui.reading_notes = None;
+    ui.reading_report = None;
     cx.notify();
 }
 
 /// Asks the engine about the whole design under review, after its picture and off the UI thread.
-fn read_document_notes(
+fn read_document_report(
     session: &DesktopSession,
     design: Arc<LoadedDesign>,
     cx: &mut Context<DesktopSession>,
 ) {
-    let job = Job::spawn(&session.rt, design.document_notes());
+    let job = Job::spawn(&session.rt, design.document_report());
     let reading = cx.spawn(async move |this, cx| {
-        let notes = match job.join().await {
-            Ok(notes) => notes.map_err(|error| {
-                tracing::warn!(code = error.code(), %error, "design findings are incomplete");
-                DesignProblem::from(&error)
-            }),
+        let report = match job.join().await {
+            Ok(Ok(report)) => {
+                let failed = [report.notes.as_ref().err(), report.checks.as_ref().err()];
+                for error in failed.into_iter().flatten() {
+                    tracing::warn!(code = error.code(), %error, "design findings are incomplete");
+                }
+                Ok(report)
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(code = error.code(), %error, "design findings are missing");
+                Err(DesignProblem::from(&error))
+            }
             Err(join) => Err(DesignProblem::failed("TASK_FAILED", join.to_string())),
         };
         this.update(cx, |_, cx| {
             let ui = cx.default_global::<DesignInspectorUiState>();
             let current = ui.fetch_state.design();
             if current.is_some_and(|current| Arc::ptr_eq(current, &design)) {
-                ui.document_notes = Some(notes);
+                ui.document_report = Some(report);
                 cx.notify();
             }
         })
         .ok();
     });
-    cx.default_global::<DesignInspectorUiState>().reading_notes = Some(reading);
+    cx.default_global::<DesignInspectorUiState>().reading_report = Some(reading);
 }
 
-/// Repeats what failed for `node_id`: the authorized fetch, the picture or the notes on the design.
+/// Repeats what failed for `node_id`: the authorized fetch, the picture or the report on the design.
 pub fn retry_artifact_fetch(
     session: &DesktopSession,
     node_id: &str,
@@ -301,9 +292,14 @@ pub fn retry_artifact_fetch(
 ) {
     let ui = cx.default_global::<DesignInspectorUiState>();
     if let Some(design) = ui.fetch_state.design().cloned() {
-        if matches!(ui.document_notes, Some(Err(_))) {
-            ui.document_notes = None;
-            read_document_notes(session, Arc::clone(&design), cx);
+        let is_partial = match &ui.document_report {
+            Some(Ok(report)) => !report.is_whole(),
+            Some(Err(_)) => true,
+            None => false,
+        };
+        if is_partial {
+            ui.document_report = None;
+            read_document_report(session, Arc::clone(&design), cx);
             cx.notify();
         }
         let canvas = cx.default_global::<PictureCanvasState>();
@@ -378,6 +374,7 @@ pub(super) fn release_designs(cx: &mut App) {
     ui.akdesign_generation = ui.akdesign_generation.wrapping_add(1);
     ui.previewing = None;
     ui.akdesign_state.release();
+    ui.thread_designs = ThreadDesigns::default();
 }
 
 fn reset_node_fields(cx: &mut App) {
@@ -388,6 +385,10 @@ fn reset_node_fields(cx: &mut App) {
     ui.displayed = None;
     ui.feedback_mode = None;
     ui.feedback_artifact = None;
+    ui.feedback_revision = None;
+    ui.attach_to = None;
+    ui.choosing_step = false;
+    ui.choosing_file = None;
     ui.drop_review_design();
     ui.pin_input_sub = None;
     ui.gate_input_sub = None;
@@ -398,15 +399,19 @@ impl DesignInspectorUiState {
     pub(super) fn drop_review_design(&mut self) {
         self.fetch_state = ArtifactFetchState::Idle;
         self.fetch_generation = self.fetch_generation.wrapping_add(1);
-        self.document_notes = None;
+        self.document_report = None;
         self.fetching = None;
-        self.reading_notes = None;
+        self.reading_report = None;
     }
 
+    /// Whether the status line is about `node_id`; over a preview it is about the step that gets it.
     pub(super) fn is_showing(&self, node_id: &str) -> bool {
-        self.selected_node_id
+        let attaching = self
+            .attach_to
             .as_ref()
-            .is_none_or(|shown| shown == node_id)
+            .filter(|_| self.akdesign_source().is_some());
+        let shown = attaching.or(self.selected_node_id.as_ref());
+        shown.is_some_and(|shown| shown == node_id)
     }
 
     /// Reports on `node_id` only while it is the one on screen.
@@ -415,6 +420,19 @@ impl DesignInspectorUiState {
             self.last_status = Some(status.into());
         }
     }
+}
+
+/// Starts afresh when the owner went to another mission; call it before anything is shown or opened.
+pub(super) fn sync_mission(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let active = &session.active_mission_id;
+    let before = &cx.default_global::<DesignInspectorUiState>().mission_id;
+    if before.as_ref() == Some(active) {
+        return;
+    }
+    if before.is_some() {
+        reset_ui_state(cx);
+    }
+    cx.default_global::<DesignInspectorUiState>().mission_id = Some(active.clone());
 }
 
 pub fn select_node(node_id: Option<String>, cx: &mut Context<DesktopSession>) {

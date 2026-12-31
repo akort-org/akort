@@ -1,8 +1,8 @@
 //! `ListDesignGates` over the demo plan, from the same gate as the single read.
 
-use super::Shared;
 use super::lists::target;
 use super::world::{Row, World};
+use super::{ShadowControls, Shared};
 use crate::{ClientError, v1};
 
 type R<T> = Result<T, ClientError>;
@@ -121,9 +121,65 @@ impl Shared {
     }
 }
 
+impl ShadowControls {
+    /// Lets each step of `(node_id, path)` own one more file; `false` if one of them owns none yet.
+    pub fn seed_step_files(&self, files: &[(&str, &str)]) -> bool {
+        let mut world = self.shared.world.lock();
+        let mut added = Vec::with_capacity(files.len());
+        for (node_id, path) in files {
+            let mut held = world.file_locks.values();
+            let Some(lock) = held.find(|lock| lock.holder_lane_id == *node_id) else {
+                return false;
+            };
+            let id = format!("lock-{node_id}-{path}");
+            let lock = v1::FileLock {
+                r#ref: Some(world.r("file_lock", &id, 1)),
+                canonical_path: (*path).to_owned(),
+                ..lock.clone()
+            };
+            added.push((id, lock));
+        }
+        world.file_locks.extend(added);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_ui_scope;
+    use crate::atlas::{MISSION_LIVE, NODE_LOCATION_STREAM, NODE_MAP_VIEW, NODE_ROUTE_REPLAY};
+    use crate::{ShadowBackend, v1};
+
+    #[test]
+    fn a_step_that_gets_a_ui_file_waits_for_a_design() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let blocks = || {
+            let window = v1::Window {
+                target: Some(v1::Target {
+                    mission_id: Some(MISSION_LIVE.to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let request = v1::ListDesignGatesRequest {
+                window: Some(window),
+            };
+            let rows = backend.shared.list_design_gates(request).unwrap().rows;
+            let blocks = rows.into_iter().map(|row| (row.ui_scopes, row.block));
+            blocks.collect::<Vec<_>>()
+        };
+        assert!(blocks().is_empty());
+        assert!(!controls.seed_step_files(&[
+            (NODE_MAP_VIEW, "src/map/MapView.tsx"),
+            (NODE_ROUTE_REPLAY, "src/Replay.tsx"),
+        ]));
+        assert!(blocks().is_empty());
+
+        assert!(controls.seed_step_files(&[(NODE_LOCATION_STREAM, "src/courier/StatusCard.tsx")]));
+        let no_design = Some(v1::DesignGateBlock::NoDesign as i32);
+        let files = vec!["src/courier/StatusCard.tsx".to_owned()];
+        assert_eq!(blocks(), [(files, no_design)]);
+    }
 
     #[test]
     fn ui_scopes_match_the_daemon() {

@@ -3,6 +3,8 @@
 use super::syntax::highlight_style_for;
 use super::*;
 
+const DIFF_PADDING: f32 = 6.0;
+
 /// Shows lines wider than the block by scrolling; a vertical wheel stays with the conversation.
 fn sideways(id: String, lines: gpui::Div, scroll: Option<ScrollHandle>) -> impl IntoElement {
     div()
@@ -30,158 +32,179 @@ pub(super) fn code_scroll(
     )
 }
 
-pub(super) fn render_code_block(
-    message_key: &str,
-    block_idx: usize,
-    language: Option<&str>,
-    code: &str,
-    bump: f32,
+/// Copies a block with its parts in later rows.
+fn copy_block(
+    id: String,
+    source: &SharedString,
+    edges: Edges,
     selection: Option<BodyRow<'_>>,
-    scroll: Option<ScrollHandle>,
-) -> AnyElement {
-    let label = language
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| "Code".to_owned(), str::to_owned);
-    let header = div()
+    bump: f32,
+) -> CopyButton {
+    let Some(row) = selection.filter(|_| edges.is_cut_below) else {
+        return CopyButton::new(id, source.clone(), bump);
+    };
+    let (view, item) = (row.view.clone(), row.item_key.to_owned());
+    let whole_block = move |cx: &App| view.read(cx).rows().block_source(&item);
+    CopyButton::looking_up(id, whole_block, bump)
+}
+
+fn header(icon: &'static str, label: String, copy: CopyButton, bump: f32) -> gpui::Div {
+    div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .w_full()
         .h(px(26.0))
-        .px(px(10.0))
+        .pl(px(10.0))
+        .pr(px(4.0))
         .bg(theme::RAISED)
         .border_b_1()
         .border_color(theme::LINE)
-        .child(components::icon("file-code", 12.0, theme::ACCENT))
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::MUTED,
-            label,
-        ));
+        .child(components::icon(icon, 12.0, theme::ACCENT))
+        .child(
+            components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, label)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        )
+        .child(copy)
+}
 
-    let mut lines = div()
+/// The header stands on the first part of a block that is cut.
+fn frame(edges: Edges, header: gpui::Div, body: impl IntoElement) -> AnyElement {
+    edges
+        .frame()
+        .children((!edges.is_cut_above).then_some(header))
+        .child(body)
+        .into_any_element()
+}
+
+/// All lines of a block as one text, so that a drag selects across them.
+fn mono_text(
+    styled: StyledText,
+    text: &SourceText,
+    block_id: impl FnOnce(&str) -> String,
+    selection: Option<BodyRow<'_>>,
+) -> gpui::Div {
+    let lines = div()
         .flex_none()
         .min_w_full()
         .flex()
         .flex_col()
         .px(px(10.0))
-        .py(px(8.0));
-
-    for (line_idx, line) in code.split('\n').enumerate() {
-        let highlights: Vec<(Range<usize>, HighlightStyle)> = highlight_code_line(language, line)
-            .into_iter()
-            .map(|(range, kind)| (range, highlight_style_for(kind)))
-            .collect();
-        let styled = if highlights.is_empty() {
-            StyledText::new(SharedString::from(line.to_owned()))
-        } else {
-            StyledText::new(SharedString::from(line.to_owned())).with_highlights(highlights)
-        };
-        let row = div()
-            .flex_none()
-            .whitespace_nowrap()
-            .font_family(theme::FONT_MONO)
-            .text_size(px(theme::size::MONO_LOG + bump))
-            .line_height(px(theme::size::MONO_LOG_LINE + bump))
-            .text_color(theme::BODY);
-        let row = if let Some(sel) = selection {
-            let block_id = format!("{}:code:{block_idx}:{line_idx}", sel.item_key);
-            row.child(build_selectable_text(sel, block_id, styled, line))
-        } else {
-            row.child(styled)
-        };
-        lines = lines.child(row);
+        .whitespace_nowrap()
+        .font_family(theme::FONT_MONO)
+        .text_color(theme::BODY);
+    match selection {
+        Some(sel) => {
+            let block_id = block_id(sel.item_key);
+            lines.child(build_selectable_text(sel, block_id, styled, text))
+        }
+        None => lines.child(styled),
     }
+}
 
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::LINE)
-        .overflow_hidden()
-        .child(header)
-        .child(sideways(
-            format!("rich-code-{message_key}-{block_idx}"),
-            lines,
-            scroll,
-        ))
-        .into_any_element()
+pub(super) fn render_code_block(
+    message_key: &str,
+    block_idx: usize,
+    code: &PreparedCode,
+    bump: f32,
+    selection: Option<BodyRow<'_>>,
+    scroll: Option<ScrollHandle>,
+) -> AnyElement {
+    let label = code.language.clone().unwrap_or_else(|| "Code".to_owned());
+    let id = format!("copy-code-{message_key}-{block_idx}");
+    let copy = copy_block(id, &code.source, code.edges, selection, bump);
+    let tokens = code.tokens.iter();
+    let highlights = tokens.map(|(range, kind)| (range.clone(), highlight_style_for(*kind)));
+    let styled = StyledText::new(code.code.shown().clone()).with_highlights(highlights);
+    let block_id = |item: &str| format!("{item}:code:{block_idx}");
+    let lines = mono_text(styled, &code.code, block_id, selection)
+        .debug_selector(|| format!("rich-code-lines-{message_key}-{block_idx}"))
+        .py(px(8.0))
+        .text_size(px(theme::size::MONO_LOG + bump))
+        .line_height(px(theme::size::MONO_LOG_LINE + bump));
+    let id = format!("rich-code-{message_key}-{block_idx}");
+    frame(
+        code.edges,
+        header("file-code", label, copy, bump),
+        sideways(id, lines, scroll),
+    )
+}
+
+/// The backgrounds of added and removed lines, painted behind the text of the whole diff.
+fn bands(diff: &PreparedDiff, line_height: gpui::Pixels) -> gpui::Canvas<()> {
+    let bands: Vec<(Range<usize>, gpui::Hsla)> = diff
+        .stretches
+        .iter()
+        .filter_map(|stretch| {
+            let color = match stretch.kind {
+                DiffLineKind::Addition => theme::STATUS_POSITIVE,
+                DiffLineKind::Deletion => theme::STATUS_RED,
+                DiffLineKind::Hunk | DiffLineKind::Context => return None,
+            };
+            Some((stretch.lines.clone(), color.hsla()))
+        })
+        .collect();
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            // The text rounds its line height the same way.
+            let line_height = window.pixel_snap(line_height);
+            for (lines, color) in bands {
+                let top = bounds.top() + line_height * lines.start as f32;
+                let size = gpui::size(bounds.size.width, line_height * lines.len() as f32);
+                let band = gpui::Bounds::new(gpui::point(bounds.left(), top), size);
+                window.paint_quad(gpui::fill(band, color));
+            }
+        },
+    )
+    .absolute()
+    .top(px(DIFF_PADDING))
+    .bottom(px(DIFF_PADDING))
+    .left_0()
+    .right_0()
 }
 
 pub(super) fn render_diff_block(
     message_key: &str,
     block_idx: usize,
-    lines: &[DiffLine],
+    diff: &PreparedDiff,
     bump: f32,
     selection: Option<BodyRow<'_>>,
     scroll: Option<ScrollHandle>,
 ) -> AnyElement {
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .w_full()
-        .h(px(26.0))
-        .px(px(10.0))
-        .bg(theme::RAISED)
-        .border_b_1()
-        .border_color(theme::LINE)
-        .child(components::icon("file-diff", 12.0, theme::ACCENT))
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::MUTED,
-            "Diff",
-        ));
-
-    let mut rows = div().flex_none().min_w_full().flex().flex_col().py(px(6.0));
-
-    for (line_idx, line) in lines.iter().enumerate() {
-        let (bg, fg) = match line.kind {
-            DiffLineKind::Hunk => (None, theme::ACCENT),
-            DiffLineKind::Addition => (Some(theme::STATUS_POSITIVE), AgentState::Running.color()),
-            DiffLineKind::Deletion => (Some(theme::STATUS_RED), theme::DANGER),
-            DiffLineKind::Context => (None, theme::BODY),
+    let id = format!("copy-diff-{message_key}-{block_idx}");
+    let copy = copy_block(id, &diff.source, diff.edges, selection, bump);
+    let highlights = diff.stretches.iter().filter_map(|stretch| {
+        let color = match stretch.kind {
+            DiffLineKind::Hunk => theme::ACCENT,
+            DiffLineKind::Addition => AgentState::Running.color(),
+            DiffLineKind::Deletion => theme::DANGER,
+            DiffLineKind::Context => return None,
         };
-        let mut row = div()
-            .flex_none()
-            .w_full()
-            .px(px(10.0))
-            .py(px(1.0))
-            .whitespace_nowrap()
-            .font_family(theme::FONT_MONO)
-            .text_size(px(theme::size::MONO_LOG + bump - 0.5))
-            .line_height(px(theme::size::MONO_LOG_LINE + bump - 0.5))
-            .text_color(fg);
-        row = if let Some(sel) = selection {
-            let block_id = format!("{}:diff:{block_idx}:{line_idx}", sel.item_key);
-            let styled = StyledText::new(SharedString::from(line.text.clone()));
-            row.child(build_selectable_text(sel, block_id, styled, &line.text))
-        } else {
-            row.child(SharedString::from(line.text.clone()))
-        };
-        if let Some(bg) = bg {
-            row = row.bg(bg);
-        }
-        rows = rows.child(row);
-    }
-
-    div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::LINE)
-        .overflow_hidden()
-        .child(header)
-        .child(sideways(
-            format!("rich-diff-{message_key}-{block_idx}"),
-            rows,
-            scroll,
-        ))
-        .into_any_element()
+        Some((stretch.bytes.clone(), HighlightStyle::from(color.hsla())))
+    });
+    let styled = StyledText::new(diff.text.shown().clone()).with_highlights(highlights);
+    let line_height = px(theme::size::MONO_LOG_LINE + bump + 1.0);
+    let block_id = |item: &str| format!("{item}:diff:{block_idx}");
+    let text = mono_text(styled, &diff.text, block_id, selection)
+        .relative()
+        .text_size(px(theme::size::MONO_LOG + bump - 0.5))
+        .line_height(line_height);
+    let lines = div()
+        .debug_selector(|| format!("rich-diff-lines-{message_key}-{block_idx}"))
+        .relative()
+        .flex_none()
+        .min_w_full()
+        .py(px(DIFF_PADDING))
+        .child(bands(diff, line_height))
+        .child(text);
+    let id = format!("rich-diff-{message_key}-{block_idx}");
+    frame(
+        diff.edges,
+        header("file-diff", "Diff".to_owned(), copy, bump),
+        sideways(id, lines, scroll),
+    )
 }

@@ -8,14 +8,15 @@ use gpui::{
     App, Bounds, ClickEvent, CursorStyle, DispatchPhase, Element, ElementId, Entity, FontWeight,
     GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, InteractiveElement, IntoElement,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, StatefulInteractiveElement, Styled, StyledText, TextLayout, Window, canvas, fill, point,
-    px, size,
+    Point, SharedString, StatefulInteractiveElement, Styled, StyledText, TextLayout, Window,
+    canvas, fill, point, px, size,
 };
 
 use crate::chat_view::registry;
 use crate::chat_view::{ChatView, RowId};
 use crate::v1;
 use akort_ui_kit::components;
+use akort_ui_kit::markdown::SourceText;
 use akort_ui_kit::text_input::clamp_utf8_boundary;
 use akort_ui_kit::theme;
 
@@ -26,7 +27,8 @@ pub struct ActiveAssistantSelection {
     pub thread_id: String,
     pub source_item_id: String,
     pub block_id: String,
-    pub full_text: String,
+    /// The text of the block as shown, with its places in the text of the row.
+    pub full_text: SourceText,
     pub anchor_offset: usize,
     pub head_offset: usize,
     pub dragging: bool,
@@ -48,6 +50,17 @@ impl ActiveAssistantSelection {
 
     pub fn selected_text(&self) -> Option<String> {
         self.selected_range().map(|r| self.full_text[r].to_owned())
+    }
+
+    /// The bytes of the row's text from the first selected one to the last.
+    pub(crate) fn selected_source(&self) -> Option<Range<usize>> {
+        self.selected_range().map(|range| self.source_of(range))
+    }
+
+    fn source_of(&self, shown: Range<usize>) -> Range<usize> {
+        let start = self.full_text.source_of(shown.start);
+        let last = self.full_text.source_of(shown.end.saturating_sub(1));
+        start..last.max(start) + 1
     }
 }
 
@@ -163,9 +176,11 @@ pub fn extract_context_suffix(full_text: &str, end_offset: usize) -> String {
     after[..cut].to_owned()
 }
 
+/// `place_of` gives the message that holds a byte of the row's text, and the place in the text of that message.
 pub fn build_citation_from_selection(
     sel: &ActiveAssistantSelection,
     id: String,
+    place_of: impl FnOnce(usize) -> (SharedString, usize),
 ) -> Option<v1::MessageCitation> {
     let range = sel.selected_range()?;
     let raw = &sel.full_text[range.clone()];
@@ -174,13 +189,16 @@ pub fn build_citation_from_selection(
         return None;
     }
     let end = range.start + quoted.len();
+    let source = sel.source_of(range.start..end);
+    let (item, start_offset) = place_of(source.start);
+    let end_offset = start_offset + source.len();
     Some(v1::MessageCitation {
         id,
-        source_item_id: sel.source_item_id.clone(),
+        source_item_id: item.to_string(),
         quoted_text: quoted.to_owned(),
         comment: String::new(),
-        start_offset: u32::try_from(range.start).unwrap_or(u32::MAX),
-        end_offset: u32::try_from(end).unwrap_or(u32::MAX),
+        start_offset: u32::try_from(start_offset).unwrap_or(u32::MAX),
+        end_offset: u32::try_from(end_offset).unwrap_or(u32::MAX),
         prefix: extract_context_prefix(&sel.full_text, range.start),
         suffix: extract_context_suffix(&sel.full_text, end),
     })
@@ -213,7 +231,7 @@ impl SelectableText {
         source_item_id: impl Into<String>,
         block_id: impl Into<String>,
         styled: StyledText,
-        full_text: impl Into<String>,
+        full_text: impl Into<SourceText>,
     ) -> Self {
         Self {
             id: id.into(),
@@ -519,6 +537,7 @@ pub fn render_floating_quote_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use akort_ui_kit::markdown;
 
     #[test]
     fn utf8_word_line_context_and_citation_builder() {
@@ -530,6 +549,10 @@ mod tests {
             anchor_offset: a,
             head_offset: b,
             dragging: false,
+        };
+        let quote = |sel: &ActiveAssistantSelection, id: &str| {
+            let own = |position: usize| (sel.source_item_id.clone().into(), position);
+            build_citation_from_selection(sel, id.to_owned(), own)
         };
         let s = "Hi café 日本語 🚀 end";
         let r = s.find('🚀').unwrap();
@@ -552,18 +575,43 @@ mod tests {
         assert!(suf.chars().count() <= CONTEXT_CHAR_WINDOW && suf.starts_with('🔥'));
         let body = "Intro before quoted segment after.";
         let (q0, q1) = (body.find("quoted").unwrap(), body.find(" after").unwrap());
-        let c =
-            build_citation_from_selection(&mk(body, q1, q0), "assistant-quote-1".into()).unwrap();
+        let c = quote(&mk(body, q1, q0), "assistant-quote-1").unwrap();
+        assert_eq!((c.start_offset, c.end_offset), (q0 as u32, q1 as u32));
         assert_eq!(c.quoted_text, "quoted segment");
         assert_eq!(
             (c.prefix.as_str(), c.suffix.as_str()),
             ("Intro before ", " after.")
         );
         assert!(akort_proto::validate_citations(&[c]).is_ok());
-        assert!(build_citation_from_selection(&mk(" \n\t ", 0, 4), "q-2".into()).is_none());
+        assert!(quote(&mk(" \n\t ", 0, 4), "q-2").is_none());
         let huge = "é".repeat(MAX_CITATION_QUOTED_TEXT_BYTES);
-        let cl = build_citation_from_selection(&mk(&huge, 0, huge.len()), "q-3".into()).unwrap();
+        let cl = quote(&mk(&huge, 0, huge.len()), "q-3").unwrap();
         assert!(cl.quoted_text.len() <= MAX_CITATION_QUOTED_TEXT_BYTES);
         assert!(akort_proto::validate_citations(&[cl]).is_ok());
+    }
+
+    #[test]
+    fn a_quote_counts_the_bytes_of_the_source() {
+        let source = "one\r\nand **bold** end";
+        let lines = SourceText::from_lines(markdown::lines(source));
+        let shown = markdown::inline(&lines).text;
+        let (from, to) = (shown.find("bold").unwrap(), shown.find(" end").unwrap());
+        let sel = ActiveAssistantSelection {
+            thread_id: "t-1".into(),
+            source_item_id: "row".into(),
+            block_id: "b-0".into(),
+            full_text: shown,
+            anchor_offset: from,
+            head_offset: to,
+            dragging: false,
+        };
+        let before = |position: usize| ("before".into(), position + 100);
+        let quote = build_citation_from_selection(&sel, "q".into(), before).unwrap();
+        assert_eq!(
+            (&*quote.source_item_id, &*quote.quoted_text),
+            ("before", "bold")
+        );
+        let range = quote.start_offset as usize - 100..quote.end_offset as usize - 100;
+        assert_eq!(&source[range], "bold");
     }
 }

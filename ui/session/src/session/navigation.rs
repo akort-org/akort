@@ -67,6 +67,7 @@ impl DesktopSession {
             if let Some(left) = left {
                 self.turns.uncover(&left);
             }
+            self.chat_back.remember(self.inline_agent.as_ref());
             self.inline_agent = Some(target);
         }
     }
@@ -86,6 +87,7 @@ impl DesktopSession {
 
     pub fn back_to_tree(&mut self, cx: &mut Context<Self>) {
         self.note_navigation();
+        self.chat_back.remember(self.inline_agent.as_ref());
         self.release_inline_agent();
         self.active_tab = PanelTab::Tree;
         self.threadless_tab_open = false;
@@ -150,6 +152,7 @@ impl DesktopSession {
 
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
         self.note_navigation();
+        self.chat_back.remember(self.inline_agent.as_ref());
         self.release_inline_agent();
         if self.active_tab != tab {
             self.previous_tab = self.active_tab;
@@ -173,6 +176,7 @@ impl DesktopSession {
         self.note_navigation();
         self.mission_switch_seq += 1;
         self.release_inline_agent();
+        self.chat_back.clear();
         let is_reselected =
             self.unfinished_switch.is_some() && self.active_mission_id == mission_id;
         self.active_mission_id = mission_id;
@@ -203,7 +207,7 @@ impl DesktopSession {
             self.composer_draft.clear();
         }
         self.unfinished_switch = Some(UnfinishedSwitch::Mission);
-        self.advance_mission_switch();
+        self.advance_mission_switch(cx);
         if self.unfinished_switch.is_some() {
             self.leave_coordinator_thread();
         }
@@ -211,7 +215,7 @@ impl DesktopSession {
     }
 
     /// Opens what the snapshot names of the mission switched to; returns whether its thread was opened now.
-    pub(super) fn advance_mission_switch(&mut self) -> bool {
+    pub(super) fn advance_mission_switch(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(step) = self.unfinished_switch else {
             return false;
         };
@@ -240,6 +244,7 @@ impl DesktopSession {
         self.composer_draft = join_drafts(saved, typed);
         if has_typed {
             self.store.set_draft(&thread_id, &self.composer_draft);
+            self.note_draft(&thread_id, cx);
         }
         true
     }

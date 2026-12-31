@@ -134,7 +134,24 @@ impl DesktopSession {
     ) {
         let node_id = node_id.to_owned();
         self.run_receipt(label, rpc, cx, move |s, _, cx| {
-            s.refresh_design_gate(&node_id, cx)
+            s.refresh_design_gate(&node_id, cx);
+            let mission_id = s
+                .snapshot
+                .design_gate_needs
+                .get(&node_id)
+                .map(|need| need.mission_id.as_str())
+                .or_else(|| {
+                    s.snapshot
+                        .design_gate(&node_id)
+                        .and_then(|gate| gate.target.as_ref())
+                        .and_then(|target| target.mission_id.as_deref())
+                })
+                .filter(|id| !id.is_empty())
+                .unwrap_or(s.active_mission_id.as_str())
+                .to_owned();
+            if !mission_id.is_empty() {
+                crate::design_gates::reload(&mission_id, cx);
+            }
         });
     }
 

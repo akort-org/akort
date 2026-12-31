@@ -96,6 +96,13 @@ macro_rules! scripted_client {
                 self.inner.add_account_source(request)
             }
 
+            fn store_account_secret(
+                &self,
+                request: v1::StoreAccountSecretRequest,
+            ) -> Rpc<v1::StoreAccountSecretResponse> {
+                self.inner.store_account_secret(request)
+            }
+
             fn list_account_sources(
                 &self,
                 request: v1::ListAccountSourcesRequest,
@@ -190,6 +197,8 @@ pub struct Page {
     pub host: Arc<Host>,
     pub session: Entity<DesktopSession>,
     pub vcx: VisualTestContext,
+    /// What the app keeps on this device.
+    pub storage: MemoryDeviceStorage,
     store: AkortStore,
     client: Arc<dyn AkortClient>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -197,6 +206,14 @@ pub struct Page {
 
 impl Page {
     pub fn open(cx: &mut TestAppContext) -> Self {
+        Self::over(cx, |client| client)
+    }
+
+    /// Opens the app with `wrap` between it and the in-memory host.
+    pub fn over(
+        cx: &mut TestAppContext,
+        wrap: impl FnOnce(Arc<dyn AkortClient>) -> Arc<dyn AkortClient>,
+    ) -> Self {
         let rt = Arc::new(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -204,10 +221,11 @@ impl Page {
                 .expect("tokio runtime"),
         );
         let host = Arc::new(Host::default());
+        let storage = MemoryDeviceStorage::new();
         let (client, store, mission_id) = rt.block_on(async {
             let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
             let client = Arc::new(ScriptedClient {
-                inner: connected.client.clone(),
+                inner: wrap(connected.client.clone()),
                 host: host.clone(),
             });
             let scope = DeviceScope {
@@ -215,8 +233,7 @@ impl Page {
                 principal_id: "owner-test".to_owned(),
                 device_id: "desktop-local".to_owned(),
             };
-            let store =
-                AkortStore::with_storage(client, scope, Arc::new(MemoryDeviceStorage::new()));
+            let store = AkortStore::with_storage(client, scope, Arc::new(storage.clone()));
             let mission_id = bootstrap_store(&store).await.expect("bootstraps");
             (connected.client, store, mission_id)
         });
@@ -240,6 +257,7 @@ impl Page {
             host,
             session,
             vcx: vcx.clone(),
+            storage,
             store,
             client,
             rt,

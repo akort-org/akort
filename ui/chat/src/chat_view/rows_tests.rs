@@ -250,7 +250,11 @@ fn rows_and_splices_match_a_flat_list_under_random_edits() {
             let alignment = Alignment::of(&rows.window, &window, &diff);
             let tail = model.tail.clone().into();
             let map = RowMap::new(window.len(), origin, model.has_older, sparse, tail);
-            let next = ChatRows { window, map };
+            let next = ChatRows {
+                window,
+                map,
+                ..ChatRows::default()
+            };
             let next_flat = model.flat();
             check(&next, &next_flat, &model);
             check_splices(&rows, &next, &flat, &next_flat, &alignment);

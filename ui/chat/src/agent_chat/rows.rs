@@ -128,7 +128,7 @@ pub(crate) fn render_spawn_item(
     notice: &v1::SpawnNotice,
     item_key: &str,
     bump: f32,
-    _window_id: Option<WindowId>,
+    window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let child_id = notice.child_agent_id.clone();
@@ -161,9 +161,11 @@ pub(crate) fn render_spawn_item(
         progress: batch_progress(&session.snapshot, &child_id),
     };
     inset(
-        worker_card(card, bump).on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            let _ = s.open_agent_inline_by_id(&child_id, cx);
-        })),
+        worker_card(card, bump)
+            .debug_selector(|| format!("agent-chat-spawn-{child_id}"))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.open_agent_from_chat(window_id, &child_id, cx);
+            })),
     )
 }
 
@@ -314,9 +316,9 @@ mod tests {
             |outcome: v1::ToolOutcome| tool_outcome_pill(Some(outcome as i32)).map(|(l, _)| l);
         assert_eq!(label(v1::ToolOutcome::Succeeded), None);
         assert_eq!(label(v1::ToolOutcome::Failed), Some("Failed"));
-        assert_eq!(label(v1::ToolOutcome::Ambiguous), Some("Ambiguous"));
-        assert_eq!(label(v1::ToolOutcome::Pending), Some("Pending"));
-        assert_eq!(tool_outcome_pill(None).map(|(l, _)| l), Some("Pending"));
+        assert_eq!(label(v1::ToolOutcome::Ambiguous), Some("No result"));
+        assert_eq!(label(v1::ToolOutcome::Pending), Some("Running"));
+        assert_eq!(tool_outcome_pill(None).map(|(l, _)| l), Some("Running"));
     }
 
     #[test]

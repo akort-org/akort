@@ -4,6 +4,7 @@ use super::*;
 use crate::handoff::tests::TempDir;
 
 mod bridge;
+mod local_trust;
 
 fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
@@ -44,6 +45,9 @@ struct Fake {
     world: Arc<Mutex<World>>,
     on_sleep: Arc<Mutex<Script>>,
     on_spawn: Arc<Mutex<Script>>,
+    /// Where the saved choice is; nothing is saved there unless a test does it.
+    state_dir: PathBuf,
+    trust_read: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Fake {
@@ -57,6 +61,8 @@ impl Fake {
             world: Arc::default(),
             on_sleep: Arc::new(Mutex::new(Box::new(on_sleep))),
             on_spawn: Arc::new(Mutex::new(Box::new(on_spawn))),
+            state_dir: PathBuf::from("/state"),
+            trust_read: Arc::default(),
         }
     }
 
@@ -141,6 +147,12 @@ impl SupervisorOps for Fake {
 
     fn quit_requested(&self) -> bool {
         self.world().quit
+    }
+
+    fn local_trust(&self) -> bool {
+        let trust = crate::local_trust_pref::load(&self.state_dir).0;
+        self.trust_read.lock().unwrap().push(trust);
+        trust
     }
 
     fn ownership(&self) -> Ownership {

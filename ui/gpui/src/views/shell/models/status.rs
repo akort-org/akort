@@ -11,6 +11,8 @@ pub(crate) struct StatusModel {
     pub(crate) host_name: Option<String>,
     pub(crate) latency_ms: Option<u32>,
     pub(crate) notice: Option<String>,
+    /// This window is outdated; shown whenever no other notice is.
+    pub(crate) version_notice: Option<String>,
     pub(crate) update: Option<UpdatePillModel>,
     pub(crate) usage: Option<StatusUsage>,
     /// Which backend this is; shown in dev mode only.
@@ -35,6 +37,7 @@ impl StatusModel {
                 .map(str::to_owned),
             latency_ms: host.and_then(|e| e.latency_ms).filter(|ms| *ms > 0),
             notice: session.status_notice.clone(),
+            version_notice: session.version_notice(),
             update: footer_update_pill(session.update_status()),
             usage: totals.0.get(&snapshot.usage_samples, status_usage),
             backend: session.dev_mode.then(|| session.backend_label.clone()),

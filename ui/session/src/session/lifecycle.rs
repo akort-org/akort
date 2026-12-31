@@ -15,6 +15,9 @@ use super::{
     SchedulesUi, SessionEvent, SettingsPage, Toasts, WindowSlot, chat_ux, default_workflow_stages,
     history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides,
 };
+use crate::composer::attachments::ComposerAttachmentsState;
+use crate::composer::citations::ComposerCitationsState;
+use crate::composer::inputs;
 use crate::v1;
 
 impl DesktopSession {
@@ -42,9 +45,31 @@ impl DesktopSession {
                 }
             }
         });
+        let mut not_saved = store.drafts_not_saved();
+        let draft_listener = cx.spawn(async move |this, cx| {
+            while not_saved.changed().await.is_ok() {
+                let reason = not_saved.borrow_and_update().clone();
+                let alive = this.update(cx, |session, cx| {
+                    session.drafts_not_saved = reason;
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let app_quit = cx.on_app_quit(|session, _| {
+            let flushed = session.store.flush_drafts();
+            async move {
+                if let Err(error) = flushed.await {
+                    tracing::warn!(code = "drafts_not_saved", %error, "the last changes of drafts are lost");
+                }
+            }
+        });
         let window_closed = cx.on_window_closed({
             let this = cx.weak_entity();
             move |cx: &mut App, window_id| {
+                inputs::forget_window(window_id, cx);
                 this.update(cx, |session, cx| {
                     let before = session.window_registry.len();
                     session.window_registry.retain(|_, slot| {
@@ -88,6 +113,9 @@ impl DesktopSession {
             backend_label: backend_label.into(),
             dev_mode,
             background: None,
+            worker_containment: None,
+            worker_choice_problem: None,
+            app_version: None,
             sidebar_collapsed: false,
             panel_collapsed: false,
             threadless_tab_open: false,
@@ -121,6 +149,8 @@ impl DesktopSession {
             pr_guide_fetches: pr_guides::GuideFetches::default(),
             selected_agent_id: None,
             inline_agent: None,
+            chat_back: Default::default(),
+            popout_targets: Default::default(),
             inline_transcript_interest: None,
             inline_queue_interest: None,
             inline_interest_gen: 0,
@@ -165,6 +195,9 @@ impl DesktopSession {
             pr_sub_tab: PrSubTab::Overview,
             plan_sub_view: PlanSubView::Canvas,
             composer_draft: String::new(),
+            draft_book: Default::default(),
+            comment_inputs: HashMap::new(),
+            drafts_not_saved: None,
             composer_steer_native: true,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -202,6 +235,8 @@ impl DesktopSession {
             status_notice: None,
             _store_listener: store_listener,
             _window_closed: window_closed,
+            _draft_listener: draft_listener,
+            _app_quit: app_quit,
         };
         if let Some(thread) = session.coordinator_thread_id() {
             session.turns.cover_chat(
@@ -215,6 +250,11 @@ impl DesktopSession {
             .coordinator_thread_id()
             .and_then(|thread| session.store.snapshot().drafts.get(&thread).cloned())
             .unwrap_or_default();
+        session.restore_drafts(cx);
+        cx.observe_global::<ComposerCitationsState>(Self::note_extras)
+            .detach();
+        cx.observe_global::<ComposerAttachmentsState>(Self::note_extras)
+            .detach();
         session.load_setup_choice(cx);
         session.take_restored_marks(cx);
         cx.observe_self(|session, _| session.drop_left_reveal())
@@ -279,11 +319,12 @@ impl DesktopSession {
             self.staged_handoffs.remove(&agent_id);
         }
         let seen_connections = self.snapshot.live_connections;
-        self.snapshot = next;
+        let previous = std::mem::replace(&mut self.snapshot, next);
+        self.drop_gone_drafts(&previous, cx);
         self.center
             .seen_recoveries
             .retain(|id| self.snapshot.recovery_batches.contains_key(id));
-        if self.advance_mission_switch() {
+        if self.advance_mission_switch(cx) {
             cx.notify();
         }
         self.reconcile_delivery_selections(cx);

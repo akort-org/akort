@@ -7,7 +7,7 @@ use super::search_routing::on_off;
 use super::updates::PolicyView;
 use super::{
     app, app_advanced, backend_info_row, bridge, forge, keyboard, search_field,
-    update_banner_summary,
+    update_banner_summary, worker_safety,
 };
 use crate::environments;
 use crate::project_settings::project_facts;
@@ -140,6 +140,18 @@ pub(super) fn app(
             )
             .value(on_off(background.outlives_window()))
             .synonyms("tray taskbar quit close background daemon"),
+        );
+    }
+    if let Some(containment) = session.worker_containment {
+        entries.push(
+            row(
+                "app-agent-safety",
+                worker_safety::RUN_WITHOUT_SANDBOX,
+                "App / Agent safety",
+                section("agent-safety"),
+            )
+            .value(on_off(containment.is_on(session.background_host())))
+            .synonyms("containment isolation security trust macos"),
         );
     }
     if let Some((_, backend)) = backend_info_row(session.dev_mode, &session.backend_label) {

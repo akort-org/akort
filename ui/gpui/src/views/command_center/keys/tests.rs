@@ -1,9 +1,11 @@
+use std::sync::Arc;
+
 use gpui::{Keystroke, OperatingSystem, TestAppContext};
 
 use super::*;
-use akort_client::shadow::atlas::MISSION_LIVE;
+use crate::v1;
 use akort_ui_session::command_center::{EventClass, EventKey, Severity};
-use akort_ui_session::test_support::{shadow_session, test_session, wait_until};
+use akort_ui_session::test_support::test_session;
 
 fn press(keys: &str) -> Option<Command> {
     let os = if cfg!(target_os = "macos") {
@@ -57,6 +59,32 @@ fn open(cx: &mut TestAppContext) -> (Entity<DesktopSession>, Entity<CenterUi>) {
     let ui = cx.update(|cx| CenterUi::open(&session, WindowLayers::default(), cx));
     session.update(cx, |session, cx| session.toggle_command_center(cx));
     cx.run_until_parked();
+    (session, ui)
+}
+
+/// Publishes the threads `a` and `b`, both at `revision`.
+fn put_threads(session: &Entity<DesktopSession>, revision: u64, cx: &mut TestAppContext) {
+    let mission = v1::Mission {
+        r#ref: Some(v1::Ref {
+            revision,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    session.update(cx, |session, cx| {
+        session.detach_store_feed();
+        let edit = |snapshot: &mut akort_client::StoreSnapshot| {
+            let missions = Arc::make_mut(&mut snapshot.missions);
+            missions.extend(["a", "b"].map(|id| (id.to_owned(), mission.clone())));
+        };
+        session.publish_edit_for_test(edit, cx);
+    });
+    cx.run_until_parked();
+}
+
+fn open_threads(cx: &mut TestAppContext) -> (Entity<DesktopSession>, Entity<CenterUi>) {
+    let (session, ui) = open(cx);
+    put_threads(&session, 7, cx);
     (session, ui)
 }
 
@@ -135,10 +163,10 @@ fn a_changed_offer_takes_the_confirmation_away_and_keeps_the_highlight(cx: &mut 
 
 #[gpui::test]
 fn stop_is_disarmed_when_its_row_leaves(cx: &mut TestAppContext) {
-    let (_session, ui) = open(cx);
+    let (_session, ui) = open_threads(cx);
     ui.update(cx, |ui, cx| {
         ui.set_drawn(drawn(&[thread("a"), thread("b")]), &[]);
-        assert!(!ui.click_stop("a", cx), "the first click only arms");
+        assert_eq!(ui.click_stop("a", cx), None, "the first click only arms");
         ui.set_drawn(drawn(&[thread("a")]), &[]);
         assert!(ui.arming.is_stop_shown("a"));
         ui.set_drawn(drawn(&[thread("b")]), &[]);
@@ -148,7 +176,7 @@ fn stop_is_disarmed_when_its_row_leaves(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn stop_is_disarmed_under_a_layer_and_when_the_drawer_closes(cx: &mut TestAppContext) {
-    let (session, ui) = open(cx);
+    let (session, ui) = open_threads(cx);
     let arm = |cx: &mut TestAppContext| {
         ui.update(cx, |ui, cx| {
             ui.set_drawn(drawn(&[thread("a")]), &[]);
@@ -209,34 +237,35 @@ fn dismissing_an_event_moves_the_highlight_to_the_next_event(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn stop_is_not_sent_for_a_thread_that_changed_between_the_clicks(cx: &mut TestAppContext) {
-    let (rt, store, session) = shadow_session(cx);
-    wait_until(cx, &rt, &session, |s| {
-        s.snapshot.missions.contains_key(MISSION_LIVE)
-    });
-    let ui = cx.update(|cx| CenterUi::open(&session, WindowLayers::default(), cx));
+fn a_thread_that_changed_between_the_clicks_is_stopped_as_it_was_armed(cx: &mut TestAppContext) {
+    let (session, ui) = open_threads(cx);
     let click = |cx: &mut TestAppContext| {
         ui.update(cx, |ui, cx| {
             ui.arming.press();
-            let confirmed = ui.click_stop(MISSION_LIVE, cx);
+            let confirmed = ui.click_stop("a", cx);
             ui.arming.release();
             confirmed
         })
     };
-    assert!(!click(cx));
-    assert!(click(cx), "the same work");
+    let armed = session.read_with(cx, |s, cx| {
+        let now = cx.background_executor().now();
+        StopTarget::arm("a", &s.snapshot, now).expect("it is loaded")
+    });
+    assert_eq!(click(cx), None, "the first click only arms");
+    put_threads(&session, 9, cx);
+    assert_eq!(click(cx), Some(armed));
+    assert_eq!(click(cx), None, "one more click only arms");
+}
 
-    assert!(!click(cx));
-    let revision = |s: &akort_client::StoreSnapshot| {
-        let mission = s.missions[MISSION_LIVE].r#ref.as_ref();
-        mission.map(|r| r.revision)
-    };
-    let shown = revision(&store.snapshot());
-    rt.block_on(store.pause_tree(MISSION_LIVE)).expect("pauses");
-    let changed = store.wait_for(move |s| revision(s) != shown);
-    let limit = std::time::Duration::from_secs(5);
-    rt.block_on(async { tokio::time::timeout(limit, changed).await })
-        .expect("in time")
-        .expect("the store is open");
-    assert!(!click(cx), "the thread has changed since the first click");
+#[gpui::test]
+fn stop_of_a_thread_without_a_revision_says_why_and_does_not_arm(cx: &mut TestAppContext) {
+    let (session, ui) = open_threads(cx);
+    put_threads(&session, 0, cx);
+    ui.update(cx, |ui, cx| {
+        assert_eq!(ui.click_stop("a", cx), None);
+        assert_eq!(ui.arming.shown(), None);
+    });
+    session.read_with(cx, |s, _| {
+        assert!(s.toasts.iter().any(|t| t.title.contains("still loading")));
+    });
 }

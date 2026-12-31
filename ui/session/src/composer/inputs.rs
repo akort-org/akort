@@ -51,17 +51,24 @@ pub fn composer_draft_key(
     }
 }
 
+/// The part of a draft key that its window shares with no other; a pop-out shows one composer at a time.
+fn window_prefix(window_id: WindowId) -> String {
+    composer_draft_key(AgentPresentation::Detached, Some(window_id), "")
+}
+
+/// A draft key without its agent.
+fn surface_of(draft_key: &str) -> &str {
+    let agent_at = draft_key.match_indices(':').nth(2);
+    agent_at.map_or(draft_key, |(at, _)| &draft_key[..=at])
+}
+
 fn mounted(cx: &App) -> impl Iterator<Item = &MountedComposer> {
     cx.try_global::<ComposerInputs>()
         .into_iter()
         .flat_map(|state| state.mounted.values())
 }
 
-fn agent_composers(cx: &App) -> impl Iterator<Item = &MountedComposer> {
-    mounted(cx).filter(|composer| matches!(composer.mount, ComposerMount::Agent(_)))
-}
-
-/// Records what `draft_key` shows. One inline agent is open at a time, so mounting it drops the others.
+/// Records what `draft_key` shows. The panel and each pop-out show one agent at a time, so mounting it drops the others there.
 #[doc(hidden)]
 pub fn mount_composer(
     mount: ComposerMount,
@@ -92,13 +99,19 @@ pub fn mount_composer(
             left_threads.extend(replaced.map(|composer| composer.thread_id));
         }
     }
-    if mount != ComposerMount::Agent(AgentPresentation::Inline) {
-        return;
+    match mount {
+        ComposerMount::Coordinator => {}
+        ComposerMount::Agent(AgentPresentation::Detached) => {
+            let surface = surface_of(draft_key);
+            unmount(cx, |key, _| key != draft_key && surface_of(key) == surface);
+        }
+        ComposerMount::Agent(AgentPresentation::Inline) => {
+            left_threads.extend(unmount(cx, |key, composer| {
+                composer.mount == mount && key != draft_key
+            }));
+            cancel_unmounted_uploads(left_threads, cx);
+        }
     }
-    left_threads.extend(unmount(cx, |key, composer| {
-        composer.mount == mount && key != draft_key
-    }));
-    cancel_unmounted_uploads(left_threads, cx);
 }
 
 /// Removes the matching composers and returns their threads.
@@ -161,24 +174,37 @@ pub fn set_subscription(draft_key: &str, subscription: Subscription, cx: &mut Ap
     }
 }
 
-/// Whether an agent chat's composer has the focus; the Coordinator's does not count.
+/// Whether the composer of an agent chat or of the Coordinator has the focus.
 pub fn is_any_composer_focused(window: &Window, cx: &App) -> bool {
-    agent_composers(cx).any(|composer| composer.input.read(cx).is_focused(window))
+    mounted(cx).any(|composer| composer.input.read(cx).is_focused(window))
 }
 
-/// Whether text is selected in the focused composer of an agent chat.
+/// Whether text is selected in the focused composer of an agent chat or of the Coordinator.
 pub fn is_any_composer_selecting(window: &Window, cx: &App) -> bool {
-    agent_composers(cx).any(|composer| {
+    mounted(cx).any(|composer| {
         let ti = composer.input.read(cx);
         ti.is_focused(window) && !ti.selected_range().is_empty()
     })
 }
 
-/// Focuses the agent chat that shows `thread_id`; `false` when none does.
+/// Focuses the agent chat that shows `thread_id`, in this pop-out or else in the panel; `false` when neither does.
 pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut App) -> bool {
-    let input = agent_composers(cx)
-        .find(|composer| composer.thread_id == thread_id)
-        .map(|composer| composer.input.clone());
+    let own = window_prefix(window.window_handle().window_id());
+    let inline = ComposerMount::Agent(AgentPresentation::Inline);
+    let state = cx.try_global::<ComposerInputs>();
+    let all = state.into_iter().flat_map(|state| &state.mounted);
+    let showing: Vec<_> = all
+        .filter(|(_, composer)| composer.thread_id == thread_id)
+        .collect();
+    let input = showing
+        .iter()
+        .find(|(key, _)| key.starts_with(&own))
+        .or_else(|| {
+            showing
+                .iter()
+                .find(|(_, composer)| composer.mount == inline)
+        })
+        .map(|(_, composer)| composer.input.clone());
     let Some(input) = input else {
         return false;
     };
@@ -186,8 +212,8 @@ pub fn focus_composer_for_thread(thread_id: &str, window: &mut Window, cx: &mut 
     true
 }
 
-/// Empties the mounted inputs of a thread whose sent `draft` was just cleared.
-pub(crate) fn clear_composer_inputs(thread_id: &str, draft: &str, cx: &mut App) {
+/// Writes `draft` into every mounted input of its thread now, so that no key lands in the text it replaces.
+pub(crate) fn show_draft(thread_id: &str, draft: &str, cx: &mut App) {
     let targets: Vec<(String, Entity<TextInput>)> = cx
         .try_global::<ComposerInputs>()
         .into_iter()
@@ -195,13 +221,24 @@ pub(crate) fn clear_composer_inputs(thread_id: &str, draft: &str, cx: &mut App) 
         .filter(|(_, composer)| composer.thread_id == thread_id)
         .map(|(key, composer)| (key.clone(), composer.input.clone()))
         .collect();
-    let (_, expected_body) = draft_quotes::split_draft(draft);
+    let (_, body) = draft_quotes::split_draft(draft);
     for (draft_key, input) in targets {
-        if input.read(cx).text() == expected_body {
-            input.update(cx, |ti, cx| ti.clear(cx));
-            set_shown_draft(&draft_key, Some(String::new()), cx);
-        }
+        input.update(cx, |ti, cx| {
+            if body.is_empty() {
+                ti.clear(cx);
+            } else {
+                ti.sync_external(&body, cx);
+            }
+        });
+        set_shown_draft(&draft_key, Some(draft.to_owned()), cx);
     }
+}
+
+/// Forgets the composers of a pop-out that was closed.
+pub(crate) fn forget_window(window_id: WindowId, cx: &mut App) {
+    let prefix = window_prefix(window_id);
+    unmount(cx, |key, _| key.starts_with(&prefix));
+    text_input::prune_text_inputs(&prefix, None, cx);
 }
 
 pub fn prune_unmounted_composers(
@@ -257,3 +294,7 @@ pub fn tracked_composer_count_for_test(presentation: AgentPresentation, cx: &App
         .filter(|composer| composer.mount == ComposerMount::Agent(presentation))
         .count()
 }
+
+#[cfg(test)]
+#[path = "inputs_tests.rs"]
+mod tests;

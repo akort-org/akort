@@ -7,7 +7,7 @@ use gpui::{
 };
 
 use super::PLAN_CARD_W;
-use super::badges::node_wave4_badges;
+use super::badges::{is_node_design_blocked, node_wave4_badges_for_mission};
 use super::labels::{plan_kind_label, plan_node_title};
 use super::locks::node_has_file_conflict;
 use super::pipelining;
@@ -17,6 +17,7 @@ use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::perf::Lod;
 use akort_ui_kit::theme::{self, AgentState, Token};
+use akort_ui_session::design_gates;
 use akort_ui_session::session::DesktopSession;
 
 /// Edges stay neutral unless the node is waiting for the owner.
@@ -102,6 +103,15 @@ pub(super) fn node_status(session: &DesktopSession, node: &v1::PlanNode) -> Node
 
 /// Everything beyond the status, as one quiet line that may truncate.
 pub(super) fn node_notes(session: &DesktopSession, node: &v1::PlanNode) -> String {
+    node_notes_for_mission(session, &session.active_mission_id, node, false)
+}
+
+fn node_notes_for_mission(
+    session: &DesktopSession,
+    mission_id: &str,
+    node: &v1::PlanNode,
+    gates_stale: bool,
+) -> String {
     let mut notes: Vec<String> = Vec::new();
     let untriaged = lane_untriaged_count(session, &node.id);
     if untriaged > 0 {
@@ -113,7 +123,7 @@ pub(super) fn node_notes(session: &DesktopSession, node: &v1::PlanNode) -> Strin
         notes.push(format!("{untriaged} {noun}"));
     }
     notes.extend(
-        node_wave4_badges(&session.snapshot, node)
+        node_wave4_badges_for_mission(&session.snapshot, mission_id, node, gates_stale)
             .into_iter()
             .map(|badge| badge.label),
     );
@@ -135,13 +145,8 @@ pub(super) fn render_dag_card(
     let title = plan_node_title(node);
     let status = node_status(session, node);
     let is_conflict = node_has_file_conflict(&session.snapshot, &node.id);
-    let has_design_block = session.design_gate(&node.id).is_some_and(|gate| {
-        matches!(
-            gate.state
-                .and_then(|raw| v1::DesignGateState::try_from(raw).ok()),
-            Some(v1::DesignGateState::Pending | v1::DesignGateState::Revise)
-        )
-    });
+    let has_design_block = is_node_design_blocked(&session.snapshot, mission_id, &node.id);
+    let gates_stale = design_gates::status(session, mission_id, cx).stale;
     let selected = plan_ui_state().lock().selected_lane_id.as_deref() == Some(node.id.as_str());
     let (fill, edge) = if selected {
         (theme::TINT, theme::BORDER_PRIMARY)
@@ -223,7 +228,7 @@ pub(super) fn render_dag_card(
                 components::text(
                     theme::size::TRAY_LABEL + bump,
                     theme::TERTIARY,
-                    node_notes(session, node),
+                    node_notes_for_mission(session, mission_id, node, gates_stale),
                 )
                 .flex_1()
                 .min_w_0()

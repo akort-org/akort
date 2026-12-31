@@ -182,9 +182,13 @@ pub(super) fn render_tabs(
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Div {
     let active = session.active_details;
-    let design_gates = session.snapshot.design_gates.len();
-    let design_label = if design_gates > 0 {
-        format!("Design ({design_gates})")
+    let _ = akort_ui_session::design_gates::watch(session, &session.active_mission_id, cx);
+    let design_waiting = akort_ui_session::design_gates::waiting_count(
+        &session.snapshot,
+        &session.active_mission_id,
+    );
+    let design_label = if design_waiting > 0 {
+        format!("Design ({design_waiting})")
     } else {
         "Design".to_owned()
     };

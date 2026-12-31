@@ -24,6 +24,17 @@ fn monotonic_numbering_cap_and_proto_conversion() {
         s.attach_citation("t-1", sample("m-2", "third")).as_deref(),
         Some("assistant-quote-3")
     );
+    let stored = v1::MessageCitation {
+        id: "assistant-quote-7".into(),
+        ..sample("m-3", "from the last run")
+    };
+    s.restore("t-1", stored);
+    assert_eq!(
+        s.attach_citation("t-1", sample("m-3", "after it"))
+            .as_deref(),
+        Some("assistant-quote-8"),
+        "a new quote never takes the number of a restored one"
+    );
     s.clear_thread("t-1");
     assert!(s.citations_for_thread("t-1").is_empty());
     for i in 0..MAX_CITATIONS_PER_MESSAGE {

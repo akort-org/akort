@@ -2,34 +2,41 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS};
-use akort_client::{ClientError, StoreSnapshot, v1};
+use akort_client::{StoreSnapshot, v1};
 use akort_gpui::session::{AgentTarget, PanelTab};
 use akort_gpui::views::agent_chat::design_card::{
-    AkDesignCardCache, AkDesignCardStatus, AkDesignCardViewMode, MAX_AKDESIGN_ATTACHMENT_BYTES,
-    MAX_CACHED_DESIGN_CARD_DECODED_BYTES, MAX_CONCURRENT_DESIGN_CARD_LOADS,
-    attachment_card_cache_key, attachment_inspector_source, cached_card_resolved_source,
-    cached_card_status, card_view_mode, clear_design_card_cache, infer_inline_design_title,
-    is_akdesign_attachment, refresh_design_card, source_card_cache_key, toggle_card_view_mode,
+    AkDesignCardCache, AkDesignCardStatus, AkDesignCardViewMode,
+    MAX_CACHED_DESIGN_CARD_DECODED_BYTES, MAX_CONCURRENT_DESIGN_CARD_LOADS, cached_card_status,
+    card_view_mode, clear_design_card_cache, refresh_design_card, source_card_cache_key,
+    toggle_card_view_mode,
 };
 use akort_gpui::views::agent_chat::links::{
     extract_design_file_tokens, extract_design_file_tokens_for_root, normalize_design_rel_path,
     normalize_design_rel_path_for_root, set_workspace_root_for_test,
 };
 use akort_gpui::views::agent_chat::rich_text::{RichBlock, parse_rich_blocks};
-use akort_gpui::views::design_inspector::DesignInspectorUiState;
 use akort_gpui::views::design_inspector::akdesign::{AkDesignScopeKey, AkDesignSource};
+use akort_gpui::views::design_inspector::{
+    DesignInspectorUiState, attachment_design_kind, infer_inline_design_title,
+};
 use akort_gpui::views::details::open_design_inspector_akdesign;
 use gpui::TestAppContext;
 
 #[path = "akdesign_chat_card/akd_ext.rs"]
 mod akd_ext;
+#[path = "akdesign_chat_card/attached.rs"]
+mod attached;
 #[path = "akdesign_chat_card/docs.rs"]
 mod docs;
 #[path = "akdesign_chat_card/harness.rs"]
 mod harness;
+#[path = "akdesign_chat_card/narrow.rs"]
+mod narrow;
+#[path = "akdesign_chat_card/unbound_folder.rs"]
+mod unbound_folder;
 #[path = "akdesign_chat_card/workspace_roots.rs"]
 mod workspace_roots;
-use harness::{AttachmentHost, ChatBodyHost, PNG_4X3, boot, drive_card, sha};
+use harness::{ChatBodyHost, PNG_4X3, boot, drive_card, sha};
 
 #[test]
 fn parses_akdesign_and_akd_fences_titles_and_design_links() {
@@ -72,19 +79,28 @@ fn parses_akdesign_and_akd_fences_titles_and_design_links() {
         ]
     );
 
-    assert!(is_akdesign_attachment(&v1::Attachment {
-        name: "screens/login.akdesign".into(),
-        ..Default::default()
-    }));
-    assert!(is_akdesign_attachment(&v1::Attachment {
-        media_type: "application/vnd.akort.akdesign".into(),
-        ..Default::default()
-    }));
-    assert!(!is_akdesign_attachment(&v1::Attachment {
-        name: "notes.md".into(),
-        media_type: "text/markdown".into(),
-        ..Default::default()
-    }));
+    assert!(
+        attachment_design_kind(&v1::Attachment {
+            name: "screens/login.akdesign".into(),
+            ..Default::default()
+        })
+        .is_some()
+    );
+    assert!(
+        attachment_design_kind(&v1::Attachment {
+            media_type: "application/vnd.akort.akdesign".into(),
+            ..Default::default()
+        })
+        .is_some()
+    );
+    assert!(
+        attachment_design_kind(&v1::Attachment {
+            name: "notes.md".into(),
+            media_type: "text/markdown".into(),
+            ..Default::default()
+        })
+        .is_none()
+    );
 }
 
 #[test]
@@ -246,258 +262,6 @@ fn workspace_akdesign_link_normalizes_path_and_renders_unavailable_cleanly(
 }
 
 #[gpui::test]
-fn akdesign_attachment_fetches_artifact_renders_inline_and_opens_inspector(
-    cx: &mut TestAppContext,
-) {
-    let (rt, session, _store, intercept) = boot(cx);
-    let uploaded_dsl = "artboard \"Uploaded Hero\" 400x300 { rect {} }";
-    let att_sha = sha('c');
-    let png_sha = sha('d');
-    intercept.push_artifact_bytes(uploaded_dsl.as_bytes());
-    intercept.push_preview(v1::RenderDesignPreviewResponse {
-        title: "Uploaded Hero".into(),
-        png_artifact_id: "akd-att-png-1".into(),
-        png_sha256: png_sha.clone(),
-        png_byte_len: PNG_4X3.len() as u32,
-        width: 4,
-        height: 3,
-        check_passed: true,
-        ..Default::default()
-    });
-    intercept.push_png(PNG_4X3);
-
-    let active_mission = session.read_with(cx, |s, _| s.active_mission_id.clone());
-    let target = AgentTarget {
-        mission_id: active_mission,
-        agent_id: "agent-upload".into(),
-        thread_id: "thread-upload".into(),
-    };
-    let attachment = v1::Attachment {
-        id: "att-1".into(),
-        name: "uploaded-hero.akdesign".into(),
-        media_type: "application/vnd.akort.akdesign".into(),
-        byte_size: uploaded_dsl.len() as u64,
-        sha256: att_sha.clone(),
-        artifact: Some(v1::Ref {
-            kind: "artifacts".into(),
-            id: "art-uploaded-akd-1".into(),
-            revision: 1,
-            environment_id: ENV_LOCAL.into(),
-        }),
-        ..Default::default()
-    };
-    let item = v1::TranscriptItem {
-        thread_id: target.thread_id.clone(),
-        turn_id: "turn-1".into(),
-        attachments: vec![attachment.clone()],
-        ..Default::default()
-    };
-    let cache_key = session.read_with(cx, |s, _| {
-        attachment_card_cache_key(s, &target, &attachment)
-    });
-
-    cx.update(clear_design_card_cache);
-    let (_, vcx) = cx.add_window_view(|_, _| AttachmentHost {
-        session: session.clone(),
-        target: target.clone(),
-        item: item.clone(),
-        item_key: "tr-att-1".into(),
-    });
-    vcx.run_until_parked();
-    vcx.update(|w, cx| w.draw(cx).clear(cx));
-    drive_card(&rt, vcx, &cache_key);
-
-    assert_eq!(
-        *intercept.state.call_log.lock(),
-        vec!["fetch_artifact", "render_design_preview", "fetch_artifact"]
-    );
-    let art_reqs = intercept.state.artifact_reqs.lock();
-    assert_eq!(art_reqs.len(), 2);
-    assert_eq!(art_reqs[0].artifact_id, "art-uploaded-akd-1");
-    assert_eq!(art_reqs[0].expected_sha256, att_sha);
-    assert_eq!(art_reqs[1].artifact_id, "akd-att-png-1");
-    assert_eq!(art_reqs[1].expected_sha256, png_sha);
-    drop(art_reqs);
-
-    let prev_reqs = intercept.state.preview_reqs.lock();
-    assert_eq!(prev_reqs.len(), 1);
-    assert_eq!(
-        prev_reqs[0].source,
-        Some(v1::render_design_preview_request::Source::InlineSource(
-            uploaded_dsl.into()
-        ))
-    );
-    drop(prev_reqs);
-
-    let expected_inspector_src = AkDesignSource::Inline {
-        title: "uploaded-hero.akdesign".into(),
-        source: uploaded_dsl.into(),
-        pill: ".akdesign",
-    };
-    vcx.read(|app| {
-        match cached_card_status(&cache_key, app) {
-            Some(AkDesignCardStatus::Ready {
-                response, image, ..
-            }) => {
-                assert_eq!(response.title, "Uploaded Hero");
-                assert!(image.is_some());
-            }
-            other => panic!("expected Ready, got {other:?}"),
-        }
-        assert_eq!(
-            cached_card_resolved_source(&cache_key, app).as_deref(),
-            Some(uploaded_dsl)
-        );
-        assert_eq!(
-            attachment_inspector_source(&cache_key, &attachment, app),
-            Some(expected_inspector_src.clone())
-        );
-    });
-
-    vcx.update(|w, cx| {
-        toggle_card_view_mode("att-tr-att-1-att-1", cx);
-        w.draw(cx).clear(cx);
-    });
-
-    intercept.push_preview(v1::RenderDesignPreviewResponse {
-        title: "Uploaded Hero".into(),
-        unavailable_reason: "stub".into(),
-        ..Default::default()
-    });
-    vcx.update(|_, cx| {
-        let open_src = attachment_inspector_source(&cache_key, &attachment, cx)
-            .expect("inspector source available");
-        session.update(cx, |s, cx| {
-            open_design_inspector_akdesign(s, open_src, cx);
-            assert_eq!(
-                cx.default_global::<DesignInspectorUiState>()
-                    .akdesign_source(),
-                Some(&expected_inspector_src)
-            );
-        });
-    });
-}
-
-#[gpui::test]
-fn akdesign_attachment_rejects_bad_ref_digest_size_and_non_utf8(cx: &mut TestAppContext) {
-    let (rt, session, _store, intercept) = boot(cx);
-    let active_mission = session.read_with(cx, |s, _| s.active_mission_id.clone());
-    let target = AgentTarget {
-        mission_id: active_mission,
-        agent_id: "agent-bad".into(),
-        thread_id: "thread-bad".into(),
-    };
-    let bad_missing_ref = v1::Attachment {
-        id: "att-no-ref".into(),
-        name: "missing.akdesign".into(),
-        media_type: "application/vnd.akort.akdesign".into(),
-        sha256: sha('a'),
-        artifact: None,
-        ..Default::default()
-    };
-    let bad_digest = v1::Attachment {
-        id: "att-bad-sha".into(),
-        name: "badsha.akdesign".into(),
-        media_type: "application/vnd.akort.akdesign".into(),
-        sha256: "not-a-sha".into(),
-        artifact: Some(v1::Ref {
-            id: "art-1".into(),
-            environment_id: ENV_LOCAL.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let bad_oversize = v1::Attachment {
-        id: "att-big".into(),
-        name: "big.akdesign".into(),
-        media_type: "application/vnd.akort.akdesign".into(),
-        byte_size: (MAX_AKDESIGN_ATTACHMENT_BYTES + 1) as u64,
-        sha256: sha('b'),
-        artifact: Some(v1::Ref {
-            id: "art-2".into(),
-            environment_id: ENV_LOCAL.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let bad_utf8 = v1::Attachment {
-        id: "att-utf8".into(),
-        name: "binary.akdesign".into(),
-        media_type: "application/vnd.akort.akdesign".into(),
-        byte_size: 4,
-        sha256: sha('c'),
-        artifact: Some(v1::Ref {
-            id: "art-3".into(),
-            environment_id: ENV_LOCAL.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let bad_mismatch = v1::Attachment {
-        id: "att-mismatch".into(),
-        name: "mismatch.akdesign".into(),
-        media_type: "application/vnd.akort.akdesign".into(),
-        byte_size: 16,
-        sha256: sha('d'),
-        artifact: Some(v1::Ref {
-            id: "art-4".into(),
-            environment_id: ENV_LOCAL.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    intercept.push_artifact_bytes(&[0xff, 0xfe, 0x00, 0x80]);
-    intercept.push_artifact_err(ClientError::InvalidArgument("digest mismatch".into()));
-
-    let item = v1::TranscriptItem {
-        thread_id: target.thread_id.clone(),
-        attachments: vec![
-            bad_missing_ref.clone(),
-            bad_digest.clone(),
-            bad_oversize.clone(),
-            bad_utf8.clone(),
-            bad_mismatch.clone(),
-        ],
-        ..Default::default()
-    };
-    let keys: Vec<String> = item
-        .attachments
-        .iter()
-        .map(|att| session.read_with(cx, |s, _| attachment_card_cache_key(s, &target, att)))
-        .collect();
-
-    cx.update(clear_design_card_cache);
-    let (_, vcx) = cx.add_window_view(|_, _| AttachmentHost {
-        session: session.clone(),
-        target: target.clone(),
-        item: item.clone(),
-        item_key: "tr-bad".into(),
-    });
-    vcx.run_until_parked();
-    vcx.update(|w, cx| w.draw(cx).clear(cx));
-    for key in &keys {
-        drive_card(&rt, vcx, key);
-    }
-
-    assert!(
-        intercept.state.preview_reqs.lock().is_empty(),
-        "invalid attachments must never reach RenderDesignPreview"
-    );
-    vcx.read(|app| {
-        for key in &keys {
-            assert!(
-                matches!(
-                    cached_card_status(key, app),
-                    Some(AkDesignCardStatus::Error { .. })
-                ),
-                "expected Error for {key}"
-            );
-            assert!(cached_card_resolved_source(key, app).is_none());
-        }
-    });
-}
-
-#[gpui::test]
 fn chat_preview_scopes_to_transcript_agent_target_mission_and_project(cx: &mut TestAppContext) {
     let (rt, session, _store, intercept) = boot(cx);
     session.update(cx, |s, _| {
@@ -609,7 +373,6 @@ fn design_card_cache_enforces_concurrency_cap_byte_lru_and_scope_keys(cx: &mut T
                     image_error: None,
                 },
                 half,
-                None,
             );
         }
         assert!(cache.cached_decoded_bytes() <= MAX_CACHED_DESIGN_CARD_DECODED_BYTES);
