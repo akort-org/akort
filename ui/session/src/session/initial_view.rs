@@ -1,12 +1,14 @@
 //! Deterministic boards the capture harness opens by view stem.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, MISSION_USAGE, PR_248, PROJECT_ATLAS,
-    PROJECT_BEACON, THREAD_MAP_VIEW,
+    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, MISSION_LIVE, MISSION_USAGE, PR_248,
+    PROJECT_ATLAS, PROJECT_BEACON, THREAD_MAP_VIEW,
 };
-use akort_client::{ClientError, StoreSnapshot};
+use akort_client::{AkortStore, ClientError, StoreSnapshot};
 
 use super::{
     AgentTarget, CommandCenterView, ContextMenuState, DesktopSession, DetailsSubView,
@@ -171,6 +173,7 @@ impl DesktopSession {
             }
             "w2-command-center-drawer" => {
                 self.dev_mode = false;
+                self.active_mission_id = MISSION_LIVE.to_owned();
                 self.seed_command_center(view_stem);
                 self.center.drawer_open = true;
             }
@@ -221,10 +224,14 @@ impl DesktopSession {
     }
 }
 
-fn captured_events(snapshot: &StoreSnapshot) -> Vec<String> {
-    let rows = snapshot.activity.rows.iter();
-    let captured = rows.filter(|(_, row)| row.subject.as_ref().is_some_and(|s| s.id == CAPTURED));
-    captured.map(|(id, _)| id.clone()).collect()
+/// Seeded drawer row ids per store, so reset deletes the exact rows it added.
+fn seeded_events() -> &'static Mutex<HashMap<usize, Vec<String>>> {
+    static IDS: OnceLock<Mutex<HashMap<usize, Vec<String>>>> = OnceLock::new();
+    IDS.get_or_init(Default::default)
+}
+
+fn store_key(store: &AkortStore) -> usize {
+    std::ptr::from_ref(store.scope()) as usize
 }
 
 /// The events of the drawer's design, oldest first, by their age in minutes.
@@ -287,14 +294,34 @@ impl DesktopSession {
         self.center.inbox_filter = Default::default();
         self.center.reveal_request = None;
         self.history_import.remove(CAPTURED);
-        let events = captured_events(&self.store.snapshot());
-        let Some(shadow) = self.shadow.clone().filter(|_| !events.is_empty()) else {
+        let ids = seeded_events()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&store_key(&self.store))
+            .unwrap_or_default();
+        if ids.is_empty() {
             return;
-        };
-        for id in &events {
-            shadow.delete_activity(id);
         }
-        self.wait_for_events(stem, |snapshot| captured_events(snapshot).is_empty());
+        if let Some(shadow) = self.shadow.clone() {
+            for id in &ids {
+                shadow.delete_activity(id);
+            }
+            let gone = ids.clone();
+            self.wait_for_events(stem, move |snapshot| {
+                gone.iter()
+                    .all(|id| !snapshot.activity.rows.contains_key(id))
+            });
+        }
+        let has_mark = ids
+            .iter()
+            .any(|id| self.center.marks.is_read(id) || self.center.marks.is_dismissed(id));
+        if has_mark {
+            let marks = Arc::make_mut(&mut self.center.marks);
+            for id in &ids {
+                marks.read.remove(id);
+                marks.dismissed.remove(id);
+            }
+        }
     }
 
     fn seed_command_center(&mut self, stem: &str) {
@@ -308,16 +335,23 @@ impl DesktopSession {
         self.history_import
             .put_staged(CAPTURED, "Codex", HistoryImportPhase::Running);
         let now = chrono::Utc::now();
-        let events = drawer_events();
-        let wanted = events.len();
-        for (minutes, mut event) in events {
-            // Half a minute more, so that the age still reads the same when the board is drawn.
-            let at = now - chrono::Duration::seconds(minutes * 60 + 30);
-            event.occurred_at = Some(akort_proto::utc_to_timestamp(at));
-            shadow.record_activity(event);
-        }
+        let ids: Vec<String> = drawer_events()
+            .into_iter()
+            .map(|(minutes, mut event)| {
+                // Half a minute more, so that the age still reads the same when the board is drawn.
+                let at = now - chrono::Duration::seconds(minutes * 60 + 30);
+                event.occurred_at = Some(akort_proto::utc_to_timestamp(at));
+                shadow.record_activity(event)
+            })
+            .collect();
+        seeded_events()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(store_key(&self.store))
+            .or_default()
+            .extend(ids.iter().cloned());
         self.wait_for_events(stem, move |snapshot| {
-            captured_events(snapshot).len() == wanted
+            ids.iter().all(|id| snapshot.activity.rows.contains_key(id))
         });
     }
 
@@ -358,18 +392,29 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use akort_client::shadow::atlas::MISSION_LIVE;
     use gpui::TestAppContext;
 
-    use crate::command_center::{RecentQuery, ongoing, pulse, recent};
+    use crate::command_center::{EventKey, RecentQuery, ongoing, pulse, recent};
     use crate::test_support::test_session;
 
     #[gpui::test]
     fn the_drawer_board_shows_its_events_and_leaves_none_behind(cx: &mut TestAppContext) {
         let session = test_session(cx, false);
         session.update(cx, |s, _| {
-            let before = (pulse(s), recent::items(s, &RecentQuery::default()).len());
+            let before = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            s.apply_initial_view("w2-onboarding-connect").unwrap();
+            assert!(s.active_mission_id.is_empty());
+
             for _ in 0..2 {
                 s.apply_initial_view("w2-command-center-drawer").unwrap();
+                assert_eq!(s.active_mission_id, MISSION_LIVE);
                 assert!(s.center.drawer_open && s.active_management.is_none());
                 assert_eq!(ongoing::jobs(s)[0].title, "Importing Codex");
                 assert_eq!(pulse(s).unread_failures, before.0.unread_failures + 4);
@@ -382,10 +427,21 @@ mod tests {
                 ];
                 assert_eq!(titles[..3], newest);
                 assert_eq!(titles.len(), before.1 + 6);
+                let marks = Arc::make_mut(&mut s.center.marks);
+                for key in shown[0].keys.iter() {
+                    if let EventKey::Host(id) = key {
+                        marks.read.insert(id.clone());
+                    }
+                }
             }
             s.apply_initial_view("w2-tree").unwrap();
             assert!(!s.center.drawer_open);
-            let after = (pulse(s), recent::items(s, &RecentQuery::default()).len());
+            assert_eq!(s.active_mission_id, MISSION_LIVE);
+            let after = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
             assert_eq!(after, before);
         });
     }
