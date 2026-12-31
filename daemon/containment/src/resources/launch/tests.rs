@@ -30,6 +30,7 @@ unset XDG_RUNTIME_DIR; exec "$@""#;
         "--expand-environment=no",
         "--slice=akort0-p1.slice",
         "--unit=akort0-a2-3.scope",
+        "--description=akort0-a2-3.scope",
         "-p",
         "Delegate=yes",
         "-p",
@@ -84,8 +85,9 @@ fn launches_of_one_permit_never_share_a_unit() {
 fn a_permit_may_allow_running_outside_a_scope() {
     let placements = Placements::new(None);
     let grant = placements.grant("a", None).unwrap();
+    assert!(!placements.supported());
     assert_eq!(placements.take("a").unwrap(), None);
-    assert_eq!(grant.taken(), 0);
+    assert_eq!(grant.taken(), 1);
     assert!(
         placements.grant("b", Some(placement())).is_err(),
         "nothing can be placed here"

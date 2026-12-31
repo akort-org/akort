@@ -52,27 +52,32 @@ pub struct Placements(Arc<Shared>);
 impl std::fmt::Debug for Placements {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Placements")
-            .field("supported", &self.0.tools.is_some())
+            .field("supported", &self.supported())
             .finish_non_exhaustive()
     }
 }
 
 impl Placements {
-    pub(super) fn new(tools: Option<Arc<Tools>>) -> Self {
+    pub(crate) fn new(tools: Option<Arc<Tools>>) -> Self {
         Self(Arc::new(Shared {
             tools,
             grants: Mutex::default(),
         }))
     }
 
+    /// Whether launches can be placed in a scope on this host.
+    pub fn supported(&self) -> bool {
+        self.0.tools.is_some()
+    }
+
     /// Lets `agent_id` launch until the grant is dropped; `None` lets it run outside a scope.
     /// Err: another permit of this agent is still out, or this host cannot place anything.
-    pub(super) fn grant(
+    pub(crate) fn grant(
         &self,
         agent_id: &str,
         placement: Option<Placement>,
     ) -> Result<PlacementGrant, String> {
-        if placement.is_some() && self.0.tools.is_none() {
+        if placement.is_some() && !self.supported() {
             return Err("this computer cannot place a launch in a memory group".to_owned());
         }
         match self.0.grants.lock().entry(agent_id.to_owned()) {
@@ -100,6 +105,7 @@ impl Placements {
             .get_mut(agent_id)
             .ok_or_else(|| format!("agent {agent_id} has no launch permit"))?;
         let Some(placement) = &grant.placement else {
+            grant.launches += 1;
             return Ok(None);
         };
         let tools = self
@@ -125,13 +131,14 @@ pub struct PlacementGrant {
 }
 
 impl PlacementGrant {
-    /// How many prefixes were taken so far; a scope may still appear late for each. More can follow.
+    /// How many launches were let through so far, unplaced ones included; the scope of a placed one may still
+    /// appear late. More can follow.
     pub fn taken(&self) -> u32 {
         let grants = self.placements.0.grants.lock();
         grants.get(&self.agent_id).map_or(0, |grant| grant.launches)
     }
 
-    /// Ends the grant and returns the final count: no prefix can be taken after it was read.
+    /// Ends the grant and returns the final count: no launch is let through after it was read.
     pub fn withdraw(mut self) -> u32 {
         self.end()
     }
@@ -175,6 +182,8 @@ impl LaunchPrefix {
         );
         argv.push(format!("--slice={}", placement.slice).into());
         argv.push(format!("--unit={}", placement.unit).into());
+        // Its default is the whole command line, secrets included, which the journal keeps.
+        argv.push(format!("--description={}", placement.unit).into());
         argv.extend(["-p", "Delegate=yes", "-p", "OOMPolicy=continue", "--"].map(OsString::from));
         argv.push(tools.sh.clone().into_os_string());
         argv.push("-c".into());
