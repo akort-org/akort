@@ -15,8 +15,9 @@ pub use needs::{
 pub use pulse::{PulseCache, pulse, pulse_cached};
 pub use recent::{RecentFilter, RecentQuery, RecentView};
 pub use scope::{
-    InboxFilter, NeedsScope, RequestPlace, Reveal, TAB_SCOPE, TabScope, needs_count, page_needs_count,
-    request_matches_approvals_filter, sidebar_needs_count, tab_needs_count, trigger_needs_count,
+    InboxFilter, NeedsScope, RequestPlace, Reveal, TAB_SCOPE, TabScope, needs_count,
+    page_needs_count, request_matches_approvals_filter, sidebar_needs_count, tab_needs_count,
+    trigger_needs_count,
 };
 
 pub const SECTION_ORDER: [Section; 3] = [Section::NeedsYou, Section::Ongoing, Section::Recent];
