@@ -1,5 +1,6 @@
 //! The Recent section: journal rows and this device's failed actions.
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -75,20 +76,30 @@ pub fn view(session: &DesktopSession, query: &RecentQuery) -> RecentView {
 
 /// Unread failure count across the host journal and this device's log, without allocating.
 pub(super) fn unread_failure_count(session: &DesktopSession) -> usize {
+    unread_host_failures(session).count() + unread_device_failures(session).count()
+}
+
+/// The rows `unread_failure_count` counts.
+pub(crate) fn unread_failure_keys(session: &DesktopSession) -> BTreeSet<EventKey> {
+    let host = unread_host_failures(session).map(|id| EventKey::Host(id.clone()));
+    let device = unread_device_failures(session).map(EventKey::Device);
+    host.chain(device).collect()
+}
+
+fn unread_host_failures(session: &DesktopSession) -> impl Iterator<Item = &String> {
     let marks = &session.center.marks;
-    let host = session
-        .snapshot
-        .activity
-        .rows
-        .iter()
-        .filter(|(id, row)| {
-            row.severity == Some(v1::ActivitySeverity::Error as i32)
-                && !marks.is_read(id)
-                && !marks.is_dismissed(id)
-        })
-        .count();
-    let device = session.center.log.iter().filter(|e| e.unread).count();
-    host.saturating_add(device)
+    let rows = session.snapshot.activity.rows.iter();
+    rows.filter(|(id, row)| {
+        row.severity == Some(v1::ActivitySeverity::Error as i32)
+            && !marks.is_read(id)
+            && !marks.is_dismissed(id)
+    })
+    .map(|(id, _)| id)
+}
+
+fn unread_device_failures(session: &DesktopSession) -> impl Iterator<Item = u64> {
+    let unread = session.center.log.iter().filter(|entry| entry.unread);
+    unread.map(|entry| entry.id)
 }
 
 #[derive(PartialEq, Eq)]

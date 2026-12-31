@@ -1,13 +1,13 @@
 //! Which rows were on screen, and what follows: read marks, held-back toasts and banners.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Pixels};
 
 use super::{DesktopSession, DeviceLogEntry, ExposedRows, ToastKind};
-use crate::command_center::{EventKey, RecentQuery, pulse, recent};
+use crate::command_center::{EventKey, RecentQuery, recent};
 use crate::v1;
 
 mod marks;
@@ -34,6 +34,9 @@ pub struct RecentOnScreen {
     pub row_height: Pixels,
     /// From the top of one row to the top of the next.
     pub row_stride: Pixels,
+    pub row_width: Pixels,
+    /// The part of `row_width` inside the scroll area and every clip around it.
+    pub visible_width: Pixels,
     /// Top and bottom of the scroll area.
     pub visible: Option<(Pixels, Pixels)>,
     pub window_active: bool,
@@ -47,12 +50,24 @@ impl RecentOnScreen {
         let (Some(first), Some((top, bottom))) = (self.first_row_top, self.visible) else {
             return false;
         };
-        if !self.window_active || self.covered || self.row_height <= Pixels::ZERO || bottom <= top {
+        let row_area = f32::from(self.row_height) * f32::from(self.row_width);
+        if !self.window_active || self.covered || row_area <= 0.0 {
             return false;
         }
         let row_top = first + self.row_stride * index as f32;
         let shown = (row_top + self.row_height).min(bottom) - row_top.max(top);
-        shown * 2.0 >= self.row_height
+        f32::from(shown).max(0.0) * f32::from(self.visible_width) * 2.0 >= row_area
+    }
+}
+
+/// Failures that were never on screen when `clear_recent` asked about them; the second click hands them back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnseenFailures(BTreeSet<EventKey>);
+
+impl UnseenFailures {
+    /// The number for the button's label.
+    pub fn count(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -102,7 +117,7 @@ impl DesktopSession {
             .is_some_and(|index| list.shows_row(index))
     }
 
-    /// Waits for the next painted frame to show the row, at most `HOLD_TOAST`.
+    /// Waits for the next painted frame to show the row, at most `HOLD_TOAST` from its first occurrence.
     pub(super) fn hold_failure_toast(
         &mut self,
         row: u64,
@@ -111,9 +126,11 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let exposure = &mut self.center.exposure;
+        if exposure.held.iter().any(|held| held.row == row) {
+            return;
+        }
         exposure.next_token += 1;
         let token = exposure.next_token;
-        exposure.held.retain(|held| held.row != row);
         exposure.held.push(HeldToast {
             token,
             row,
@@ -271,15 +288,15 @@ impl DesktopSession {
         self.remove_log_entries(|entry| keys.contains(&EventKey::Device(entry.id)), cx);
     }
 
-    /// Empties Recent, unless more failures than `accepted_unseen` were never on screen; `Err` has their number to ask about.
+    /// Empties Recent, unless a failure outside `confirmed` was never on screen; `Err` has all such failures to ask about.
     pub fn clear_recent(
         &mut self,
-        accepted_unseen: usize,
+        confirmed: Option<&UnseenFailures>,
         cx: &mut Context<Self>,
-    ) -> Result<(), usize> {
-        let unseen = pulse(self).unread_failures;
-        if unseen > accepted_unseen {
-            return Err(unseen);
+    ) -> Result<(), UnseenFailures> {
+        let unseen = recent::unread_failure_keys(self);
+        if !unseen.is_empty() && confirmed.is_none_or(|asked| !unseen.is_subset(&asked.0)) {
+            return Err(UnseenFailures(unseen));
         }
         self.dismiss_journal_rows(self.snapshot.activity.rows.keys().cloned().collect(), cx);
         self.remove_log_entries(|_| true, cx);

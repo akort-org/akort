@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_client::ActivityFeed;
-use gpui::{AppContext as _, Context};
+use akort_client::{ActivityFeed, AkortStore};
+use gpui::{AppContext as _, Context, Task};
 
 use crate::session::{DesktopSession, Failure};
 
@@ -26,84 +26,182 @@ impl PartialEq for PrunedFeed {
 
 impl Eq for PrunedFeed {}
 
+/// The store the marks belong to: one connection to one environment.
+#[derive(Clone, Default)]
+struct MarksOwner(Option<AkortStore>);
+
+impl MarksOwner {
+    fn is(&self, store: &AkortStore) -> bool {
+        self.0.as_ref().is_some_and(|own| is_same_store(own, store))
+    }
+}
+
+impl std::fmt::Debug for MarksOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scope = self.0.as_ref().map(AkortStore::scope);
+        f.debug_tuple("MarksOwner").field(&scope).finish()
+    }
+}
+
+impl PartialEq for MarksOwner {
+    fn eq(&self, other: &Self) -> bool {
+        match &other.0 {
+            Some(store) => self.is(store),
+            None => self.0.is_none(),
+        }
+    }
+}
+
+impl Eq for MarksOwner {}
+
+/// Clones of a store share one scope, and the stores compared here are all alive.
+fn is_same_store(a: &AkortStore, b: &AkortStore) -> bool {
+    std::ptr::eq(a.scope(), b.scope())
+}
+
+/// What storage is doing with the marks; one call runs at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum StoragePhase {
+    /// The stored marks are not part of `center.marks` yet, so nothing may be written.
+    #[default]
+    Unread,
+    Reading,
+    Idle,
+    Writing,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct MarksSync {
+    owner: MarksOwner,
     pruned: PrunedFeed,
-    /// The stored marks are part of `center.marks`; nothing is written before that.
-    loaded: bool,
-    loading: bool,
+    phase: StoragePhase,
     changed: bool,
     write_scheduled: bool,
-    load_failure_told: bool,
+    /// A write came due during a call and starts when that one ends.
+    write_next: bool,
+    read_failure_told: bool,
     write_failure_told: bool,
     refusal_told: bool,
 }
 
 impl DesktopSession {
-    /// Takes the marks `restore_outbox` has already read, without touching storage.
+    /// Takes the marks the session's store already holds, without touching storage; does nothing for the same store.
     pub(in crate::session) fn take_restored_marks(&mut self, cx: &mut Context<Self>) {
+        if self.center.exposure.marks.owner.is(&self.store) {
+            return;
+        }
+        self.center.exposure.marks = MarksSync {
+            owner: MarksOwner(Some(self.store.clone())),
+            ..Default::default()
+        };
         self.center.marks = Arc::new(self.store.activity_marks());
         self.tell_refused_marks(cx);
-        self.prune_marks();
+        self.prune_marks(cx);
     }
 
     /// Runs with every applied snapshot; does nothing while the journal is the same.
     pub(in crate::session) fn follow_activity(&mut self, cx: &mut Context<Self>) {
+        self.take_restored_marks(cx);
         if self.snapshot.activity.loads == 0 {
             return;
         }
-        self.prune_marks();
-        if !self.center.exposure.marks.load_failure_told {
-            self.load_marks(cx);
+        self.prune_marks(cx);
+        if !self.center.exposure.marks.read_failure_told {
+            self.read_marks(cx);
         }
     }
 
-    /// Keeps only marks of rows in the journal, once it was loaded.
-    fn prune_marks(&mut self) {
+    /// Keeps only marks of rows in the journal, once it was loaded, and has a smaller set written.
+    fn prune_marks(&mut self, cx: &mut Context<Self>) {
         let feed = &self.snapshot.activity;
         let center = &mut self.center;
-        let sync = &mut center.exposure.marks;
-        let is_pruned = sync.pruned.0.as_ref().is_some_and(|p| Arc::ptr_eq(p, feed));
-        if feed.loads == 0 || is_pruned {
+        let pruned = &mut center.exposure.marks.pruned;
+        if feed.loads == 0 || pruned.0.as_ref().is_some_and(|p| Arc::ptr_eq(p, feed)) {
             return;
         }
+        *pruned = PrunedFeed(Some(feed.clone()));
         let mut ids = center.marks.read.iter().chain(&center.marks.dismissed);
         if ids.any(|id| !feed.rows.contains_key(id)) {
             let marks = Arc::make_mut(&mut center.marks);
             marks.read.retain(|id| feed.rows.contains_key(id));
             marks.dismissed.retain(|id| feed.rows.contains_key(id));
-            sync.changed = true;
+            self.marks_changed(cx);
         }
-        sync.pruned = PrunedFeed(Some(feed.clone()));
     }
 
-    /// Adds the stored marks to those of this session; a failed read is tried again with the next write.
-    fn load_marks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn marks_changed(&mut self, cx: &mut Context<Self>) {
         let sync = &mut self.center.exposure.marks;
-        if sync.loaded || sync.loading {
+        sync.changed = true;
+        if std::mem::replace(&mut sync.write_scheduled, true) {
             return;
         }
-        sync.loading = true;
-        let loaded = cx.background_spawn(self.store.load_activity_marks());
-        cx.spawn(async move |this, cx| {
-            let outcome = loaded.await;
-            this.update(cx, |session, cx| {
-                session.center.exposure.marks.loading = false;
-                match outcome {
-                    Ok(()) => session.add_stored_marks(cx),
-                    Err(error) => {
-                        tracing::warn!(%error, "the read marks of events could not be loaded");
-                        let told = &mut session.center.exposure.marks.load_failure_told;
-                        if !std::mem::replace(told, true) {
-                            let text = format!("Couldn't read which events you have seen: {error}");
-                            session.report_failure(Failure::read(text), cx);
-                        }
-                    }
+        let due = cx.background_executor().timer(WRITE_EVERY);
+        self.when_marks_call_ends(due, cx, |session, (), cx| {
+            session.center.exposure.marks.write_scheduled = false;
+            session.write_marks(cx);
+        });
+    }
+
+    /// Writes changed marks now, or as soon as a running call has ended and the stored marks are known.
+    pub(super) fn write_marks(&mut self, cx: &mut Context<Self>) {
+        let sync = &mut self.center.exposure.marks;
+        if !sync.changed || !sync.owner.is(&self.store) {
+            return;
+        }
+        if sync.phase != StoragePhase::Idle {
+            sync.write_next = true;
+            self.read_marks(cx);
+            return;
+        }
+        sync.changed = false;
+        sync.phase = StoragePhase::Writing;
+        let saved = cx.background_spawn(self.store.save_activity_marks(&self.center.marks));
+        self.when_marks_call_ends(saved, cx, |session, outcome, cx| {
+            let sync = &mut session.center.exposure.marks;
+            sync.phase = StoragePhase::Idle;
+            sync.changed |= outcome.is_err();
+            let is_told = std::mem::replace(&mut sync.write_failure_told, outcome.is_err());
+            if let Err(error) = outcome {
+                tracing::warn!(%error, "the read marks of events were not saved");
+                if !is_told {
+                    let text = format!("Couldn't save which events you have seen: {error}");
+                    session.report_failure(Failure::read(text), cx);
                 }
-            })
-            .ok();
-        })
-        .detach();
+            }
+            session.write_marks_if_due(cx);
+        });
+    }
+
+    fn write_marks_if_due(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.center.exposure.marks.write_next) {
+            self.write_marks(cx);
+        }
+    }
+
+    /// Adds the stored marks to those of this session, once; a failed read is tried again with the next write.
+    fn read_marks(&mut self, cx: &mut Context<Self>) {
+        let sync = &mut self.center.exposure.marks;
+        if sync.phase != StoragePhase::Unread {
+            return;
+        }
+        sync.phase = StoragePhase::Reading;
+        let loaded = cx.background_spawn(self.store.load_activity_marks());
+        self.when_marks_call_ends(loaded, cx, |session, outcome, cx| {
+            let sync = &mut session.center.exposure.marks;
+            if let Err(error) = outcome {
+                tracing::warn!(%error, "the read marks of events could not be loaded");
+                sync.phase = StoragePhase::Unread;
+                sync.write_next = false;
+                if !std::mem::replace(&mut sync.read_failure_told, true) {
+                    let text = format!("Couldn't read which events you have seen: {error}");
+                    session.report_failure(Failure::read(text), cx);
+                }
+                return;
+            }
+            sync.phase = StoragePhase::Idle;
+            session.add_stored_marks(cx);
+            session.write_marks_if_due(cx);
+        });
     }
 
     fn add_stored_marks(&mut self, cx: &mut Context<Self>) {
@@ -115,13 +213,11 @@ impl DesktopSession {
         if marks != *self.center.marks {
             self.center.marks = Arc::new(marks);
         }
-        let sync = &mut self.center.exposure.marks;
-        sync.loaded = true;
-        sync.pruned = PrunedFeed::default();
+        self.center.exposure.marks.pruned = PrunedFeed::default();
         self.tell_refused_marks(cx);
-        self.prune_marks();
+        self.prune_marks(cx);
         if self.center.exposure.marks.changed {
-            self.schedule_marks_write(cx);
+            self.marks_changed(cx);
         }
         cx.notify();
     }
@@ -137,53 +233,23 @@ impl DesktopSession {
         }
     }
 
-    pub(super) fn marks_changed(&mut self, cx: &mut Context<Self>) {
-        self.center.exposure.marks.changed = true;
-        self.schedule_marks_write(cx);
-    }
-
-    /// One write for all changes of the next two seconds.
-    fn schedule_marks_write(&mut self, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.center.exposure.marks.write_scheduled, true) {
-            return;
-        }
+    /// Runs `then` with what `call` gave, unless the session has another store by then.
+    fn when_marks_call_ends<T: 'static>(
+        &mut self,
+        call: Task<T>,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let store = self.store.clone();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(WRITE_EVERY).await;
+            let outcome = call.await;
             this.update(cx, |session, cx| {
-                session.center.exposure.marks.write_scheduled = false;
-                session.write_marks(cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Writes changed marks; before the stored ones are known, it reads those first.
-    pub(super) fn write_marks(&mut self, cx: &mut Context<Self>) {
-        let sync = &mut self.center.exposure.marks;
-        if !sync.changed {
-            return;
-        }
-        if !sync.loaded {
-            self.load_marks(cx);
-            return;
-        }
-        sync.changed = false;
-        let saved = cx.background_spawn(self.store.save_activity_marks(&self.center.marks));
-        cx.spawn(async move |this, cx| {
-            let outcome = saved.await;
-            this.update(cx, |session, cx| {
-                let sync = &mut session.center.exposure.marks;
-                match outcome {
-                    Ok(()) => sync.write_failure_told = false,
-                    Err(error) => {
-                        tracing::warn!(%error, "the read marks of events were not saved");
-                        sync.changed = true;
-                        if !std::mem::replace(&mut sync.write_failure_told, true) {
-                            let text = format!("Couldn't save which events you have seen: {error}");
-                            session.report_failure(Failure::read(text), cx);
-                        }
-                    }
+                let is_current = is_same_store(&session.store, &store)
+                    && session.center.exposure.marks.owner.is(&store);
+                if is_current {
+                    then(session, outcome, cx);
+                } else {
+                    tracing::debug!("a call about the marks of an earlier store has ended");
                 }
             })
             .ok();

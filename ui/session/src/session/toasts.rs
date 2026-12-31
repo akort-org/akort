@@ -1,6 +1,6 @@
 //! Toasts: showing, auto-dismissing, and their undo actions.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString};
 
@@ -10,6 +10,13 @@ const TOAST_INFO_MS: u64 = 3_500;
 const TOAST_UNDO_MS: u64 = 5_000;
 const TOAST_ERROR_MS: u64 = 8_000;
 const MAX_VISIBLE_TOASTS: usize = 5;
+
+/// When a toast leaves by itself; only the task of the newest generation may remove it.
+pub(super) struct ToastTimer {
+    generation: u64,
+    since: Instant,
+    left: Duration,
+}
 
 impl DesktopSession {
     #[allow(clippy::too_many_arguments)]
@@ -89,15 +96,20 @@ impl DesktopSession {
             ToastKind::Undo => TOAST_UNDO_MS,
             ToastKind::Error => TOAST_ERROR_MS,
         };
-        let entry = self.toast_timer_gen.entry(id).or_insert(0);
-        *entry += 1;
-        let generation = *entry;
+        let since = cx.background_executor().now();
+        let timer = self.toast_timer_gen.entry(id).or_insert(ToastTimer {
+            generation: 0,
+            since,
+            left: Duration::from_millis(duration_ms),
+        });
+        timer.generation += 1;
+        timer.since = since;
+        let (generation, left) = (timer.generation, timer.left);
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(duration_ms))
-                .await;
+            cx.background_executor().timer(left).await;
             this.update(cx, |session, cx| {
-                if session.toast_timer_gen.get(&id).copied() != Some(generation) {
+                let timer = session.toast_timer_gen.get(&id);
+                if timer.is_none_or(|timer| timer.generation != generation) {
                     return;
                 }
                 if session
@@ -135,8 +147,14 @@ impl DesktopSession {
         toast.hovered = hovered;
         let kind = toast.kind;
         if hovered {
-            let entry = self.toast_timer_gen.entry(id).or_insert(0);
-            *entry += 1;
+            let now = cx.background_executor().now();
+            if let Some(timer) = self.toast_timer_gen.get_mut(&id) {
+                timer.generation += 1;
+                if kind == ToastKind::Error {
+                    let shown = now.saturating_duration_since(timer.since);
+                    timer.left = timer.left.saturating_sub(shown);
+                }
+            }
         } else {
             self.schedule_toast_auto_dismiss(id, kind, cx);
         }

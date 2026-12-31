@@ -98,7 +98,7 @@ pub use command_center::{
 };
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
-pub use exposure::{ExposureState, RecentOnScreen, RecentSurface};
+pub use exposure::{ExposureState, RecentOnScreen, RecentSurface, UnseenFailures};
 pub use failures::{Failure, FailureToast};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
@@ -220,7 +220,7 @@ pub struct DesktopSession {
     pub queue_editor_open: bool,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
-    toast_timer_gen: HashMap<u64, u64>,
+    toast_timer_gen: HashMap<u64, toasts::ToastTimer>,
     pub capture_hover_agent: Option<String>,
     pub capture_menu_agent: Option<String>,
     #[doc(hidden)]

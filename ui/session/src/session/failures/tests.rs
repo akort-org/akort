@@ -173,6 +173,8 @@ fn an_error_toast_leaves_after_eight_seconds_but_not_while_hovered(cx: &mut Test
     wait(cx, Duration::from_secs(20));
     assert_eq!(shown(cx), 1, "the pointer is on it");
     session.update(cx, |s, cx| s.set_toast_hovered(id, false, cx));
-    wait(cx, Duration::from_millis(8_100));
+    wait(cx, Duration::from_millis(2_900));
+    assert_eq!(shown(cx), 1, "three of its eight seconds were left");
+    wait(cx, Duration::from_millis(200));
     assert_eq!(shown(cx), 0);
 }

@@ -70,6 +70,8 @@ fn list() -> RecentOnScreen {
         first_row_top: Some(px(100.0)),
         row_height: px(44.0),
         row_stride: px(48.0),
+        row_width: px(320.0),
+        visible_width: px(320.0),
         visible: Some((px(100.0), px(292.0))),
         window_active: true,
         covered: false,
@@ -92,6 +94,10 @@ fn requests(ids: &[&str]) -> ExposedRows {
 
 fn fail_now(session: &mut DesktopSession, title: &str, cx: &mut gpui::Context<DesktopSession>) {
     session.report_failure_at(Failure::action(title, None), NOW_MS, cx);
+}
+
+fn toast_ids(cx: &mut TestAppContext, session: &Entity<DesktopSession>) -> Vec<u64> {
+    session.read_with(cx, |s, _| s.toasts.iter().map(|t| t.id).collect())
 }
 
 fn wait(cx: &mut TestAppContext, by: Duration) {
@@ -119,6 +125,15 @@ fn a_row_is_shown_when_half_of_its_place_is_inside() {
         ..list()
     };
     assert!(!low.shows_row(0), "a scroll area lower than half a row");
+    let cut_off = |visible: f32| {
+        let list = RecentOnScreen {
+            visible_width: px(visible),
+            ..list()
+        };
+        list.shows_row(0)
+    };
+    assert!(cut_off(160.0), "exactly half of its width");
+    assert!(!cut_off(159.0));
 }
 
 #[gpui::test]
@@ -146,8 +161,46 @@ fn an_error_missing_in_the_next_frame_becomes_a_toast(cx: &mut TestAppContext) {
         assert_eq!(s.toasts.len(), 1);
         assert!(s.center.log[0].unread);
     });
+    let shown = toast_ids(cx, &session);
     wait(cx, Duration::from_millis(300));
-    session.read_with(cx, |s, _| assert_eq!(s.toasts.len(), 1, "told once"));
+    assert_eq!(toast_ids(cx, &session), shown, "the same toast, told once");
+}
+
+#[gpui::test]
+fn a_repeat_does_not_put_off_the_toast(cx: &mut TestAppContext) {
+    let session = session_with(cx, Vec::new());
+    session.update(cx, |s, cx| {
+        s.set_recent_on_screen(list());
+        fail_now(s, "Send", cx);
+    });
+    wait(cx, Duration::from_millis(240));
+    session.update(cx, |s, cx| fail_now(s, "Send", cx));
+    assert!(toast_ids(cx, &session).is_empty());
+    wait(cx, Duration::from_millis(20));
+    let shown = toast_ids(cx, &session);
+    assert_eq!(shown.len(), 1, "260 ms after the first occurrence");
+    wait(cx, Duration::from_millis(500));
+    assert_eq!(toast_ids(cx, &session), shown);
+}
+
+#[gpui::test]
+fn of_two_held_errors_only_the_one_not_painted_becomes_a_toast(cx: &mut TestAppContext) {
+    let session = session_with(cx, Vec::new());
+    session.update(cx, |s, cx| {
+        s.set_recent_on_screen(list());
+        fail_now(s, "Send", cx);
+        fail_now(s, "Stop", cx);
+        assert!(s.toasts.is_empty());
+        let stop = EventKey::Device(s.center.log[0].id);
+        s.note_exposed(events([stop]), cx);
+        assert_eq!(s.toasts.len(), 1);
+        assert_eq!(s.toasts[0].title, "Send");
+        let unread = |title: &str| s.center.log.iter().any(|e| e.title == title && e.unread);
+        assert!(unread("Send") && !unread("Stop"));
+    });
+    let shown = toast_ids(cx, &session);
+    wait(cx, Duration::from_millis(500));
+    assert_eq!(toast_ids(cx, &session), shown);
 }
 
 #[gpui::test]
@@ -180,7 +233,8 @@ fn closing_the_list_shows_what_was_held(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_error_that_lands_out_of_sight_shows_its_toast_at_once(cx: &mut TestAppContext) {
-    let edits: [(&str, fn(&mut RecentOnScreen)); 7] = [
+    let edits: [(&str, fn(&mut RecentOnScreen)); 8] = [
+        ("cut off sideways", |l| l.visible_width = px(100.0)),
         ("scrolled away", |l| l.first_row_top = Some(px(0.0))),
         ("only the heading is visible", |l| {
             l.first_row_top = Some(px(280.0));
@@ -256,16 +310,36 @@ fn clear_asks_again_only_about_failures_never_on_screen(cx: &mut TestAppContext)
     session.update(cx, |s, cx| {
         fail_now(s, "Send", cx);
         s.note_exposed(events([EventKey::Host(row_id(1))]), cx);
-        assert_eq!(s.clear_recent(0, cx), Err(2));
+        let two = s.clear_recent(None, cx).expect_err("unseen failures");
+        assert_eq!((two.count(), pulse(s).unread_failures), (2, 2));
         fail_now(s, "Stop", cx);
-        assert_eq!(s.clear_recent(2, cx), Err(3), "one more has come since");
+        let three = s.clear_recent(Some(&two), cx).expect_err("one more came");
+        assert_eq!(three.count(), 3);
         assert_eq!(recent::items(s, &RecentQuery::default()).len(), 4);
 
-        assert_eq!(s.clear_recent(3, cx), Ok(()));
+        s.note_exposed(events([EventKey::Host(row_id(2))]), cx);
+        let fewer = s.clear_recent(Some(&three), cx);
+        assert_eq!(fewer, Ok(()), "all that is left was asked about");
         assert!(recent::items(s, &RecentQuery::default()).is_empty());
         assert!(s.center.log.is_empty() && s.center.marks.read.is_empty());
         assert_eq!(s.center.marks.dismissed.len(), 2);
-        assert_eq!(s.clear_recent(0, cx), Ok(()));
+        assert_eq!(s.clear_recent(None, cx), Ok(()));
+    });
+}
+
+#[gpui::test]
+fn clear_asks_again_when_the_failure_it_asked_about_repeats(cx: &mut TestAppContext) {
+    let session = session_with(cx, Vec::new());
+    session.update(cx, |s, cx| {
+        fail_now(s, "Send", cx);
+        let first = s.clear_recent(None, cx).expect_err("never on screen");
+        fail_now(s, "Send", cx);
+        let again = s.clear_recent(Some(&first), cx);
+        let again = again.expect_err("this occurrence is new");
+        assert_eq!((first.count(), again.count()), (1, 1));
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.clear_recent(Some(&again), cx), Ok(()));
+        assert!(s.center.log.is_empty());
     });
 }
 
