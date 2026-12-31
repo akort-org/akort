@@ -153,7 +153,7 @@ impl DesktopSession {
             queue_editor_open: false,
             toasts: Vec::new(),
             next_toast_id: 0,
-            toast_timer_gen: HashMap::new(),
+            toast_timers: Default::default(),
             capture_hover_agent: None,
             capture_menu_agent: None,
             capture_settings_state: None,

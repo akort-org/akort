@@ -1,14 +1,13 @@
-use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, EntityId, FontWeight, Global,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, canvas, div, px,
+    Animation, AnimationExt as _, AnyElement, AvailableSpace, ClickEvent, Context, EntityId,
+    FontWeight, Global, HoverListenerMode, InteractiveElement, IntoElement, MouseButton,
+    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, PlatformInput, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px, size,
 };
 
 use crate::views::command_center::rows::{
@@ -23,6 +22,7 @@ use akort_ui_session::session::{DesktopSession, ToastItem, ToastKind};
 const TOAST_W: f32 = 340.0;
 const TOAST_MIN_W: f32 = 240.0;
 const TOAST_MARGIN: f32 = 16.0;
+const TOAST_GAP: f32 = 8.0;
 
 fn drawer_width(window_w: f32, mode: LayoutMode) -> f32 {
     if window_w < DRAWER_FULL_BELOW {
@@ -50,11 +50,13 @@ fn toast_placement(window_w: f32, mode: LayoutMode, drawer_open: bool) -> (f32, 
     }
 }
 
-/// The scrolled stack over the drawer, and the newest toast it has brought into view.
-#[derive(Clone, Default)]
+/// The scrolled stack over the drawer as it was last drawn.
+#[derive(Default)]
 struct ToastStack {
     scroll: ScrollHandle,
-    newest: Rc<Cell<u64>>,
+    /// The newest toast it has brought into view.
+    newest: u64,
+    order: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -62,33 +64,97 @@ struct ToastStacks(HashMap<EntityId, ToastStack>);
 
 impl Global for ToastStacks {}
 
-impl ToastStack {
-    /// The stack of this session; a new one once every toast it knew has gone.
-    fn of(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> Self {
-        let id = cx.entity_id();
-        let stack = cx.default_global::<ToastStacks>().0.entry(id).or_default();
-        if session.toasts.iter().all(|t| t.id > stack.newest.get()) {
-            *stack = Self::default();
-        }
-        stack.clone()
-    }
+/// What changed in a stack under the pointer since it was last drawn.
+struct StackChange {
+    scroll: ScrollHandle,
+    added: Vec<u64>,
+    /// Height of the cards above the pointer that left.
+    removed: Pixels,
+}
 
-    /// Scrolls to the newest toast, at `place` in the stack. Under the pointer it waits. Place it before the stack.
-    fn follow_newest(&self, newest: u64, place: usize) -> impl IntoElement + use<> {
-        let stack = self.clone();
+impl ToastStack {
+    /// Sorts `toasts` for display. Under the pointer the cards keep their order, with new ones on top.
+    fn arrange(&mut self, toasts: &mut [&ToastItem], is_hovered: bool) -> Option<StackChange> {
+        if toasts.iter().all(|t| t.id > self.newest) {
+            *self = Self::default();
+        }
+        let before = std::mem::take(&mut self.order);
+        let place = |id: u64| before.iter().position(|known| *known == id);
+        let is_held = is_hovered && !before.is_empty();
+        if is_held {
+            toasts.sort_by_key(|t| (place(t.id).map_or(0, |at| at + 1), Reverse(t.id)));
+        } else {
+            // The top shows first when not all fit, and an Undo is gone after a few seconds.
+            toasts.sort_by_key(|t| (t.undo.is_none(), Reverse(t.id)));
+            let newest = toasts.iter().enumerate().max_by_key(|(_, t)| t.id);
+            if let Some((at, toast)) = newest.filter(|(_, t)| t.id > self.newest) {
+                self.newest = toast.id;
+                self.scroll.scroll_to_item(at);
+            }
+        }
+        self.order = toasts.iter().map(|t| t.id).collect();
+        let added: Vec<u64> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| place(*id).is_none())
+            .collect();
+        if !is_held || added.is_empty() {
+            return None;
+        }
+        let under_pointer = toasts.iter().find(|t| t.hovered).and_then(|t| place(t.id));
+        let above = before[..under_pointer.unwrap_or(0)].iter().enumerate();
+        let gone = above.filter(|(_, id)| !self.order.contains(id));
+        let gone = gone.filter_map(|(at, _)| self.scroll.bounds_for_item(at));
+        Some(StackChange {
+            scroll: self.scroll.clone(),
+            added,
+            removed: gone.fold(px(0.0), |sum, card| sum + card.size.height + px(TOAST_GAP)),
+        })
+    }
+}
+
+impl StackChange {
+    /// Scrolls by what was added above the pointer, so that its card stays where it is. Place it before the stack.
+    fn keep_place(self, mut added: Vec<AnyElement>) -> impl IntoElement {
         canvas(
-            move |_, window, _| {
-                let is_new = newest > stack.newest.get();
-                if is_new && !stack.scroll.bounds().contains(&window.mouse_position()) {
-                    stack.newest.set(newest);
-                    stack.scroll.scroll_to_item(place);
-                }
+            move |_, window, cx| {
+                let free = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+                let added = added.iter_mut().fold(px(0.0), |sum, card| {
+                    sum + card.layout_as_root(free, window, cx).height + px(TOAST_GAP)
+                });
+                // A stack that is not full yet grows upwards; it limits the offset to its end by itself.
+                let mut offset = self.scroll.offset();
+                offset.y += self.removed - added;
+                self.scroll.set_offset(offset);
             },
             |_, _, _, _| {},
         )
         .absolute()
         .size(px(0.0))
     }
+}
+
+/// Moves the pointer out when it leaves the window; gpui keeps its last place, where the next frame would find it again.
+fn pointer_exit() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|event: &MouseExitEvent, phase, window, cx| {
+                if phase.bubble() && event.pressed_button.is_none() {
+                    window.defer(cx, |window, cx| {
+                        let outside = MouseMoveEvent {
+                            position: point(px(-1.0), px(-1.0)),
+                            ..Default::default()
+                        };
+                        window.dispatch_event(PlatformInput::MouseMove(outside), cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size(px(0.0))
 }
 
 pub(super) fn render_toasts(
@@ -112,14 +178,17 @@ pub(super) fn render_toasts(
         .flex()
         .flex_col()
         .items_end()
-        .gap(px(8.0));
-    let mut follow = None;
+        .gap(px(TOAST_GAP))
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(|s, is_hovered: &bool, _, cx| {
+            s.set_toast_stack_hovered(*is_hovered, cx);
+        }));
+    let session_id = cx.entity_id();
+    let stacks = &mut cx.default_global::<ToastStacks>().0;
+    let mut keep_place = None;
     if overlaps_drawer {
-        // The top shows first when not all fit, and an Undo is gone after a few seconds.
-        toasts.sort_by_key(|toast| (toast.undo.is_none(), Reverse(toast.id)));
-        let state = ToastStack::of(session, cx);
-        let newest = toasts.iter().enumerate().max_by_key(|(_, t)| t.id);
-        follow = newest.map(|(place, toast)| state.follow_newest(toast.id, place));
+        let state = stacks.entry(session_id).or_default();
+        let change = state.arrange(&mut toasts, session.is_toast_stack_hovered());
         let max_h = (layout.status.y - layout.chrome.bottom() - DRAWER_HEADER_H - 12.0).max(0.0);
         stack = stack
             .debug_selector(|| "toast-stack".to_owned())
@@ -127,6 +196,14 @@ pub(super) fn render_toasts(
             .occlude()
             .overflow_y_scroll()
             .track_scroll(&state.scroll);
+        keep_place = change.map(|change| {
+            let added = toasts.iter().filter(|t| change.added.contains(&t.id));
+            let added = added.map(|t| render_toast_card(t, width, bump, covers, true, cx));
+            let added = added.collect();
+            change.keep_place(added)
+        });
+    } else {
+        stacks.remove(&session_id);
     }
 
     for toast in toasts {
@@ -137,7 +214,8 @@ pub(super) fn render_toasts(
     div()
         .absolute()
         .inset_0()
-        .children(follow)
+        .child(pointer_exit())
+        .children(keep_place)
         .child(stack)
         .into_any_element()
 }

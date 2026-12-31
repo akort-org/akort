@@ -224,7 +224,7 @@ pub struct DesktopSession {
     pub queue_editor_open: bool,
     pub toasts: Vec<ToastItem>,
     next_toast_id: u64,
-    toast_timer_gen: HashMap<u64, toasts::ToastTimer>,
+    toast_timers: toasts::ToastTimers,
     pub capture_hover_agent: Option<String>,
     pub capture_menu_agent: Option<String>,
     #[doc(hidden)]

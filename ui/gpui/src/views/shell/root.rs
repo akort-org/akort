@@ -76,6 +76,7 @@ impl RootView {
         let observe_activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.cancel_splitter_drag(cx);
+                this.session.update(cx, |s, cx| s.release_toasts(cx));
             }
         });
         let observe_focus_lost = cx.on_focus_lost(window, |this, window, cx| {
