@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
@@ -13,7 +14,6 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::STAGING_POLL_INTERVAL;
 use crate::session::{DesktopSession, bootstrap_store};
 use crate::test_support::test_runtime;
 use crate::v1;
@@ -145,10 +145,22 @@ fn settle(cx: &mut TestAppContext, rt: &tokio::runtime::Runtime) {
     }
 }
 
-/// Moves the test clock on by one poll interval.
-fn tick(cx: &mut TestAppContext, rt: &tokio::runtime::Runtime) {
-    cx.background_executor.advance_clock(STAGING_POLL_INTERVAL);
+/// Lets one second pass, in which exactly `reads` reads start, all of them at its end.
+fn pass_second(
+    cx: &mut TestAppContext,
+    rt: &tokio::runtime::Runtime,
+    control: &UpdateControl,
+    reads: usize,
+) {
+    let before = control.calls();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(999));
     settle(cx, rt);
+    assert_eq!(control.calls(), before, "a read before the second was over");
+    cx.background_executor
+        .advance_clock(Duration::from_millis(1));
+    settle(cx, rt);
+    assert_eq!(control.calls(), before + reads);
 }
 
 fn hold_next_read(control: &UpdateControl) -> oneshot::Sender<()> {
@@ -296,24 +308,43 @@ fn a_revoked_owner_credential_is_a_failure(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_refusal_from_before_a_reconnect_does_not_stop_the_read_after_it(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    *control.next_error.lock() = Some(ClientError::OwnerOnly("denied".into()));
+    let release = hold_next_read(&control);
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
+
+    *control.next_error.lock() = None;
+    publish(cx, &session, |next| next.live_connections += 1);
+    release.send(()).unwrap();
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 2);
+    session.read_with(cx, |s, _| {
+        assert!(!s.update_status_unavailable());
+        assert!(s.update_status().is_some());
+        assert_eq!(s.last_error, None);
+    });
+    store.close();
+}
+
+#[gpui::test]
 fn staging_polls_once_a_second_and_never_queues_behind_a_read(cx: &mut TestAppContext) {
     let (rt, session, control, store) = setup(cx);
     start_staging(cx, &rt, &session, &control);
-    for polled in 1..=3 {
-        tick(cx, &rt);
-        assert_eq!(control.calls(), polled);
+    for _ in 0..3 {
+        pass_second(cx, &rt, &control, 1);
     }
 
     let release = hold_next_read(&control);
-    for _ in 0..3 {
-        tick(cx, &rt);
-        assert_eq!(control.calls(), 4);
-    }
+    pass_second(cx, &rt, &control, 1);
+    pass_second(cx, &rt, &control, 0);
+    pass_second(cx, &rt, &control, 0);
     release.send(()).unwrap();
     settle(cx, &rt);
     assert_eq!(control.calls(), 4, "a skipped tick asks for no read");
-    tick(cx, &rt);
-    assert_eq!(control.calls(), 5);
+    pass_second(cx, &rt, &control, 1);
     store.close();
 }
 
@@ -323,12 +354,10 @@ fn the_poll_ends_with_the_staging_phase(cx: &mut TestAppContext) {
     start_staging(cx, &rt, &session, &control);
 
     *control.next_phase.lock() = Some(v1::UpdatePhase::Staged);
-    tick(cx, &rt);
-    assert_eq!(control.calls(), 1);
+    pass_second(cx, &rt, &control, 1);
     for _ in 0..3 {
-        tick(cx, &rt);
+        pass_second(cx, &rt, &control, 0);
     }
-    assert_eq!(control.calls(), 1);
     store.close();
 }
 
@@ -346,22 +375,19 @@ fn the_poll_pauses_while_disconnected(cx: &mut TestAppContext) {
 
     publish(cx, &session, lose);
     for _ in 0..3 {
-        tick(cx, &rt);
+        pass_second(cx, &rt, &control, 0);
     }
-    assert_eq!(control.calls(), 0);
 
     publish(cx, &session, restore);
     settle(cx, &rt);
     assert_eq!(control.calls(), 1);
-    tick(cx, &rt);
-    assert_eq!(control.calls(), 2);
+    pass_second(cx, &rt, &control, 1);
 
     publish(cx, &session, lose);
     publish(cx, &session, restore);
     settle(cx, &rt);
     assert_eq!(control.calls(), 3);
-    tick(cx, &rt);
-    assert_eq!(control.calls(), 4, "only the newest timer polls");
+    pass_second(cx, &rt, &control, 1);
     store.close();
 }
 
@@ -370,8 +396,7 @@ fn the_poll_ends_with_the_session(cx: &mut TestAppContext) {
     let (rt, session, control, store) = setup(cx);
     start_staging(cx, &rt, &session, &control);
     let release = hold_next_read(&control);
-    tick(cx, &rt);
-    assert_eq!(control.calls(), 1);
+    pass_second(cx, &rt, &control, 1);
 
     let weak = session.downgrade();
     drop(session);
@@ -379,9 +404,8 @@ fn the_poll_ends_with_the_session(cx: &mut TestAppContext) {
     assert!(weak.upgrade().is_none(), "nothing else holds the session");
     release.send(()).unwrap();
     for _ in 0..3 {
-        tick(cx, &rt);
+        pass_second(cx, &rt, &control, 0);
     }
-    assert_eq!(control.calls(), 1);
     store.close();
 }
 

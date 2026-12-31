@@ -49,6 +49,8 @@ impl PartialEq for SnapshotArcs {
             activity: _,
             // Tells the session to read the update status again; nothing draws it.
             update_status_invalidations: _,
+            // Tells the session of a reconnect; what the user sees of it is `connection`.
+            live_connections: _,
             // Private lookup tables, derived from `requests` and `import_items`.
             indexes: _,
             environment_id,

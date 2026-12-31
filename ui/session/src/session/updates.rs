@@ -17,6 +17,8 @@ const STAGING_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct UpdateRefreshState {
     in_flight: bool,
+    /// The connection the running or last read was sent on, as `live_connections` counts them.
+    read_connection: u64,
     /// A signal or a reconnect came during the running read, which may have missed the change.
     rerun_requested: bool,
     last_requested_invalidations: u64,
@@ -64,6 +66,7 @@ impl DesktopSession {
             return;
         }
         refresh.in_flight = true;
+        refresh.read_connection = self.snapshot.live_connections;
         let handle = self.rt.spawn(self.store.refresh_update_status());
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
@@ -79,9 +82,12 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         self.center.update_refresh.in_flight = false;
+        let is_current =
+            self.center.update_refresh.read_connection == self.snapshot.live_connections;
         let (is_unavailable, failure) = match outcome {
             Ok(Ok(_)) => (false, None),
-            Ok(Err(ClientError::OwnerOnly(_))) => (true, None),
+            // A refusal says nothing about a newer connection, whose own read is already queued.
+            Ok(Err(ClientError::OwnerOnly(_))) => (is_current, None),
             Ok(Err(error)) => (false, Some(error.to_string())),
             Err(join) => (false, Some(join.to_string())),
         };
