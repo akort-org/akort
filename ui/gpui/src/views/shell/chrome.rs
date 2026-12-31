@@ -36,7 +36,7 @@ const PAGE_TITLE_GAP: f32 = 12.0;
 const SEGMENTS_FULL_W: f32 = 340.0;
 const SEGMENTS_MIN_W: f32 = 120.0;
 
-/// The view, and the header width beside the trigger, that the strip was last scrolled for.
+/// The view and header width the strip was last scrolled for.
 type RevealedSegment = (CommandCenterView, f32);
 
 /// View, element id, label and count of one segment.
@@ -258,7 +258,7 @@ pub(super) fn render_chrome(
                     segments,
                     min_w,
                     show_title,
-                    chrome_rect.w - trigger_w,
+                    chrome_rect.w,
                     bump,
                     cx,
                 ));
@@ -336,7 +336,7 @@ fn render_page_segments(
     segments: PageSegments,
     min_w: f32,
     after_title: bool,
-    room: f32,
+    header_w: f32,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -347,10 +347,13 @@ fn render_page_segments(
             .sessions
             .entry(session_id)
             .or_insert_with(|| (ScrollHandle::new(), None));
-        // A resize can push the selected segment out of view just like a new selection.
-        let shown = (segments.view, room);
-        if *revealed != Some(shown) {
-            *revealed = Some(shown);
+        // Reveal only when the selection changes or the window narrows, never when the trigger widens.
+        let should_reveal = match *revealed {
+            None => true,
+            Some((prev_view, prev_w)) => prev_view != segments.view || header_w < prev_w,
+        };
+        *revealed = Some((segments.view, header_w));
+        if should_reveal {
             handle.scroll_to_item(segment_index(segments.view));
         }
         handle.clone()

@@ -292,3 +292,50 @@ fn at_320_px_every_selected_segment_is_inside_a_strip_beside_the_trigger(cx: &mu
         );
     }
 }
+
+#[gpui::test]
+fn growing_the_trigger_count_does_not_scroll_the_segments_back(cx: &mut TestAppContext) {
+    let mut app = Center::open(cx);
+    app.resize(320.0, 640.0);
+    app.edit(|snapshot| {
+        quiet(snapshot);
+        put_questions(snapshot, 9);
+    });
+    app.act(|s, cx| s.open_command_center(CommandCenterView::Recent, cx));
+    let strip = app.bounds("chrome-page-segments");
+    let before_scroll = app.bounds("cc-seg-overview").left();
+    app.vcx.simulate_event(ScrollEvent {
+        position: strip.center(),
+        delta: ScrollDelta::Pixels(point(px(200.0), px(0.0))),
+        ..Default::default()
+    });
+    app.vcx.run_until_parked();
+    let scrolled_left = app.bounds("cc-seg-overview").left();
+    assert!(
+        scrolled_left > before_scroll,
+        "strip scrolled left toward Overview"
+    );
+
+    let trigger_before = app.bounds("cc-trigger").size.width;
+    app.edit(|snapshot| {
+        quiet(snapshot);
+        put_questions(snapshot, 10);
+    });
+    assert!(
+        app.bounds("cc-trigger").size.width > trigger_before,
+        "count grew from 9 to 10"
+    );
+    assert_eq!(
+        app.bounds("cc-seg-overview").left(),
+        scrolled_left,
+        "trigger widening must not jump the strip back to Recent"
+    );
+
+    app.resize(300.0, 640.0);
+    let narrow_strip = app.bounds("chrome-page-segments");
+    let recent = app.bounds("cc-seg-recent");
+    assert!(
+        recent.left() >= narrow_strip.left() && recent.right() <= narrow_strip.right(),
+        "narrowing the window still brings the selected segment into view"
+    );
+}
