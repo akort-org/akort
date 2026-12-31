@@ -3,7 +3,9 @@
 use gpui::Context;
 
 use super::DesktopSession;
-use akort_ui_kit::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
+use akort_ui_kit::shortcuts::{
+    DismissState, DismissTarget, resolve_dismiss_state, resolve_page_cover,
+};
 
 impl DesktopSession {
     /// The layer Escape unwinds next; thread state counts only while the thread is on screen.
@@ -36,9 +38,9 @@ impl DesktopSession {
         }
     }
 
-    /// The overlay that covers the page and owns the keyboard, if any.
+    /// The topmost overlay that covers the page and so holds the focus, if any.
     pub fn top_overlay(&self) -> Option<DismissTarget> {
-        resolve_dismiss_state(&self.dismiss_state(false)).filter(|target| target.covers_page())
+        resolve_page_cover(&self.dismiss_state(false))
     }
 
     /// True when an overlay owned by the main window should suppress main-window primary CTAs.
