@@ -550,7 +550,7 @@ pub async fn get_update_status(
         .as_ref()
         .map(PersistedCandidate::identity);
 
-    let (active_progress, completed_bg, error_overlay) = {
+    let (active_progress, completed_bg, is_dispatching, error_overlay) = {
         let rt = runtime_for(&state_dir);
         let guard = rt.inner.lock();
         let progress = guard.active_stage.as_ref().and_then(|s| {
@@ -581,7 +581,9 @@ pub async fn get_update_status(
                     })
                     .map(|(_, _, msg)| msg.clone())
             });
-        (progress, completed, overlay)
+        // Not only this download's own: a cancel's cleanup or a handoff's publish keeps `Staging` until it ends, and clients read again.
+        let is_dispatching = !guard.pending_dispatches.is_empty();
+        (progress, completed, is_dispatching, overlay)
     };
 
     let mut staged = persisted.staged.clone();
@@ -616,6 +618,7 @@ pub async fn get_update_status(
             }
         }
     } else if persisted.phase == v1::UpdatePhase::Staging as i32
+        && !is_dispatching
         && let Some(avail) = persisted.available.as_ref()
     {
         // Restart reconciliation: inspect staged metadata or resumable partial progress on disk.

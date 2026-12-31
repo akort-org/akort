@@ -52,7 +52,8 @@ pub struct RuntimeInner {
     pub active_stage: Option<ActiveStageHandle>,
     #[doc(hidden)]
     pub completed_background: Option<CompletedBackgroundStage>,
-    pub(super) pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
+    #[doc(hidden)]
+    pub pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
     pub(super) dispatched_activations: HashSet<String>,
     pub(super) auto_check_requests: HashSet<String>,
     #[doc(hidden)]
