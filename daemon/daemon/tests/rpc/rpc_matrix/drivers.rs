@@ -199,6 +199,9 @@ async fn drive_plan(live: &Live, m: &mut Matrix) {
         get_scope(entity(ids::AGENT_CLIENT)),
         check_scope_criteria(entity(ids::AGENT_CLIENT)),
         get_design_gate(v1::Target { entity_id: Some(ids::NODE_MAP_VIEW.into()), ..node(ids::NODE_MAP_VIEW) }),
+        list_design_gates(v1::ListDesignGatesRequest {
+            window: Some(v1::Window { target: Some(mission(ids::MISSION_LIVE)), ..Default::default() }),
+        }),
         edit_node(cmd!(EditNodeRequest)),
         review_delta(cmd!(ReviewDeltaRequest)),
         run_ready(cmd!(RunReadyRequest)),
@@ -531,7 +534,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 16, "public services: {services:?}");
-    assert_eq!(declared.len(), 206, "public RPC count drifted");
+    assert_eq!(declared.len(), 207, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

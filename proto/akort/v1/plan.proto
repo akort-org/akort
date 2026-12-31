@@ -41,6 +41,8 @@ service PlanService {
   rpc AdoptAgent(AdoptAgentRequest) returns (Receipt);
   rpc AttachDesign(AttachDesignRequest) returns (Receipt);
   rpc GetDesignGate(Target) returns (DesignGate);
+  // The unfinished steps of one mission that hold UI files or have a design, in step ID order.
+  rpc ListDesignGates(ListDesignGatesRequest) returns (ListDesignGatesResponse);
   rpc ApproveDesign(ApproveDesignRequest) returns (Receipt);
   rpc ReviseDesign(ReviseDesignRequest) returns (Receipt);
   rpc WaiveDesignGate(WaiveDesignGateRequest) returns (Receipt);

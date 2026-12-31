@@ -9,11 +9,11 @@ use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::folders::FolderView;
 use super::pass::{WitnessCheck, WitnessPass};
-use super::roots::configured_folders;
 use super::sql_failed;
 use crate::error::{Rejection, unsupported};
-use crate::harness::workspace::{agent_mission_project, launch_folder};
+use crate::harness::workspace::agent_mission_project;
 use crate::state::DaemonState;
 use crate::storage::Tx;
 
@@ -54,7 +54,7 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn mission_and_project(self, state: &'a DaemonState) -> Option<(&'a str, &'a str)> {
+    pub(super) fn mission_and_project(self, state: &'a DaemonState) -> Option<(&'a str, &'a str)> {
         match self {
             Self::Agent(id) => agent_mission_project(state, id),
             Self::Mission(id) => {
@@ -66,35 +66,14 @@ impl<'a> Runner<'a> {
 }
 
 impl NativeBindingMeta {
-    /// Whether launch would use `root` for `runner`, and the owner has not rebound the repo of the node's project.
-    pub(super) fn is_current(
-        &self,
-        state: &DaemonState,
-        sql: &rusqlite::Connection,
-        node_mission_id: &str,
-        runner: Runner<'_>,
-    ) -> Result<bool, rusqlite::Error> {
-        let project_id = state
-            .get::<v1::Mission>(node_mission_id)
-            .map(|mission| mission.project_id.as_str());
-        if project_id != Some(self.project_id.as_str())
-            || crate::docs::bound_root(sql, &self.project_id)? != self.repo_root
-        {
-            return Ok(false);
-        }
-        let Some(configured) = configured_folders(sql)? else {
-            return Ok(false);
-        };
-        let Some((mission_id, project_id)) = runner.mission_and_project(state) else {
-            tracing::warn!(
-                code = "design_runner_unknown",
-                ?runner,
-                "design gate stays closed: launch has no mission for this session"
-            );
-            return Ok(false);
-        };
-        let folder = launch_folder(state, sql, &configured, project_id, mission_id)?;
-        Ok(folder == Some(strip_windows_verbatim(&self.root)))
+    /// Whether launch would use `root` for the mission and project of `runner`, and the node's project still has the same repo binding.
+    pub(super) fn is_current(&self, folders: &FolderView, runner: Option<(&str, &str)>) -> bool {
+        folders.project.as_deref() == Some(self.project_id.as_str())
+            && folders.bound_root == self.repo_root
+            && runner.is_some_and(|runner| {
+                let root = strip_windows_verbatim(&self.root);
+                folders.launch_folder(runner) == Some(root.as_path())
+            })
     }
 }
 
@@ -174,10 +153,12 @@ pub(super) enum SourceClaim {
     Unchecked(NativeBindingMeta),
 }
 
+/// Without `folders` it reads them for the runner of `attachment`, and only once they matter.
 pub(super) fn source_claim(
     state: &DaemonState,
     sql: &rusqlite::Connection,
     attachment: &NativeAttachment<'_>,
+    folders: Option<&FolderView>,
 ) -> Result<SourceClaim, rusqlite::Error> {
     if attachment.artifact_kind != Some("akort_design") {
         return Ok(SourceClaim::NoFiles);
@@ -191,14 +172,22 @@ pub(super) fn source_claim(
         attachment.node_id,
         attachment.revision,
     )?;
-    match stored {
-        Some(binding)
-            if binding.witness.files.contains_key(path)
-                && binding.is_current(state, sql, attachment.plan_id, attachment.runner)? =>
-        {
-            Ok(SourceClaim::Unchecked(binding))
+    let Some(binding) = stored.filter(|binding| binding.witness.files.contains_key(path)) else {
+        return Ok(SourceClaim::Broken);
+    };
+    let runner = attachment.runner;
+    let read;
+    let folders = match folders {
+        Some(folders) => folders,
+        None => {
+            read = FolderView::for_runner(state, sql, attachment.plan_id, runner)?;
+            &read
         }
-        _ => Ok(SourceClaim::Broken),
+    };
+    if binding.is_current(folders, runner.mission_and_project(state)) {
+        Ok(SourceClaim::Unchecked(binding))
+    } else {
+        Ok(SourceClaim::Broken)
     }
 }
 
@@ -208,7 +197,7 @@ pub(super) fn check_native_source(
     attachment: &NativeAttachment<'_>,
     pass: &mut WitnessPass,
 ) -> Result<WitnessCheck, Rejection> {
-    match source_claim(tx.state(), tx.sql, attachment).map_err(sql_failed)? {
+    match source_claim(tx.state(), tx.sql, attachment, None).map_err(sql_failed)? {
         SourceClaim::NoFiles => Ok(WitnessCheck::Unchanged),
         SourceClaim::Broken => Ok(WitnessCheck::Changed),
         SourceClaim::Unchecked(binding) => Ok(pass.check(&binding.root, &binding.witness)),

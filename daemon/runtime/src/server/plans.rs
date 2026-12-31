@@ -205,6 +205,11 @@ service! {
             self.serves_environment(Some(&target))?;
             self.daemon.read_design_gate(&actor, target).await.map(Response::new)
         }
+        async fn list_design_gates(&self, request: Request<v1::ListDesignGatesRequest>) -> Result<Response<v1::ListDesignGatesResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            self.daemon.read_design_gates(&actor, request.into_inner()).await.map(Response::new)
+        }
         async fn list_milestone_range(&self, request: Request<v1::ListMilestoneRangeRequest>) -> Result<Response<v1::ListMilestoneRangeResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;

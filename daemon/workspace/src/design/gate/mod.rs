@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The `DesignGate` admission check shared by `RunReady`, `AdoptAgent` and MCP `Implement`.
 
+mod agent_attach;
 mod check;
 mod cleanup;
 mod commands;
 mod decide;
+mod folders;
 mod implement;
+mod list;
 mod native;
 mod pass;
 mod read;
@@ -16,6 +19,7 @@ mod snapshot;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
+use akort_proto::v1::event::Change;
 use rusqlite::params;
 
 use self::revocation::read_waiver_revocation;
@@ -23,6 +27,7 @@ use crate::error::{Rejection, invalid, issue, not_found};
 use crate::state::{DaemonState, DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::Tx;
 
+pub use self::agent_attach::{agent_may_attach, design_gate_hint, roots_in_use};
 pub use self::check::{
     check_design_gate, check_design_gate_for_adopt, check_design_gate_for_grant, design_gate_open,
     verify_design_gate,
@@ -30,11 +35,12 @@ pub use self::check::{
 pub use self::cleanup::cleanup_compacted_node_meta;
 pub use self::commands::{
     AdmittedDesignAttachment, DesignSource, VerifiedDesign, approve_design_command, attach_design,
-    attach_design_command, command_node_and_mission, revise_design_command,
+    attach_design_command, command_node_and_mission, design_capture_blocked, revise_design_command,
     waive_design_gate_command,
 };
 pub use self::decide::{approve_design, revise_design, waive_design_gate};
 pub use self::implement::check_design_gate_for_implement;
+pub use self::list::{UncheckedGateList, list_design_gates};
 #[doc(hidden)]
 pub use self::native::NativeBindingMeta;
 pub use self::pass::{WitnessCheck, WitnessPass};
@@ -101,10 +107,13 @@ fn next_revision(tx: &Tx, mission_id: &str, node_id: &str) -> Result<u64, Reject
     Ok(sql_max.max(rev_max) + 1)
 }
 
+/// The one place that changes a binding, and the only one that announces it.
 fn bind(tx: &mut Tx, node_id: &str, binding: DesignBinding) {
+    let changed = tx.make_ref("design_gate", node_id, binding.revision);
     tx.internal()
         .node_design_adoption
         .entry(node_id.to_owned())
         .or_default()
         .design_bound = Some(binding);
+    tx.emit(Change::Invalidated(changed));
 }

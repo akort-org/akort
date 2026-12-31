@@ -233,6 +233,7 @@ macro_rules! for_each_extended_unary_rpc {
             }
             plan_service_client::PlanServiceClient {
                 list_node_pipelining => list_node_pipelining(ListNodePipeliningRequest) -> ListNodePipeliningResponse;
+                list_design_gates => list_design_gates(ListDesignGatesRequest) -> ListDesignGatesResponse;
                 reconcile_upstream => reconcile_upstream(ReconcileUpstreamRequest) -> Receipt;
             }
             schedule_service_client::ScheduleServiceClient {

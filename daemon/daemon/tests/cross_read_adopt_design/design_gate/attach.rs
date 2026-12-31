@@ -7,16 +7,10 @@ use akort_design_host::DesignBundle;
 use akort_proto::v1::{self, IssueCode};
 
 use super::super::adopt_gate::{host, ui_lane};
-use super::support::{Workspace, attach_request};
+use super::support::{EDITED, FILES, PATH, Workspace, attach_request};
 use crate::common::*;
 
-const PATH: &str = "design/screens/map.akd";
 const LANE: &str = "attach";
-const FILES: [(&str, &str); 2] = [
-    ("design/akdesign.toml", "name = \"demo\"\n"),
-    (PATH, "artboard \"Map\" id=\"home\" w=100 h=100 {\n}\n"),
-];
-const EDITED: &str = "artboard \"Mop\" id=\"home\" w=100 h=100 {\n}\n";
 
 async fn attach(workspace: &Workspace, digest: &str) -> v1::Receipt {
     workspace

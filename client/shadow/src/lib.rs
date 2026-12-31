@@ -3,6 +3,7 @@
 pub mod atlas;
 mod chat_ux;
 mod commands;
+mod design_gates;
 mod faults;
 mod lists;
 mod mesh;

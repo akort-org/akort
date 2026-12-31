@@ -149,6 +149,11 @@ fn wave4_design_gate_and_adoption() {
         ("AdoptAgent", "AdoptAgentRequest", "Receipt"),
         ("AttachDesign", "AttachDesignRequest", "Receipt"),
         ("GetDesignGate", "Target", "DesignGate"),
+        (
+            "ListDesignGates",
+            "ListDesignGatesRequest",
+            "ListDesignGatesResponse",
+        ),
         ("ApproveDesign", "ApproveDesignRequest", "Receipt"),
         ("ReviseDesign", "ReviseDesignRequest", "Receipt"),
         ("WaiveDesignGate", "WaiveDesignGateRequest", "Receipt"),

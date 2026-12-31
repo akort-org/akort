@@ -159,6 +159,39 @@ impl AkortDaemon {
             .map_err(|error| Status::internal(format!("design gate check failed: {error}")))
     }
 
+    /// One page of a mission's design gates, judged on one commit; the design files are read after it.
+    pub async fn read_design_gates(
+        &self,
+        actor: &Actor,
+        request: v1::ListDesignGatesRequest,
+    ) -> Result<v1::ListDesignGatesResponse, Status> {
+        let window = request.window;
+        let mission_id = window
+            .as_ref()
+            .and_then(|window| window.target.as_ref()?.mission_id.clone())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Status::invalid_argument("window.target.mission_id is required"))?;
+        let scope = ReadScope::Plan {
+            mission_id: Some(mission_id.clone()),
+            node_id: None,
+        };
+        let cut = self.cut();
+        let unchecked = self
+            .read_state_and_sql_authorized(actor, scope, move |state, sql| {
+                Ok(crate::design::gate::list_design_gates(
+                    state,
+                    sql,
+                    &cut,
+                    &mission_id,
+                    window.as_ref(),
+                ))
+            })
+            .await??;
+        tokio::task::spawn_blocking(move || unchecked.verify())
+            .await
+            .map_err(|error| Status::internal(format!("design gate check failed: {error}")))
+    }
+
     pub async fn read_model_approval_policy(
         &self,
         actor: &Actor,

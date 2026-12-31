@@ -2,19 +2,19 @@
 //! Gate verdict from state and its confirmation against SQL.
 
 use akort_proto::v1;
-use akort_proto::v1::PlanNodeKind;
-use rusqlite::{OptionalExtension, params};
+use akort_proto::v1::{DesignGateBlock, PlanNodeKind};
 
-use super::native::{NativeAttachment, Runner, check_native_source};
+use super::folders::FolderView;
+use super::native::{NativeAttachment, NativeBindingMeta, Runner, SourceClaim, source_claim};
 use super::pass::{WitnessCheck, WitnessPass};
-use super::revocation::read_waiver_revocation;
+use super::read::GateRecord;
 use super::scope::{in_ui_scope, is_ui_scope};
 use super::{bound, gate_state, sql_failed};
 use crate::error::{Rejection, gate_blocked};
 use crate::state::{DaemonState, DesignBinding, DesignDecision};
 use crate::storage::Tx;
 
-fn binding_open(binding: &DesignBinding, node: &v1::PlanNode) -> bool {
+pub(super) fn binding_open(binding: &DesignBinding, node: &v1::PlanNode) -> bool {
     binding_open_at(binding, node.structural_revision)
 }
 
@@ -27,7 +27,7 @@ fn binding_open_at(binding: &DesignBinding, revision: u64) -> bool {
         }
 }
 
-fn is_hotfix(node: &v1::PlanNode) -> bool {
+pub(super) fn is_hotfix(node: &v1::PlanNode) -> bool {
     node.kind == Some(PlanNodeKind::Hotfix as i32)
 }
 
@@ -63,7 +63,8 @@ pub fn check_design_gate_for_grant(
             1,
         ));
     }
-    let check = confirm_binding(tx, node, None, &mut WitnessPass::default())?;
+    let verdict = recorded_verdict(&GateLedger::of(tx), node, None).map_err(sql_failed)?;
+    let check = check_files(tx, node, verdict, &mut WitnessPass::default())?;
     require_unchanged(tx, node, check)
 }
 
@@ -120,7 +121,6 @@ pub fn verify_design_gate(
     verify_as(tx, node, None, extra_paths, pass)
 }
 
-/// Without a `runner` it is the node's owner, or its mission while it has none.
 fn verify_as(
     tx: &Tx,
     node: &v1::PlanNode,
@@ -128,75 +128,157 @@ fn verify_as(
     extra_paths: &[String],
     pass: &mut WitnessPass,
 ) -> Result<WitnessCheck, Rejection> {
-    let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
-    if !design_gate_open(tx.state(), node, extra_paths) {
-        return Err(blocked());
-    }
-    if is_hotfix(node) {
-        return Ok(WitnessCheck::Unchanged);
-    }
-    confirm_binding(tx, node, runner, pass)
+    let required = in_ui_scope(tx.state(), node, extra_paths);
+    let verdict =
+        ledger_verdict(&GateLedger::of(tx), node, runner, required).map_err(sql_failed)?;
+    check_files(tx, node, verdict, pass)
 }
 
-/// Confirms the mirrored binding against revocation state, the latest `design_approvals` row and, last, the design files.
-fn confirm_binding(
+fn check_files(
     tx: &Tx,
     node: &v1::PlanNode,
-    runner: Option<Runner<'_>>,
+    verdict: LedgerVerdict,
     pass: &mut WitnessPass,
 ) -> Result<WitnessCheck, Rejection> {
-    let blocked = || gate_blocked(tx.make_ref("design_gate", &node.id, node.revision), 1);
-    let Some(meta) = tx.internal_ref().nodes.get(&node.id) else {
-        return Err(blocked());
+    match verdict {
+        LedgerVerdict::Open => Ok(WitnessCheck::Unchanged),
+        LedgerVerdict::Closed(_) => Err(gate_blocked(
+            tx.make_ref("design_gate", &node.id, node.revision),
+            1,
+        )),
+        LedgerVerdict::NeedsFiles(source) => Ok(pass.check(&source.root, &source.witness)),
+    }
+}
+
+pub(super) enum LedgerVerdict {
+    Open,
+    Closed(DesignGateBlock),
+    /// Everything but the files themselves has been checked.
+    NeedsFiles(NativeBindingMeta),
+}
+
+/// Where a verdict reads; what is `None` is read for the step, and only if the projection alone does not settle it.
+pub(super) struct GateLedger<'a> {
+    pub(super) state: &'a DaemonState,
+    pub(super) sql: &'a rusqlite::Connection,
+    pub(super) record: Option<&'a GateRecord>,
+    pub(super) folders: Option<&'a FolderView>,
+}
+
+impl<'a> GateLedger<'a> {
+    fn of(tx: &'a Tx<'_>) -> Self {
+        Self {
+            state: tx.state(),
+            sql: tx.sql,
+            record: None,
+            folders: None,
+        }
+    }
+}
+
+/// The verdict of admission and of the gate list; `required`: the step's effective write scope holds UI files. Without a `runner` it is the node's owner, or its mission while it has none.
+pub(super) fn ledger_verdict(
+    ledger: &GateLedger<'_>,
+    node: &v1::PlanNode,
+    runner: Option<Runner<'_>>,
+    required: bool,
+) -> Result<LedgerVerdict, rusqlite::Error> {
+    if is_hotfix(node) {
+        return Ok(LedgerVerdict::Open);
+    }
+    design_verdict(ledger, node, runner, required)
+}
+
+/// [`ledger_verdict`] without the exception for hotfixes, which is also what a shown decision rests on.
+pub(super) fn design_verdict(
+    ledger: &GateLedger<'_>,
+    node: &v1::PlanNode,
+    runner: Option<Runner<'_>>,
+    required: bool,
+) -> Result<LedgerVerdict, rusqlite::Error> {
+    let binding = bound(ledger.state, &node.id);
+    if required && !binding.is_some_and(|binding| binding_open(binding, node)) {
+        return Ok(LedgerVerdict::Closed(closing_block(binding, node)));
+    }
+    recorded_verdict(ledger, node, runner)
+}
+
+/// Why a required step whose binding is not open may not start.
+fn closing_block(binding: Option<&DesignBinding>, node: &v1::PlanNode) -> DesignGateBlock {
+    let Some(binding) = binding else {
+        return DesignGateBlock::NoDesign;
     };
-    let Some(binding) = bound(tx.state(), &node.id) else {
-        return Ok(WitnessCheck::Unchanged);
+    match binding.decision {
+        DesignDecision::Revise if binding.content_digest.is_none() => DesignGateBlock::NoDesign,
+        DesignDecision::Revise => DesignGateBlock::ChangesRequested,
+        _ if binding.node_revision != node.structural_revision => DesignGateBlock::StepChanged,
+        DesignDecision::Pending => DesignGateBlock::AwaitingReview,
+        DesignDecision::Approved | DesignDecision::Waived => record_mismatch(node),
+    }
+}
+
+fn record_mismatch(node: &v1::PlanNode) -> DesignGateBlock {
+    tracing::warn!(
+        code = "design_gate_record_mismatch",
+        node_id = %node.id,
+        "design gate stays closed: the stored decision is not the one in memory"
+    );
+    DesignGateBlock::RecordMismatch
+}
+
+/// Confirms what is bound against the revocation, the latest `design_approvals` row and, last, the design's source.
+fn recorded_verdict(
+    ledger: &GateLedger<'_>,
+    node: &v1::PlanNode,
+    runner: Option<Runner<'_>>,
+) -> Result<LedgerVerdict, rusqlite::Error> {
+    let mismatch = || Ok(LedgerVerdict::Closed(record_mismatch(node)));
+    let Some(meta) = ledger.state.internal.nodes.get(&node.id) else {
+        return mismatch();
     };
-    if let Some(revocation) =
-        read_waiver_revocation(tx.sql, &meta.mission_id, &node.id).map_err(sql_failed)?
+    let Some(binding) = bound(ledger.state, &node.id) else {
+        return Ok(LedgerVerdict::Open);
+    };
+    let read;
+    let record = match ledger.record {
+        Some(record) => record,
+        None => {
+            read = GateRecord::read(ledger.sql, &meta.mission_id, &node.id)?;
+            &read
+        }
+    };
+    if let Some(revocation) = &record.revocation
         && revocation.revision >= binding.revision
     {
-        return Err(blocked());
+        let is_bound = revocation.revision == binding.revision
+            && binding.decision == DesignDecision::Revise
+            && binding.content_digest.is_none();
+        if is_bound {
+            return Ok(LedgerVerdict::Closed(DesignGateBlock::NoDesign));
+        }
+        return mismatch();
     }
-    type ConfirmRow = (i64, String, Option<String>, Option<String>, Option<String>);
-    let row: Option<ConfirmRow> = tx
-        .sql
-        .query_row(
-            "SELECT revision, gate_state, artifact_kind, artifact_ref, content_digest FROM design_approvals
-             WHERE plan_id = ?1 AND node_id = ?2 ORDER BY revision DESC LIMIT 1",
-            params![meta.mission_id, node.id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(sql_failed)?;
-    let Some((revision, state, artifact_kind, artifact_ref, digest)) = row else {
-        return Err(blocked());
+    let latest = record.latest.as_ref().filter(|latest| {
+        latest.revision == binding.revision
+            && latest.gate_state == gate_state(binding.decision)
+            && latest.content_digest == binding.content_digest
+    });
+    let Some(latest) = latest else {
+        return mismatch();
     };
-    let confirmed = u64::try_from(revision).ok() == Some(binding.revision)
-        && state == gate_state(binding.decision)
-        && digest == binding.content_digest;
-    if !confirmed {
-        return Err(blocked());
-    }
-    check_native_source(
-        tx,
-        &NativeAttachment {
-            plan_id: &meta.mission_id,
-            node_id: &node.id,
-            runner: runner.unwrap_or_else(|| Runner::of_node(node, &meta.mission_id)),
-            revision: binding.revision,
-            artifact_kind: artifact_kind.as_deref(),
-            artifact_ref: artifact_ref.as_deref(),
-            expected_digest: digest.as_deref(),
-        },
-        pass,
-    )
+    let attachment = NativeAttachment {
+        plan_id: &meta.mission_id,
+        node_id: &node.id,
+        runner: runner.unwrap_or_else(|| Runner::of_node(node, &meta.mission_id)),
+        revision: latest.revision,
+        artifact_kind: latest.artifact_kind.as_deref(),
+        artifact_ref: latest.artifact_ref.as_deref(),
+        expected_digest: latest.content_digest.as_deref(),
+    };
+    let claim = source_claim(ledger.state, ledger.sql, &attachment, ledger.folders)?;
+    Ok(match claim {
+        SourceClaim::NoFiles => LedgerVerdict::Open,
+        SourceClaim::Broken => LedgerVerdict::Closed(DesignGateBlock::FilesChanged),
+        SourceClaim::Unchecked(source) => LedgerVerdict::NeedsFiles(source),
+    })
 }

@@ -183,9 +183,9 @@ fn attached(root: &Path, host: &Host) -> NativeBindingMeta {
 }
 
 fn is_open(binding: &NativeBindingMeta, host: &Host) -> bool {
-    binding
-        .is_current(&host.state, &host.sql, MISSION, host.runner)
-        .expect("ledger")
+    let folders =
+        FolderView::for_runner(&host.state, &host.sql, MISSION, host.runner).expect("ledger");
+    binding.is_current(&folders, host.runner.mission_and_project(&host.state))
 }
 
 #[test]
@@ -397,8 +397,8 @@ fn a_ledger_that_cannot_be_read_is_an_error_and_not_a_closed_gate() {
     host.sql
         .execute_batch("DROP TABLE project_tracked_folders")
         .expect("drop");
-    let check = binding.is_current(&host.state, &host.sql, MISSION, host.runner);
-    assert!(check.is_err(), "{check:?}");
+    let folders = FolderView::for_runner(&host.state, &host.sql, MISSION, host.runner);
+    assert!(folders.is_err(), "{folders:?}");
     assert_eq!(world.launch(&host), None);
 }
 

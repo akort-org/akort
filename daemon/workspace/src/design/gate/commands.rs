@@ -6,12 +6,15 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
 
+use super::agent_attach::agent_may_attach;
 use super::decide::{decide_rev, waive_design_gate};
+use super::folders::FolderView;
 use super::native::{NativeBindingMeta, Runner, write_native_binding};
 use super::pass::WitnessPass;
 use super::snapshot::register_design_snapshot;
 use super::{bind, next_revision, node_meta, sql_failed, sql_revision};
-use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
+use crate::artifacts::staged::StagedBlob;
+use crate::error::{Rejection, gate_blocked, invalid, issue, not_found, revision_conflict};
 use crate::state::{DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -99,18 +102,37 @@ fn owner_actor_from_tx(tx: &Tx) -> Result<Actor, Rejection> {
 
 #[doc(hidden)]
 pub enum VerifiedDesign {
+    /// The request had a receipt already, so nothing was read; the writer replays it.
+    Answered,
     External,
-    /// The bundle of `binding.witness` is stored and has the requested digest.
+    /// `blob` holds the bundle of `binding.witness`, and its digest is the design's.
     Local {
-        binding: NativeBindingMeta,
+        binding: Box<NativeBindingMeta>,
+        blob: StagedBlob,
         bundle_bytes: u64,
     },
 }
 
 #[doc(hidden)]
 pub struct AdmittedDesignAttachment {
+    /// The agent that asks; `None` for the owner or a device.
+    #[doc(hidden)]
+    pub agent_id: Option<String>,
     #[doc(hidden)]
     pub result: Result<VerifiedDesign, Rejection>,
+}
+
+/// The host failed to capture or store a design, and a retry can work.
+#[doc(hidden)]
+pub fn design_capture_blocked(code: &str) -> Rejection {
+    gate_blocked(
+        v1::Ref {
+            kind: "design_capture".into(),
+            id: code.into(),
+            ..Default::default()
+        },
+        1,
+    )
 }
 
 #[doc(hidden)]
@@ -120,54 +142,90 @@ pub fn attach_design_command(
     admitted: AdmittedDesignAttachment,
 ) -> Decision {
     let (node_id, meta) = command_node_and_mission(tx, &request.meta)?;
-    let (source, local) = match (request.source.as_ref(), admitted.result?) {
+    let verified = admitted.result?;
+    if let Some(agent_id) = &admitted.agent_id {
+        let may_attach = tx
+            .get::<v1::PlanNode>(&node_id)
+            .is_some_and(|node| agent_may_attach(tx.state(), agent_id, &meta.mission_id, node));
+        if !may_attach || matches!(verified, VerifiedDesign::External) {
+            return Err(issue(IssueCode::PermissionDenied));
+        }
+    }
+    let rev = match (request.source.as_ref(), verified) {
+        (_, VerifiedDesign::Answered) => {
+            tracing::warn!(
+                code = "design_attach_replay_lost",
+                %node_id,
+                "the receipt that admission found is gone; the design has to be attached again"
+            );
+            return Err(revision_conflict(0));
+        }
         (
             Some(v1::attach_design_request::Source::Path(path)),
             VerifiedDesign::Local {
                 binding,
+                blob,
                 bundle_bytes,
             },
-        ) => (DesignSource::Path(path), Some((binding, bundle_bytes))),
+        ) => {
+            require_current(tx, &meta.mission_id, &node_id, &binding)?;
+            let source = DesignSource::Path(path);
+            let rev = attach_design(tx, &node_id, source, blob.sha256())?;
+            write_native_binding(tx, &meta.mission_id, &node_id, rev, &binding)?;
+            register_design_snapshot(
+                tx,
+                &meta.mission_id,
+                &node_id,
+                rev,
+                blob.sha256(),
+                bundle_bytes,
+            );
+            // Last, so that no later refusal can leave a final blob without its row.
+            blob.publish(tx).map_err(|error| {
+                tracing::warn!(
+                    code = "design_blob_publish_failed",
+                    %node_id,
+                    %error,
+                    "the captured design could not get its final name"
+                );
+                design_capture_blocked("IO_ERROR")
+            })?;
+            rev
+        }
         (
             Some(v1::attach_design_request::Source::ExternalRef(reference)),
             VerifiedDesign::External,
-        ) => (DesignSource::External(reference), None),
+        ) => {
+            let source = DesignSource::External(reference);
+            attach_design(tx, &node_id, source, &request.content_digest)?
+        }
         _ => return Err(invalid()),
     };
-    if let Some((binding, _)) = &local {
-        let is_current = binding
-            .is_current(
-                tx.state(),
-                tx.sql,
-                &meta.mission_id,
-                Runner::Mission(&meta.mission_id),
-            )
-            .map_err(sql_failed)?;
-        let mut pass = WitnessPass::default();
-        if !is_current
-            || !pass
-                .check(&binding.root, &binding.witness)
-                .opens_gate(&node_id)
-        {
-            return Err(revision_conflict(0));
-        }
-    }
-    let rev = attach_design(tx, &node_id, source, &request.content_digest)?;
-    if let Some((binding, bundle_bytes)) = &local {
-        write_native_binding(tx, &meta.mission_id, &node_id, rev, binding)?;
-        register_design_snapshot(
-            tx,
-            &meta.mission_id,
-            &node_id,
-            rev,
-            &request.content_digest,
-            *bundle_bytes,
-        );
-    }
     Ok(Accepted::completed(
         rev,
         Some(tx.make_ref("design_artifacts", &format!("{node_id}@{rev}"), rev)),
     ))
+}
+
+/// Folder and files must still be what admission captured.
+fn require_current(
+    tx: &Tx,
+    mission_id: &str,
+    node_id: &str,
+    binding: &NativeBindingMeta,
+) -> Result<(), Rejection> {
+    let runner = Runner::Mission(mission_id);
+    let folders =
+        FolderView::for_runner(tx.state(), tx.sql, mission_id, runner).map_err(sql_failed)?;
+    let is_unchanged = binding.is_current(&folders, runner.mission_and_project(tx.state()))
+        && WitnessPass::default()
+            .check(&binding.root, &binding.witness)
+            .opens_gate(node_id);
+    if is_unchanged {
+        Ok(())
+    } else {
+        Err(revision_conflict(0))
+    }
 }
 
 #[doc(hidden)]

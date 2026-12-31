@@ -2,15 +2,16 @@
 //! `DesignGate` reads and their target resolution.
 
 use akort_proto::v1;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::types::Type;
+use rusqlite::{Connection, OptionalExtension, params};
 
-use super::bound;
-use super::native::{NativeAttachment, NativeBindingMeta, Runner, SourceClaim, source_claim};
+use super::check::{GateLedger, LedgerVerdict, design_verdict};
+use super::native::NativeBindingMeta;
 use super::pass::WitnessPass;
-use super::revocation::read_waiver_revocation;
+use super::revocation::{WaiverRevocation, read_waiver_revocation};
 use crate::authz::ReadScope;
 use crate::error::{DaemonError, not_found};
-use crate::state::{DaemonState, DesignDecision};
+use crate::state::DaemonState;
 
 /// Resolves one canonical `DesignGate` target (`entity_id` / `node_id` + mission constraint) before read authorization.
 pub fn canonical_design_gate_target(target: &v1::Target) -> Result<v1::Target, DaemonError> {
@@ -40,6 +41,59 @@ pub fn design_gate_read_scope(target: &v1::Target) -> Result<ReadScope, DaemonEr
         mission_id: canonical.mission_id,
         node_id: canonical.entity_id,
     })
+}
+
+/// The newest row of a step in `design_approvals`.
+pub(super) struct ApprovalRow {
+    pub(super) revision: u64,
+    pub(super) artifact_kind: Option<String>,
+    pub(super) artifact_ref: Option<String>,
+    pub(super) content_digest: Option<String>,
+    pub(super) gate_state: String,
+    approver: Option<String>,
+    decided_at_ms: Option<i64>,
+    waiver_reason: Option<String>,
+}
+
+/// What the ledger holds on a step's design, in two point reads.
+pub(super) struct GateRecord {
+    pub(super) latest: Option<ApprovalRow>,
+    pub(super) revocation: Option<WaiverRevocation>,
+}
+
+impl GateRecord {
+    pub(super) fn read(
+        sql: &Connection,
+        mission_id: &str,
+        node_id: &str,
+    ) -> Result<Self, rusqlite::Error> {
+        let latest = sql
+            .prepare_cached(
+                "SELECT revision, artifact_kind, artifact_ref, content_digest, gate_state,
+                        approver, decided_at_ms, waiver_reason
+                 FROM design_approvals
+                 WHERE plan_id = ?1 AND node_id = ?2
+                 ORDER BY revision DESC LIMIT 1",
+            )?
+            .query_row(params![mission_id, node_id], |row| {
+                let revision: i64 = row.get(0)?;
+                Ok(ApprovalRow {
+                    revision: u64::try_from(revision).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Integer, Box::new(error))
+                    })?,
+                    artifact_kind: row.get(1)?,
+                    artifact_ref: row.get(2)?,
+                    content_digest: row.get(3)?,
+                    gate_state: row.get(4)?,
+                    approver: row.get(5)?,
+                    decided_at_ms: row.get(6)?,
+                    waiver_reason: row.get(7)?,
+                })
+            })
+            .optional()?;
+        let revocation = read_waiver_revocation(sql, mission_id, node_id)?;
+        Ok(Self { latest, revocation })
+    }
 }
 
 fn gate_revision_artifact(
@@ -86,8 +140,24 @@ impl UncheckedDesignGate {
         if check.opens_gate(node_id) {
             self.gate
         } else {
-            pending_gate(self.gate.target, self.gate.artifact)
+            without_opening(self.gate)
         }
+    }
+}
+
+fn is_opening(gate: &v1::DesignGate) -> bool {
+    matches!(
+        gate.state(),
+        v1::DesignGateState::Approved | v1::DesignGateState::Waived
+    )
+}
+
+/// An approval or skip that no longer holds reads as pending; any other state stays.
+pub(super) fn without_opening(gate: v1::DesignGate) -> v1::DesignGate {
+    if is_opening(&gate) {
+        pending_gate(gate.target, gate.artifact)
+    } else {
+        gate
     }
 }
 
@@ -150,191 +220,108 @@ pub fn get_design_gate(
         entity_id: Some(node_id.to_owned()),
         ..target.clone()
     };
-    type GateRow = (
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-    );
-    let row: Option<GateRow> = sql
-        .query_row(
-            "SELECT revision, artifact_kind, artifact_ref, content_digest, gate_state,
-                    approver, decided_at_ms, waiver_reason
-             FROM design_approvals
-             WHERE plan_id = ?1 AND node_id = ?2
-             ORDER BY revision DESC LIMIT 1",
-            params![meta.mission_id, node_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                ))
-            },
-        )
-        .optional()?;
-    let revocation = read_waiver_revocation(sql, &meta.mission_id, node_id)?;
-    let sql_rev = row
-        .as_ref()
-        .map(|(rev, ..)| u64::try_from(*rev))
-        .transpose()
-        .map_err(|_| DaemonError::Invalid("corrupt design_approvals revision".into()))?
-        .unwrap_or(0);
-    if let Some(revocation) = revocation
-        && revocation.revision > sql_rev
+    let record = GateRecord::read(sql, &meta.mission_id, node_id)?;
+    let gate = recorded_gate(resolved_target, &meta.mission_id, node_id, &record)?;
+    if !is_opening(&gate) {
+        return Ok(UncheckedDesignGate::settled(gate));
+    }
+    let ledger = GateLedger {
+        state,
+        sql,
+        record: Some(&record),
+        folders: None,
+    };
+    Ok(match design_verdict(&ledger, node, None, true)? {
+        LedgerVerdict::Open => UncheckedDesignGate::settled(gate),
+        LedgerVerdict::Closed(_) => UncheckedDesignGate::settled(without_opening(gate)),
+        LedgerVerdict::NeedsFiles(source) => UncheckedDesignGate {
+            gate,
+            source: Some(source),
+        },
+    })
+}
+
+/// The gate as `record` has it; whether an approval or skip still holds is for [`design_verdict`] to say.
+pub(super) fn recorded_gate(
+    target: v1::Target,
+    mission_id: &str,
+    node_id: &str,
+    record: &GateRecord,
+) -> Result<v1::DesignGate, DaemonError> {
+    let environment_id = target.environment_id.clone();
+    let decided_at = |at_ms| chrono::DateTime::from_timestamp_millis(at_ms).map(crate::clock::ts);
+    let latest_revision = record.latest.as_ref().map_or(0, |latest| latest.revision);
+    if let Some(revocation) = &record.revocation
+        && revocation.revision > latest_revision
     {
-        let decided_at =
-            chrono::DateTime::from_timestamp_millis(revocation.decided_at_ms).map(crate::clock::ts);
-        return Ok(UncheckedDesignGate::settled(v1::DesignGate {
-            target: Some(resolved_target),
+        return Ok(v1::DesignGate {
+            target: Some(target),
             state: Some(v1::DesignGateState::Revise as i32),
             artifact: Some(gate_revision_artifact(
-                &target.environment_id,
-                &meta.mission_id,
+                &environment_id,
+                mission_id,
                 node_id,
                 revocation.revision,
             )),
-            decided_by: Some(revocation.approver),
+            decided_by: Some(revocation.approver.clone()),
             reason: None,
-            decided_at,
-        }));
+            decided_at: decided_at(revocation.decided_at_ms),
+        });
     }
-    let Some((
-        _revision_raw,
-        artifact_kind,
-        artifact_ref,
-        content_digest,
-        gate_state_str,
-        approver,
-        decided_at_ms,
-        waiver_reason,
-    )) = row
-    else {
-        return Ok(UncheckedDesignGate::settled(pending_gate(
-            Some(resolved_target),
-            None,
-        )));
+    let Some(latest) = &record.latest else {
+        return Ok(pending_gate(Some(target), None));
     };
-    let revision = sql_rev;
-    let artifact = match (
-        artifact_kind.as_deref(),
-        artifact_ref.as_deref(),
-        content_digest.as_deref(),
+    let source = match (
+        latest.artifact_kind.as_deref(),
+        latest.artifact_ref.clone(),
+        &latest.content_digest,
     ) {
-        (Some("akort_design"), Some(path), Some(digest)) => Some(v1::DesignArtifact {
-            r#ref: Some(v1::Ref {
-                kind: "design_artifacts".into(),
-                id: format!("{node_id}@{revision}"),
-                revision,
-                environment_id: target.environment_id.clone(),
-            }),
-            plan_id: meta.mission_id.clone(),
-            node_id: node_id.to_owned(),
-            source: Some(v1::design_artifact::Source::Path(path.to_owned())),
-            content_digest: digest.to_owned(),
-            revision,
-        }),
-        (Some("external_fig"), Some(external), Some(digest)) => Some(v1::DesignArtifact {
-            r#ref: Some(v1::Ref {
-                kind: "design_artifacts".into(),
-                id: format!("{node_id}@{revision}"),
-                revision,
-                environment_id: target.environment_id.clone(),
-            }),
-            plan_id: meta.mission_id.clone(),
-            node_id: node_id.to_owned(),
-            source: Some(v1::design_artifact::Source::ExternalRef(
-                external.to_owned(),
-            )),
-            content_digest: digest.to_owned(),
-            revision,
-        }),
-        (None, None, None) => Some(gate_revision_artifact(
-            &target.environment_id,
-            &meta.mission_id,
-            node_id,
-            revision,
-        )),
+        (Some("akort_design"), Some(path), Some(digest)) => {
+            Some((v1::design_artifact::Source::Path(path), digest))
+        }
+        (Some("external_fig"), Some(external), Some(digest)) => {
+            Some((v1::design_artifact::Source::ExternalRef(external), digest))
+        }
+        (None, None, None) => None,
         _ => {
             return Err(DaemonError::Invalid(
                 "corrupt design_approvals artifact columns".into(),
             ));
         }
     };
-    let decision = match gate_state_str.as_str() {
-        "pending" => DesignDecision::Pending,
-        "approved" => DesignDecision::Approved,
-        "revise" => DesignDecision::Revise,
-        "waived" => DesignDecision::Waived,
+    let artifact = match source {
+        Some((source, digest)) => v1::DesignArtifact {
+            r#ref: Some(v1::Ref {
+                kind: "design_artifacts".into(),
+                id: format!("{node_id}@{}", latest.revision),
+                revision: latest.revision,
+                environment_id,
+            }),
+            plan_id: mission_id.to_owned(),
+            node_id: node_id.to_owned(),
+            source: Some(source),
+            content_digest: digest.clone(),
+            revision: latest.revision,
+        },
+        None => gate_revision_artifact(&environment_id, mission_id, node_id, latest.revision),
+    };
+    let state = match latest.gate_state.as_str() {
+        "pending" => v1::DesignGateState::Pending,
+        "approved" => v1::DesignGateState::Approved,
+        "revise" => v1::DesignGateState::Revise,
+        "waived" => v1::DesignGateState::Waived,
         _ => {
             return Err(DaemonError::Invalid(
                 "unknown design_approvals gate_state".into(),
             ));
         }
     };
-    let mut source = None;
-    if matches!(decision, DesignDecision::Approved | DesignDecision::Waived) {
-        let is_mirrored = bound(state, node_id).is_some_and(|binding| {
-            binding.revision == revision
-                && binding.decision == decision
-                && binding.content_digest == content_digest
-                && binding.node_revision == node.structural_revision
-        });
-        let claim = if is_mirrored {
-            source_claim(
-                state,
-                sql,
-                &NativeAttachment {
-                    plan_id: &meta.mission_id,
-                    node_id,
-                    runner: Runner::of_node(node, &meta.mission_id),
-                    revision,
-                    artifact_kind: artifact_kind.as_deref(),
-                    artifact_ref: artifact_ref.as_deref(),
-                    expected_digest: content_digest.as_deref(),
-                },
-            )?
-        } else {
-            SourceClaim::Broken
-        };
-        match claim {
-            SourceClaim::NoFiles => {}
-            SourceClaim::Unchecked(binding) => source = Some(binding),
-            SourceClaim::Broken => {
-                return Ok(UncheckedDesignGate::settled(pending_gate(
-                    Some(resolved_target),
-                    artifact,
-                )));
-            }
-        }
-    }
-    let proto_state = match decision {
-        DesignDecision::Pending => v1::DesignGateState::Pending,
-        DesignDecision::Approved => v1::DesignGateState::Approved,
-        DesignDecision::Revise => v1::DesignGateState::Revise,
-        DesignDecision::Waived => v1::DesignGateState::Waived,
-    };
-    let decided_at = decided_at_ms
-        .and_then(chrono::DateTime::from_timestamp_millis)
-        .map(crate::clock::ts);
-    Ok(UncheckedDesignGate {
-        gate: v1::DesignGate {
-            target: Some(resolved_target),
-            state: Some(proto_state as i32),
-            artifact,
-            decided_by: approver,
-            reason: waiver_reason,
-            decided_at,
-        },
-        source,
+    Ok(v1::DesignGate {
+        target: Some(target),
+        state: Some(state as i32),
+        artifact: Some(artifact),
+        decided_by: latest.approver.clone(),
+        reason: latest.waiver_reason.clone(),
+        decided_at: latest.decided_at_ms.and_then(decided_at),
     })
 }

@@ -519,6 +519,10 @@ pub fn validate_attach_design(request: &v1::AttachDesignRequest) -> Result<(), C
         Some(Source::ExternalRef(external)) => required("external_ref", external)?,
         Some(Source::Path(path)) => validate_design_path(path)?,
     }
+    // Who may leave the digest out is decided at admission, which knows the caller.
+    if request.content_digest.is_empty() {
+        return Ok(());
+    }
     validate_sha256("content_digest", &request.content_digest)
 }
 

@@ -1,12 +1,22 @@
+use akort_daemon_authz::authz::ActorKind;
+use akort_daemon_workspace::artifacts::staged::stage_artifact_blob;
 use akort_daemon_workspace::design::source::RootedFs;
 use akort_design::ErrorCode;
 use akort_design_host::{Companions, DesignHostError, capture};
 use akort_proto::v1;
+use tonic::Status;
 
 use crate::adopt_command::AdmittedAdopt;
-use crate::design::gate::{AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign};
+use crate::daemon::{Actor, AkortDaemon};
+use crate::design::gate::{
+    AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign, agent_may_attach,
+    design_capture_blocked,
+};
 use crate::design::preview::WorkspaceSelectors;
-use crate::error::{Rejection, gate_blocked, invalid, not_found, revision_conflict, unsupported};
+use crate::error::{Rejection, invalid, issue, not_found, revision_conflict, unsupported};
+
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
 
 pub(crate) async fn admit_adopt_agent(
     daemon: &crate::daemon::AkortDaemon,
@@ -97,21 +107,65 @@ pub(crate) async fn admit_adopt_agent(
     }
 }
 
-pub(crate) async fn admit_attach_design(
-    daemon: &crate::daemon::AkortDaemon,
-    _actor: &crate::daemon::Actor,
-    request: &v1::AttachDesignRequest,
-) -> AdmittedDesignAttachment {
-    AdmittedDesignAttachment {
-        result: verify_attachment(daemon, request).await,
+impl AkortDaemon {
+    /// Submits `AttachDesign` for `path` in the caller's folder; the daemon takes the digest of what it reads.
+    pub async fn attach_workspace_design(
+        &self,
+        actor: &Actor,
+        meta: v1::CommandMeta,
+        path: String,
+    ) -> Result<v1::Receipt, Status> {
+        let request = v1::AttachDesignRequest {
+            meta: Some(meta),
+            source: Some(v1::attach_design_request::Source::Path(path)),
+            content_digest: String::new(),
+        };
+        self.submit(actor, request).await
     }
 }
 
+pub(crate) async fn admit_attach_design(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::AttachDesignRequest,
+) -> AdmittedDesignAttachment {
+    let agent_id = match &actor.kind {
+        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
+        ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
+    };
+    let admitted = AdmittedDesignAttachment {
+        agent_id: agent_id.map(str::to_owned),
+        result: verify_attachment(daemon, actor, agent_id, request).await,
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::reached(daemon.state_dir(), test_support::Point::Admitted);
+    admitted
+}
+
 async fn verify_attachment(
-    daemon: &crate::daemon::AkortDaemon,
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    agent_id: Option<&str>,
     request: &v1::AttachDesignRequest,
 ) -> Result<VerifiedDesign, Rejection> {
+    let request_id = &request.meta.as_ref().ok_or_else(invalid)?.client_request_id;
+    let is_answered = daemon
+        .has_receipt_for_request(actor, request_id)
+        .await
+        .map_err(|error| ledger_unreadable("receipts", &error))?;
+    if is_answered {
+        return Ok(VerifiedDesign::Answered);
+    }
     let node_id = crate::plan_engine::node_target(&request.meta)?;
+    let source = request.source.as_ref().ok_or_else(invalid)?;
+    let is_external = matches!(source, v1::attach_design_request::Source::ExternalRef(_));
+    if agent_id.is_some() && is_external {
+        return Err(issue(v1::IssueCode::PermissionDenied));
+    }
+    // The owner and devices must name what they reviewed.
+    if agent_id.is_none() && request.content_digest.is_empty() {
+        return Err(invalid());
+    }
     let target_mission = akort_daemon_mission::mission::target(&request.meta)
         .ok()
         .and_then(|t| t.mission_id.clone())
@@ -119,15 +173,21 @@ async fn verify_attachment(
     let workspaces = daemon.workspaces().cloned();
     let state_dir = daemon.state_dir().to_path_buf();
     let selected = daemon.read(|state| {
-        let Some(meta) = state.internal.nodes.get(&node_id) else {
-            return Err(not_found());
-        };
-        if target_mission
-            .as_deref()
-            .is_some_and(|mission| mission != meta.mission_id)
-        {
-            return Err(not_found());
+        let meta = state.internal.nodes.get(&node_id).filter(|meta| {
+            target_mission
+                .as_deref()
+                .is_none_or(|mission| mission == meta.mission_id)
+        });
+        if let Some(agent_id) = agent_id {
+            let node = state.get::<v1::PlanNode>(&node_id);
+            let may_attach = meta.zip(node).is_some_and(|(meta, node)| {
+                agent_may_attach(state, agent_id, &meta.mission_id, node)
+            });
+            if !may_attach {
+                return Err(issue(v1::IssueCode::PermissionDenied));
+            }
         }
+        let meta = meta.ok_or_else(not_found)?;
         let project_id = state
             .get::<v1::Mission>(&meta.mission_id)
             .map(|m| m.project_id.clone())
@@ -143,7 +203,7 @@ async fn verify_attachment(
             (project_id, workspace)
         }))
     })?;
-    let path = match request.source.as_ref().ok_or_else(invalid)? {
+    let path = match source {
         v1::attach_design_request::Source::ExternalRef(_) => return Ok(VerifiedDesign::External),
         v1::attach_design_request::Source::Path(path) => path.clone(),
     };
@@ -152,13 +212,10 @@ async fn verify_attachment(
     let repo_root = daemon
         .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &bound_project)?))
         .await
-        .map_err(|error| {
-            refused(&DesignHostError::Io(format!(
-                "cannot read the repo binding: {error}"
-            )))
-        })?;
+        .map_err(|error| ledger_unreadable("repo binding", &error))?;
     let expected_digest = request.content_digest.clone();
     let source_key = format!("attach\0{project_id}\0{path}");
+    // Equal keys only wait for each other, so every request gets a blob of its own.
     let attached = daemon
         .design_jobs()
         .run(source_key, move || {
@@ -169,24 +226,32 @@ async fn verify_attachment(
                     return Ok(Err(unsupported()));
                 }
             };
+            #[cfg(any(test, feature = "test-support"))]
+            test_support::reached(&state_dir, test_support::Point::Capture);
             let captured = capture(&RootedFs::open(&root)?, &path, Companions::default())?;
-            if captured.bundle.digest() != expected_digest {
+            if !expected_digest.is_empty() && captured.bundle.digest() != expected_digest {
                 return Ok(Err(revision_conflict(0)));
             }
             let bundle = captured.bundle.encode();
-            akort_daemon_workspace::artifacts::write_artifact_blob(&state_dir, &bundle)?;
             Ok(Ok(VerifiedDesign::Local {
-                binding: NativeBindingMeta {
+                binding: Box::new(NativeBindingMeta {
                     project_id,
                     root,
                     repo_root,
                     witness: captured.witness,
-                },
+                }),
+                blob: stage_artifact_blob(&state_dir, &bundle)?,
                 bundle_bytes: bundle.len() as u64,
             }))
         })
         .await;
     attached.unwrap_or_else(|error| Err(refused(&error)))
+}
+
+fn ledger_unreadable(what: &str, error: &dyn std::fmt::Display) -> Rejection {
+    refused(&DesignHostError::Io(format!(
+        "cannot read the {what}: {error}"
+    )))
 }
 
 /// `design_capture` blockers mean the host failed and a retry can work; the log keeps the reason.
@@ -213,14 +278,7 @@ fn refused(error: &DesignHostError) -> Rejection {
         | DesignHostError::DeadlineExceeded
         | DesignHostError::Stalled
         | DesignHostError::Panicked { .. }
-        | DesignHostError::Io(_) => gate_blocked(
-            v1::Ref {
-                kind: "design_capture".into(),
-                id: error.code().into(),
-                ..Default::default()
-            },
-            1,
-        ),
+        | DesignHostError::Io(_) => design_capture_blocked(error.code()),
         DesignHostError::Engine { .. }
         | DesignHostError::Bundle(_)
         | DesignHostError::Capture(_) => invalid(),

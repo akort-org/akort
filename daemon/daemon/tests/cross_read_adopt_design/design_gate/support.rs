@@ -3,11 +3,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use akort_daemon_kernel::error::Rejection;
 use akort_daemon_plan_engine::plan_engine::launch_ready;
 use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_daemon_runtime::fixture::ids;
+use akort_daemon_workspace::artifacts::staged::stage_artifact_blob;
 use akort_daemon_workspace::design::gate::{
     AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign, attach_design_command,
 };
@@ -21,6 +23,14 @@ use super::super::adopt_gate::{
     approve, gate_target, host, open_seeded_with_workspace, snapshot, ui_lane,
 };
 use crate::common::*;
+
+/// A design the attach tests share, and what an edit makes of it.
+pub(super) const PATH: &str = "design/screens/map.akd";
+pub(super) const FILES: [(&str, &str); 2] = [
+    ("design/akdesign.toml", "name = \"demo\"\n"),
+    (PATH, "artboard \"Map\" id=\"home\" w=100 h=100 {\n}\n"),
+];
+pub(super) const EDITED: &str = "artboard \"Mop\" id=\"home\" w=100 h=100 {\n}\n";
 
 pub(super) struct Workspace {
     pub(super) daemon: Arc<AkortDaemon>,
@@ -70,6 +80,54 @@ impl Workspace {
         std::fs::write(path, content).expect("write");
     }
 
+    pub(super) fn state_dir(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    /// What lies in the artifact store, by kind and sorted.
+    pub(super) fn stored(&self) -> Vec<&'static str> {
+        let folder = self.state_dir().join("artifacts").join("sha256");
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => panic!("read the store: {error}"),
+        };
+        let mut kinds: Vec<_> = entries
+            .map(|entry| {
+                let name = entry.expect("entry").file_name();
+                match name.to_str().expect("utf-8 name") {
+                    name if name.starts_with(".claim-") => "claim",
+                    name if name.starts_with(".stage-") => "data",
+                    name if name.starts_with('.') => "temp",
+                    _ => "blob",
+                }
+            })
+            .collect();
+        kinds.sort_unstable();
+        kinds
+    }
+
+    /// Counts how often an attach opens the workspace from now on.
+    pub(super) fn count_captures(&self) -> Arc<AtomicUsize> {
+        let captures = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&captures);
+        self.daemon.on_design_capture(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        captures
+    }
+
+    pub(super) fn attached(&self) -> i64 {
+        count(&self.daemon, "SELECT COUNT(*) FROM design_approvals")
+    }
+
+    pub(super) fn receipts(&self) -> i64 {
+        count(
+            &self.daemon,
+            "SELECT COUNT(*) FROM receipts WHERE method = 'AttachDesignRequest'",
+        )
+    }
+
     pub(super) fn capture(&self, path: &str) -> CapturedDesign {
         let fs = RootedFs::open(&self.root).expect("open workspace");
         capture(&fs, path, Companions::default()).expect("capture")
@@ -85,7 +143,8 @@ impl Workspace {
         let request = attach_request(lane, path, &captured.bundle.digest());
         let root = self.root.clone();
         let witness = captured.witness.clone();
-        let bundle_bytes = captured.bundle.encode().len() as u64;
+        let bundle = captured.bundle.encode();
+        let blob = stage_artifact_blob(&self.state_dir(), &bundle).expect("stage");
         host(&self.daemon, move |tx| {
             let binding = NativeBindingMeta {
                 project_id: ids::PROJECT_ATLAS.to_owned(),
@@ -94,9 +153,11 @@ impl Workspace {
                 witness,
             };
             let admitted = AdmittedDesignAttachment {
+                agent_id: None,
                 result: Ok(VerifiedDesign::Local {
-                    binding,
-                    bundle_bytes,
+                    binding: Box::new(binding),
+                    blob,
+                    bundle_bytes: bundle.len() as u64,
                 }),
             };
             attach_design_command(tx, &request, admitted).map(|_| ())
