@@ -209,7 +209,7 @@ impl ManagementView {
     /// The page's name, in its header and on the button that returns to it.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Home => "Home",
+            Self::Home => "Command Center",
             Self::Usage => "Usage",
             Self::Onboarding(_) => "Onboarding",
             Self::Docs => "Docs",

@@ -86,6 +86,11 @@ impl InboxSelection {
         self.pending_reveal = true;
     }
 
+    pub(super) fn reveal_card(&mut self, card: InboxCard) {
+        self.choose_and_reveal(card);
+        self.pending_focus = true;
+    }
+
     /// Back to highlight-only: the card stays the start of navigation and nothing more.
     fn release(&mut self) {
         self.chosen = false;
@@ -123,8 +128,7 @@ pub fn reveal_request(req_id: &str, cx: &mut Context<DesktopSession>) {
     let ui = cx.default_global::<NeedsYouUiState>();
     ui.filter = InboxFilter::All;
     ui.selection
-        .choose_and_reveal(InboxCard::Request(req_id.to_owned()));
-    ui.selection.pending_focus = true;
+        .reveal_card(InboxCard::Request(req_id.to_owned()));
     cx.notify();
 }
 

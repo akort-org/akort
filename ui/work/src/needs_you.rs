@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet};
 
 use gpui::{
     AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Global, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
 use crate::v1;
@@ -27,7 +27,8 @@ use akort_ui_kit::layout::{LayoutRects, PANEL_TOOLBAR_H};
 use akort_ui_kit::shortcuts;
 use akort_ui_kit::text_input::{self, TextInputConfig, TextInputEvent};
 use akort_ui_kit::theme;
-use akort_ui_session::session::{DesktopSession, resolve_agent_route_view};
+use akort_ui_session::command_center::{NeedsScope, primary_resolve_action};
+use akort_ui_session::session::DesktopSession;
 
 pub use akort_ui_session::request_text::{
     ModelApprovalLabels, active_browser_tab_bindings, format_model_approval_labels,
@@ -93,6 +94,7 @@ pub fn visible_slice_len(total: usize, expanded: bool, cap: usize) -> usize {
 pub struct NeedsYouUiState {
     #[doc(hidden)]
     pub filter: InboxFilter,
+    last_scope: Option<NeedsScope>,
     selection: InboxSelection,
     chosen_options: HashMap<String, String>,
     expanded_commands: HashSet<String>,
@@ -196,7 +198,9 @@ fn confirm_or_choose(
     card: &InboxCard,
     cx: &mut Context<DesktopSession>,
 ) {
+    let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
+    sync_scope(ui, &scope);
     let cards = visible_cards(session, ui.filter);
     let Some(index) = cards.order.iter().position(|listed| listed == card) else {
         return;
@@ -316,7 +320,7 @@ pub fn confirm_focused_request(
             session.answer_browser_origin_approval(&req_id, v1::ApprovalDecision::AllowOnce, cx);
         }
         Some(v1::owner_request::Body::ActionPrompt(prompt)) => {
-            if let Some(action) = action_prompt::primary_resolve_action(prompt) {
+            if let Some(action) = primary_resolve_action(prompt) {
                 session.execute_action_prompt_action(&req_id, action, cx);
             }
         }
@@ -333,19 +337,10 @@ struct VisibleCards<'a> {
 
 /// Cards on screen: matching requests, then agents that can leave a fallback route.
 fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<'_> {
-    let open = session.owner_requests();
+    let scope = session.needs_scope();
+    let open = session.requests_in(&scope);
     let failbacks = if filter == InboxFilter::All {
-        let sources: HashSet<&str> = open.iter().map(|r| r.source_id.as_str()).collect();
-        session
-            .snapshot
-            .agents
-            .keys()
-            .filter(|id| {
-                !sources.contains(id.as_str())
-                    && resolve_agent_route_view(&session.snapshot, id).can_switch_back
-            })
-            .cloned()
-            .collect()
+        session.failback_agents_in(&scope)
     } else {
         Vec::new()
     };
@@ -365,6 +360,32 @@ fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<
     }
 }
 
+fn sync_scope(ui: &mut NeedsYouUiState, scope: &NeedsScope) {
+    if ui.last_scope.as_ref() != Some(scope) {
+        ui.selection.restart();
+        ui.last_scope = Some(scope.clone());
+    }
+}
+
+fn pending_reveal_target<'a>(
+    session: &'a DesktopSession,
+    scope: &NeedsScope,
+) -> Option<&'a v1::OwnerRequest> {
+    let target = session.center.reveal_request.as_deref()?;
+    session
+        .requests_in(scope)
+        .into_iter()
+        .find(|req| req.body.is_some() && request_id(req) == target)
+}
+
+fn apply_reveal(req: &v1::OwnerRequest, ui: &mut NeedsYouUiState) {
+    if !matches_filter(req, ui.filter) {
+        ui.filter = InboxFilter::All;
+    }
+    ui.selection
+        .reveal_card(InboxCard::Request(request_id(req)));
+}
+
 fn handle_key(
     session: &mut DesktopSession,
     event: &KeyDownEvent,
@@ -374,7 +395,9 @@ fn handle_key(
     let ks = &event.keystroke;
     let primary = shortcuts::is_primary_mod(&ks.modifiers);
     let input_focused = text_input::is_any_text_input_focused(window, cx);
+    let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
+    sync_scope(ui, &scope);
     let cards = visible_cards(session, ui.filter);
     let Some(index) = ui.selection.resolve(&cards.order) else {
         return;
@@ -431,11 +454,12 @@ fn set_filter(filter: InboxFilter, cx: &mut Context<DesktopSession>) {
 
 fn render_toolbar(
     session: &DesktopSession,
+    scope: &NeedsScope,
     filter: InboxFilter,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let open = session.owner_requests();
+    let open = session.requests_in(scope);
     let blocking = open.iter().filter(|r| r.blocking).count();
     let noun = if open.len() == 1 {
         "request"
@@ -497,17 +521,27 @@ fn render_toolbar(
 }
 
 fn render_empty_state(
+    scope: &NeedsScope,
     all_clear: bool,
     filter: InboxFilter,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if all_clear {
-        return components::empty_state(
-            "circle-check",
-            "You're all caught up",
-            "Questions, approvals and failed checks that need you will show up here.",
-        )
-        .into_any_element();
+        let (title, detail) = match scope {
+            NeedsScope::Thread(_) => (
+                "Nothing needs you in this thread",
+                "Questions, approvals and failed checks from this thread will show up here.",
+            ),
+            NeedsScope::Project(_) => (
+                "Nothing needs you in this project",
+                "Questions, approvals and failed checks from this project will show up here.",
+            ),
+            NeedsScope::All => (
+                "You're all caught up",
+                "Questions, approvals and failed checks that need you will show up here.",
+            ),
+        };
+        return components::empty_state("circle-check", title, detail).into_any_element();
     }
     let what = match filter {
         InboxFilter::All => "open requests",
@@ -528,10 +562,27 @@ fn render_empty_state(
     .into_any_element()
 }
 
-/// Fills `layout.panel` (36px context bar + cross-thread request inbox).
+/// The scroll handle of `needs-you-scroll`, for callers that track card exposure.
+pub fn inbox_scroll(cx: &mut Context<DesktopSession>) -> ScrollHandle {
+    cx.default_global::<NeedsYouUiState>()
+        .selection
+        .scroll_handle()
+}
+
+/// Fills `layout.panel` (36px context bar + scoped request inbox).
 pub fn render_needs_you(
     session: &DesktopSession,
     layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_needs_you_tracked(session, layout, &|_, card| card, cx)
+}
+
+/// Same as [`render_needs_you`], passing every request card through `track` with its request id.
+pub fn render_needs_you_tracked(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    track: &dyn Fn(&str, AnyElement) -> AnyElement,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
@@ -541,6 +592,25 @@ pub fn render_needs_you(
         cx.default_global::<NeedsYouUiState>().focus_handle = Some(handle.clone());
         handle
     });
+    let scope = session.needs_scope();
+    let reveal_id = {
+        let ui = cx.default_global::<NeedsYouUiState>();
+        sync_scope(ui, &scope);
+        pending_reveal_target(session, &scope).map(|req| {
+            apply_reveal(req, ui);
+            request_id(req)
+        })
+    };
+    if let Some(expected) = reveal_id {
+        let session_entity = cx.entity();
+        cx.defer(move |cx| {
+            session_entity.update(cx, |s, _| {
+                if s.center.reveal_request.as_deref() == Some(expected.as_str()) {
+                    let _ = s.take_reveal_request();
+                }
+            });
+        });
+    }
     let ui = cx.default_global::<NeedsYouUiState>();
     let filter = ui.filter;
     let scroll = ui.selection.scroll_handle();
@@ -560,6 +630,10 @@ pub fn render_needs_you(
     let empty = requests.is_empty() && failbacks.is_empty();
     for (idx, card) in order.into_iter().enumerate() {
         let mark = cx.default_global::<NeedsYouUiState>().selection.mark(&card);
+        let req_id = match &card {
+            InboxCard::Request(id) => Some(id.clone()),
+            InboxCard::Failback(_) => None,
+        };
         let content = match (&card, requests.get(idx)) {
             (InboxCard::Request(_), Some(req)) => {
                 requests::render_request(session, req, mark, bump, cx)
@@ -569,7 +643,13 @@ pub fn render_needs_you(
             )),
             (InboxCard::Request(_), None) => None,
         };
-        column = column.children(content.map(|content| selectable(card, mark, content, cx)));
+        column = column.children(content.map(|content| {
+            let el = selectable(card, mark, content, cx);
+            match req_id {
+                Some(id) => track(&id, el),
+                None => el,
+            }
+        }));
     }
     let mut has_history = false;
     if filter.shows_history() {
@@ -591,7 +671,8 @@ pub fn render_needs_you(
         .overflow_y_scroll();
     if empty {
         body = body.child(render_empty_state(
-            session.owner_requests().is_empty(),
+            &scope,
+            session.requests_in(&scope).is_empty(),
             filter,
             cx,
         ));
@@ -616,7 +697,7 @@ pub fn render_needs_you(
         })
         .on_key_down(cx.listener(handle_key))
         .child(focus_when_revealed(focus_handle))
-        .child(render_toolbar(session, filter, bump, cx))
+        .child(render_toolbar(session, &scope, filter, bump, cx))
         .child(body)
         .into_any_element()
 }

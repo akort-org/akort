@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 
 use gpui::{App, Entity, ListState};
 
+use super::ArcMemo;
 use super::settings_rail::{ProjectFaces, SettingsRailModel};
-use super::{ArcMemo, OpenRequests};
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll};
+use akort_ui_session::command_center::sidebar_needs_count;
 use akort_ui_session::schedule_form;
-use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, ManagementView};
 
 /// Everything the sidebar reads. Equal models draw the same picture.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +44,6 @@ struct Memo {
 pub(crate) struct RailState {
     pub(crate) shell_ui: Option<Entity<ShellUiState>>,
     in_drawer: bool,
-    requests: OpenRequests,
     has_running_schedule: ArcMemo<BTreeMap<String, v1::ScheduledTask>, bool>,
     memo: RefCell<Memo>,
     settings_projects: ProjectFaces,
@@ -54,7 +54,6 @@ impl RailState {
         Self {
             shell_ui,
             in_drawer,
-            requests: OpenRequests::default(),
             has_running_schedule: ArcMemo::default(),
             memo: RefCell::default(),
             settings_projects: ProjectFaces::default(),
@@ -74,15 +73,15 @@ impl RailState {
             });
         let folded = session.sidebar_collapsed && !self.in_drawer;
         let management = session.active_management;
+        let on_home = session.visible_management() == Some(ManagementView::Home);
+        let on_needs_page = on_home && session.center.view == CommandCenterView::NeedsYou;
         let ui = self.shell_ui.as_ref().map(|ui| ui.read(cx));
         RailModel {
             folded,
             in_drawer: self.in_drawer,
-            home_active: session.visible_management() == Some(ManagementView::Home),
-            needs_you_active: session.active_tab == PanelTab::NeedsYou
-                && !session.panel_collapsed
-                && !session.full_page_open(),
-            open_requests: self.requests.count(session),
+            home_active: on_home && !on_needs_page,
+            needs_you_active: on_needs_page,
+            open_requests: sidebar_needs_count(session),
             import_active: session.import_modal_open,
             docs_active: management == Some(ManagementView::Docs),
             schedules_active: management == Some(ManagementView::Schedules),
