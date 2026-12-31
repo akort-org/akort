@@ -1,5 +1,6 @@
 //! How a writer panic is told apart from any other, and reported once.
 
+use std::any::Any;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
@@ -46,6 +47,28 @@ pub struct WriterFailure {
     pub committed: bool,
 }
 
+impl WriterFailure {
+    /// Logs a panic caught in the writer context, because its text is lost with the payload.
+    pub(super) fn from_panic(payload: &(dyn Any + Send), committed: bool) -> Self {
+        let message = panic_text(payload);
+        tracing::error!(
+            code = "writer_panicked",
+            panic = %message,
+            committed,
+            "the writer panicked and runs no more jobs"
+        );
+        Self { message, committed }
+    }
+}
+
+pub(super) fn panic_text(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "the panic carried no text".to_owned())
+}
+
 pub type WriterFailureHook = Arc<dyn Fn(&WriterFailure) + Send + Sync>;
 
 pub(super) struct FailureReport {
@@ -78,10 +101,6 @@ impl FailureReport {
     }
 
     /// Publishes first, because the hook may end the process. Only the first failure counts.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "D1-A calls it when a writer job panics")
-    )]
     pub(super) fn publish(&self, failure: WriterFailure) {
         let failure = Arc::new(failure);
         let first = self.published.send_if_modified(|published| {

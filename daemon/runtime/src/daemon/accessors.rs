@@ -3,12 +3,13 @@ use std::sync::Arc;
 
 use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use super::{AkortDaemon, DaemonInstance};
 use crate::mesh::DaemonCore;
 use crate::paging::ReadCut;
 use crate::plan_engine;
+use crate::storage::WriterFailure;
 
 impl AkortDaemon {
     /// The host state this daemon shares with the mesh.
@@ -88,6 +89,11 @@ impl AkortDaemon {
     #[doc(hidden)]
     pub fn process_effects_notify(&self) -> &Arc<Notify> {
         &self.store.process_effects_notify
+    }
+
+    /// `None` until the store's writer fails, then why.
+    pub fn writer_failure(&self) -> watch::Receiver<Option<Arc<WriterFailure>>> {
+        self.store.writer_failure()
     }
 
     pub fn verify_config(&self) -> &plan_engine::verify::VerifyConfig {

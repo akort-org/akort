@@ -42,3 +42,4 @@ mod wal;
 mod wave4_history;
 mod wave4_rows;
 mod writer_failure;
+mod writer_panic;
