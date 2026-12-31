@@ -544,13 +544,14 @@ fn open_folder(dir: &Dir, rel_path: &str) -> Option<Dir> {
 
 /// The `agent-<id>.meta.json` beside an agent file.
 fn read_sidecar(dir: &Dir, rel_path: &str, reads: &ReadBudget) -> Option<Value> {
-    if reads.left() < MAX_SIDECAR_BYTES as u64 {
+    if reads.left() <= MAX_SIDECAR_BYTES as u64 {
         return None;
     }
     let file = dir.open_relative_file(&sidecar_of(rel_path)).ok()?;
     let loaded = load_bounded(file, MAX_SIDECAR_BYTES).ok();
     let Some(Loaded::Bytes(bytes)) = loaded else {
-        reads.charge(MAX_SIDECAR_BYTES as u64);
+        // One byte more tells that it is too long.
+        reads.charge(MAX_SIDECAR_BYTES as u64 + 1);
         return None;
     };
     reads.charge(bytes.len() as u64);

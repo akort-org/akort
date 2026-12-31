@@ -78,8 +78,11 @@ struct Subagent {
 }
 
 impl Meta {
-    /// `None` for a subagent without an id, which nothing could tell apart or link.
+    /// `None` when there is nothing to read, or for a subagent without an id, which nothing could link.
     fn parse(payload: &Value) -> Option<Self> {
+        if !payload.is_object() {
+            return None;
+        }
         let source = payload.get("source");
         let marker = source.and_then(|source| {
             let spellings = ["subagent", "subAgent"].into_iter();
@@ -223,6 +226,8 @@ fn text_of(content: Option<&Value>) -> String {
 struct Head {
     /// The first one only: a forked child repeats the metadata and history of its parent after its own.
     meta: Option<Meta>,
+    /// What was read of the file up to `meta`.
+    meta_bytes: u64,
     /// As named, and canonical.
     cwd: Option<(String, String)>,
     model: Option<String>,
@@ -240,7 +245,13 @@ impl Head {
         let mut is_first = true;
         while let Some(line) = records.read_next(head.opening.settled()) {
             match line {
-                HeadLine::Record { value, counted } => head.take(&value, counted)?,
+                HeadLine::Record { value, counted } => {
+                    let had_meta = head.meta.is_some();
+                    head.take(&value, counted)?;
+                    if !had_meta && head.meta.is_some() {
+                        head.meta_bytes = records.charged();
+                    }
+                }
                 HeadLine::Unread if is_first => return None,
                 HeadLine::Unread => {}
             }
@@ -314,6 +325,7 @@ impl Head {
             return Some(NodeKind::Child(Box::new(ChildHead {
                 parent: identity.claim.as_deref().map(node_key),
                 identity,
+                identity_bytes: self.meta_bytes,
                 title: child_title(nickname, named.or(prompt)),
                 role_name: subagent.role,
                 provider: Some(PROVIDER.to_owned()),

@@ -129,6 +129,8 @@ pub(super) fn classify(
 #[derive(Default)]
 struct Head {
     first: Option<First>,
+    /// What was read of the file up to `first`.
+    first_bytes: u64,
     session_id: Option<String>,
     /// As the file names it, with its canonical path.
     folder: Option<(String, String)>,
@@ -144,7 +146,13 @@ impl Head {
     fn read(&mut self, records: &mut HeadRecords<'_>, by_path: bool) {
         while let Some(line) = records.read_next(self.opening.settled()) {
             match line {
-                HeadLine::Record { value, counted } => self.add(&value, counted, by_path),
+                HeadLine::Record { value, counted } => {
+                    let had_first = self.first.is_some();
+                    self.add(&value, counted, by_path);
+                    if !had_first && self.first.is_some() {
+                        self.first_bytes = records.charged();
+                    }
+                }
                 HeadLine::Unread => self.has_unread = true,
             }
         }
@@ -204,6 +212,7 @@ impl Head {
         if let Some(first) = first.filter(|first| first.is_child) {
             return Class::Child(Box::new(ChildHead {
                 identity: first.identity(rel_path),
+                identity_bytes: self.first_bytes,
                 parent: None,
                 title: self.opening.into_title(),
                 role_name: None,

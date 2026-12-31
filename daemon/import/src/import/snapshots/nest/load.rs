@@ -18,7 +18,7 @@ use crate::import::t3::{
 use crate::import::umcode::{AgentSlot, LoadedAgent, LoadedTree, SYSTEM_ROLE, Tally, TreeOutline};
 
 const MAX_CHILD_TAIL_BYTES: u64 = 1024 * 1024;
-const MAX_TAIL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_LOAD_BYTES: u64 = 256 * 1024 * 1024;
 const UNTITLED: &str = "Subagent";
 
 /// What the start of a child file says when it is opened again.
@@ -52,7 +52,7 @@ pub(in crate::import::snapshots) fn load_trees(
     loaded: &mut BTreeMap<String, LoadedThreadTurns>,
 ) {
     let selected = loaded.keys().filter_map(|path| children.roots.get(path));
-    let files = selected.map(|nested| nested.children.len()).sum();
+    let selected: Vec<&Child> = selected.flat_map(|nested| &nested.children).collect();
     // Over all kept children, not only the selected ones, as for Umcode.
     let all = children.roots.values().map(|nested| nested.children.len());
     let share = turn_share(all.sum());
@@ -60,9 +60,9 @@ pub(in crate::import::snapshots) fn load_trees(
         source,
         dir,
         format,
-        heads: ReadBudget::for_scan(),
-        tails: ReadBudget::new(MAX_TAIL_BYTES),
-        files_left: files,
+        budget: ReadBudget::new(MAX_LOAD_BYTES),
+        identity_bytes: selected.iter().map(|child| child.head.identity_bytes).sum(),
+        files_left: selected.len(),
         max_turns: share.turns,
         max_bytes: share.bytes,
         totals: Totals::default(),
@@ -85,10 +85,11 @@ struct Loader<'a, F> {
     source: SourceKind,
     dir: &'a Dir,
     format: &'a F,
-    /// As large as that of the scan, which read at least as much of each file, so no file that it
-    /// counted runs out here, whatever is selected.
-    heads: ReadBudget,
-    tails: ReadBudget,
+    /// For identities and transcripts together.
+    budget: ReadBudget,
+    /// Kept back for the identities still to be checked. The scan paid for all of them within the same
+    /// limit, so none runs out here, whatever is selected.
+    identity_bytes: u64,
     files_left: usize,
     max_turns: usize,
     max_bytes: usize,
@@ -140,14 +141,17 @@ impl<F: ChildFormat> Loader<'_, F> {
         }
     }
 
-    /// Every file may read an equal part of the tail bytes that are left, so no file starves a later one.
+    /// Every transcript may read an equal part of what the identities leave, so no file starves a later one.
     fn read(&mut self, child: &Child) -> Read {
-        let allowance = self.tails.left() / self.files_left.max(1) as u64;
+        self.identity_bytes = self
+            .identity_bytes
+            .saturating_sub(child.head.identity_bytes);
+        let files = self.files_left.max(1) as u64;
         self.files_left = self.files_left.saturating_sub(1);
         let Ok(file) = SessionFile::open(self.dir, &child.rel_path) else {
             return Read::Missing;
         };
-        let Ok(mut records) = self.heads.open(&file, MAX_HEAD_BYTES) else {
+        let Ok(mut records) = self.budget.open(&file, MAX_HEAD_BYTES) else {
             return Read::Missing;
         };
         match self.format.recheck(&mut records, child) {
@@ -156,8 +160,9 @@ impl<F: ChildFormat> Loader<'_, F> {
             Recheck::Unread => return Read::Missing,
         }
         drop(records);
+        let allowance = self.budget.left().saturating_sub(self.identity_bytes) / files;
         let tail_bytes = MAX_CHILD_TAIL_BYTES.min(allowance).min(file.len());
-        self.tails.charge(tail_bytes);
+        self.budget.charge(tail_bytes);
         let turns = self.format.turns(&file, tail_bytes, self.max_turns);
         turns.map_or(Read::Missing, Read::Turns)
     }

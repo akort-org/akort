@@ -335,9 +335,13 @@ fn a_block_that_mentions_its_own_tag_still_ends_at_its_close() {
     assert_eq!(title_text(trailing), Some("Fix it"));
     let quote_last = "<system-reminder>it said \"hi\"</system-reminder>Go";
     assert_eq!(title_text(quote_last), Some("Go"));
-    let bare = "<external_umcode_orchestration>in <external_umcode_orchestration> notes\
-                </external_umcode_orchestration>Go";
-    assert_eq!(managed_signal(bare, false), Signal::Strong);
+    let after_quote = "<system-reminder>\"example\"<system-reminder>inner</system-reminder>\
+                       private tail</system-reminder>Fix";
+    assert_eq!(title_text(after_quote), Some("Fix"));
+    let unfinished =
+        "<t3_context version=\"1\">Explain <t3_context version=\"2\">example</t3_context>";
+    assert_eq!(managed_signal(unfinished, false), Signal::None);
+    assert_eq!(title_text(unfinished), None);
 }
 
 #[test]

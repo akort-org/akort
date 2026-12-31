@@ -430,9 +430,19 @@ fn metadata_without_an_id_is_a_session_only_when_it_is_no_subagent() {
     let mut child = meta("x", spawned("r"));
     child["payload"].as_object_mut().unwrap().remove("id");
     home.write("child", 2, &lines(&[child, message("user", "Help")]));
+    for (name, payload) in [
+        ("null", json!(null)),
+        ("text", json!("x")),
+        ("list", json!([])),
+    ] {
+        let broken = json!({"type": "session_meta", "payload": payload});
+        home.write(name, 3, &lines(&[broken, message("user", "Hello")]));
+    }
+    let missing = json!({"type": "session_meta"});
+    home.write("missing", 3, &lines(&[missing, message("user", "Hello")]));
     let loaded = home.load();
     assert_eq!(loaded.ids(), ["bare"]);
-    loaded.assert_logged("session_unread", 1);
+    loaded.assert_logged("session_unread", 5);
 }
 
 #[test]

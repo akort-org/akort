@@ -49,6 +49,8 @@ pub(super) struct Identity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChildHead {
     pub identity: Identity,
+    /// What the scan was charged until it knew the identity; a load needs as much to check it again.
+    pub identity_bytes: u64,
     /// `None` makes the child an orphan.
     pub parent: Option<NodeKey>,
     /// Already cleaned and clipped, as `envelope::thread_title` returns it.

@@ -57,7 +57,7 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
             s = rest;
             continue;
         };
-        let span = find_close(s, &open).0?;
+        let span = find_close(s, &open)?;
         match kind {
             TagKind::Drop => {
                 s = s[span.end..].trim();
@@ -110,8 +110,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
         let Some(kind) = known_tag(open.name) else {
             return best;
         };
-        let (balanced, first) = find_close(s, &open);
-        let span = balanced.or(first);
+        let span = find_close(s, &open);
         // An empty or self-closing tag is an example, never what Umcode injects.
         let has_body = match &span {
             Some(span) => !s[span.body_start..span.body_end].trim().is_empty(),
@@ -381,32 +380,25 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// True for a tag that follows a quote or backtick: the text mentions it and does not open it.
-fn is_quoted(bytes: &[u8], start: usize) -> bool {
-    start > 0 && matches!(bytes[start - 1], b'`' | b'\'' | b'"')
+/// True for a tag between two equal quotes or backticks: the text mentions it, and it is no markup.
+fn is_quoted(bytes: &[u8], start: usize, end: usize) -> bool {
+    start > 0
+        && matches!(bytes[start - 1], b'`' | b'\'' | b'"')
+        && bytes.get(end) == Some(&bytes[start - 1])
 }
 
-/// A close can follow a quotation that ends the block, so it needs the same mark on both sides.
-fn is_quoted_close(bytes: &[u8], start: usize, end: usize) -> bool {
-    is_quoted(bytes, start) && bytes.get(end) == Some(&bytes[start - 1])
-}
-
-/// The balanced end of a block, and its first close, which may belong to a block inside a cut one.
-fn find_close(s: &str, open: &OpenTag<'_>) -> (Option<BlockSpan>, Option<BlockSpan>) {
-    let Some(body_start) = open.end else {
-        return (None, None);
-    };
+/// The balanced end of a block. A first close alone may belong to a block inside a cut one.
+fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
+    let body_start = open.end?;
     if open.self_closing {
-        let empty = BlockSpan {
+        return Some(BlockSpan {
             body_start,
             body_end: body_start,
             end: body_start,
-        };
-        return (Some(empty), None);
+        });
     }
     let bytes = s.as_bytes();
     let mut depth: usize = 1;
-    let mut first: Option<BlockSpan> = None;
     let mut i = body_start;
     while i < bytes.len() {
         if bytes[i] != b'<' {
@@ -415,25 +407,23 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> (Option<BlockSpan>, Option<BlockSp
         }
         if let Some((name, close_end)) = parse_close_tag(s, i)
             && name == open.name
-            && !is_quoted_close(bytes, i, close_end)
+            && !is_quoted(bytes, i, close_end)
         {
             depth -= 1;
-            let span = BlockSpan {
-                body_start,
-                body_end: i,
-                end: close_end,
-            };
             if depth == 0 {
-                return (Some(span), first);
+                return Some(BlockSpan {
+                    body_start,
+                    body_end: i,
+                    end: close_end,
+                });
             }
-            first.get_or_insert(span);
             i = close_end;
             continue;
         }
         if let Some(nested) = parse_open_tag(s, i)
             && nested.name == open.name
-            && !is_quoted(bytes, i)
             && let Some(nested_end) = nested.end
+            && !is_quoted(bytes, i, nested_end)
         {
             if !nested.self_closing {
                 depth += 1;
@@ -443,7 +433,7 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> (Option<BlockSpan>, Option<BlockSp
         }
         i += 1;
     }
-    (None, first)
+    None
 }
 
 fn strip_trailing_block(s: &str) -> Option<&str> {
@@ -476,16 +466,17 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
         }
         if let Some((close_name, close_end)) = parse_close_tag(s, pos)
             && close_name == name
-            && !is_quoted_close(bytes, pos, close_end)
+            && !is_quoted(bytes, pos, close_end)
         {
             depth += 1;
             continue;
         }
         if let Some(open) = parse_open_tag(s, pos)
             && open.name == name
-            && !is_quoted(bytes, pos)
             && !open.self_closing
-            && open.end.is_some_and(|end| end <= close_start)
+            && open
+                .end
+                .is_some_and(|end| end <= close_start && !is_quoted(bytes, pos, end))
         {
             depth -= 1;
             if depth == 0 {

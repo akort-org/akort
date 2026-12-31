@@ -180,6 +180,11 @@ impl HeadRecords<'_> {
         None
     }
 
+    /// The bytes charged for this file so far.
+    pub(super) fn charged(&self) -> u64 {
+        self.reader.get_ref().read
+    }
+
     /// The scan budget ended inside this file, so what was read of it decides nothing.
     pub(super) fn ran_out(&self) -> bool {
         self.reader.get_ref().ran_out

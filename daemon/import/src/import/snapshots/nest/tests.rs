@@ -58,6 +58,7 @@ fn child(id: &str, parent: Option<&str>) -> SessionNode {
             source_id: id.to_owned(),
             claim: parent.map(str::to_owned),
         },
+        identity_bytes: 0,
         parent: parent.map(key),
         title: None,
         role_name: Some("worker".into()),
