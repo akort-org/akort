@@ -6,7 +6,7 @@ use rusqlite::params;
 use super::roles::{agent_actor, spawn_tree};
 use crate::authz::actions::{CommandAction, ReadScope};
 use crate::authz::command::{
-    ReplayContext, authorize_agent_command, authorize_command_with_replay,
+    AgentCall, ReplayContext, authorize_agent_command, authorize_command_with_replay,
     authorize_command_with_sql,
 };
 use crate::authz::read::authorize_read;
@@ -91,22 +91,22 @@ fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale
         thread_id: None,
     };
     assert_eq!(
-        authorize_agent_command(
-            Some(&conn),
-            &state,
-            CanonicalRole::Lead,
-            "lead",
-            "m1",
-            "agent:lead",
-            &agent_device_id("lead"),
-            &action,
-            &target,
-            Some(ReplayContext {
+        authorize_agent_command(&AgentCall {
+            sql: Some(&conn),
+            state: &state,
+            role: CanonicalRole::Lead,
+            agent_id: "lead",
+            mission_id: "m1",
+            actor_principal: "agent:lead",
+            actor_device: &agent_device_id("lead"),
+            action: &action,
+            target: &target,
+            replay: Some(ReplayContext {
                 method: "UnlinkPrRequest",
                 client_request_id: "cid-rej",
                 request_bytes: &req_bytes,
             }),
-        )
+        })
         .unwrap_err()
         .code(),
         tonic::Code::PermissionDenied
@@ -127,22 +127,22 @@ fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale
     )
     .unwrap();
     assert!(
-        authorize_agent_command(
-            Some(&conn),
-            &state,
-            CanonicalRole::Lead,
-            "lead",
-            "m1",
-            "agent:lead",
-            &agent_device_id("lead"),
-            &action,
-            &target,
-            Some(ReplayContext {
+        authorize_agent_command(&AgentCall {
+            sql: Some(&conn),
+            state: &state,
+            role: CanonicalRole::Lead,
+            agent_id: "lead",
+            mission_id: "m1",
+            actor_principal: "agent:lead",
+            actor_device: &agent_device_id("lead"),
+            action: &action,
+            target: &target,
+            replay: Some(ReplayContext {
                 method: "UnlinkPrRequest",
                 client_request_id: "cid-1",
                 request_bytes: &req_bytes,
             }),
-        )
+        })
         .is_ok()
     );
 
@@ -170,18 +170,18 @@ fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale
         },
     ] {
         assert_eq!(
-            authorize_agent_command(
-                Some(&conn),
-                &state,
-                CanonicalRole::Lead,
-                "lead",
-                "m1",
-                "agent:lead",
-                &agent_device_id("lead"),
-                &action,
-                &target,
-                Some(bad_replay),
-            )
+            authorize_agent_command(&AgentCall {
+                sql: Some(&conn),
+                state: &state,
+                role: CanonicalRole::Lead,
+                agent_id: "lead",
+                mission_id: "m1",
+                actor_principal: "agent:lead",
+                actor_device: &agent_device_id("lead"),
+                action: &action,
+                target: &target,
+                replay: Some(bad_replay),
+            })
             .unwrap_err()
             .code(),
             tonic::Code::PermissionDenied
@@ -194,22 +194,22 @@ fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale
         ..target.clone()
     };
     assert_eq!(
-        authorize_agent_command(
-            Some(&conn),
-            &state,
-            CanonicalRole::Lead,
-            "lead",
-            "m1",
-            "agent:lead",
-            &agent_device_id("lead"),
-            &action,
-            &stale_target,
-            Some(ReplayContext {
+        authorize_agent_command(&AgentCall {
+            sql: Some(&conn),
+            state: &state,
+            role: CanonicalRole::Lead,
+            agent_id: "lead",
+            mission_id: "m1",
+            actor_principal: "agent:lead",
+            actor_device: &agent_device_id("lead"),
+            action: &action,
+            target: &stale_target,
+            replay: Some(ReplayContext {
                 method: "UnlinkPrRequest",
                 client_request_id: "cid-1",
                 request_bytes: &req_bytes,
             }),
-        )
+        })
         .unwrap_err()
         .code(),
         tonic::Code::PermissionDenied
@@ -217,22 +217,22 @@ fn pr_mutate_accepts_own_recorded_unlink_pr_receipt_and_rejects_foreign_or_stale
 
     // Different agent is denied.
     assert_eq!(
-        authorize_agent_command(
-            Some(&conn),
-            &state,
-            CanonicalRole::Root,
-            "root",
-            "m1",
-            "agent:root",
-            &agent_device_id("root"),
-            &action,
-            &target,
-            Some(ReplayContext {
+        authorize_agent_command(&AgentCall {
+            sql: Some(&conn),
+            state: &state,
+            role: CanonicalRole::Root,
+            agent_id: "root",
+            mission_id: "m1",
+            actor_principal: "agent:root",
+            actor_device: &agent_device_id("root"),
+            action: &action,
+            target: &target,
+            replay: Some(ReplayContext {
                 method: "UnlinkPrRequest",
                 client_request_id: "cid-1",
                 request_bytes: &req_bytes,
             }),
-        )
+        })
         .unwrap_err()
         .code(),
         tonic::Code::PermissionDenied

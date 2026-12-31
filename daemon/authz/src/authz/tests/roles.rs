@@ -3,7 +3,7 @@ use akort_proto::v1;
 use tonic::Status;
 
 use crate::authz::actions::{CommandAction, ReadScope};
-use crate::authz::command::authorize_agent_command;
+use crate::authz::command::{AgentCall, authorize_agent_command};
 use crate::authz::read::authorize_agent_read;
 use crate::authz::roles::{BuiltInTool, CanonicalRole, capability_allowed, role_allowlist};
 use crate::authz::scope::spawn_children;
@@ -230,24 +230,24 @@ pub(super) fn authorize_spawn(
     action: Option<v1::SpawnAction>,
     wave_id: Option<&str>,
 ) -> Result<(), Status> {
-    authorize_agent_command(
-        None,
+    authorize_agent_command(&AgentCall {
+        sql: None,
         state,
-        caller.1,
-        caller.0,
-        "m1",
-        "",
-        &agent_device_id(caller.0),
-        &CommandAction::Spawn {
+        role: caller.1,
+        agent_id: caller.0,
+        mission_id: "m1",
+        actor_principal: "",
+        actor_device: &agent_device_id(caller.0),
+        action: &CommandAction::Spawn {
             parent_id: parent_id.to_owned(),
             child_role_key: child.to_owned(),
             wave_id: wave_id.map(str::to_owned),
             action: action.map(|a| a as i32),
             task_ref: None,
         },
-        &v1::Target::default(),
-        None,
-    )
+        target: &v1::Target::default(),
+        replay: None,
+    })
 }
 
 fn caller_id(role: CanonicalRole) -> &'static str {
@@ -460,18 +460,18 @@ pub(super) fn agent_command(
     action: &CommandAction,
     target: &v1::Target,
 ) -> Result<(), Status> {
-    authorize_agent_command(
+    authorize_agent_command(&AgentCall {
         sql,
         state,
-        caller.1,
-        caller.0,
-        "m1",
-        "",
-        &agent_device_id(caller.0),
+        role: caller.1,
+        agent_id: caller.0,
+        mission_id: "m1",
+        actor_principal: "",
+        actor_device: &agent_device_id(caller.0),
         action,
         target,
-        None,
-    )
+        replay: None,
+    })
 }
 
 pub(super) fn agent_actor(agent_id: &str, role_key: &str) -> Actor {
