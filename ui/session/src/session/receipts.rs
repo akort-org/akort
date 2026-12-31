@@ -246,10 +246,6 @@ impl DesktopSession {
         );
     }
 
-    pub(super) fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.report_failure(Failure::action(message, None), cx);
-    }
-
     pub(super) fn run_receipt_with_toast(
         &mut self,
         label: &'static str,
