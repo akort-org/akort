@@ -4,7 +4,7 @@ use akort_client::{Command, ScenarioInput};
 use gpui::{ClipboardItem, Context, Window};
 
 use super::{
-    AgentAction, AgentTarget, DesktopSession, DetailsSubView, GRID_PIN_LIMIT_ERROR,
+    AgentAction, AgentTarget, DesktopSession, DetailsSubView, Failure, GRID_PIN_LIMIT_ERROR,
     OperationalStopKind, PanelTab, PinGridOutcome, agent, operational_stop_kind,
     pin_or_toggle_grid_agent,
 };
@@ -135,7 +135,7 @@ impl DesktopSession {
                 cx.notify();
             }
             PinGridOutcome::AtLimit => {
-                self.fail(GRID_PIN_LIMIT_ERROR, cx);
+                self.report_failure(Failure::action(GRID_PIN_LIMIT_ERROR, None), cx);
             }
         }
         outcome
@@ -266,7 +266,8 @@ impl DesktopSession {
     /// Shadow demo controls only; a gRPC session has no fault driver.
     pub fn inject_scenario(&mut self, input: ScenarioInput, cx: &mut Context<Self>) {
         let Some(shadow) = self.shadow.clone() else {
-            return self.fail("scenario: Shadow controls unavailable on gRPC", cx);
+            let text = "scenario: Shadow controls unavailable on gRPC";
+            return self.report_failure(Failure::action(text, None), cx);
         };
         self.run("scenario", shadow.inject(input), cx, |_, _, _| {});
     }
