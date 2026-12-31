@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use akort_client::{ClientError, ConnectionState, Rpc};
 use gpui::Context;
+use tokio::task::JoinError;
 
 use super::{DesktopSession, Failure};
 use crate::v1;
@@ -15,12 +16,18 @@ const STAGING_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct UpdateRefreshState {
-    pub in_flight: bool,
-    pub rerun_requested: bool,
-    pub last_requested_invalidations: u64,
-    pub staging_poll_gen: u64,
-    pub staging_poll_active: bool,
-    pub unavailable_for_device: bool,
+    in_flight: bool,
+    /// A signal or a reconnect came during the running read, which may have missed the change.
+    rerun_requested: bool,
+    last_requested_invalidations: u64,
+    /// The connection became live and no read has started since.
+    reconnect_unread: bool,
+    staging_poll_active: bool,
+    /// Grows with each start and stop of the poll, so that an older timer ends.
+    staging_poll_gen: u64,
+    unavailable_for_device: bool,
+    /// The inline error of the last failed read, which only the next read may clear.
+    shown_error: Option<String>,
 }
 
 impl DesktopSession {
@@ -47,117 +54,119 @@ impl DesktopSession {
     // ---- Wave 4 update service -------------------------------------------
 
     pub fn refresh_update_status(&mut self, cx: &mut Context<Self>) {
-        self.center.update_refresh.last_requested_invalidations = self
-            .center
-            .update_refresh
-            .last_requested_invalidations
-            .max(self.snapshot.update_status_invalidations);
-        if self.center.update_refresh.in_flight {
-            self.center.update_refresh.rerun_requested = true;
+        let invalidations = self.snapshot.update_status_invalidations;
+        let refresh = &mut self.center.update_refresh;
+        refresh.last_requested_invalidations =
+            refresh.last_requested_invalidations.max(invalidations);
+        refresh.reconnect_unread = false;
+        refresh.rerun_requested = refresh.in_flight;
+        if refresh.in_flight {
             return;
         }
-        self.center.update_refresh.in_flight = true;
-        self.center.update_refresh.rerun_requested = false;
+        refresh.in_flight = true;
         let handle = self.rt.spawn(self.store.refresh_update_status());
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
-            this.update(cx, |session, cx| {
-                session.center.update_refresh.in_flight = false;
-                match outcome {
-                    Ok(Ok(_)) => {
-                        session.center.update_refresh.unavailable_for_device = false;
-                        session.last_error = None;
-                        session.receive_store_snapshot(session.store.snapshot(), cx);
-                    }
-                    Ok(Err(ClientError::Unauthorized(_))) => {
-                        session.center.update_refresh.unavailable_for_device = true;
-                        session.center.update_refresh.rerun_requested = false;
-                    }
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, action = "refresh update status", "update status read failed");
-                        session.report_failure(
-                            Failure::read(format!("refresh update status: {error}")),
-                            cx,
-                        );
-                    }
-                    Err(join) => {
-                        tracing::warn!(%join, action = "refresh update status", "update status task failed");
-                        session.report_failure(
-                            Failure::read(format!("refresh update status: {join}")),
-                            cx,
-                        );
-                    }
-                }
-                session.sync_update_staging_poll(cx);
-                let needs_rerun = !session.center.update_refresh.unavailable_for_device
-                    && (session.center.update_refresh.rerun_requested
-                        || session.snapshot.update_status_invalidations
-                            > session.center.update_refresh.last_requested_invalidations);
-                if needs_rerun {
-                    session.center.update_refresh.rerun_requested = false;
-                    session.refresh_update_status(cx);
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |session, cx| session.finish_update_read(outcome, cx))
+                .ok();
         })
         .detach();
     }
 
-    pub(super) fn sync_update_status_on_snapshot(
+    fn finish_update_read(
         &mut self,
-        prev_connection: ConnectionState,
+        outcome: Result<Result<v1::UpdateStatus, ClientError>, JoinError>,
         cx: &mut Context<Self>,
     ) {
-        let became_live = prev_connection != ConnectionState::Live
-            && self.snapshot.connection == ConnectionState::Live;
-        if became_live {
-            self.center.update_refresh.unavailable_for_device = false;
+        self.center.update_refresh.in_flight = false;
+        let (is_unavailable, failure) = match outcome {
+            Ok(Ok(_)) => (false, None),
+            Ok(Err(ClientError::Unauthorized(_))) => (true, None),
+            Ok(Err(error)) => (false, Some(error.to_string())),
+            Err(join) => (false, Some(join.to_string())),
+        };
+        let refresh = &mut self.center.update_refresh;
+        if refresh.unavailable_for_device != is_unavailable {
+            refresh.unavailable_for_device = is_unavailable;
+            cx.notify();
         }
-        let invalidated = self.snapshot.update_status_invalidations
-            > self.center.update_refresh.last_requested_invalidations;
-        if (became_live || invalidated) && !self.center.update_refresh.unavailable_for_device {
+        match failure {
+            Some(error) => {
+                tracing::warn!(%error, "update status read failed");
+                self.report_failure(Failure::read(format!("refresh update status: {error}")), cx);
+                self.center.update_refresh.shown_error = self.last_error.clone();
+            }
+            None => {
+                let shown = self.center.update_refresh.shown_error.take();
+                if shown.is_some() && self.last_error == shown {
+                    self.last_error = None;
+                    cx.notify();
+                }
+            }
+        }
+        // This may start the next read itself, which then covers the requested one.
+        self.receive_store_snapshot(self.store.snapshot(), cx);
+        // Without a connection the reconnect reads instead.
+        if std::mem::take(&mut self.center.update_refresh.rerun_requested)
+            && self.may_read_update_status()
+        {
+            self.refresh_update_status(cx);
+        }
+        self.sync_update_staging_poll(cx);
+    }
+
+    /// Whether a read that nobody asked for by hand makes sense now.
+    fn may_read_update_status(&self) -> bool {
+        self.snapshot.connection == ConnectionState::Live
+            && !self.center.update_refresh.unavailable_for_device
+    }
+
+    pub(super) fn sync_update_status_on_snapshot(
+        &mut self,
+        seen_connections: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let refresh = &mut self.center.update_refresh;
+        if self.snapshot.live_connections > seen_connections {
+            refresh.reconnect_unread = true;
+            // The host may answer this device differently on a new connection.
+            refresh.unavailable_for_device = false;
+        }
+        let is_due = refresh.reconnect_unread
+            || self.snapshot.update_status_invalidations > refresh.last_requested_invalidations;
+        if is_due && self.may_read_update_status() {
             self.refresh_update_status(cx);
         }
         self.sync_update_staging_poll(cx);
     }
 
     fn sync_update_staging_poll(&mut self, cx: &mut Context<Self>) {
-        let should_poll = self.update_phase() == Some(v1::UpdatePhase::Staging)
-            && !self.center.update_refresh.unavailable_for_device;
+        let should_poll =
+            self.update_phase() == Some(v1::UpdatePhase::Staging) && self.may_read_update_status();
+        let refresh = &mut self.center.update_refresh;
+        if refresh.staging_poll_active == should_poll {
+            return;
+        }
+        refresh.staging_poll_active = should_poll;
+        refresh.staging_poll_gen += 1;
         if !should_poll {
-            if self.center.update_refresh.staging_poll_active {
-                self.center.update_refresh.staging_poll_active = false;
-                self.center.update_refresh.staging_poll_gen =
-                    self.center.update_refresh.staging_poll_gen.wrapping_add(1);
-            }
             return;
         }
-        if self.center.update_refresh.staging_poll_active {
-            return;
-        }
-        self.center.update_refresh.staging_poll_active = true;
-        self.center.update_refresh.staging_poll_gen =
-            self.center.update_refresh.staging_poll_gen.wrapping_add(1);
-        let generation = self.center.update_refresh.staging_poll_gen;
+        let generation = refresh.staging_poll_gen;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(STAGING_POLL_INTERVAL).await;
-                let keep_going = this.update(cx, |session, cx| {
-                    if !session.center.update_refresh.staging_poll_active
-                        || session.center.update_refresh.staging_poll_gen != generation
-                        || session.update_phase() != Some(v1::UpdatePhase::Staging)
-                        || session.center.update_refresh.unavailable_for_device
-                    {
-                        if session.center.update_refresh.staging_poll_gen == generation {
-                            session.center.update_refresh.staging_poll_active = false;
-                        }
+                let is_current = this.update(cx, |session, cx| {
+                    let refresh = &session.center.update_refresh;
+                    if refresh.staging_poll_gen != generation {
                         return false;
                     }
-                    session.refresh_update_status(cx);
+                    if !refresh.in_flight {
+                        session.refresh_update_status(cx);
+                    }
                     true
                 });
-                if !matches!(keep_going, Ok(true)) {
+                if !matches!(is_current, Ok(true)) {
                     break;
                 }
             }

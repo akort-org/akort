@@ -100,6 +100,7 @@ impl Inner {
             state.send(frame);
         }
         state.view.connection = ConnectionState::Live;
+        state.view.live_connections = session;
         self.publish(&mut state);
         drop(state);
         Ok((session, inbound))

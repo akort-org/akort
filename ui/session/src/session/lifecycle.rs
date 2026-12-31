@@ -275,7 +275,7 @@ impl DesktopSession {
         for agent_id in advanced_local {
             self.staged_handoffs.remove(&agent_id);
         }
-        let prev_connection = self.snapshot.connection;
+        let seen_connections = self.snapshot.live_connections;
         self.snapshot = next;
         self.center
             .seen_recoveries
@@ -286,7 +286,7 @@ impl DesktopSession {
         self.reconcile_delivery_selections(cx);
         self.settle_resolved_answers(cx);
         self.reconcile_backend_queued_handoffs(cx);
-        self.sync_update_status_on_snapshot(prev_connection, cx);
+        self.sync_update_status_on_snapshot(seen_connections, cx);
         self.follow_activity(cx);
         true
     }

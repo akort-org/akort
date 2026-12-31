@@ -1,12 +1,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope, Inbound, Rpc,
-    connect,
+    StoreSnapshot, connect,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use gpui::{AppContext as _, Entity, TestAppContext};
@@ -14,8 +13,9 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
+use super::STAGING_POLL_INTERVAL;
 use crate::session::{DesktopSession, bootstrap_store};
-use crate::test_support::{test_runtime, wait_until};
+use crate::test_support::test_runtime;
 use crate::v1;
 
 #[derive(Default)]
@@ -127,63 +127,132 @@ fn setup(
         )
     });
     session.update(cx, |s, _| s.detach_store_feed());
+    settle(cx, &rt);
     control.calls.store(0, Ordering::SeqCst);
     (rt, session, control, store)
+}
+
+/// Runs both executors until nothing is left to do; the shadow host answers without waiting.
+fn settle(cx: &mut TestAppContext, rt: &tokio::runtime::Runtime) {
+    for _ in 0..32 {
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+        cx.run_until_parked();
+    }
+}
+
+/// Moves the test clock on by one poll interval.
+fn tick(cx: &mut TestAppContext, rt: &tokio::runtime::Runtime) {
+    cx.background_executor.advance_clock(STAGING_POLL_INTERVAL);
+    settle(cx, rt);
+}
+
+fn hold_next_read(control: &UpdateControl) -> oneshot::Sender<()> {
+    let (release, held) = oneshot::channel();
+    control.held.lock().push_back(held);
+    release
+}
+
+impl UpdateControl {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+fn publish(
+    cx: &mut TestAppContext,
+    session: &Entity<DesktopSession>,
+    edit: impl FnOnce(&mut StoreSnapshot),
+) {
+    session.update(cx, |s, cx| s.publish_edit_for_test(edit, cx));
+}
+
+/// Reads the phase `Staging` from the host once, so that the poll runs, and counts from there.
+fn start_staging(
+    cx: &mut TestAppContext,
+    rt: &tokio::runtime::Runtime,
+    session: &Entity<DesktopSession>,
+    control: &UpdateControl,
+) {
+    *control.next_phase.lock() = Some(v1::UpdatePhase::Staging);
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, rt);
+    let phase = session.read_with(cx, |s, _| s.update_phase());
+    assert_eq!(phase, Some(v1::UpdatePhase::Staging));
+    assert_eq!(control.calls(), 1);
+    control.calls.store(0, Ordering::SeqCst);
 }
 
 #[gpui::test]
 fn two_signals_during_one_read_cause_one_more_read(cx: &mut TestAppContext) {
     let (rt, session, control, store) = setup(cx);
-    let (tx, rx) = oneshot::channel();
-    control.held.lock().push_back(rx);
+    let release = hold_next_read(&control);
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
 
-    session.update(cx, |s, cx| {
-        s.refresh_update_status(cx);
-    });
-    wait_until(cx, &rt, &session, |_| {
-        control.calls.load(Ordering::SeqCst) == 1
-    });
+    publish(cx, &session, |next| next.update_status_invalidations += 1);
+    publish(cx, &session, |next| next.update_status_invalidations += 1);
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
 
-    session.update(cx, |s, cx| {
-        s.publish_edit_for_test(|next| next.update_status_invalidations = 1, cx);
-        s.publish_edit_for_test(|next| next.update_status_invalidations = 2, cx);
-    });
-    assert_eq!(control.calls.load(Ordering::SeqCst), 1);
-
-    let _ = tx.send(());
-    wait_until(cx, &rt, &session, |s| {
-        control.calls.load(Ordering::SeqCst) == 2 && !s.center.update_refresh.in_flight
-    });
-    cx.run_until_parked();
-    assert_eq!(control.calls.load(Ordering::SeqCst), 2);
+    release.send(()).unwrap();
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 2);
     store.close();
 }
 
 #[gpui::test]
-fn reconnect_causes_one_read(cx: &mut TestAppContext) {
+fn a_reconnect_that_arrives_as_one_live_snapshot_causes_one_read(cx: &mut TestAppContext) {
     let (rt, session, control, store) = setup(cx);
+    publish(cx, &session, |next| {
+        assert_eq!(next.connection, ConnectionState::Live);
+        next.live_connections += 1;
+    });
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
 
-    session.update(cx, |s, cx| {
-        s.publish_edit_for_test(
-            |next| next.connection = ConnectionState::Reconnecting { attempt: 1 },
-            cx,
-        );
-    });
-    cx.run_until_parked();
-    assert_eq!(control.calls.load(Ordering::SeqCst), 0);
+    publish(cx, &session, |_| {});
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
+    store.close();
+}
 
-    session.update(cx, |s, cx| {
-        s.publish_edit_for_test(|next| next.connection = ConnectionState::Live, cx);
+#[gpui::test]
+fn a_connection_that_is_gone_again_is_read_once_the_next_one_is_live(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    publish(cx, &session, |next| {
+        next.connection = ConnectionState::Reconnecting { attempt: 1 };
+        next.live_connections += 1;
+        next.update_status_invalidations += 1;
     });
-    wait_until(cx, &rt, &session, |s| {
-        control.calls.load(Ordering::SeqCst) == 1 && !s.center.update_refresh.in_flight
-    });
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 0);
 
-    session.update(cx, |s, cx| {
-        s.publish_edit_for_test(|_| {}, cx);
+    publish(cx, &session, |next| {
+        next.connection = ConnectionState::Live;
+        next.live_connections += 1;
     });
-    cx.run_until_parked();
-    assert_eq!(control.calls.load(Ordering::SeqCst), 1);
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
+    store.close();
+}
+
+#[gpui::test]
+fn a_reconnect_during_a_read_causes_one_more_read(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    let release = hold_next_read(&control);
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    publish(cx, &session, |next| next.live_connections += 1);
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
+
+    release.send(()).unwrap();
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 2);
     store.close();
 }
 
@@ -193,51 +262,147 @@ fn paired_device_refusal_is_not_a_failure(cx: &mut TestAppContext) {
     *control.next_error.lock() = Some(ClientError::Unauthorized("owner only".into()));
 
     session.update(cx, |s, cx| s.refresh_update_status(cx));
-    wait_until(cx, &rt, &session, |s| s.update_status_unavailable());
+    settle(cx, &rt);
     session.read_with(cx, |s, _| {
         assert!(s.update_status_unavailable());
         assert_eq!(s.last_error, None);
         assert!(s.center.log.is_empty());
         assert!(s.toasts.is_empty());
     });
+
+    publish(cx, &session, |next| next.update_status_invalidations += 1);
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
     store.close();
 }
 
 #[gpui::test]
-fn staging_phase_polls_once_a_second_until_phase_leaves_staging(cx: &mut TestAppContext) {
+fn staging_polls_once_a_second_and_never_queues_behind_a_read(cx: &mut TestAppContext) {
     let (rt, session, control, store) = setup(cx);
-    *control.next_phase.lock() = Some(v1::UpdatePhase::Staging);
+    start_staging(cx, &rt, &session, &control);
+    for polled in 1..=3 {
+        tick(cx, &rt);
+        assert_eq!(control.calls(), polled);
+    }
 
-    session.update(cx, |s, cx| {
-        s.publish_edit_for_test(
-            |next| {
-                next.update_status = Some(Arc::new(v1::UpdateStatus {
-                    phase: Some(v1::UpdatePhase::Staging as i32),
-                    ..Default::default()
-                }));
-            },
-            cx,
-        );
-    });
-    assert!(session.read_with(cx, |s, _| s.center.update_refresh.staging_poll_active));
+    let release = hold_next_read(&control);
+    for _ in 0..3 {
+        tick(cx, &rt);
+        assert_eq!(control.calls(), 4);
+    }
+    release.send(()).unwrap();
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 4, "a skipped tick asks for no read");
+    tick(cx, &rt);
+    assert_eq!(control.calls(), 5);
+    store.close();
+}
 
-    cx.background_executor.advance_clock(Duration::from_secs(1));
-    wait_until(cx, &rt, &session, |_| {
-        control.calls.load(Ordering::SeqCst) >= 1
-    });
+#[gpui::test]
+fn the_poll_ends_with_the_staging_phase(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    start_staging(cx, &rt, &session, &control);
 
     *control.next_phase.lock() = Some(v1::UpdatePhase::Staged);
-    session.update(cx, |s, cx| {
-        s.publish_edit_for_test(
-            |next| {
-                next.update_status = Some(Arc::new(v1::UpdateStatus {
-                    phase: Some(v1::UpdatePhase::Staged as i32),
-                    ..Default::default()
-                }));
-            },
-            cx,
-        );
+    tick(cx, &rt);
+    assert_eq!(control.calls(), 1);
+    for _ in 0..3 {
+        tick(cx, &rt);
+    }
+    assert_eq!(control.calls(), 1);
+    store.close();
+}
+
+#[gpui::test]
+fn the_poll_pauses_while_disconnected(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    start_staging(cx, &rt, &session, &control);
+    let lose = |next: &mut StoreSnapshot| {
+        next.connection = ConnectionState::Reconnecting { attempt: 1 };
+    };
+    let restore = |next: &mut StoreSnapshot| {
+        next.connection = ConnectionState::Live;
+        next.live_connections += 1;
+    };
+
+    publish(cx, &session, lose);
+    for _ in 0..3 {
+        tick(cx, &rt);
+    }
+    assert_eq!(control.calls(), 0);
+
+    publish(cx, &session, restore);
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 1);
+    tick(cx, &rt);
+    assert_eq!(control.calls(), 2);
+
+    publish(cx, &session, lose);
+    publish(cx, &session, restore);
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 3);
+    tick(cx, &rt);
+    assert_eq!(control.calls(), 4, "only the newest timer polls");
+    store.close();
+}
+
+#[gpui::test]
+fn the_poll_ends_with_the_session(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    start_staging(cx, &rt, &session, &control);
+    let release = hold_next_read(&control);
+    tick(cx, &rt);
+    assert_eq!(control.calls(), 1);
+
+    let weak = session.downgrade();
+    drop(session);
+    settle(cx, &rt);
+    assert!(weak.upgrade().is_none(), "nothing else holds the session");
+    release.send(()).unwrap();
+    for _ in 0..3 {
+        tick(cx, &rt);
+    }
+    assert_eq!(control.calls(), 1);
+    store.close();
+}
+
+#[gpui::test]
+fn a_read_that_changes_nothing_keeps_other_errors_and_does_not_notify(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    session.update(cx, |s, _| s.last_error = Some("send: offline".into()));
+    let notified = Arc::new(AtomicUsize::new(0));
+    let seen = notified.clone();
+    let _watch = cx.update(|cx| {
+        cx.observe(&session, move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        })
     });
-    assert!(!session.read_with(cx, |s, _| s.center.update_refresh.staging_poll_active));
+
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    assert_eq!(control.calls(), 2);
+    assert_eq!(notified.load(Ordering::SeqCst), 0);
+    let shown = session.read_with(cx, |s, _| s.last_error.clone());
+    assert_eq!(shown.as_deref(), Some("send: offline"));
+    store.close();
+}
+
+#[gpui::test]
+fn a_read_clears_the_error_of_the_read_before(cx: &mut TestAppContext) {
+    let (rt, session, control, store) = setup(cx);
+    *control.next_error.lock() = Some(ClientError::Transport("offline".into()));
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    session.read_with(cx, |s, _| {
+        assert!(s.last_error.is_some());
+        assert_eq!(s.center.log.len(), 1);
+    });
+
+    *control.next_error.lock() = None;
+    session.update(cx, |s, cx| s.refresh_update_status(cx));
+    settle(cx, &rt);
+    assert_eq!(session.read_with(cx, |s, _| s.last_error.clone()), None);
     store.close();
 }

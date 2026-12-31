@@ -79,6 +79,8 @@ pub struct StoreSnapshot {
     pub revision: u64,
     pub environment_id: String,
     pub connection: ConnectionState,
+    /// Event streams opened so far; it grows each time the connection becomes live, also when no snapshot showed the gap.
+    pub live_connections: u64,
     pub interests: Arc<Vec<InterestStatus>>,
     pub projects: Arc<BTreeMap<String, v1::Project>>,
     pub projects_hydrated: bool,

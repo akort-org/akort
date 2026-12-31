@@ -1,4 +1,5 @@
 mod commands;
+mod connections;
 mod design;
 mod efficiency;
 mod feeds;
