@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The one index of which thread is a child, of whom, and in which top-level thread's tree.
 
+mod certainty;
 mod evidence;
 mod place;
 mod recover;
@@ -62,6 +63,8 @@ pub(super) struct Family {
     settled: HashSet<String>,
     /// Living agents without an owner.
     homeless: usize,
+    /// Living agents whose place unread evidence could change; they have no owner either.
+    uncertain: usize,
     /// Links that put a child into another tree than its own.
     foreign_links: usize,
     /// Some evidence was left unread, so an id that is not `settled` may be a child.
@@ -97,16 +100,22 @@ impl Family {
     }
 
     fn index(evidence: Evidence) -> Self {
-        let placed = place(&evidence);
-        let homeless = placed.owners.iter().filter(|(id, owner)| {
-            owner.is_none()
-                && evidence.relation(id) == Relation::Subagent
-                && !evidence.is_deleted(id)
-        });
-        let homeless = homeless.count();
-        let trees = placed.kin.into_iter().map(|(top, kin)| {
+        let mut placed = place(&evidence);
+        let (mut homeless, mut uncertain) = (0, 0);
+        for (id, owner) in &mut placed.owners {
+            let is_agent = evidence.relation(id) == Relation::Subagent && !evidence.is_deleted(id);
+            if evidence.ambiguous.contains(id) {
+                *owner = None;
+                uncertain += usize::from(is_agent);
+            } else if owner.is_none() {
+                homeless += usize::from(is_agent);
+            }
+        }
+        // All below an ambiguous child are ambiguous too, so no kin loses its parent here.
+        let trees = placed.kin.into_iter().filter_map(|(top, mut kin)| {
+            kin.retain(|kin| !evidence.ambiguous.contains(&kin.id));
             let state = evidence.top_state(&top);
-            (top, Tree { state, kin })
+            (!kin.is_empty()).then_some((top, Tree { state, kin }))
         });
         let trees = trees.collect();
         let mut settled = evidence.absent;
@@ -117,6 +126,7 @@ impl Family {
             ambiguous: evidence.ambiguous,
             settled,
             homeless,
+            uncertain,
             foreign_links: placed.foreign_links,
             blind: evidence.blind,
             partial: evidence.partial,
@@ -151,7 +161,10 @@ impl Family {
 
     /// Warns about the living agents that no imported tree holds, once per reason.
     pub(super) fn report_unplaced(&self, imported_tops: &HashSet<&str>) {
-        let mut counts = BTreeMap::from([("umcode_child_without_parent", self.homeless)]);
+        let mut counts = BTreeMap::from([
+            ("umcode_child_without_parent", self.homeless),
+            ("umcode_child_ambiguous", self.uncertain),
+        ]);
         for (top, tree) in &self.trees {
             if imported_tops.contains(top.as_str()) {
                 continue;

@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::certainty::Gap;
 use super::rows::{
     MEMBERS, Pages, SUBAGENTS, V1_THREADS, member_columns, member_row, pages, pages_sql,
     sub_columns, sub_row, thread_row, thread_sql,
@@ -22,6 +23,8 @@ pub(super) const MESSAGES: [&str; 2] = [
 const DELEGATED: &str = "thread:delegated-task:";
 /// The first text after every id that starts with `DELEGATED`.
 const AFTER_DELEGATED: &str = "thread:delegated-task;";
+/// The strength of a subagent row, below those of a lineage parent (0) and a member parent (1).
+pub(super) const SUBAGENT_ROW: u8 = 2;
 /// The strength of root evidence; that of a parent is lower and wins.
 pub(super) const ROOTS: u8 = 3;
 
@@ -108,6 +111,7 @@ impl Evidence {
             caps,
             unread: Unread::default(),
             asked: HashSet::new(),
+            gaps: HashMap::new(),
             confirmed: HashSet::new(),
             found: Self::default(),
         };
@@ -178,18 +182,11 @@ impl Evidence {
         tops.next().map(|(_, top)| top)
     }
 
-    /// True when an existing thread is the lineage parent of `id`, which no other evidence can replace.
-    pub(super) fn has_lineage_parent(&self, id: &str) -> bool {
-        self.parents(id)
-            .first()
-            .is_some_and(|(strength, _)| *strength == 0)
-    }
-
     pub(super) fn named(&self, id: &str) -> Vec<(u8, &str)> {
         let thread = self.threads.get(id);
         let member = self.members.get(id);
         let subs = self.subs.get(id).into_iter().flatten();
-        let subs = subs.map(|sub| (2, sub.parent.as_deref()));
+        let subs = subs.map(|sub| (SUBAGENT_ROW, sub.parent.as_deref()));
         let own = [
             (0, thread.and_then(|thread| thread.parent.as_deref())),
             (1, member.and_then(|member| member.parent.as_deref())),
@@ -223,9 +220,18 @@ impl Evidence {
 
     /// True for a thread that is listed now but would not be with more evidence.
     pub(super) fn could_be_listed(&self, id: &str) -> bool {
-        self.threads.get(id).is_some_and(|thread| {
-            !thread.deleted && !thread.archived && thread.lineage != Some(Relation::Fork)
-        }) && !self.is_child(id)
+        let thread = self.threads.get(id);
+        thread.is_some_and(|thread| !thread.deleted && !thread.archived) && self.could_be_child(id)
+    }
+
+    /// True for a top-level thread that more evidence could make a child.
+    pub(super) fn could_be_child(&self, id: &str) -> bool {
+        !self.is_child(id) && !self.is_fork(id)
+    }
+
+    pub(super) fn is_fork(&self, id: &str) -> bool {
+        let thread = self.threads.get(id);
+        thread.is_some_and(|thread| thread.lineage == Some(Relation::Fork))
     }
 }
 
@@ -262,6 +268,8 @@ pub(super) struct Collector<'r> {
     pub unread: Unread,
     /// Ids whose member and subagent rows were looked up, with or without success.
     pub asked: HashSet<String>,
+    /// The ones of `asked` with rows that stayed unread.
+    pub gaps: HashMap<String, Gap>,
     /// Ids whose row in `threads` is the one that decides, whatever else was not read.
     pub confirmed: HashSet<String>,
     pub found: Evidence,

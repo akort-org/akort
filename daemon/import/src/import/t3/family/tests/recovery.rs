@@ -106,6 +106,76 @@ fn a_child_without_a_usable_parent_is_looked_up_beyond_the_cap() {
 }
 
 #[test]
+fn a_stronger_exit_beyond_the_cap_places_the_cycle_as_a_full_read_does() {
+    let main = umcode_db(&[
+        ("r1", "1", BARE),
+        ("r2", "1", BARE),
+        ("a", "1", &lineage("r1", Some("b"), "subagent", "")),
+        ("b", "1", &lineage("", Some("a"), "subagent", "")),
+    ]);
+    let fork = fork_db("");
+    member(&fork, "0", "r1", "r1", None);
+    member(&fork, "b", "r2", "r2", None);
+    let capped = Caps {
+        members: 1,
+        ..Caps::DEFAULT
+    };
+    for caps in [Caps::DEFAULT, capped] {
+        let (family, _) = read_within(&main, Some(&fork), caps);
+        assert_eq!(tree(&family, "r2"), [("b", "r2"), ("a", "b")]);
+        assert!(!family.is_ambiguous("a") && !family.is_ambiguous("b"));
+    }
+}
+
+#[test]
+fn a_rescue_that_an_unseen_thread_could_change_is_ambiguous() {
+    let main = umcode_db(&[
+        ("r1", "1", BARE),
+        ("r2", "1", BARE),
+        (DELEGATED, "1", BARE),
+        ("a", "1", &lineage("", Some(DELEGATED), "subagent", "")),
+        ("kid", "1", &lineage("r1", Some(DELEGATED), "subagent", "")),
+    ]);
+    let fork = fork_db("");
+    member(&fork, "0", "r1", "r1", None);
+    member(&fork, "a", " ", "r2", None);
+    let family = read(&main, Some(&fork));
+    assert_eq!(family.owner_of("kid"), Some("r2"), "`a` comes first");
+
+    let caps = Caps {
+        members: 1,
+        ..Caps::DEFAULT
+    };
+    let (family, _) = read_within(&main, Some(&fork), caps);
+    for id in [DELEGATED, "a", "kid"] {
+        assert!(family.is_child(id) && family.is_ambiguous(id), "{id}");
+    }
+    assert!(tree(&family, "r1").is_empty() && tree(&family, "r2").is_empty());
+    let log = unplaced(&family, &["r1", "r2"]);
+    assert!(
+        log.contains("reason=\"umcode_child_ambiguous\" count=3"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_archived_top_that_a_later_row_names_is_looked_up_for_its_children() {
+    let main = umcode_db(&[
+        ("r", "1", BARE),
+        ("dead", "1", BARE),
+        ("c", "1", &lineage("", Some("dead"), "subagent", "")),
+    ]);
+    main.execute_batch(
+        "UPDATE orchestration_v2_projection_threads SET archived_at = '1' WHERE thread_id = 'dead';",
+    )
+    .unwrap();
+    sub(&main, "1", "r", "nowhere", Some("1"));
+    sub(&main, "2", "r", "dead", Some("1"));
+    let (family, _) = read_within(&main, None, ONE_ROW);
+    assert_eq!(tree(&family, "r"), [("dead", "r"), ("c", "dead")]);
+}
+
+#[test]
 fn a_lookup_that_leaves_rows_unread_says_so() {
     for (newer, cut) in [(15, false), (17, true)] {
         let main = umcode_db(&[("r", "1", BARE), ("c", "1", BARE)]);

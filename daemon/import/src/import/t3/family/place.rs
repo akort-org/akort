@@ -13,6 +13,8 @@ pub(super) struct Placed {
     pub kin: HashMap<String, Vec<Kin>>,
     /// Parents that rows name for a child in the tree of another top, each once per child.
     pub foreign_links: usize,
+    /// The children that no parent evidence places, so that only the root of a thread below can.
+    pub adrift: HashSet<String>,
 }
 
 /// A way out of a cycle, best first: strength, member, its place among equals, new parent.
@@ -31,6 +33,7 @@ struct Placer<'e> {
     /// Exits whose new parent is not placed yet, by that parent.
     waiting: HashMap<&'e str, Vec<Exit<'e>>>,
     ready: BinaryHeap<Reverse<Exit<'e>>>,
+    adrift: HashSet<String>,
 }
 
 pub(super) fn place(evidence: &Evidence) -> Placed {
@@ -48,6 +51,7 @@ pub(super) fn place(evidence: &Evidence) -> Placed {
         owners: HashMap::new(),
         waiting: HashMap::new(),
         ready: BinaryHeap::new(),
+        adrift: HashSet::new(),
     };
     let kids = placer.kids();
     let tops: Vec<&str> = kids.keys().copied().collect();
@@ -59,6 +63,9 @@ pub(super) fn place(evidence: &Evidence) -> Placed {
     let cycles = placer.cycles();
     placer.find_exits(&cycles);
     placer.take_exits(&kids);
+    let children = placer.children.iter();
+    let adrift = children.filter(|id| !placer.owners.contains_key(**id));
+    placer.adrift = adrift.map(|id| (*id).to_owned()).collect();
     placer.rescue(&kids, &cycles);
     placer.finish()
 }
@@ -204,7 +211,8 @@ impl<'e> Placer<'e> {
     /// A root is no such link: that of a fork's agent is the root of the fork.
     fn foreign_links(&self) -> usize {
         let foreign = self.children.iter().map(|&child| {
-            let Some(&owner) = self.owners.get(child) else {
+            let owner = self.owners.get(child);
+            let Some(&owner) = owner.filter(|_| !self.evidence.ambiguous.contains(child)) else {
                 return 0;
             };
             let named = self.evidence.parents(child).into_iter();
@@ -226,6 +234,7 @@ impl<'e> Placer<'e> {
             owners: HashMap::with_capacity(self.children.len()),
             kin: HashMap::new(),
             foreign_links: self.foreign_links(),
+            adrift: self.adrift,
         };
         for &child in &self.children {
             let owner = self.owners.get(child).map(|&owner| owner.to_owned());

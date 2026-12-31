@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The budget that the family index and the ownership reads of both databases share.
 
+use super::super::super::assemble::Fork;
+use super::super::super::fork_db::ForkShape;
 use super::super::budget::Share;
 use super::*;
 
@@ -59,7 +61,7 @@ fn both_readers_spend_one_budget_and_the_reserve_opens_after_the_family() {
         assert_eq!(read(&main, 1), Err(ReadError::Budget));
     });
     assert_eq!(log.matches("umcode_family_budget").count(), 2, "{log}");
-    assert!(!main.failed_any() && !fork.failed_any());
+    assert!(main.failed_any() && fork.failed_any());
     assert_eq!(
         main.rows(query(ROWS), &[&"", &2], text).map(|r| r.len()),
         Ok(2),
@@ -129,8 +131,43 @@ fn a_family_that_runs_out_makes_threads_ambiguous_and_keeps_the_reserve() {
     let reader = Reader::with_limits(&conn, limits(share(4), share(2)));
     let (family, log) = logged(|| Family::read(&reader, &schema, None));
     assert!(!family.is_complete());
-    assert_eq!(family.owner_of("a"), Some("r"));
-    assert!(family.is_ambiguous("r") && family.is_ambiguous("b"));
+    assert!(family.is_child("a") && family.owner_of("a").is_none());
+    for id in ["r", "a", "b"] {
+        assert!(family.is_ambiguous(id), "{id}");
+    }
     assert!(log.contains("umcode_family_incomplete"), "{log}");
     assert_eq!(read(&reader, 2), Ok(2), "ownership still has its rows");
+}
+
+/// A family read of `named` and two member rows within `rows`, and whether each reader has failed.
+fn stopped(rows: u64) -> [bool; 2] {
+    let conn = named();
+    let schema = Schema::load(&conn).unwrap();
+    let members = db(UMCODE_FORK_SQL);
+    members
+        .execute_batch(
+            "INSERT INTO fork_orch_members (thread_id, root_thread_id, parent_thread_id, depth, kind, source, created_at)
+             VALUES ('a', 'r', 'r', 1, 'subagent', 'delegate', '1'), ('b', 'r', 'r', 1, 'subagent', 'delegate', '1');",
+        )
+        .unwrap();
+    let main = Reader::with_limits(&conn, limits(share(rows), share(0)));
+    let beside = Reader::beside(&members, &main);
+    let fork = Fork {
+        reader: &beside,
+        shape: ForkShape {
+            member_links: true,
+            ..ForkShape::default()
+        },
+    };
+    let family = Family::read(&main, &schema, Some(&fork));
+    assert_eq!(family.is_complete(), rows == 7, "{rows}");
+    [main.failed_any(), beside.failed_any()]
+}
+
+#[test]
+fn a_budget_stop_fails_only_the_reader_it_stopped() {
+    // The rows are three threads, two members and two subagents, in this order.
+    assert_eq!(stopped(7), [false, false]);
+    assert_eq!(stopped(6), [true, false], "all members were read before");
+    assert!(stopped(4)[1], "the second member was not read");
 }

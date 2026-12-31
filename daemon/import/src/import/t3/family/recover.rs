@@ -4,8 +4,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::RowSource;
+use super::certainty::Gap;
 use super::evidence::{Collector, MESSAGES, Thread, latest_first};
-use super::place::place;
 use super::rows::{
     MEMBERS, SUBAGENTS, member_columns, member_row, sub_columns, sub_row, thread_row, thread_sql,
 };
@@ -15,14 +15,13 @@ use crate::import::t3::threads::{MAX_WALKED, next_message_thread_sql, ranked_ids
 
 /// The newest rows one lookup keeps; Umcode writes one for each run of a child.
 const MAX_CHILD_ROWS: usize = 16;
-/// New links may move a child into a cycle, so its parent is judged again this many times.
-const MAX_ROUNDS: usize = 8;
 
 impl Collector<'_> {
-    /// Proves the threads that the lists would take first, then finds parents for the children.
+    /// Proves the threads that the lists would take first, then looks up all whose place is open.
     pub(super) fn recover(&mut self) {
         if !self.found.blind {
             self.settle();
+            self.judge();
             return;
         }
         self.prove_candidates();
@@ -38,7 +37,12 @@ impl Collector<'_> {
             }
         }
         self.settle();
-        self.recover_parents();
+        // The links up from every other thread are fixed, so new rows open no further place.
+        for id in self.pending() {
+            self.recover_links(&id);
+        }
+        self.settle();
+        self.judge();
     }
 
     /// Walks each thread list in its own order until it would be full.
@@ -164,51 +168,20 @@ impl Collector<'_> {
         }
     }
 
-    /// Looks up the children whose place rests on weak evidence, or that no chain ties to a top.
-    fn recover_parents(&mut self) {
-        if !self.unread.members && !self.unread.subs {
-            return;
-        }
-        for round in 0.. {
-            let weak = self.weak_children();
-            if weak.is_empty() {
-                return;
-            }
-            if round == MAX_ROUNDS {
-                tracing::warn!(
-                    reason = "umcode_family_recovery_capped",
-                    count = weak.len(),
-                    rounds = MAX_ROUNDS
-                );
-                return;
-            }
-            for id in &weak {
-                self.recover_links(id);
-            }
-            self.settle();
-        }
-    }
-
-    fn weak_children(&self) -> Vec<String> {
-        let owners = place(&self.found).owners;
-        let ids = self.found.order.iter();
-        let weak = ids.filter(|id| {
-            !self.asked.contains(*id)
-                && owners
-                    .get(*id)
-                    .is_some_and(|owner| owner.is_none() || !self.found.has_lineage_parent(id))
-        });
-        weak.cloned().collect()
-    }
-
-    /// Reads the member and subagent rows of `id` once; a thread that may still be a child is ambiguous.
+    /// Reads the member and subagent rows of `id` once, and notes what stayed unread.
     fn recover_links(&mut self, id: &str) {
         if !self.asked.insert(id.to_owned()) {
             return;
         }
         let member = self.find_member(id);
         let subs = self.find_subs(id);
-        if member.and(subs).is_err() && self.found.could_be_listed(id) {
+        let gap = match (member, subs) {
+            (Ok(()), Ok(None)) => return,
+            (Ok(()), Ok(Some(gap))) => gap,
+            (Err(_), _) | (_, Err(_)) => Gap::Rows,
+        };
+        self.gaps.insert(id.to_owned(), gap);
+        if self.found.could_be_child(id) {
             self.found.ambiguous.insert(id.to_owned());
         }
     }
@@ -233,9 +206,9 @@ impl Collector<'_> {
         Ok(())
     }
 
-    fn find_subs(&mut self, id: &str) -> Result<(), ReadError> {
+    fn find_subs(&mut self, id: &str) -> Result<Option<Gap>, ReadError> {
         if !self.unread.subs {
-            return Ok(());
+            return Ok(None);
         }
         let name = "family_child_subagents";
         let indexes = self.schema.indexes(SUBAGENTS);
@@ -267,12 +240,9 @@ impl Collector<'_> {
         }
         let report = self.main.report();
         self.main.ids_too_long(name, long);
-        report.lost(
-            "umcode_family_links_cut",
-            Some(name),
-            usize::from(seen > MAX_CHILD_ROWS),
-        );
-        read.map(|_| ())
+        let is_cut = seen > MAX_CHILD_ROWS;
+        report.lost("umcode_family_links_cut", Some(name), usize::from(is_cut));
+        read.map(|_| is_cut.then_some(Gap::Older))
     }
 
     /// Finds out which of the named threads exist, and where; a found one may name more.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Table-driven synthetic tests for injected envelope stripping and ownership signals.
 
+mod markdown_context;
+
 use super::*;
 
 #[test]

@@ -262,7 +262,7 @@ impl Reader<'_> {
             return Err(ReadError::Budget);
         }
         if access.is_family() && self.family.is_spent() {
-            return Err(self.family_spent());
+            return Err(self.family_spent(q.name));
         }
         let failed = |err: rusqlite::Error| self.failed(q.name, &err);
         match self.shape(q.sql, args).map_err(failed)? {
@@ -322,7 +322,7 @@ impl Reader<'_> {
                 self.charge(text_bytes(row).map_err(failed)?)?;
             }
             if access.is_family() && !self.family.take_row(text_bytes(row).map_err(failed)?) {
-                return Err(self.family_spent());
+                return Err(self.family_spent(name));
             }
             if !on_row(row).map_err(failed)? {
                 break;
@@ -377,7 +377,9 @@ impl Reader<'_> {
         ReadError::Budget
     }
 
-    fn family_spent(&self) -> ReadError {
+    /// Both readers share this budget, but only the one whose read it stopped has failed.
+    fn family_spent(&self, query: &'static str) -> ReadError {
+        self.first_report("umcode_family_budget", query);
         self.family.warn_spent();
         ReadError::Budget
     }
@@ -393,7 +395,7 @@ impl Reader<'_> {
             return self.outline_spent();
         }
         if access.is_family() && self.family.steps_left() == 0 {
-            return self.family_spent();
+            return self.family_spent(query);
         }
         if self.first_report("umcode_statement_budget", query) {
             tracing::warn!(reason = "umcode_statement_budget", query, steps, max_steps);

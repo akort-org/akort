@@ -362,7 +362,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         let copied = store::copied_item_paths(tx.sql(), row.kind)?;
         let committed_threads = committed_thread_identities(tx, row.kind)?;
         let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-        let owned = find_owned_items(tx, plan, &committed_threads, &row.record.items)?;
+        let owned = find_owned_items(tx, plan, &committed_threads, Some(&row.record.items))?;
         let scanned_by_path: HashMap<&str, &ScannedItem> = scan
             .items
             .iter()

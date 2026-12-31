@@ -101,15 +101,19 @@ fn an_explicit_top_beyond_the_cap_is_found_by_the_child_index_or_is_ambiguous() 
     let (family, log) = read_within(&main, None, caps);
     assert!(!family.is_child("x"));
     assert!(family.is_ambiguous("x") && family.is_ambiguous("r"));
-    assert!(family.is_child("a") && !family.is_ambiguous("a"));
+    assert!(family.is_child("a") && family.is_ambiguous("a"));
+    assert!(
+        family.owner_of("a").is_none(),
+        "another row may name a later parent"
+    );
     assert!(!family.is_ambiguous("f"), "a fork is a top in any case");
     assert!(
-        log.contains("reason=\"umcode_family_incomplete\" count=2"),
+        log.contains("reason=\"umcode_family_incomplete\" count=3"),
         "{log}"
     );
     let log = unplaced(&family, &[]);
     assert!(
-        log.contains("reason=\"umcode_child_root_ambiguous\" count=1"),
+        log.contains("reason=\"umcode_child_ambiguous\" count=1"),
         "{log}"
     );
 }

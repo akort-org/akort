@@ -441,3 +441,140 @@ fn a_session_imported_before_any_evidence_is_kept_and_reported() {
         });
     }
 }
+
+fn project_of(items: &[v1::ImportItem], folder: &Path) -> v1::ImportItem {
+    let root = pstr(folder);
+    let mut projects = items_of_kind(items, "project").into_iter();
+    let found = projects.find(|item| item.workspace_root.as_deref() == Some(root.as_str()));
+    found.expect("project").clone()
+}
+
+fn duplicate_count(tx: &Tx, manifest: &v1::Ref) -> u64 {
+    let row = store::load(tx.sql(), &manifest.id, tx.actor).expect("import");
+    row.record.manifest.expect("manifest").duplicate_count
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IndexedBefore {
+    Preview,
+    Stage,
+    Commit,
+}
+
+#[test]
+fn a_listed_project_with_owned_threads_only_is_skipped() {
+    let steps = [
+        IndexedBefore::Preview,
+        IndexedBefore::Stage,
+        IndexedBefore::Commit,
+    ];
+    for ((kind, provider), at) in NATIVE.into_iter().flat_map(|k| steps.map(|at| (k, at))) {
+        for is_open in [false, true] {
+            let tmp = TempDir::new("own-project");
+            let state = tmp.state_dir();
+            let t3 = t3_source_with_provider(&tmp, "t3", provider, "native-a", "unused");
+            let path = session_source(&tmp, kind, "native-a", "native-b");
+            let folder = tmp.path().join("own");
+            move_first(kind, &path, &folder);
+            let case = format!("{kind:?} {at:?} open={is_open}");
+            detached(|tx| {
+                if is_open {
+                    let project = v1::Project {
+                        r#ref: Some(tx.make_ref(PROJECTS, "project-open", 1)),
+                        name: "Open".into(),
+                        workspace_ref: Some(tx.make_ref("dir", &pstr(&folder), 0)),
+                        ..Default::default()
+                    };
+                    tx.put(project);
+                }
+                let check = |tx: &Tx, manifest: &v1::Ref, is_owned: bool| {
+                    let items = list_manifest_items(tx, &manifest.id);
+                    let project = project_of(&items, &folder);
+                    let is_skipped = project.disposition == SKIPPED;
+                    assert_eq!(is_skipped, is_owned, "{case}");
+                    assert_eq!(project.selected, Some(!is_owned), "{case}");
+                    let duplicates = u64::from(is_open && !is_owned);
+                    assert_eq!(duplicate_count(tx, manifest), duplicates, "{case}");
+                };
+                if at == IndexedBefore::Preview {
+                    preview(tx, T3, &t3, &state)?;
+                }
+                let manifest = preview(tx, kind, &path, &state)?;
+                check(tx, &manifest, at == IndexedBefore::Preview);
+                if at == IndexedBefore::Stage {
+                    preview(tx, T3, &t3, &state)?;
+                }
+                let staged = stage(tx, kind, &path, &state, manifest)?;
+                check(tx, &staged, at != IndexedBefore::Commit);
+                if at == IndexedBefore::Commit {
+                    preview(tx, T3, &t3, &state)?;
+                }
+                let done = commit(tx, kind, &path, &state, &staged)?;
+                assert_eq!((done[A].0, done[B].0), (SKIPPED, IMPORTED), "{case}");
+                let items = list_manifest_items(tx, &staged.id);
+                let project = project_of(&items, &folder);
+                assert_eq!((project.disposition, project.copy_ref), (SKIPPED, None));
+                let projects = tx.rows::<v1::Project>().len();
+                assert_eq!(projects, 1 + usize::from(is_open), "{case}");
+                Ok(())
+            });
+        }
+    }
+}
+
+#[test]
+fn a_project_with_an_owned_and_a_real_thread_is_imported() {
+    for (kind, provider) in NATIVE {
+        let tmp = TempDir::new("own-mixed");
+        let state = tmp.state_dir();
+        let t3 = t3_source_with_provider(&tmp, "t3", provider, "native-a", "unused");
+        let path = session_source(&tmp, kind, "native-a", "native-b");
+        detached(|tx| {
+            preview(tx, T3, &t3, &state)?;
+            let manifest = preview(tx, kind, &path, &state)?;
+            let items = list_manifest_items(tx, &manifest.id);
+            assert_eq!(project_of(&items, tmp.path()).disposition, NEW, "{kind:?}");
+            let staged = stage(tx, kind, &path, &state, manifest)?;
+            let done = commit(tx, kind, &path, &state, &staged)?;
+            assert_eq!((done[A].0, done[B].0), (SKIPPED, IMPORTED), "{kind:?}");
+            let items = list_manifest_items(tx, &staged.id);
+            assert_eq!(project_of(&items, tmp.path()).disposition, IMPORTED);
+            assert_eq!(tx.rows::<v1::Project>().len(), 1, "{kind:?}");
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn a_project_that_shows_no_thread_is_not_owned() {
+    for (kind, provider) in NATIVE {
+        let tmp = TempDir::new("own-threadless");
+        let state = tmp.state_dir();
+        let t3 = t3_source_with_provider(&tmp, "t3", provider, "native-a", "unused");
+        let path = session_source(&tmp, kind, "native-a", "native-b");
+        let folder = tmp.path().join("own");
+        move_first(kind, &path, &folder);
+        detached(|tx| {
+            preview(tx, T3, &t3, &state)?;
+            let manifest = preview(tx, kind, &path, &state)?;
+            let mut items = list_manifest_items(tx, &manifest.id);
+            let (owned_project, threadless) =
+                (project_of(&items, &folder), project_of(&items, tmp.path()));
+            let scan = crate::import::source::scan(kind, &path, &state)?;
+            let mut plan = scan.migration.expect("plan");
+            // No scan lists a project without threads, so its thread is taken out by hand.
+            plan.threads.retain(|thread| thread.title != B);
+            plan.item_meta.retain(|_, meta| meta.title != B);
+            items.retain(|item| item.title.as_deref() != Some(B));
+            assert_eq!((plan.threads.len(), items.len()), (1, 3), "{kind:?}");
+
+            let committed = committed_thread_identities(tx, kind)?;
+            for previewed in [None, Some(items.as_slice())] {
+                let owned = find_owned_items(tx, &plan, &committed, previewed)?;
+                assert!(owned.contains(&owned_project.source_path), "{kind:?}");
+                assert!(!owned.contains(&threadless.source_path), "{kind:?}");
+            }
+            Ok(())
+        });
+    }
+}

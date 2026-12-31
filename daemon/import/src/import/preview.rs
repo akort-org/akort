@@ -36,7 +36,7 @@ pub(super) fn preview_snapshot(
     let copied = store::copied_item_paths(tx.sql(), kind)?;
     let committed_threads = committed_thread_identities(tx, kind)?;
     let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-    let owned = record_and_find_owned(tx, plan, &committed_threads, &[])?;
+    let owned = record_and_find_owned(tx, plan, &committed_threads, None)?;
     let mut items = Vec::with_capacity(scan.items.len());
     for (index, item) in scan.items.iter().enumerate() {
         let disp = snapshot_item_disposition(tx, item, plan, &copied, &owned)?;
@@ -285,7 +285,7 @@ impl CommittedThreadIdentities {
 pub(super) struct OwnedThreads {
     /// Scanned threads whose native session Umcode ran.
     sessions: HashMap<String, OwnedSession>,
-    /// Threads the scan itself left out as Umcode's, and projects that went with them.
+    /// Threads the scan itself left out as Umcode's, and projects with owned threads only.
     left_out: HashSet<String>,
 }
 
@@ -294,33 +294,57 @@ impl OwnedThreads {
         self.sessions.contains_key(source_path) || self.left_out.contains(source_path)
     }
 
-    /// Adds the projects in `items` that are gone from the scan because every thread they had is owned.
-    fn add_gone_projects(&mut self, plan: &MigrationPlan, items: &[v1::ImportItem]) {
-        let is = |item: &v1::ImportItem, kind| item.item_kind.as_deref() == Some(kind);
-        let gone = items.iter().filter(|project| {
-            if !is(project, "project") || plan.item_meta.contains_key(&project.source_path) {
-                return false;
+    /// Adds every project that shows threads, all of them owned: imported on its own it would be empty.
+    fn add_projects(&mut self, shown: &[ShownItem<'_>]) {
+        let mut all_owned: HashMap<&str, bool> = HashMap::new();
+        for item in shown.iter().filter(|item| item.kind == Some("thread")) {
+            if let Some(key) = item.project_key {
+                *all_owned.entry(key).or_insert(true) &= self.contains(item.source_path);
             }
-            let key = project.project_key.as_deref();
-            let mut threads = items
-                .iter()
-                .filter(|item| is(item, "thread") && item.project_key.as_deref() == key)
-                .peekable();
-            key.is_some()
-                && threads.peek().is_some()
-                && threads.all(|thread| self.contains(&thread.source_path))
+        }
+        let owned = shown.iter().filter(|item| {
+            let key = item.project_key.filter(|_| item.kind == Some("project"));
+            key.is_some_and(|key| all_owned.get(key) == Some(&true))
         });
-        let gone: Vec<String> = gone.map(|project| project.source_path.clone()).collect();
-        self.left_out.extend(gone);
+        self.left_out
+            .extend(owned.map(|project| project.source_path.to_owned()));
     }
 }
 
-/// Decides for preview, stage and commit alike what belongs to Umcode; `previewed` are the items of an earlier preview.
+/// What the ownership decision reads of an item that a preview shows.
+struct ShownItem<'a> {
+    source_path: &'a str,
+    kind: Option<&'a str>,
+    project_key: Option<&'a str>,
+}
+
+/// The items of the stored preview, or those of `plan` while its preview is being made.
+fn shown_items<'a>(
+    plan: &'a MigrationPlan,
+    previewed: Option<&'a [v1::ImportItem]>,
+) -> Vec<ShownItem<'a>> {
+    let Some(previewed) = previewed else {
+        let items = plan.item_meta.iter().map(|(source_path, meta)| ShownItem {
+            source_path,
+            kind: Some(&meta.item_kind),
+            project_key: meta.project_key.as_deref(),
+        });
+        return items.collect();
+    };
+    let items = previewed.iter().map(|item| ShownItem {
+        source_path: &item.source_path,
+        kind: item.item_kind.as_deref(),
+        project_key: item.project_key.as_deref(),
+    });
+    items.collect()
+}
+
+/// Decides for preview, stage and commit alike what belongs to Umcode; `previewed` is `None` while the preview is made.
 pub(super) fn find_owned_items(
     tx: &Tx,
     plan: &MigrationPlan,
     committed: &CommittedThreadIdentities,
-    previewed: &[v1::ImportItem],
+    previewed: Option<&[v1::ImportItem]>,
 ) -> Result<OwnedThreads, Rejection> {
     let mut owned = OwnedThreads::default();
     if !matches!(plan.flavor, SourceKind::ClaudeCode | SourceKind::Codex) {
@@ -339,11 +363,12 @@ pub(super) fn find_owned_items(
     }
     owned.left_out.extend(plan.managed_paths.iter().cloned());
     // The scan has already logged the managed sessions, so only those a preview showed count here.
-    let shown = previewed
+    let shown = shown_items(plan, previewed);
+    let managed = shown
         .iter()
-        .filter(|item| owned.left_out.contains(&item.source_path));
-    let count = owned.sessions.len() + shown.count();
-    owned.add_gone_projects(plan, previewed);
+        .filter(|item| owned.left_out.contains(item.source_path));
+    let count = owned.sessions.len() + managed.count();
+    owned.add_projects(&shown);
     if count > 0 {
         tracing::info!(
             reason = "import_umcode_owned_skipped",
@@ -360,7 +385,7 @@ pub(super) fn record_and_find_owned(
     tx: &Tx,
     plan: &MigrationPlan,
     committed: &CommittedThreadIdentities,
-    previewed: &[v1::ImportItem],
+    previewed: Option<&[v1::ImportItem]>,
 ) -> Result<OwnedThreads, Rejection> {
     if plan.flavor == SourceKind::T3Code {
         store::record_owned_sessions(tx.sql(), &plan.owned_sessions)?;

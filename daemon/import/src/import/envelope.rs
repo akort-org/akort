@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use markdown::{
-    Boundary, LineMap, leading_indent, skip_after_leading_block, skip_leading_blank_lines,
+    Boundary, LineMap, skip_after_leading_block_offset, skip_leading_blank_lines_offset,
+    trim_end_offset, trim_non_code_start_offset,
 };
 
 use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
@@ -82,66 +83,77 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
     text.ok().flatten()
 }
 
-fn trim_non_code_start(s: &str) -> &str {
-    let s = skip_leading_blank_lines(s);
-    let (indent, rest) = leading_indent(s);
-    if indent < 4 { rest } else { s }
+fn trim_range_for_title(raw: &str, range: Range<usize>) -> Range<usize> {
+    let end = trim_end_offset(raw, range.start, range.end);
+    let start = trim_non_code_start_offset(raw, range.start, end);
+    start..end
 }
 
 /// `Err` names why the user's text cannot be told from injected text.
 fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
     const AMBIGUOUS: &str = "title_ambiguous";
-    let mut s = trim_non_code_start(raw).trim_end();
+    if raw.len() > MAX_SCANNED_BYTES {
+        return Err("title_scan_limit");
+    }
+    let map = LineMap::new(raw);
+    let mut range = trim_range_for_title(raw, 0..raw.len());
     let mut removed = Removed::None;
     // The names of the blocks removed at the start. The real close of one may still follow.
     let mut started: Vec<&str> = Vec::new();
     let mut unwraps = 0usize;
     let mut scanned = 0usize;
     for _ in 0..MAX_BLOCKS {
-        scanned += s.len();
+        scanned += range.len();
         if scanned > MAX_SCANNED_BYTES {
             break;
         }
-        if s.trim().is_empty() {
+        if raw[range.clone()].trim().is_empty() {
             return Ok(None);
         }
-        if let Some(rest) = strip_leading_line(s) {
-            s = trim_non_code_start(rest).trim_end();
+        if let Some(rest) = strip_leading_line(&raw[range.clone()]) {
+            let next_start = range.end - rest.len();
+            range = trim_range_for_title(raw, next_start..range.end);
             continue;
         }
-        let known = parse_open_tag(s, 0).and_then(|open| Some((known_tag(open.name)?, open)));
+        let known = parse_open_tag(&raw[..range.end], range.start)
+            .filter(|open| {
+                let tag_end = open.end.unwrap_or(range.end);
+                map.boundary_at(range.start, tag_end).allows_title_strip()
+            })
+            .and_then(|open| Some((known_tag(open.name)?, open)));
         if !matches!(known, Some((TagKind::Drop, _))) {
-            if let Some(rest) = strip_trailing_line(s) {
-                s = rest;
+            if let Some(new_end) = strip_trailing_line(raw, range.clone(), &map) {
+                range = range.start..new_end;
                 removed = removed.at_end();
                 continue;
             }
-            if let Some(rest) = strip_trailing_block(s) {
-                let block = known_tags(&s[rest.len()..]);
+            if let Some(block_start) = strip_trailing_block(raw, range.clone(), &map) {
+                let block = known_tags(raw, block_start..range.end, &map);
                 let mut closes = block.iter().filter(|tag| !tag.is_open);
                 if closes.any(|tag| started.contains(&tag.name)) {
                     return Err(AMBIGUOUS);
                 }
-                s = rest;
+                range = range.start..trim_end_offset(raw, range.start, block_start);
                 removed = removed.at_end();
                 continue;
             }
         }
         let Some((kind, open)) = known else {
-            let own = undisputed(s, removed).ok_or(AMBIGUOUS)?;
-            if own.len() == s.len() {
-                return Ok(Some(s.trim()));
+            let own = undisputed(raw, range.clone(), removed, &map).ok_or(AMBIGUOUS)?;
+            if own == range {
+                let title = raw[range.clone()].trim();
+                return Ok((!title.is_empty()).then_some(title));
             }
-            s = own;
+            range = own;
             continue;
         };
-        let Some(span) = find_close(s, &open) else {
+        let Some(span) = find_close(raw, &open, range.end, &map) else {
             return Ok(None);
         };
-        let after = trim_non_code_start(&s[span.end..]).trim_end();
+        let after_start = trim_non_code_start_offset(raw, span.end, range.end);
         match kind {
             TagKind::Drop => {
-                s = after;
+                range = after_start..range.end;
                 removed = removed.at_start();
                 started.push(open.name);
             }
@@ -151,20 +163,21 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
                     return Ok(None);
                 }
                 // The wrapper may be a part of a block that was cut too early, or hold one that was.
-                if !known_tags(after).is_empty() {
+                if !known_tags(raw, after_start..range.end, &map).is_empty() {
                     if matches!(removed, Removed::None) {
                         return Err(AMBIGUOUS);
                     }
-                    s = after;
+                    range = after_start..range.end;
                     continue;
                 }
                 removed = Removed::None;
                 started.clear();
-                let inner = trim_non_code_start(&s[span.body_start..span.body_end]).trim_end();
-                s = if !inner.is_empty() || after.is_empty() {
-                    inner
+                let inner_end = trim_end_offset(raw, span.body_start, span.body_end);
+                let inner_start = trim_non_code_start_offset(raw, span.body_start, inner_end);
+                range = if inner_start < inner_end || after_start >= range.end {
+                    inner_start..inner_end
                 } else {
-                    after
+                    after_start..range.end
                 };
             }
         }
@@ -187,7 +200,16 @@ pub(in crate::import) fn thread_title_bounded(raw: &str, max_bytes: usize) -> Op
 
 /// Classifies Umcode ownership from leading and trailing injected block chains; `cut` means read limit hit.
 pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
-    let mut s = skip_leading_blank_lines(raw);
+    if raw.len() > MAX_SCANNED_BYTES {
+        tracing::warn!(
+            reason = "ownership_scan_limit",
+            "the start of a message was not read to its end"
+        );
+        return Signal::None;
+    }
+    let map = LineMap::new(raw);
+    let mut pos = skip_leading_blank_lines_offset(raw, 0, raw.len());
+    let mut end = raw.len();
     let mut best = Signal::None;
     let mut unwraps = 0usize;
     let mut blocks = 0usize;
@@ -199,31 +221,34 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             break;
         }
         blocks += 1;
-        scanned += s.len();
+        scanned += end - pos;
         if scanned > MAX_SCANNED_BYTES {
             hit_limit = true;
             break;
         }
-        if let Some(rest) = strip_leading_line(s) {
-            s = skip_leading_blank_lines(rest);
+        if let Some(rest) = strip_leading_line(&raw[pos..end]) {
+            pos = skip_leading_blank_lines_offset(raw, end - rest.len(), end);
             continue;
         }
-        let Some(open) = parse_open_tag(s, 0) else {
+        let Some(open) = parse_open_tag(&raw[..end], pos) else {
             break;
         };
+        if map.in_code_or_quote(pos) {
+            break;
+        }
         let Some(kind) = known_tag(open.name) else {
             break;
         };
-        let span = find_close(s, &open);
+        let span = find_close(raw, &open, end, &map);
         // An empty or self-closing tag is an example, never what Umcode injects.
         let has_body = match &span {
-            Some(span) => !s[span.body_start..span.body_end].trim().is_empty(),
+            Some(span) => !raw[span.body_start..span.body_end].trim().is_empty(),
             None => cut,
         };
         if has_body {
             let body = match &span {
-                Some(span) => &s[span.body_start..span.body_end],
-                None => open.end.map_or("", |start| &s[start..]),
+                Some(span) => &raw[span.body_start..span.body_end],
+                None => open.end.map_or("", |start| &raw[start..end]),
             };
             if is_strong_block(&open, body, span.is_some()) {
                 return Signal::Strong;
@@ -239,14 +264,14 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
                 && unwraps < MAX_UNWRAP_DEPTH
             {
                 unwraps += 1;
-                s = skip_after_leading_block(&s[body_start..]);
+                pos = skip_after_leading_block_offset(raw, body_start, end);
                 continue;
             }
             break;
         };
         match kind {
             TagKind::Drop => {
-                s = skip_after_leading_block(&s[span.end..]);
+                pos = skip_after_leading_block_offset(raw, span.end, end);
             }
             TagKind::Unwrap => {
                 unwraps += 1;
@@ -254,18 +279,20 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
                     hit_limit = true;
                     break;
                 }
-                let inner = skip_after_leading_block(&s[span.body_start..span.body_end]);
-                let after = skip_after_leading_block(&s[span.end..]);
-                s = if !inner.is_empty() || after.is_empty() {
-                    inner
+                let inner_start =
+                    skip_after_leading_block_offset(raw, span.body_start, span.body_end);
+                let after_start = skip_after_leading_block_offset(raw, span.end, end);
+                if inner_start < span.body_end || after_start >= end {
+                    pos = inner_start;
+                    end = span.body_end;
                 } else {
-                    after
-                };
+                    pos = after_start;
+                }
             }
         }
     }
     if !hit_limit {
-        match trailing_runtime_signal(raw, &mut blocks, &mut scanned) {
+        match trailing_runtime_signal(raw, &map, &mut blocks, &mut scanned) {
             TrailingSignal::Found(Signal::Strong) => return Signal::Strong,
             TrailingSignal::Found(Signal::Weak) => best = Signal::Weak,
             TrailingSignal::Found(Signal::None) => {}
@@ -286,34 +313,39 @@ enum TrailingSignal {
     HitLimit,
 }
 
-fn trailing_runtime_signal(raw: &str, blocks: &mut usize, scanned: &mut usize) -> TrailingSignal {
-    let mut tail = raw.trim_end();
+fn trailing_runtime_signal(
+    raw: &str,
+    map: &LineMap<'_>,
+    blocks: &mut usize,
+    scanned: &mut usize,
+) -> TrailingSignal {
+    let mut end = trim_end_offset(raw, 0, raw.len());
     let mut best = Signal::None;
     loop {
-        if let Some(rest) = strip_trailing_line(tail) {
+        if let Some(new_end) = strip_trailing_line(raw, 0..end, map) {
             if *blocks >= MAX_BLOCKS {
                 return TrailingSignal::HitLimit;
             }
             *blocks += 1;
-            tail = rest;
+            end = new_end;
             continue;
         }
-        if tail.as_bytes().last() != Some(&b'>') {
+        if raw.as_bytes()[..end].last() != Some(&b'>') {
             return TrailingSignal::Found(best);
         }
-        if *blocks >= MAX_BLOCKS || *scanned + tail.len() > MAX_SCANNED_BYTES {
+        if *blocks >= MAX_BLOCKS || *scanned + end > MAX_SCANNED_BYTES {
             return TrailingSignal::HitLimit;
         }
         *blocks += 1;
-        *scanned += tail.len();
-        let Some(block) = parse_trailing_block(tail) else {
+        *scanned += end;
+        let Some(block) = parse_trailing_block(raw, 0..end, map) else {
             return TrailingSignal::Found(best);
         };
         if !block.balanced || !block.boundary.allows_ownership_signal() {
             return TrailingSignal::Found(best);
         }
         if block.name == "runtime_info" {
-            let body = &tail[block.body_start..block.body_end];
+            let body = &raw[block.body_start..block.body_end];
             if !body.trim().is_empty() {
                 if is_emitted_runtime_info(body, true) {
                     return TrailingSignal::Found(Signal::Strong);
@@ -321,7 +353,7 @@ fn trailing_runtime_signal(raw: &str, blocks: &mut usize, scanned: &mut usize) -
                 best = Signal::Weak;
             }
         }
-        tail = tail[..block.open_start].trim_end();
+        end = trim_end_offset(raw, 0, block.open_start);
     }
 }
 
@@ -522,18 +554,19 @@ fn strip_leading_line(s: &str) -> Option<&str> {
     None
 }
 
-fn strip_trailing_line(s: &str) -> Option<&str> {
-    let (head, line_start, last_line) = match s.rfind('\n') {
-        Some(nl) => (&s[..nl], nl + 1, &s[nl + 1..]),
-        None => ("", 0, s),
+fn strip_trailing_line(raw: &str, range: Range<usize>, map: &LineMap<'_>) -> Option<usize> {
+    let s = &raw[range.clone()];
+    let (head_end, line_start, last_line) = match s.rfind('\n') {
+        Some(nl) => (range.start + nl, range.start + nl + 1, &s[nl + 1..]),
+        None => (range.start, range.start, s),
     };
     if matches!(
         last_line.trim(),
         "Use `t3_feedback` only when the user asks you to send T3 feedback."
             | "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools."
-    ) && !LineMap::new(s).in_block_code(line_start)
+    ) && !map.in_code_or_quote(line_start)
     {
-        return Some(head.trim_end());
+        return Some(trim_end_offset(raw, range.start, head_end));
     }
     None
 }
@@ -709,13 +742,20 @@ struct Tag<'a> {
     is_open: bool,
 }
 
-/// The tags of injected blocks in `s`, in order, without those that a quotation only mentions.
-fn known_tags(s: &str) -> Vec<Tag<'_>> {
-    let bytes = s.as_bytes();
+/// The tags of injected blocks in `raw[range]`, in order, without those in code or quotes.
+fn known_tags<'a>(raw: &'a str, range: Range<usize>, map: &LineMap<'_>) -> Vec<Tag<'a>> {
+    let window = &raw[..range.end];
+    let bytes = window.as_bytes();
     let mut quotes = Quotes::default();
     let mut tags = Vec::new();
-    for start in (0..bytes.len()).filter(|at| bytes[*at] == b'<') {
-        let (name, end, is_open) = match (parse_close_tag(s, start), parse_open_tag(s, start)) {
+    for start in (range.start..range.end).filter(|at| bytes[*at] == b'<') {
+        if map.in_code_or_quote(start) {
+            continue;
+        }
+        let (name, end, is_open) = match (
+            parse_close_tag(window, start),
+            parse_open_tag(window, start),
+        ) {
             (Some((name, end)), _) => (name, end, false),
             (None, Some(open)) => match open.end {
                 Some(end) => (open.name, end, true),
@@ -735,37 +775,38 @@ fn known_tags(s: &str) -> Vec<Tag<'_>> {
     tags
 }
 
-/// The part of `s` that is surely outside the blocks removed before it (`Removed::Start`) or after it.
-///
-/// A known tag that is left may belong to such a block, paired or not, for a block can hold any text and
-/// its own tags too. So only what lies beyond the last close, or before the first opening, is the user's.
-/// With blocks removed on both sides nothing tells which it is.
-fn undisputed(s: &str, removed: Removed) -> Option<&str> {
-    let tags = known_tags(s);
+/// The part of `raw[range]` that is surely outside the blocks removed before it (`Removed::Start`) or after it.
+fn undisputed(
+    raw: &str,
+    range: Range<usize>,
+    removed: Removed,
+    map: &LineMap<'_>,
+) -> Option<Range<usize>> {
+    let tags = known_tags(raw, range.clone(), map);
     if tags.is_empty() {
-        return Some(s);
+        return Some(range);
     }
     let mut openings = tags.iter().filter(|tag| tag.is_open).map(|tag| tag.start);
     let mut closes = tags.iter().filter(|tag| !tag.is_open).map(|tag| tag.end);
     let (from, to) = match removed {
-        Removed::None => return Some(s),
+        Removed::None => return Some(range),
         Removed::Start => {
-            let from = closes.next_back().unwrap_or(0);
+            let from = closes.next_back().unwrap_or(range.start);
             let to = openings.find(|at| *at >= from);
-            (from, to.unwrap_or(s.len()))
+            (from, to.unwrap_or(range.end))
         }
         Removed::End => {
-            let to = openings.next().unwrap_or(s.len());
+            let to = openings.next().unwrap_or(range.end);
             let from = closes.rfind(|end| *end <= to);
-            (from.unwrap_or(0), to)
+            (from.unwrap_or(range.start), to)
         }
         Removed::Both => return None,
     };
-    Some(s[from..to].trim())
+    Some(trim_range_for_title(raw, from..to))
 }
 
 /// The balanced end of a block. A first close alone may belong to a block inside a cut one.
-fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
+fn find_close(raw: &str, open: &OpenTag<'_>, end: usize, map: &LineMap<'_>) -> Option<BlockSpan> {
     let body_start = open.end?;
     if open.self_closing {
         return Some(BlockSpan {
@@ -774,16 +815,17 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
             end: body_start,
         });
     }
-    let bytes = s.as_bytes();
+    let window = &raw[..end];
+    let bytes = window.as_bytes();
     let mut depth: usize = 1;
     let mut quotes = Quotes::default();
     let mut i = body_start;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
+    while i < end {
+        if bytes[i] != b'<' || map.in_code_or_explicit_quote(i) {
             i += 1;
             continue;
         }
-        if let Some((name, close_end)) = parse_close_tag(s, i)
+        if let Some((name, close_end)) = parse_close_tag(window, i)
             && name == open.name
             && !quotes.hold(bytes, i, close_end)
         {
@@ -798,7 +840,7 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
             i = close_end;
             continue;
         }
-        if let Some(nested) = parse_open_tag(s, i)
+        if let Some(nested) = parse_open_tag(window, i)
             && nested.name == open.name
             && let Some(nested_end) = nested.end
             && !quotes.hold(bytes, i, nested_end)
@@ -823,21 +865,26 @@ struct TrailingBlock<'a> {
     balanced: bool,
 }
 
-fn strip_trailing_block(s: &str) -> Option<&str> {
-    let block = parse_trailing_block(s)?;
+fn strip_trailing_block(raw: &str, range: Range<usize>, map: &LineMap<'_>) -> Option<usize> {
+    let block = parse_trailing_block(raw, range, map)?;
     block
         .boundary
         .allows_title_strip()
-        .then(|| s[..block.open_start].trim_end())
+        .then_some(block.open_start)
 }
 
-fn parse_trailing_block(s: &str) -> Option<TrailingBlock<'_>> {
-    let bytes = s.as_bytes();
-    if bytes.last() != Some(&b'>') {
+fn parse_trailing_block<'a>(
+    raw: &'a str,
+    range: Range<usize>,
+    map: &LineMap<'_>,
+) -> Option<TrailingBlock<'a>> {
+    let window = &raw[..range.end];
+    let bytes = window.as_bytes();
+    if range.is_empty() || bytes.last() != Some(&b'>') {
         return None;
     }
-    let mut i = bytes.len() - 1;
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+    let mut i = range.end - 1;
+    while i > range.start && bytes[i - 1].is_ascii_whitespace() {
         i -= 1;
     }
     let name_end = i;
@@ -845,50 +892,49 @@ fn parse_trailing_block(s: &str) -> Option<TrailingBlock<'_>> {
         .iter()
         .find_map(|&full| {
             let start = name_end.checked_sub(full.len())?;
-            (start >= 2
+            (start >= range.start + 2
                 && &bytes[start - 2..start] == b"</"
                 && &bytes[start..name_end] == full.as_bytes())
             .then_some(start)
         })
         .unwrap_or_else(|| {
-            while i > 0 && is_tag_name_byte(bytes[i - 1]) {
+            while i > range.start && is_tag_name_byte(bytes[i - 1]) {
                 i -= 1;
             }
             i
         });
-    if name_start < 2
+    if name_start < range.start + 2
         || name_start == name_end
         || bytes[name_start - 1] != b'/'
         || bytes[name_start - 2] != b'<'
     {
         return None;
     }
-    let name = &s[name_start..name_end];
+    let name = &window[name_start..name_end];
     if !matches!(known_tag(name), Some(TagKind::Drop)) {
         return None;
     }
     let close_start = name_start - 2;
-    let map = LineMap::new(s);
-    if map.in_block_code(close_start) {
+    if map.in_code_or_quote(close_start) {
         return None;
     }
     let mut depth: usize = 1;
     let mut quotes = Quotes::default();
     let mut earliest = None;
     let mut pos = close_start;
-    while pos > 0 {
+    while pos > range.start {
         pos -= 1;
-        if bytes[pos] != b'<' || map.in_block_code(pos) {
+        if bytes[pos] != b'<' || map.in_code_or_quote(pos) {
             continue;
         }
-        if let Some((close_name, close_end)) = parse_close_tag(s, pos)
+        if let Some((close_name, close_end)) = parse_close_tag(window, pos)
             && close_name == name
             && !quotes.hold(bytes, pos, close_end)
         {
             depth += 1;
             continue;
         }
-        if let Some(open) = parse_open_tag(s, pos)
+        if let Some(open) = parse_open_tag(window, pos)
             && open.name == name
             && !open.self_closing
             && let Some(end) = open.end
