@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Owner-only `UpdateService` control handlers, durable state persistence in SQLite `meta`,
-//! post-commit intent dispatch, candidate-identity background auto-staging, cryptographically
-//! verified desktop handoff claims, and daemon activation handoff to `updater::activate`.
+//! Owner-only `UpdateService` handlers, saved update state, background staging and the handoff to `updater::activate`.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use akort_daemon_kernel::event_scope::UPDATE_STATUS_KIND;
@@ -19,18 +17,11 @@ use crate::error::{DaemonError, Rejection, issue, revision_conflict};
 use crate::storage::{self, Tx};
 use crate::updater::activate::{self, ActivationPlan};
 use crate::updater::manifest::{
-    MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
-    current_target, parse_verifying_key, validate_safe_version, validate_update_url,
-    verify_manifest_with,
+    KNOWN_TARGETS, MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, current_target,
+    parse_verifying_key, release_public_key, updates_supported, validate_safe_version,
+    validate_update_url, verify_manifest_with,
 };
 
-pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
-pub const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
-pub const DESKTOP_HANDOFF_CONSUMED_FILE: &str = ".desktop-handoff.consumed";
-pub const DESKTOP_HANDOFF_CLAIM_PREFIX: &str = ".desktop-handoff.claim.";
-pub const DESKTOP_HANDOFF_FAILED_FILE: &str = ".desktop-handoff.failed";
-const MAX_CONSUMED_HANDOFF_IDS: usize = 64;
-pub const DESKTOP_HANDOFF_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_STABLE_MANIFEST_URL: &str =
     "https://github.com/akort-org/akort/releases/latest/download/release-manifest.json";
 pub const DEFAULT_BETA_MANIFEST_URL: &str =
@@ -41,25 +32,6 @@ pub const MAX_DRAIN_GRACE_SECS: u32 = 3600;
 const UPDATER_STATE_META_KEY: &str = "updater.state.v1";
 const UPDATE_REF_KIND: &str = "update";
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Verified handoff record written post-commit on desktop-only `ApplyUpdate` and exclusively
-/// claimed by the desktop supervisor with zero daemon disruption.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesktopHandoffRecord {
-    pub schema_version: u32,
-    pub update_id: String,
-    pub version: String,
-    pub source_sha: String,
-    pub min_schema_version: u32,
-    pub target: String,
-    pub sha256: String,
-    pub size_bytes: u64,
-    pub artifact_path: PathBuf,
-    pub requested_at_ms: i64,
-    pub daemon_disruption: bool,
-    /// Original Ed25519-signed `release-manifest.json` anchoring consumption to the release key.
-    pub signed_manifest_json: String,
-}
 
 /// Durable committed daemon activation intent (carrying verified artifact identity and owner drain settings).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,17 +47,6 @@ pub struct PendingDaemonActivation {
     pub grace_secs: u32,
     pub requested_at_ms: i64,
     pub signed_manifest_json: String,
-}
-
-/// Verification inputs for authenticating a desktop handoff record against the release key
-/// and the installed desktop's version floor.
-#[derive(Debug, Clone)]
-pub struct DesktopHandoffVerifyOptions<'a> {
-    pub public_key_b64url: &'a str,
-    pub current_desktop_version: &'a str,
-    pub current_schema_version: u32,
-    pub target: &'a str,
-    pub allow_http_loopback: bool,
 }
 
 /// Optional per-`state_dir` runtime overrides for deterministic verification tests.
@@ -130,8 +91,7 @@ pub fn install_runtime_overrides(
     UpdaterOverrideGuard { key }
 }
 
-/// Waits for all committed post-commit dispatches (handoff publish, cancel cleanup, background arm)
-/// for `state_dir` to finish.
+/// Waits for all post-commit work (cancel cleanup, background arm) for `state_dir` to finish.
 pub async fn wait_for_post_commit(state_dir: &Path) {
     loop {
         let waiters: Vec<watch::Receiver<bool>> = {
@@ -276,7 +236,33 @@ pub fn record_daemon_activation_outcome(
     Ok(true)
 }
 
-/// Whether a scheduled background check should run now: enabled, provisioned, due, and no update in flight.
+/// Whether this build can check by itself; each reason it cannot is logged once per process.
+fn auto_check_possible(overrides: &UpdaterRuntimeOverrides) -> bool {
+    static TARGET_UNSUPPORTED: Once = Once::new();
+    static KEY_MISSING: Once = Once::new();
+    if !updates_supported_for(overrides) {
+        TARGET_UNSUPPORTED.call_once(|| {
+            tracing::warn!(
+                code = "update_target_unsupported",
+                "this build does not update itself; background update checks are off"
+            );
+        });
+        return false;
+    }
+    if let Err(error) = parse_verifying_key(public_key_for(overrides)) {
+        KEY_MISSING.call_once(|| {
+            tracing::warn!(
+                code = "update_key_missing",
+                %error,
+                "no usable release key; background update checks are off"
+            );
+        });
+        return false;
+    }
+    true
+}
+
+/// Whether a scheduled background check should run now: enabled, supported, provisioned, due, and no update in flight.
 pub fn should_run_auto_check(
     state_dir: &Path,
     sql: &Connection,
@@ -286,12 +272,7 @@ pub fn should_run_auto_check(
     if interval_secs == 0 {
         return Ok(false);
     }
-    let overrides = effective_overrides(state_dir);
-    let key = overrides
-        .public_key_b64url
-        .as_deref()
-        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
-    if key.is_empty() || parse_verifying_key(key).is_err() {
+    if !auto_check_possible(&effective_overrides(state_dir)) {
         return Ok(false);
     }
     let state = read_persisted_state(sql)?;
@@ -318,9 +299,6 @@ fn install_needs_files(
     sql: &Connection,
     state: &PersistedUpdateState,
 ) -> Result<bool, DaemonError> {
-    if state.pending_desktop_handoff.is_some() {
-        return Ok(true);
-    }
     let Some(pending) = &state.pending_daemon_activation else {
         return Ok(false);
     };
@@ -458,6 +436,31 @@ pub fn current_target_for(overrides: &UpdaterRuntimeOverrides) -> Result<String,
     }
 }
 
+/// The release key candidates are verified against.
+#[doc(hidden)]
+pub fn public_key_for(overrides: &UpdaterRuntimeOverrides) -> &str {
+    overrides
+        .public_key_b64url
+        .as_deref()
+        .unwrap_or(release_public_key())
+}
+
+fn updates_supported_for(overrides: &UpdaterRuntimeOverrides) -> bool {
+    match &overrides.current_target {
+        Some(target) => KNOWN_TARGETS.contains(&target.as_str()),
+        None => updates_supported(),
+    }
+}
+
+/// Refuses a check, download or Install on a host that releases ship nothing for.
+#[doc(hidden)]
+pub fn refuse_unsupported_host(overrides: &UpdaterRuntimeOverrides) -> Result<(), Rejection> {
+    if updates_supported_for(overrides) {
+        return Ok(());
+    }
+    Err(issue(IssueCode::GateBlocked).with_reason("This build does not update itself."))
+}
+
 #[doc(hidden)]
 pub fn recheck_candidate_policy(
     candidate: &PersistedCandidate,
@@ -487,12 +490,8 @@ pub fn recheck_candidate_policy(
         )));
     }
     validate_update_url(&candidate.url, overrides.allow_http_loopback)?;
-    let pubkey = overrides
-        .public_key_b64url
-        .as_deref()
-        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
     let verify_opts = ManifestVerifyOptions {
-        public_key_b64url: pubkey,
+        public_key_b64url: public_key_for(overrides),
         current_version: current_version_for(overrides),
         current_schema_version: schema_version,
         target: &expected_target,
@@ -524,7 +523,6 @@ pub use saved_state::{check_saved_state, read_committed_state_from_path};
 pub mod test_support;
 
 mod commands;
-mod handoff;
 mod persisted;
 mod runtime;
 #[cfg(test)]
@@ -533,32 +531,14 @@ mod tests;
 pub use commands::{
     apply_update, cancel_update, check_for_update, set_update_policy, stage_update,
 };
-#[cfg(any(test, feature = "test-support"))]
-use handoff::DesktopHandoffFailure;
-use handoff::read_consumed_handoff_ids_locked;
-pub use handoff::{
-    DesktopHandoffClaim, ReconciledHandoff, acquire_desktop_handoff_lock, claim_desktop_handoff,
-    claim_desktop_handoff_with, complete_desktop_handoff_if_installed, handoff_artifacts_present,
-    read_desktop_handoff, read_desktop_handoff_with, read_handoff_marker_locked,
-    recover_pending_desktop_handoff_locked, remove_handoff_file_locked,
-    try_acquire_desktop_handoff_lock,
-};
-#[cfg(test)]
-use handoff::{HandoffClaim, parse_expected_handoff, sweep_handoff_claims_locked};
 pub use persisted::{
-    ActivationClaim, CandidateIdentity, PendingUpdateReceipt, PersistedCandidate, PersistedPolicy,
-    PersistedProgress, PersistedUpdateState, activation_still_current,
-    settle_pending_update_receipt,
-};
-use persisted::{
-    desktop_handoff_path, pending_update_receipt, settle_dropped_desktop_receipt,
-    verify_desktop_handoff_record_sync,
+    ActivationClaim, CandidateIdentity, PersistedCandidate, PersistedPolicy, PersistedProgress,
+    PersistedUpdateState, activation_still_current,
 };
 pub use runtime::{
     ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind,
     CompletedBackgroundStage, PendingDispatchGuard, PostCommitArm, PostCommitJob, RuntimeInner,
     UpdaterRuntime, cancel_active_stage, clear_error_overlay, effective_overrides,
-    publish_desktop_handoff, record_handoff_publish_error, record_runtime_error, runtime_for,
-    stage_policy_for, try_begin_stage, wait_for_shutdown,
+    record_runtime_error, runtime_for, stage_policy_for, try_begin_stage, wait_for_shutdown,
 };
 use runtime::{clear_runtime_stage_state, idle_stage_mark, registry, runtime_for_key, runtime_key};

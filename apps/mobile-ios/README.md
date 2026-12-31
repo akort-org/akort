@@ -5,7 +5,11 @@ Native SwiftUI mobile command center for Akort, targeting iOS 18+ and consuming 
 ## Layout
 
 - `Project.yml` — XcodeGen project definition (`Akort` app, `AkortMobileFFI` static library target, `AkortUITests`).
+- `ExportOptions.plist` — App Store Connect manual-signing export template (team ID and profile name filled at build time).
 - `Package.swift` — SwiftPM manifest for syntax checks and non-simulator builds.
+- `Akort/Assets.xcassets/` — Universal single-size `AppIcon` asset catalog rendered from `brand/app-icon.svg`.
+- `Akort/Akort.entitlements` — Push notification entitlement (`aps-environment`, `development` for Debug, `production` for Release).
+- `Akort/PrivacyInfo.xcprivacy` — App privacy manifest declaring `UserDefaults` (`CA92.1`) usage.
 - `Akort/Theme/AkortTokens.swift` — 7-level OLED color ladder, typography, HIG dimensions, 7 agent states + `Reconnecting` overlay badge, and the Pin Block vector mark.
 - `Akort/Bridge/AkortBridge.swift` — Swift protocol and `@MainActor` `AkortMobileStore` wrapping `AkortMobileFFI` (`BackendMode`, `RecoveryBatch` revision-ordered projection, `AccountLifecycleStatus`, `FallbackPolicy`, `FailbackPolicy`, offline outbox).
 - `Akort/AkortApp.swift` — Entry point and 4-tab root (`Missions · Tree · Needs you · Settings`).
@@ -39,15 +43,16 @@ xcodebuild test \
 
 ## Backend Modes and Environment Variables
 
-`AKORT_BACKEND_MODE` selects the client backend:
+The default backend is a paired host (`paired`). `AKORT_BACKEND_MODE` selects the client backend:
 
-- `shadow` (default) — deterministic in-memory Shadow client for UI tests and local work.
-- `grpc` — gRPC fixture parity runs; requires `AKORT_GRPC_ENDPOINT`. Falls back to Shadow when the endpoint is unset.
-- `paired` — paired-host mode backed by `FfiAkortMobileClient.connectPaired`; falls back to Shadow when no local host store is available.
+- `paired` (default) — paired-host mode backed by `FfiAkortMobileClient.connectPaired`.
+- `grpc` — gRPC fixture parity runs; requires `AKORT_GRPC_ENDPOINT`.
+- `shadow` — deterministic in-memory Shadow client for `DEBUG` UI tests and local work only, enabled via `--akort-shadow-dev` or `AKORT_MOBILE_SHADOW_DEV=1` (configured on the `Akort` test scheme).
 
 Supported environment variables:
 
-- `AKORT_BACKEND_MODE` — `shadow` | `grpc` | `paired`.
+- `AKORT_BACKEND_MODE` — `paired` (default) | `grpc`.
+- `AKORT_MOBILE_SHADOW_DEV` — `1` | `true` | `yes` in `DEBUG` builds to launch against the in-memory Shadow client.
 - `AKORT_GRPC_ENDPOINT` — gRPC endpoint used when `AKORT_BACKEND_MODE=grpc`.
 - `AKORT_ENVIRONMENT_ID` — environment id (default `env-studio`; fallback initial env id in paired mode).
 - `AKORT_PRINCIPAL_ID` — principal id (default `principal-ios`).

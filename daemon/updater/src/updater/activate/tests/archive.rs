@@ -1,10 +1,18 @@
-//! Archive extraction tests for tar.gz, zip, and bare native daemon binaries.
+//! Archive extraction tests: all five binaries from tar.gz and zip, or nothing.
 
 #[cfg(unix)]
 use std::io::Write;
 
 use super::*;
 
+#[cfg(unix)]
+struct TarEntry<'a> {
+    name: &'a str,
+    typeflag: u8,
+    data: &'a [u8],
+}
+
+#[cfg(unix)]
 fn tar_archive(entries: &[TarEntry<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     for entry in entries {
@@ -82,55 +90,163 @@ fn stored_zip(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     out
 }
 
-fn extract(label: &str, artifact: &[u8]) -> Result<Vec<u8>, DaemonError> {
-    let dir = TempDir::new(label);
-    let source = dir.0.join("artifact.bin");
-    std::fs::write(&source, artifact).expect("artifact");
-    let dest = dir.0.join("akortd.candidate");
-    let extracted =
-        extract_daemon_binary(&source, &dest).map(|()| std::fs::read(&dest).expect("read"));
-    if extracted.is_err() {
-        assert!(!dest.exists(), "a failed extraction leaves nothing behind");
-    }
-    extracted
-}
-
 fn member(name: &str) -> String {
     format!("akort-2.0.0-x86_64/{name}")
 }
 
+/// Each binary's archive path and new contents, in bundle order.
+fn release() -> Vec<(String, Vec<u8>)> {
+    BUNDLE_BINARIES
+        .iter()
+        .map(|name| (member(name), new_binary(name)))
+        .collect()
+}
+
+fn zip_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let entries: Vec<(&str, &[u8], u32)> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice(), 0o100_755))
+        .collect();
+    stored_zip(&entries)
+}
+
+/// A whole release as a stored zip, which every platform reads without a helper program.
+pub(super) fn bundle_zip() -> Vec<u8> {
+    zip_of(&release())
+}
+
+#[cfg(unix)]
+fn tar_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let entries: Vec<TarEntry<'_>> = files
+        .iter()
+        .map(|(name, data)| TarEntry {
+            name,
+            typeflag: b'0',
+            data,
+        })
+        .collect();
+    gzip(&tar_archive(&entries))
+}
+
+fn extract(label: &str, artifact: &[u8]) -> Result<Vec<Vec<u8>>, DaemonError> {
+    let dir = TempDir::new(label);
+    let source = dir.0.join("artifact.bin");
+    std::fs::write(&source, artifact).expect("artifact");
+    let dests = BUNDLE_BINARIES.map(|name| dir.0.join(format!("{name}.candidate")));
+    let extracted = extract_bundle(&source, &dests);
+    if extracted.is_err() {
+        assert!(
+            dests.iter().all(|dest| !dest.exists()),
+            "a failed extraction leaves nothing behind"
+        );
+    }
+    extracted.map(|()| {
+        dests
+            .iter()
+            .map(|dest| std::fs::read(dest).expect("read"))
+            .collect()
+    })
+}
+
+fn all_new() -> Vec<Vec<u8>> {
+    BUNDLE_BINARIES
+        .iter()
+        .map(|name| new_binary(name))
+        .collect()
+}
+
+fn assert_refused(label: &str, artifact: &[u8], reason: &str) {
+    match extract(label, artifact) {
+        Err(DaemonError::QuarantineRejected(error)) => {
+            assert!(error.contains(reason), "{label}: {error}")
+        }
+        other => panic!("{label}: expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_release_zip_yields_all_five_binaries_and_ignores_other_files() {
+    let mut files = release();
+    files.insert(0, (member("README.md"), b"read me".to_vec()));
+    assert_eq!(
+        extract("zip-ok", &zip_of(&files)).expect("extract"),
+        all_new()
+    );
+}
+
+#[test]
+fn a_zip_with_a_missing_duplicate_or_unsafe_member_is_refused() {
+    for (index, name) in BUNDLE_BINARIES.iter().enumerate() {
+        let mut files = release();
+        files.remove(index);
+        assert_refused("zip-missing", &zip_of(&files), &format!("has no {name}"));
+        let mut files = release();
+        files.push(files[index].clone());
+        assert_refused(
+            "zip-twice",
+            &zip_of(&files),
+            &format!("more than one {name}"),
+        );
+    }
+    let mut files = release();
+    files[4].0 = format!("../{DAEMON_BINARY_NAME}");
+    assert_refused("zip-traversal", &zip_of(&files), "is unsafe");
+
+    let files = release();
+    let mut entries: Vec<(&str, &[u8], u32)> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice(), 0o100_755))
+        .collect();
+    entries[3] = (&files[3].0, b"/usr/bin/evil", 0o120_777);
+    assert_refused("zip-link", &stored_zip(&entries), "is not a regular file");
+}
+
+#[test]
+fn corrupt_and_foreign_artifacts_are_refused() {
+    let mut corrupt = bundle_zip();
+    let at = corrupt
+        .windows(NEW_BINARY.len())
+        .position(|window| window == NEW_BINARY)
+        .expect("member data");
+    corrupt[at + 12] ^= 0xff;
+    assert_refused("zip-crc", &corrupt, "does not match its size and CRC-32");
+    assert_refused(
+        "garbage",
+        b"not a binary at all",
+        "is not a release archive",
+    );
+    assert_refused("bare", NEW_BINARY, "is not a release archive");
+    let mut nested = release();
+    nested[0].1 = b"PK\x03\x04 an archive".to_vec();
+    assert_refused("nested", &zip_of(&nested), "is not a native executable");
+}
+
 #[cfg(unix)]
 #[test]
-fn a_release_tarball_yields_only_its_daemon_binary() {
-    let daemon = member(DAEMON_BINARY_NAME);
-    let tar = tar_archive(&[
-        TarEntry {
-            name: "akort-2.0.0-x86_64/",
-            typeflag: b'5',
-            data: b"",
-        },
-        TarEntry {
-            name: &member("akort-mcp-bridge"),
-            typeflag: b'0',
-            data: b"#!/bin/sh\necho bridge\n",
-        },
-        TarEntry {
-            name: &daemon,
-            typeflag: b'0',
-            data: NEW_BINARY,
-        },
-    ]);
-    assert_eq!(extract("tar-ok", &gzip(&tar)).expect("extract"), NEW_BINARY);
+fn a_release_tarball_yields_all_five_binaries() {
+    assert_eq!(
+        extract("tar-ok", &tar_of(&release())).expect("extract"),
+        all_new()
+    );
+}
+
+/// Packs the five binaries, each filled up to `padding` more bytes, with the platform's archiver.
+#[cfg(unix)]
+fn staged_release(dir: &TempDir, padding: usize) {
+    let stage = dir.0.join("akort-2.0.0-x86_64");
+    std::fs::create_dir_all(&stage).expect("stage");
+    for name in BUNDLE_BINARIES {
+        let mut data = new_binary(name);
+        data.resize(data.len() + padding, b'#');
+        std::fs::write(stage.join(name), data).expect("member");
+    }
 }
 
 #[cfg(unix)]
 #[test]
 fn a_real_tar_czf_release_archive_extracts() {
     let dir = TempDir::new("tar-real");
-    let stage = dir.0.join("akort-2.0.0-x86_64");
-    std::fs::create_dir_all(&stage).expect("stage");
-    std::fs::write(stage.join(DAEMON_BINARY_NAME), NEW_BINARY).expect("daemon");
-    std::fs::write(stage.join("akort-desktop"), b"#!/bin/sh\n").expect("desktop");
+    staged_release(&dir, 0);
     let archive = dir.0.join("release.tar.gz");
     let status = std::process::Command::new("tar")
         .arg("-C")
@@ -142,105 +258,46 @@ fn a_real_tar_czf_release_archive_extracts() {
         .expect("tar");
     assert!(status.success());
     let bytes = std::fs::read(&archive).expect("archive");
-    assert_eq!(
-        extract("tar-real-out", &bytes).expect("extract"),
-        NEW_BINARY
-    );
+    assert_eq!(extract("tar-real-out", &bytes).expect("extract"), all_new());
 }
 
 #[cfg(unix)]
 #[test]
-fn unsafe_release_tarballs_fail_closed() {
-    let daemon = member(DAEMON_BINARY_NAME);
-    let traversal = format!("../{DAEMON_BINARY_NAME}");
-    let absolute = format!("/{DAEMON_BINARY_NAME}");
-    let desktop = member("akort-desktop");
-    let cases: [Vec<TarEntry<'_>>; 5] = [
-        vec![TarEntry {
-            name: &daemon,
-            typeflag: b'2',
-            data: b"",
-        }],
-        vec![TarEntry {
-            name: &traversal,
-            typeflag: b'0',
-            data: NEW_BINARY,
-        }],
-        vec![TarEntry {
-            name: &absolute,
-            typeflag: b'0',
-            data: NEW_BINARY,
-        }],
-        vec![
-            TarEntry {
-                name: &daemon,
-                typeflag: b'0',
-                data: NEW_BINARY,
-            },
-            TarEntry {
-                name: &daemon,
-                typeflag: b'0',
-                data: NEW_BINARY,
-            },
-        ],
-        vec![TarEntry {
-            name: &desktop,
-            typeflag: b'0',
-            data: NEW_BINARY,
-        }],
-    ];
-    for (i, entries) in cases.iter().enumerate() {
-        let result = extract(&format!("tar-bad-{i}"), &gzip(&tar_archive(entries)));
-        assert!(
-            matches!(result, Err(DaemonError::QuarantineRejected(_))),
-            "case {i}: {result:?}"
+fn unsafe_or_incomplete_release_tarballs_are_refused() {
+    for (index, name) in BUNDLE_BINARIES.iter().enumerate() {
+        let mut files = release();
+        files.remove(index);
+        assert_refused("tar-missing", &tar_of(&files), &format!("has no {name}"));
+        let mut files = release();
+        files.push(files[index].clone());
+        assert_refused(
+            "tar-twice",
+            &tar_of(&files),
+            &format!("more than one {name}"),
         );
     }
-    let nested = tar_archive(&[TarEntry {
-        name: &daemon,
-        typeflag: b'0',
-        data: &gzip(b"inner"),
+    for path in [
+        format!("../{DAEMON_BINARY_NAME}"),
+        format!("/{DAEMON_BINARY_NAME}"),
+    ] {
+        let mut files = release();
+        files[4].0 = path;
+        assert_refused("tar-path", &tar_of(&files), "is unsafe");
+    }
+    let link = member(DAEMON_BINARY_NAME);
+    let symlink = tar_archive(&[TarEntry {
+        name: &link,
+        typeflag: b'2',
+        data: b"",
     }]);
-    assert!(extract("tar-archive-member", &gzip(&nested)).is_err());
-}
-
-#[test]
-fn a_release_zip_yields_its_daemon_binary_and_rejects_symlinks_and_garbage() {
-    let daemon = member(DAEMON_BINARY_NAME);
-    let zip = stored_zip(&[
-        (&member("akort-desktop"), b"MZ desktop", 0o100_755),
-        (&daemon, NEW_BINARY, 0o100_755),
-    ]);
-    assert_eq!(extract("zip-ok", &zip).expect("extract"), NEW_BINARY);
-    let symlink = stored_zip(&[(&daemon, b"/usr/bin/evil", 0o120_777)]);
-    assert!(matches!(
-        extract("zip-link", &symlink),
-        Err(DaemonError::QuarantineRejected(_))
-    ));
-    let traversal = stored_zip(&[(&format!("../{DAEMON_BINARY_NAME}"), NEW_BINARY, 0o100_755)]);
-    assert!(extract("zip-traversal", &traversal).is_err());
-    let mut corrupt = zip.clone();
-    let at = corrupt
-        .windows(NEW_BINARY.len())
-        .position(|window| window == NEW_BINARY)
-        .expect("member data");
-    corrupt[at + 12] ^= 0xff;
-    assert!(
-        extract("zip-crc", &corrupt).is_err(),
-        "a CRC mismatch fails closed"
-    );
-    assert!(extract("garbage", b"not a binary at all").is_err());
-    assert_eq!(extract("native", NEW_BINARY).expect("native"), NEW_BINARY);
+    assert_refused("tar-link", &gzip(&symlink), "is not a regular file");
 }
 
 #[cfg(unix)]
 #[test]
 fn a_deflated_release_zip_extracts_through_the_unzipper() {
     let dir = TempDir::new("zip-deflate");
-    let stage = dir.0.join("akort-2.0.0-x86_64");
-    std::fs::create_dir_all(&stage).expect("stage");
-    let big: Vec<u8> = NEW_BINARY.iter().chain(&[b'#'; 4096]).copied().collect();
-    std::fs::write(stage.join(DAEMON_BINARY_NAME), &big).expect("daemon");
+    staged_release(&dir, 4096);
     let archive = dir.0.join("release.zip");
     let Ok(status) = std::process::Command::new("zip")
         .current_dir(&dir.0)
@@ -254,25 +311,30 @@ fn a_deflated_release_zip_extracts_through_the_unzipper() {
     };
     assert!(status.success());
     let bytes = std::fs::read(&archive).expect("archive");
-    assert_eq!(extract("zip-deflate-out", &bytes).expect("extract"), big);
+    let expected: Vec<Vec<u8>> = all_new()
+        .into_iter()
+        .map(|mut data| {
+            data.resize(data.len() + 4096, b'#');
+            data
+        })
+        .collect();
+    assert_eq!(
+        extract("zip-deflate-out", &bytes).expect("extract"),
+        expected
+    );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_activation_installs_the_binary_from_a_release_tarball() {
-    let tar = tar_archive(&[TarEntry {
-        name: &member(DAEMON_BINARY_NAME),
-        typeflag: b'0',
-        data: NEW_BINARY,
-    }]);
-    let fx = fixture_with_artifact("tarball-activation", &gzip(&tar));
+async fn an_activation_installs_all_binaries_from_a_release_tarball() {
+    let fx = fixture_with_artifact("tarball-activation", &tar_of(&release()));
     let runtime = FakeRuntime::new(&fx.binary);
     run_activation(&fx.plan, &runtime)
         .await
         .expect("activation");
-    assert_eq!(std::fs::read(&fx.binary).expect("binary"), NEW_BINARY);
-    assert_eq!(
-        std::fs::read(prev_binary_path(&fx.binary).expect("prev")).expect("prev"),
-        OLD_BINARY
-    );
+    fx.assert_all_new();
+    assert_eq!(fx.journal().phase, BundlePhase::Swapping);
+    recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot");
+    fx.assert_all_new();
+    assert_eq!(fx.extra_files(), Vec::<String>::new());
 }

@@ -29,14 +29,16 @@ use akort_daemon_runtime::fixture::at;
 use akort_daemon_supervisor::pr_poller::{forge_credential_status, provision_forge_tokens};
 use akort_daemon_supervisor::update_check::{run_auto_check_once, spawn_auto_check};
 use akort_daemon_updater::updater::activate::{
-    ActivationFaultPoint, ActivationPlan, ActivationRuntimeHooks, BootRecovery, BootRecoveryHooks,
-    FaultAction, HookFuture, PRE_UPDATE_DB_FILE, PREFLIGHT_UPDATE_ID_ARG, UPDATE_LOCK_FILE,
-    UPDATE_LOCK_GUARD_FILE, UPDATE_RESUME_HANDOFF_FILE, UpdateLaunchAction, UpdateLockPhase,
-    UpdateLockState, UpdateResumeHandoff, acquire_update_lock, check_update_lock_for_launch,
-    install_activation_runtime, is_activation_locked, mark_handoff_agent_resumed,
-    read_resume_handoff, read_update_lock_state, recover_forward_after_commit,
-    recover_interrupted_update_on_boot, resume_pending_handoff_after_rollback, run_activation,
-    spawn_candidate_preflight, write_resume_handoff,
+    ActivationFaultPoint, ActivationPlan, ActivationRuntimeHooks, BUNDLE_BINARIES, BootRecovery,
+    BootRecoveryHooks, BundleJournal, BundlePhase, DAEMON_BINARY_NAME, FaultAction, HookFuture,
+    INSTALL_IN_USE_LOCK_FILE, INSTALL_UPDATE_LOCK_FILE, InstallFence, PRE_UPDATE_DB_FILE,
+    PREFLIGHT_UPDATE_ID_ARG, UPDATE_LOCK_FILE, UPDATE_LOCK_GUARD_FILE, UPDATE_RESUME_HANDOFF_FILE,
+    UpdateLaunchAction, UpdateLockPhase, UpdateLockState, UpdateResumeHandoff, acquire_update_lock,
+    check_update_lock_for_launch, install_activation_runtime, is_activation_locked,
+    mark_handoff_agent_resumed, read_install_journal, read_resume_handoff, read_update_lock_state,
+    recover_forward_after_commit, recover_interrupted_update_on_boot,
+    resume_pending_handoff_after_rollback, run_activation, spawn_candidate_preflight,
+    write_resume_handoff,
 };
 use akort_daemon_updater::updater::control::{
     DaemonActivationOutcome, UpdaterRuntimeOverrides, install_runtime_overrides,
@@ -59,16 +61,28 @@ use tokio::sync::Notify;
 
 #[path = "updater_rollback/archives.rs"]
 mod archives;
+#[path = "updater_rollback/bundle_crash.rs"]
+mod bundle_crash;
+#[path = "updater_rollback/bundle_shared_folder.rs"]
+mod bundle_shared_folder;
 #[path = "updater_rollback/fences.rs"]
 mod fences;
+#[path = "updater_rollback/handoff.rs"]
+mod handoff;
 #[path = "updater_rollback/hooks.rs"]
 mod hooks;
+#[path = "updater_rollback/marker.rs"]
+mod marker;
 #[path = "updater_rollback/predecessor.rs"]
 mod predecessor;
 #[path = "updater_rollback/recovery.rs"]
 mod recovery;
+#[path = "updater_rollback/refusals.rs"]
+mod refusals;
 #[path = "updater_rollback/rpc.rs"]
 mod rpc;
+#[path = "updater_rollback/serving.rs"]
+mod serving;
 #[path = "updater_rollback/support.rs"]
 mod support;
 #[path = "updater_rollback/undecodable_state.rs"]

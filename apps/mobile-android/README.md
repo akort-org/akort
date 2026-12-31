@@ -4,7 +4,9 @@ Native Jetpack Compose Material 3 mobile command center for Akort, targeting And
 
 ## Layout
 
-- `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts` — Gradle Kotlin DSL project configuration.
+- `gradlew`, `gradlew.bat`, `gradle/wrapper/` — Gradle 8.10.2 wrapper with verified `distributionSha256Sum`.
+- `gradle.properties`, `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts` — Gradle Kotlin DSL project configuration (`android.useAndroidX=true`).
+- `app/src/main/res/mipmap-anydpi-v26/` and `app/src/main/res/mipmap-*/` — Adaptive launcher icon and density mipmap PNGs generated from `brand/app-icon.svg`.
 - `app/src/main/java/dev/akort/theme/AkortTheme.kt` — 7-level OLED color ladder (dynamic color and tonal elevation overrides disabled), Material 3 dimensions (`48dp` targets, `96dp` top bar, `80dp` nav bar with `64×32 r16` `#222F4A` tint pill, `r16` `72dp` cards, `r28` composer/sheet, `152×56 r16` Extended FAB), 7 exact agent states + `Reconnecting` overlay badge, and Pin Block Canvas mark.
 - `app/src/main/java/dev/akort/bridge/AkortBridge.kt` — `StateFlow`-backed `AkortMobileViewModel` and `AkortMobileClient` wrapping `dev.akort.ffi` (`BackendMode`, `RecoveryBatch` revision-ordered banner projection, `AccountLifecycleStatus`, `FallbackChain`, `FailbackPolicy`, offline outbox).
 - `app/src/main/java/dev/akort/MainActivity.kt` — Root `Scaffold` with 4-destination Material 3 `NavigationBar` (`Missions · Tree · Needs you · Settings`) and Back stack order (IME → sheet → route).
@@ -12,21 +14,50 @@ Native Jetpack Compose Material 3 mobile command center for Akort, targeting And
 - `app/src/main/res/values/strings.xml` — Localized string resources.
 - `app/src/androidTest/java/dev/akort/` — `CommandCenterTest.kt` and `RoutingTest.kt`.
 
-## Generating UniFFI Kotlin Bindings and JNI Libraries
+## Building Debug and Release APKs
 
-Build per-ABI `cdylib` artifacts from the workspace root with `cargo-ndk` and generate Kotlin bindings into `app/src/main/java/dev/akort/ffi/` (kept out of handwritten screens):
+- **Debug:** native library compilation is opt-in so pure-JVM Gradle tasks work without an NDK:
+  ```bash
+  cd apps/mobile-android
+  ./gradlew assembleDebug -Pakort.buildRustJniLibs=true
+  ```
+- **Release:** `mergeReleaseJniLibFolders` always builds `libakort_mobile_ffi.so` for `akort.rustAbis` (default `arm64-v8a,x86_64`), and `ndk.abiFilters` restricts the APK to those exact ABIs. Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` from the environment and fails with a message naming any missing variable. Pass `-Pakort.versionCode=<int>` to override the default `versionCode` (`10000`).
+  ```bash
+  cd apps/mobile-android
+  ./gradlew assembleRelease -Pakort.versionCode=10001
+  ../../scripts/release/check-apk.sh app/build/outputs/apk/release/app-release.apk \
+    --cert-sha256 "$ANDROID_CERT_SHA256"
+  ```
+
+## Regenerating UniFFI Bindings
+
+`uniffi-bindgen --library` inspects symbols that stripped release builds remove, so regenerate committed bindings from a debug build of `akort-mobile-ffi`:
 
 ```bash
-RUSTUP_TOOLCHAIN=1.100.1 cargo ndk \
-  -t arm64-v8a \
-  -t x86_64 \
-  -o apps/mobile-android/app/src/main/jniLibs \
-  build --release -p akort-mobile-ffi
-
-RUSTUP_TOOLCHAIN=1.100.1 cargo run -p akort-mobile-ffi --bin uniffi-bindgen -- \
-  generate --library apps/mobile-android/app/src/main/jniLibs/arm64-v8a/libakort_mobile_ffi.so \
+cargo build -p akort-mobile-ffi
+cargo run -p akort-mobile-ffi --bin uniffi-bindgen -- \
+  generate --library target/debug/libakort_mobile_ffi.so \
   --language kotlin \
-  --out-dir apps/mobile-android/app/src/main/java
+  --config client/mobile-ffi/uniffi.toml \
+  --out-dir client/mobile-ffi/bindings/kotlin
+cargo run -p akort-mobile-ffi --bin uniffi-bindgen -- \
+  generate --library target/debug/libakort_mobile_ffi.so \
+  --language swift \
+  --config client/mobile-ffi/uniffi.toml \
+  --out-dir client/mobile-ffi/bindings/swift
+```
+
+## Regenerating Launcher Icons
+
+```bash
+for spec in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+  density="${spec%%:*}"
+  size="${spec##*:}"
+  rsvg-convert -w "$size" -h "$size" brand/app-icon.svg \
+    -o "apps/mobile-android/app/src/main/res/mipmap-${density}/ic_launcher.png"
+  cp "apps/mobile-android/app/src/main/res/mipmap-${density}/ic_launcher.png" \
+    "apps/mobile-android/app/src/main/res/mipmap-${density}/ic_launcher_round.png"
+done
 ```
 
 ## Running Instrumented Tests

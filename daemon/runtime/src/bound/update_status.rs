@@ -3,21 +3,15 @@ use akort_daemon_updater::updater::activate::{
     self, ActivationPlan, hook_registry, registry_key, run_activation,
 };
 use akort_daemon_updater::updater::control::{
-    ActivationClaim, CompletedBackgroundStage, DESKTOP_HANDOFF_FILE, DaemonActivationOutcome,
-    DesktopHandoffRecord, PendingDispatchGuard, PersistedCandidate, PersistedUpdateState,
-    PostCommitArm, PostCommitJob, ReconciledHandoff, acquire_desktop_handoff_lock,
-    activation_still_current, cancel_active_stage, clear_error_overlay, current_source_sha_for,
-    current_target_for, current_version_for, effective_overrides, handoff_artifacts_present,
-    ms_to_timestamp, publish_desktop_handoff, read_committed_state_from_path,
-    read_current_schema_version, read_handoff_marker_locked, read_persisted_state,
-    record_handoff_publish_error, record_runtime_error, recover_pending_desktop_handoff_locked,
-    remove_handoff_file_locked, runtime_for, settle_pending_update_receipt, stage_policy_for,
-    store_update_state, try_acquire_desktop_handoff_lock, try_begin_stage, update_ref,
-    wait_for_post_commit, wait_for_shutdown,
+    ActivationClaim, CompletedBackgroundStage, DaemonActivationOutcome, PendingDispatchGuard,
+    PersistedCandidate, PostCommitArm, PostCommitJob, activation_still_current,
+    cancel_active_stage, current_source_sha_for, current_target_for, current_version_for,
+    effective_overrides, ms_to_timestamp, public_key_for, read_committed_state_from_path,
+    read_current_schema_version, read_persisted_state, record_runtime_error, runtime_for,
+    stage_policy_for, try_begin_stage, wait_for_post_commit, wait_for_shutdown,
 };
 use akort_daemon_updater::updater::manifest::{
-    MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
-    verify_manifest_with,
+    MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, verify_manifest_with,
 };
 use akort_daemon_updater::updater::stage::{
     ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StageOutcome,
@@ -50,67 +44,6 @@ pub async fn begin_daemon_activation(
             DaemonError::Unsupported("no daemon activation runtime is installed".into())
         })?;
     run_activation(&plan, hooks.as_ref()).await
-}
-
-/// Settles `UpdatePhase::Applying` back to `Idle` once the desktop supervisor finishes swapping
-/// the UI binary for `update_id`, completing its `ApplyUpdate` receipt.
-pub async fn settle_desktop_handoff(
-    daemon: &AkortDaemon,
-    update_id: &str,
-) -> Result<bool, DaemonError> {
-    settle_desktop_apply(daemon, update_id, None).await
-}
-
-/// Settles a desktop apply the supervisor could not swap to `UpdatePhase::Failed`, failing its receipt.
-pub async fn settle_desktop_handoff_failed(
-    daemon: &AkortDaemon,
-    update_id: &str,
-    reason: &str,
-) -> Result<bool, DaemonError> {
-    settle_desktop_apply(daemon, update_id, Some(reason.to_owned())).await
-}
-
-async fn settle_desktop_apply(
-    daemon: &AkortDaemon,
-    update_id: &str,
-    failure: Option<String>,
-) -> Result<bool, DaemonError> {
-    let update_id = update_id.to_owned();
-    let state_dir = daemon.state_dir().to_path_buf();
-    let settled = daemon
-        .host(move |tx| {
-            let mut state =
-                read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
-            if state.active_update_id.as_deref() != Some(update_id.as_str())
-                || state.pending_target != Some(v1::UpdateApplyTarget::DesktopOnly as i32)
-            {
-                return Ok(false);
-            }
-            state.phase = if failure.is_some() {
-                v1::UpdatePhase::Failed as i32
-            } else {
-                v1::UpdatePhase::Idle as i32
-            };
-            state.active_update_id = None;
-            state.pending_target = None;
-            state.pending_desktop_handoff = None;
-            state.last_error = failure.clone();
-            state.revision += 1;
-            if let Some(receipt) = state.pending_desktop_receipt.take() {
-                let outcome = match failure {
-                    None => Ok(update_ref(tx.env, &update_id, state.revision)),
-                    Some(_) => Err(IssueCode::GateBlocked),
-                };
-                settle_pending_update_receipt(tx, receipt, state.revision, outcome);
-            }
-            store_update_state(tx, &state)?;
-            clear_error_overlay(&state_dir);
-            Ok(true)
-        })
-        .await
-        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?
-        .map_err(DaemonError::from)?;
-    Ok(settled)
 }
 
 /// Idempotently dispatches a committed daemon activation intent to `updater::activate::begin_daemon_activation`
@@ -150,12 +83,8 @@ pub async fn dispatch_pending_activation(
             ))
         })?;
         let target = current_target_for(&overrides)?;
-        let pubkey = overrides
-            .public_key_b64url
-            .as_deref()
-            .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
         let verify_opts = ManifestVerifyOptions {
-            public_key_b64url: pubkey,
+            public_key_b64url: public_key_for(&overrides),
             current_version: current_version_for(&overrides),
             current_schema_version: schema_version,
             target: &target,
@@ -304,55 +233,26 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
 
         // Acquiring `state_lock.read()` waits until `writer.command_checked` drops its write lock
         // strictly after `sql.commit()` (or rollback), then reads committed state from SQLite.
-        let db_path_for_read = db_path.clone();
         let committed_res = tokio::task::spawn_blocking(move || {
             let _barrier = state_lock.read();
             drop(_barrier);
-            read_committed_state_from_path(&db_path_for_read)
+            read_committed_state_from_path(&db_path)
         })
         .await;
 
         let committed = match committed_res {
             Ok(Ok(committed)) => committed,
-            Ok(Err(err)) => {
-                if let PostCommitJob::PublishDesktopHandoff {
-                    committed_rev,
-                    record,
-                } = job
-                {
-                    let dir = state_dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _lock = acquire_desktop_handoff_lock(&dir);
-                        record_handoff_publish_error(
-                            &dir,
-                            committed_rev,
-                            &record.update_id,
-                            format!(
-                                "post-commit desktop handoff read failed (will recover on read/claim): {err}"
-                            ),
-                        );
-                    })
-                    .await;
-                }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not read the saved update state; post-commit work skipped");
                 return;
             }
-            Err(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "reading the saved update state failed; post-commit work skipped");
+                return;
+            }
         };
 
         match job {
-            PostCommitJob::PublishDesktopHandoff {
-                committed_rev,
-                record,
-            } => {
-                if committed.revision < committed_rev {
-                    return;
-                }
-                let publish_dir = state_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    publish_desktop_handoff(&publish_dir, &db_path, committed_rev, &record);
-                })
-                .await;
-            }
             PostCommitJob::CleanupCancel {
                 committed_rev,
                 target_version,
@@ -382,34 +282,6 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
                         let _ = remove_staged_version(&state_dir, version);
                     }
                 }
-
-                let cleanup_dir = state_dir.clone();
-                let committed_handoff_id = committed.pending_desktop_handoff.map(|h| h.update_id);
-                let _ = tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
-                    let _lock = acquire_desktop_handoff_lock(&cleanup_dir)?;
-                    let updates_dir = cleanup_dir.join(UPDATES_DIR_NAME);
-                    // Cancelling everything owes no file a parse, so a corrupt one cannot survive.
-                    if target_version.is_none() && committed_handoff_id.is_none() {
-                        return remove_handoff_file_locked(&updates_dir, DESKTOP_HANDOFF_FILE);
-                    }
-                    let Some(rec) = read_handoff_marker_locked::<DesktopHandoffRecord>(
-                        &updates_dir,
-                        DESKTOP_HANDOFF_FILE,
-                    )?
-                    else {
-                        return Ok(());
-                    };
-                    let matches_committed_handoff =
-                        committed_handoff_id.as_deref() == Some(rec.update_id.as_str());
-                    let matches_cancel_target = target_version
-                        .as_deref()
-                        .is_none_or(|ver| rec.version == ver);
-                    if !matches_committed_handoff && matches_cancel_target {
-                        remove_handoff_file_locked(&updates_dir, DESKTOP_HANDOFF_FILE)?;
-                    }
-                    Ok(())
-                })
-                .await;
             }
             PostCommitJob::StartBackgroundStage {
                 committed_rev,
@@ -484,50 +356,12 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
     }
 }
 
-/// Reconciles the handoff only if its lock is free right now, so status never waits on a claimer.
-async fn reconcile_handoff_for_status(
-    daemon: &AkortDaemon,
-    persisted: &PersistedUpdateState,
-) -> Option<ReconciledHandoff> {
-    let state_dir = daemon.state_dir().to_path_buf();
-    let db_path = daemon.store.path.clone();
-    let pending = persisted.pending_desktop_handoff.is_some();
-    tokio::task::spawn_blocking(move || {
-        if !pending && !handoff_artifacts_present(&state_dir.join(UPDATES_DIR_NAME)) {
-            return None;
-        }
-        let _lock = try_acquire_desktop_handoff_lock(&state_dir).ok()??;
-        recover_pending_desktop_handoff_locked(&state_dir, &db_path).ok()
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Settles a desktop handoff whose outcome the supervisor has written; best effort, so an error never fails the caller.
-pub(crate) async fn settle_finished_handoff(
-    daemon: &AkortDaemon,
-    persisted: &PersistedUpdateState,
-) -> bool {
-    match reconcile_handoff_for_status(daemon, persisted).await {
-        Some(ReconciledHandoff::AlreadyConsumed(update_id)) => {
-            settle_desktop_handoff(daemon, &update_id).await.is_ok()
-        }
-        Some(ReconciledHandoff::Failed { update_id, error }) => {
-            settle_desktop_handoff_failed(daemon, &update_id, &error)
-                .await
-                .is_ok()
-        }
-        _ => false,
-    }
-}
-
 pub async fn get_update_status(
     daemon: &AkortDaemon,
     actor: &Actor,
     request: &v1::GetUpdateStatusRequest,
 ) -> Result<v1::UpdateStatus, Status> {
-    let mut persisted = daemon
+    let persisted = daemon
         .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
         .await?;
     if let Some(target) = request.target.as_ref()
@@ -542,14 +376,8 @@ pub async fn get_update_status(
         .into());
     }
 
-    // Status never queues behind post-commit work or a held handoff lock; the overlay and cancel_epoch reconcile it.
+    // Status never queues behind post-commit work; the overlay and cancel_epoch reconcile it.
     let state_dir = daemon.state_dir().to_path_buf();
-    let settled = settle_finished_handoff(daemon, &persisted).await;
-    if settled {
-        persisted = daemon
-            .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
-            .await?;
-    }
     let overrides = effective_overrides(&state_dir);
 
     let avail_identity = persisted
@@ -577,17 +405,7 @@ pub async fn get_update_status(
             .last_error_overlay
             .as_ref()
             .filter(|(rev, _)| *rev == persisted.revision)
-            .map(|(_, msg)| msg.clone())
-            .or_else(|| {
-                guard
-                    .handoff_publish_error
-                    .as_ref()
-                    .filter(|(rev, uid, _)| {
-                        *rev == persisted.revision
-                            && persisted.active_update_id.as_deref() == Some(uid.as_str())
-                    })
-                    .map(|(_, _, msg)| msg.clone())
-            });
+            .map(|(_, msg)| msg.clone());
         let mut dispatches = guard.pending_dispatches.values();
         let is_starting = dispatches.any(|(stage, _)| stage.is_some() && *stage == avail_identity);
         (progress, completed, is_starting, overlay)

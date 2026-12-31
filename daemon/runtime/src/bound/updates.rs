@@ -1,26 +1,22 @@
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL,
     MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, check_expected_revision,
-    current_target_for, current_version_for, effective_overrides, read_current_schema_version,
-    read_persisted_state, recheck_candidate_policy, record_runtime_error,
-    refuse_download_during_install, refuse_install_during_download, runtime_for, stage_policy_for,
-    try_begin_stage, wait_for_post_commit,
+    current_target_for, current_version_for, effective_overrides, public_key_for,
+    read_current_schema_version, read_persisted_state, recheck_candidate_policy,
+    record_runtime_error, refuse_download_during_install, refuse_install_during_download,
+    refuse_unsupported_host, runtime_for, stage_policy_for, try_begin_stage, wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
-    MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
-    RELEASE_SIGNING_PUBLIC_KEY_B64URL, parse_verifying_key, validate_safe_version,
-    validate_update_url, verify_manifest_with,
+    MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions, parse_verifying_key,
+    validate_safe_version, validate_update_url, verify_manifest_with,
 };
 use akort_daemon_updater::updater::stage::{
-    DEFAULT_REQUEST_TIMEOUT, StagedUpdate, fetch_bytes_capped, stage_candidate,
-    verify_staged_update,
+    DEFAULT_REQUEST_TIMEOUT, fetch_bytes_capped, stage_candidate, verify_staged_update,
 };
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use crate::bound::update_status::{
-    is_replayed_request, prepare_post_commit_dispatcher, settle_finished_handoff,
-};
+use crate::bound::update_status::{is_replayed_request, prepare_post_commit_dispatcher};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{invalid, issue, not_found};
 
@@ -34,6 +30,10 @@ pub(crate) async fn admit_check_for_update(
     }
 
     let state_dir = daemon.state_dir().to_path_buf();
+    let overrides = effective_overrides(&state_dir);
+    if let Err(rej) = refuse_unsupported_host(&overrides) {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
+    }
     wait_for_post_commit(&state_dir).await;
 
     let (persisted, schema_version) = match daemon
@@ -58,11 +58,7 @@ pub(crate) async fn admit_check_for_update(
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
     }
 
-    let overrides = effective_overrides(&state_dir);
-    let pubkey = overrides
-        .public_key_b64url
-        .as_deref()
-        .unwrap_or(RELEASE_SIGNING_PUBLIC_KEY_B64URL);
+    let pubkey = public_key_for(&overrides);
     if let Err(err) = parse_verifying_key(pubkey) {
         record_runtime_error(&state_dir, persisted.revision, err.to_string());
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
@@ -190,14 +186,12 @@ pub(crate) async fn admit_stage_update(
     }
 
     let state_dir = daemon.state_dir().to_path_buf();
+    let overrides = effective_overrides(&state_dir);
+    if let Err(rej) = refuse_unsupported_host(&overrides) {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
+    }
     wait_for_post_commit(&state_dir).await;
 
-    // A desktop that has finished must not refuse the download until somebody reads the status.
-    if let Ok(state) = daemon.store.read_sql(read_persisted_state).await
-        && state.pending_desktop_handoff.is_some()
-    {
-        settle_finished_handoff(daemon, &state).await;
-    }
     let (persisted, schema_version) = match daemon
         .store
         .read_sql(|sql| {
@@ -235,7 +229,6 @@ pub(crate) async fn admit_stage_update(
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
     };
 
-    let overrides = effective_overrides(&state_dir);
     if let Err(err) = recheck_candidate_policy(&candidate, &overrides, schema_version) {
         record_runtime_error(&state_dir, persisted.revision, err.to_string());
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
@@ -368,13 +361,22 @@ pub(crate) async fn admit_apply_update(
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
     }
 
-    let apply_target = match request.apply_target {
-        None => v1::UpdateApplyTarget::DesktopOnly,
-        Some(raw) => match v1::UpdateApplyTarget::try_from(raw) {
-            Ok(target) => target,
-            Err(_) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid())),
-        },
-    };
+    let state_dir = daemon.state_dir().to_path_buf();
+    let overrides = effective_overrides(&state_dir);
+    if let Err(rej) = refuse_unsupported_host(&overrides) {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
+    }
+    match request.apply_target.map(v1::UpdateApplyTarget::try_from) {
+        None | Some(Ok(v1::UpdateApplyTarget::Daemon)) => {}
+        Some(Ok(v1::UpdateApplyTarget::DesktopOnly)) => {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(
+                issue(IssueCode::GateBlocked).with_reason(
+                    "Akort updates the app and the host together. Choose Update host.",
+                ),
+            ));
+        }
+        Some(Err(_)) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid())),
+    }
     let drain_mode = match request.drain_mode {
         None => v1::UpdateDrainMode::WaitActiveTurns as i32,
         Some(raw_drain) => match v1::UpdateDrainMode::try_from(raw_drain) {
@@ -388,7 +390,6 @@ pub(crate) async fn admit_apply_update(
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(invalid()));
     }
 
-    let state_dir = daemon.state_dir().to_path_buf();
     wait_for_post_commit(&state_dir).await;
 
     let (persisted, schema_version) = match daemon
@@ -439,7 +440,6 @@ pub(crate) async fn admit_apply_update(
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
     };
 
-    let overrides = effective_overrides(&state_dir);
     if let Err(err) = recheck_candidate_policy(&staged_candidate, &overrides, schema_version) {
         record_runtime_error(&state_dir, persisted.revision, err.to_string());
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
@@ -453,7 +453,7 @@ pub(crate) async fn admit_apply_update(
             Err(rej) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej)),
         };
     // Re-verify both the signed manifest and the on-disk staged binary before committing intent.
-    let verified_staged: StagedUpdate = match verify_staged_update(
+    if let Err(err) = verify_staged_update(
         &state_dir,
         &staged_candidate.version,
         &staged_candidate.sha256,
@@ -461,39 +461,24 @@ pub(crate) async fn admit_apply_update(
     )
     .await
     {
-        Ok(v) => v,
-        Err(err) => {
-            record_runtime_error(&state_dir, persisted.revision, err.to_string());
-            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
-                IssueCode::GateBlocked,
-            )));
-        }
-    };
+        record_runtime_error(&state_dir, persisted.revision, err.to_string());
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+            IssueCode::GateBlocked,
+        )));
+    }
 
     let grace_secs = request
         .grace_secs
         .unwrap_or(persisted.policy.drain_grace_secs);
 
-    // Zero disk writes or activation calls here; side effects dispatch strictly after SQLite commit.
-    match apply_target {
-        v1::UpdateApplyTarget::DesktopOnly => {
-            let post_commit = prepare_post_commit_dispatcher(daemon);
-            AdmittedUpdateOp(AdmittedUpdateOpKind::ApplyDesktopReady {
-                state_dir,
-                candidate: staged_candidate,
-                artifact_path: verified_staged.artifact_path,
-                stage_mark,
-                post_commit,
-            })
-        }
-        v1::UpdateApplyTarget::Daemon => AdmittedUpdateOp(AdmittedUpdateOpKind::ApplyDaemonReady {
-            state_dir,
-            candidate: staged_candidate,
-            drain_mode,
-            grace_secs,
-            stage_mark,
-        }),
-    }
+    // Zero disk writes or activation calls here; the activation dispatches strictly after SQLite commit.
+    AdmittedUpdateOp(AdmittedUpdateOpKind::ApplyDaemonReady {
+        state_dir,
+        candidate: staged_candidate,
+        drain_mode,
+        grace_secs,
+        stage_mark,
+    })
 }
 
 pub(crate) async fn admit_cancel_update(

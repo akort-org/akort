@@ -48,8 +48,11 @@ pub(super) struct LiveHooks {
     daemon: Mutex<Option<Arc<AkortDaemon>>>,
     binary: PathBuf,
     preflight: Preflight,
-    launcher: String,
+    /// The new `akortd`, which must be in place when it is launched.
+    candidate: Vec<u8>,
     faults: HashMap<ActivationFaultPoint, FaultAction>,
+    probes: HashMap<ActivationFaultPoint, Box<dyn Fn() + Send + Sync>>,
+    fence: Option<Arc<InstallFence>>,
     calls: Mutex<Vec<String>>,
     pub(super) snapshot_sha256: Mutex<Option<String>>,
 }
@@ -64,20 +67,33 @@ impl LiveHooks {
             daemon: Mutex::new(daemon),
             binary: fx.binary.clone(),
             preflight,
-            launcher: candidate_launcher(),
+            candidate: fx.new.akortd().to_vec(),
             faults: HashMap::new(),
+            probes: HashMap::new(),
+            fence: None,
             calls: Mutex::new(Vec::new()),
             snapshot_sha256: Mutex::new(None),
         }
     }
 
-    pub(super) fn with_launcher(mut self, launcher: &str) -> Self {
-        self.launcher = launcher.to_owned();
+    pub(super) fn with_fault(mut self, point: ActivationFaultPoint, action: FaultAction) -> Self {
+        self.faults.insert(point, action);
         self
     }
 
-    pub(super) fn with_fault(mut self, point: ActivationFaultPoint, action: FaultAction) -> Self {
-        self.faults.insert(point, action);
+    /// Runs `probe` when the activation reaches `point`, before that point's fault.
+    pub(super) fn with_probe(
+        mut self,
+        point: ActivationFaultPoint,
+        probe: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.probes.insert(point, Box::new(probe));
+        self
+    }
+
+    /// The locks a daemon took at boot; dropping these hooks and every other clone ends its process.
+    pub(super) fn with_fence(mut self, fence: Arc<InstallFence>) -> Self {
+        self.fence = Some(fence);
         self
     }
 
@@ -172,7 +188,7 @@ impl ActivationRuntimeHooks for LiveHooks {
                 lock.activation_committed,
                 "launch only after the commit point"
             );
-            assert_eq!(std::fs::read(binary)?, self.launcher.as_bytes());
+            assert_eq!(std::fs::read(binary)?, self.candidate);
             Ok(())
         })
     }
@@ -184,6 +200,13 @@ impl ActivationRuntimeHooks for LiveHooks {
 
     fn current_binary_path(&self) -> Result<PathBuf, DaemonError> {
         Ok(self.binary.clone())
+    }
+
+    fn install_fence(&self) -> Result<Arc<InstallFence>, DaemonError> {
+        match &self.fence {
+            Some(fence) => Ok(fence.clone()),
+            None => InstallFence::for_binary(&self.binary),
+        }
     }
 
     fn run_candidate_preflight<'a>(
@@ -202,11 +225,10 @@ impl ActivationRuntimeHooks for LiveHooks {
             );
             assert_eq!(lock.phase, UpdateLockPhase::Preflight);
             assert_eq!(lock.update_id, update_id);
-            assert!(lock.binary_swapped);
-            assert_eq!(
-                lock.prev_binary_sha256.as_deref(),
-                Some(sha256_file_hex(&lock.prev_binary_path)?.as_str())
-            );
+            let journal = read_install_journal(candidate.parent().expect("bin dir"))?
+                .expect("the swap is journaled");
+            assert_eq!(journal.phase, BundlePhase::Swapping);
+            assert_eq!(journal.update_id, update_id);
             let snapshot = lock.pre_update_db_sha256.clone().expect("snapshot first");
             assert_eq!(
                 sha256_file_hex(&state_dir.join(PRE_UPDATE_DB_FILE))?,
@@ -270,11 +292,30 @@ impl ActivationRuntimeHooks for LiveHooks {
     }
 
     fn fault(&self, point: ActivationFaultPoint) -> FaultAction {
+        if let Some(probe) = self.probes.get(&point) {
+            probe();
+        }
         self.faults
             .get(&point)
             .cloned()
             .unwrap_or(FaultAction::Continue)
     }
+}
+
+/// Runs a whole update on a thread and runtime of its own, as another process or a synchronous hook would.
+pub(super) fn run_apart(plan: &ActivationPlan, hooks: &LiveHooks) -> Result<(), DaemonError> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(run_activation(plan, hooks))
+            })
+            .join()
+            .expect("the update does not panic")
+    })
 }
 
 /// The booting daemon's side of recovery, backed by the real Store.

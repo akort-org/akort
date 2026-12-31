@@ -173,6 +173,67 @@ class VersionGateTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("marketing version", result.stderr)
 
+    def test_prerelease_suffix_compares_ios_without_suffix(self) -> None:
+        root = self.make_fixture()
+        for rel in (
+            "Cargo.toml",
+            "apps/mobile-android/app/build.gradle.kts",
+            "apps/browser-extension/package.json",
+            "apps/coordination-portal/package.json",
+            "apps/landing/package.json",
+            "apps/coordination-server/Cargo.toml",
+        ):
+            p = root / rel
+            p.write_text(p.read_text(encoding="utf-8").replace("1.2.3", "0.1.0-rc.1"), encoding="utf-8")
+        ios = root / "apps/mobile-ios/Project.yml"
+        ios.write_text('settings:\n  base:\n    MARKETING_VERSION: "0.1.0"\n', encoding="utf-8")
+        result = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        ios.write_text('settings:\n  base:\n    MARKETING_VERSION: "0.1.0-rc.1"\n', encoding="utf-8")
+        bad_suffix = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
+        self.assertNotEqual(bad_suffix.returncode, 0)
+        self.assertIn("Project.yml", bad_suffix.stderr)
+        ios.write_text('settings:\n  base:\n    MARKETING_VERSION: "0.2.0"\n', encoding="utf-8")
+        bad_ver = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
+        self.assertNotEqual(bad_ver.returncode, 0)
+        self.assertIn("Project.yml", bad_ver.stderr)
+
+    def test_require_release_key_validates_embedded_key(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        root = self.make_fixture()
+        # Without --require-release-key, missing manifest.rs still passes.
+        ok_default = run(["bash", str(CHECK_VERSIONS), "--root", str(root)])
+        self.assertEqual(ok_default.returncode, 0, ok_default.stderr + ok_default.stdout)
+        # With --require-release-key, missing manifest.rs fails.
+        missing = run(["bash", str(CHECK_VERSIONS), "--root", str(root), "--require-release-key"])
+        self.assertNotEqual(missing.returncode, 0)
+        manifest_rs = root / "daemon/updater/src/updater/manifest.rs"
+        manifest_rs.parent.mkdir(parents=True)
+        for label, value in (
+            ("empty", ""),
+            ("short", "AAAA"),
+            ("standard_b64", "A" * 41 + "+/"),
+            ("zeros", m.b64url_encode(b"\x00" * 32)),
+        ):
+            with self.subTest(case=label):
+                manifest_rs.write_text(
+                    f'pub const RELEASE_SIGNING_PUBLIC_KEY_B64URL: &str = "{value}";\n',
+                    encoding="utf-8",
+                )
+                bad = run(["bash", str(CHECK_VERSIONS), "--root", str(root), "--require-release-key"])
+                self.assertNotEqual(bad.returncode, 0)
+        pub_raw = Ed25519PrivateKey.generate().public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        manifest_rs.write_text(
+            f'pub const RELEASE_SIGNING_PUBLIC_KEY_B64URL: &str = "{m.b64url_encode(pub_raw)}";\n',
+            encoding="utf-8",
+        )
+        good = run(["bash", str(CHECK_VERSIONS), "--root", str(root), "--require-release-key"])
+        self.assertEqual(good.returncode, 0, good.stderr + good.stdout)
+
     def test_schema_version_reads_highest_migration(self) -> None:
         result = run(["bash", str(SCHEMA_VERSION)])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -490,11 +551,35 @@ class ManifestCliTests(unittest.TestCase):
         self.assertTrue(out.is_file())
 
     def test_keygen_emits_valid_keypair(self) -> None:
-        result = self.cli("keygen")
+        import stat
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        missing_flag = self.cli("keygen")
+        self.assertNotEqual(missing_flag.returncode, 0)
+
+        seed_path = self.tmp / "release.seed"
+        result = self.cli("keygen", "--output-seed", str(seed_path))
         self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
-        self.assertEqual(len(m.b64url_decode_strict(payload["seed_b64url"])), 32)
-        self.assertEqual(len(m.parse_public_key(payload["public_key_b64url"])), 32)
+        self.assertTrue(seed_path.is_file())
+        self.assertEqual(stat.S_IMODE(seed_path.stat().st_mode), 0o600)
+
+        seed_b64 = seed_path.read_text(encoding="utf-8").strip()
+        seed_raw = m.b64url_decode_strict(seed_b64)
+        self.assertEqual(len(seed_raw), 32)
+        pub_b64 = result.stdout.strip()
+        pub_raw = m.parse_public_key(pub_b64)
+        self.assertEqual(len(pub_raw), 32)
+        self.assertNotIn(seed_b64, result.stdout)
+        derived_pub = Ed25519PrivateKey.from_private_bytes(seed_raw).public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        self.assertEqual(pub_raw, derived_pub)
+
+        existing = self.cli("keygen", "--output-seed", str(seed_path))
+        self.assertNotEqual(existing.returncode, 0)
+        self.assertIn("already exists", existing.stderr)
+        self.assertEqual(seed_path.read_text(encoding="utf-8").strip(), seed_b64)
 
 
 class NativeHostInstallerTests(unittest.TestCase):
@@ -625,7 +710,15 @@ class WorkflowTests(unittest.TestCase):
         result = run([exe, str(WORKFLOW), str(CI_WORKFLOW)])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    BUILD_SIGN_JOBS = ("build-native", "build-oci", "package-browser-extension", "release-manifest")
+    BUILD_SIGN_JOBS = (
+        "build-native",
+        "sign-macos",
+        "build-windows",
+        "mobile",
+        "build-oci",
+        "package-browser-extension",
+        "release-manifest",
+    )
     SKIP_ON_RELEASE = "github.event_name != 'workflow_dispatch' || inputs.mode != 'release'"
 
     def publish_step_text(self) -> str:
@@ -651,7 +744,7 @@ class WorkflowTests(unittest.TestCase):
     def test_publish_candidate_is_no_rebuild_promotion(self) -> None:
         job = self.doc["jobs"]["publish-candidate"]
         needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
-        self.assertEqual(needs, ["check-versions"])
+        self.assertEqual(needs, ["check-versions", "signing-mode"])
         for name in self.BUILD_SIGN_JOBS:
             self.assertNotIn(name, needs)
         self.assertEqual(
@@ -677,68 +770,46 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(verify["env"]["CERTIFIED_ARTIFACTS_SHA256"], "${{ inputs.certified_artifacts_sha256 }}")
 
     def test_publish_candidate_verifies_certified_candidate_fail_closed(self) -> None:
+        # The rules themselves are exercised in test_candidate_promotion.py.
         run_text = self.publish_step_text()
         for needle in (
-            "^[0-9]+$",
-            "^[0-9a-f]{40}$",
-            "^[0-9a-f]{64}$",
-            'test "$tag" = "v${VERSION}"',
-            'test "${GITHUB_SHA}" = "${CERTIFIED_SOURCE_SHA}"',
-            'actions/runs/${CANDIDATE_RUN_ID}',
-            ".github/workflows/release.yml",
-            "completed success",
-            'gh run download "$CANDIDATE_RUN_ID" --name release-candidate --dir candidate',
-            "sha256sum candidate/artifacts.sha256",
-            "$CERTIFIED_ARTIFACTS_SHA256",
-            "sha256sum -c ../artifacts.sha256",
-            "one-to-one",
-            "scripts/release/manifest.py verify",
+            "scripts/release/verify_candidate.py",
+            '--ref="$GITHUB_REF"',
+            '--checkout-sha="$GITHUB_SHA"',
+            '--version="$VERSION"',
+            '--min-schema-version="$MIN_SCHEMA"',
+            '--run-id="$CANDIDATE_RUN_ID"',
+            '--source-sha="$CERTIFIED_SOURCE_SHA"',
+            '--artifacts-sha256="$CERTIFIED_ARTIFACTS_SHA256"',
             "--pubkey-from-rust daemon/updater/src/updater/manifest.rs",
-            "--verify-files candidate/artifacts",
-            '--expect-source-sha "$CERTIFIED_SOURCE_SHA"',
-            '--min-schema-version "$MIN_SCHEMA"',
+            "--dir candidate",
         ):
             with self.subTest(needle=needle):
                 self.assertIn(needle, run_text)
-        self.assertIn("set -euo pipefail", run_text)
+        names = [step.get("name") for step in self.doc["jobs"]["publish-candidate"]["steps"]]
+        self.assertLess(
+            names.index("Verify certified candidate without rebuilding"),
+            names.index("Publish candidate artifacts to the tag release"),
+        )
 
-    def test_windows_protoc_installed_in_build_native(self) -> None:
-        steps = self.doc["jobs"]["build-native"]["steps"]
+    def test_windows_protoc_installed_in_build_windows(self) -> None:
+        job = self.doc["jobs"]["build-windows"]
+        self.assertIs(job["continue-on-error"], True)
+        steps = job["steps"]
         step = next(s for s in steps if s.get("name") == "Install Windows build dependencies")
-        self.assertEqual(step["if"], "runner.os == 'Windows'")
         self.assertIn("choco install protoc", step["run"])
         self.assertIn("protoc --version", step["run"])
         names = [s.get("name") for s in steps]
-        self.assertEqual(names.index(step["name"]), names.index("Install macOS build dependencies") + 1)
+        self.assertLess(
+            names.index(step["name"]), names.index("Refuse test-only features and build release binaries")
+        )
 
     def test_browser_extension_bundles_are_signed_checksummed_and_promoted(self) -> None:
-        assemble = next(
-            s for s in self.doc["jobs"]["release-manifest"]["steps"] if s.get("name") == "Assemble artifacts"
-        )["run"]
-        for needle in (
-            "akort-browser-extension-chrome-mv3-${VERSION}.zip",
-            "akort-browser-extension-firefox-${VERSION}.xpi",
-            "akort-browser-extension-${VERSION}-package-manifest.json",
-            "package-manifest.json",
-            "chrome_mv3_zip",
-            "firefox_xpi",
-            "size_bytes",
-            "dist/release-changelog.txt",
-        ):
-            with self.subTest(needle=needle):
-                self.assertIn(needle, assemble)
+        # Records, digests and the signed changelog are exercised in test_candidate_promotion.py.
         manifest_text = json.dumps(self.doc["jobs"]["release-manifest"])
+        self.assertIn("scripts/release/assemble_candidate.py", manifest_text)
         self.assertIn("--changelog-file dist/release-changelog.txt", manifest_text)
         self.assertIn("LC_ALL=C sha256sum -- * > ../dist/artifacts.sha256", manifest_text)
-        publish_text = json.dumps(self.doc["jobs"]["publish-candidate"])
-        for needle in (
-            "akort-browser-extension-chrome-mv3-${VERSION}.zip",
-            "akort-browser-extension-firefox-${VERSION}.xpi",
-            "package-manifest.json",
-            "signed changelog",
-        ):
-            with self.subTest(publish=needle):
-                self.assertIn(needle, publish_text)
 
     def test_release_candidate_artifact_uses_clean_layout(self) -> None:
         steps = self.doc["jobs"]["release-manifest"]["steps"]
@@ -764,6 +835,8 @@ class CiWorkflowTests(unittest.TestCase):
         uses = re.findall(r"uses:\s*([^\s#]+)", self.text)
         self.assertTrue(uses)
         for ref in uses:
+            if ref.startswith("./"):
+                continue
             with self.subTest(ref=ref):
                 self.assertRegex(ref, r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[^@]+)?@[0-9a-f]{40}$")
 

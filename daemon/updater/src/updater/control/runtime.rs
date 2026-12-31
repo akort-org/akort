@@ -8,15 +8,13 @@ use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    CANCEL_WAIT_TIMEOUT, CandidateIdentity, DesktopHandoffRecord, PersistedCandidate,
-    PersistedPolicy, UpdaterRuntimeOverrides, acquire_desktop_handoff_lock, desktop_handoff_path,
-    read_committed_state_from_path, read_consumed_handoff_ids_locked,
+    CANCEL_WAIT_TIMEOUT, CandidateIdentity, PersistedCandidate, PersistedPolicy,
+    UpdaterRuntimeOverrides,
 };
 use crate::error::Rejection;
 use crate::updater::manifest::{MAX_ARTIFACT_SIZE_BYTES, VerifiedManifest};
 use crate::updater::stage::{
     DEFAULT_CHUNK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StagePolicy, StageProgress,
-    atomic_write_secure_file,
 };
 
 #[doc(hidden)]
@@ -61,9 +59,6 @@ pub struct RuntimeInner {
     pub(super) auto_check_requests: HashSet<String>,
     #[doc(hidden)]
     pub last_error_overlay: Option<(u64, String)>,
-    /// `(revision, update_id, message)` of a failed handoff publish, until reconciliation repairs it.
-    #[doc(hidden)]
-    pub handoff_publish_error: Option<(u64, String, String)>,
     pub(super) overrides: Option<UpdaterRuntimeOverrides>,
 }
 
@@ -151,83 +146,14 @@ pub fn record_runtime_error(state_dir: &Path, base_revision: u64, message: impl 
 
 #[doc(hidden)]
 pub fn clear_error_overlay(state_dir: &Path) {
-    let rt = runtime_for(state_dir);
-    let mut guard = rt.inner.lock();
-    guard.last_error_overlay = None;
-    guard.handoff_publish_error = None;
+    runtime_for(state_dir).inner.lock().last_error_overlay = None;
 }
 
-/// Keeps the publish error of a handoff that is still pending, so its retry stays visible.
-pub(super) fn clear_runtime_stage_state(state_dir: &Path, pending_handoff_id: Option<&str>) {
+pub(super) fn clear_runtime_stage_state(state_dir: &Path) {
     let rt = runtime_for(state_dir);
     let mut guard = rt.inner.lock();
     guard.last_error_overlay = None;
     guard.completed_background = None;
-    if guard
-        .handoff_publish_error
-        .as_ref()
-        .is_none_or(|(_, id, _)| Some(id.as_str()) != pending_handoff_id)
-    {
-        guard.handoff_publish_error = None;
-    }
-}
-
-/// Recorded while holding the handoff lock, so a reconciliation that repairs the handoff always clears it.
-#[doc(hidden)]
-pub fn record_handoff_publish_error(
-    state_dir: &Path,
-    committed_rev: u64,
-    update_id: &str,
-    message: String,
-) {
-    runtime_for(state_dir).inner.lock().handoff_publish_error =
-        Some((committed_rev, update_id.to_owned(), message));
-}
-
-/// Publishes a committed desktop handoff unless it was already consumed or superseded, recording any failure under the lock.
-#[doc(hidden)]
-pub fn publish_desktop_handoff(
-    state_dir: &Path,
-    db_path: &Path,
-    committed_rev: u64,
-    record: &DesktopHandoffRecord,
-) {
-    let lock = match acquire_desktop_handoff_lock(state_dir) {
-        Ok(lock) => lock,
-        Err(err) => {
-            record_handoff_publish_error(
-                state_dir,
-                committed_rev,
-                &record.update_id,
-                format!("desktop handoff publish failed (recoverable): {err}"),
-            );
-            return;
-        }
-    };
-    // Re-checked under the lock so a slower publish can never overwrite a superseding handoff.
-    let published = read_committed_state_from_path(db_path).and_then(|committed| {
-        let still_pending = committed
-            .pending_desktop_handoff
-            .is_some_and(|h| h.update_id == record.update_id);
-        if !still_pending
-            || read_consumed_handoff_ids_locked(state_dir)?.contains(&record.update_id)
-        {
-            return Ok(());
-        }
-        atomic_write_secure_file(
-            &desktop_handoff_path(state_dir),
-            &serde_json::to_vec_pretty(record)?,
-        )
-    });
-    if let Err(err) = published {
-        record_handoff_publish_error(
-            state_dir,
-            committed_rev,
-            &record.update_id,
-            format!("desktop handoff publish failed (recoverable): {err}"),
-        );
-    }
-    drop(lock);
 }
 
 #[doc(hidden)]
@@ -351,10 +277,6 @@ pub async fn cancel_active_stage(state_dir: &Path, target_version: Option<&str>)
 /// write lock (after `sql.commit()`) AND a read-only SQLite probe confirms the committed state.
 #[doc(hidden)]
 pub enum PostCommitJob {
-    PublishDesktopHandoff {
-        committed_rev: u64,
-        record: DesktopHandoffRecord,
-    },
     CleanupCancel {
         committed_rev: u64,
         target_version: Option<String>,
@@ -436,14 +358,6 @@ pub enum AdmittedUpdateOpKind {
         candidate: PersistedCandidate,
         size_bytes: u64,
         cancel_epoch: u64,
-    },
-    ApplyDesktopReady {
-        state_dir: PathBuf,
-        candidate: PersistedCandidate,
-        artifact_path: PathBuf,
-        /// How many downloads into this folder had begun before the files were verified.
-        stage_mark: u64,
-        post_commit: PostCommitArm,
     },
     ApplyDaemonReady {
         state_dir: PathBuf,

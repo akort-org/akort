@@ -4,12 +4,11 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
 use super::{
-    AdmittedUpdateOp, AdmittedUpdateOpKind, DESKTOP_HANDOFF_SCHEMA_VERSION, DesktopHandoffRecord,
-    PendingDaemonActivation, PersistedProgress, PostCommitJob, auto_check_allowed,
-    check_expected_revision, clear_error_overlay, clear_runtime_stage_state, is_auto_check_request,
-    pending_update_receipt, read_persisted_state, refuse_download_during_install,
-    refuse_if_daemon_activation_in_progress, refuse_install_during_download, runtime_for,
-    settle_dropped_desktop_receipt, store_update_state, update_in_flight, update_ref,
+    AdmittedUpdateOp, AdmittedUpdateOpKind, PendingDaemonActivation, PersistedProgress,
+    PostCommitJob, auto_check_allowed, check_expected_revision, clear_error_overlay,
+    clear_runtime_stage_state, is_auto_check_request, read_persisted_state,
+    refuse_download_during_install, refuse_if_daemon_activation_in_progress,
+    refuse_install_during_download, runtime_for, store_update_state, update_in_flight, update_ref,
 };
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::storage::{Accepted, Decision, Tx};
@@ -204,64 +203,6 @@ pub fn apply_update(
     match admitted.0 {
         AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
         AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
-        AdmittedUpdateOpKind::ApplyDesktopReady {
-            state_dir,
-            candidate,
-            artifact_path,
-            stage_mark,
-            post_commit,
-        } => {
-            let version_matches = state
-                .staged
-                .as_ref()
-                .is_some_and(|c| c.identity() == candidate.identity())
-                || state
-                    .available
-                    .as_ref()
-                    .is_some_and(|c| c.identity() == candidate.identity());
-            if !version_matches {
-                return Err(not_found());
-            }
-            refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
-            refuse_install_during_download(&state_dir, &candidate.version, Some(stage_mark))?;
-            let update_id = format!("upd-{}", uuid::Uuid::now_v7());
-            let record = DesktopHandoffRecord {
-                schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
-                update_id: update_id.clone(),
-                version: candidate.version.clone(),
-                source_sha: candidate.source_sha.clone(),
-                min_schema_version: candidate.min_schema_version,
-                target: candidate.target.clone(),
-                sha256: candidate.sha256.clone(),
-                size_bytes: candidate.size_bytes,
-                artifact_path,
-                requested_at_ms: tx.now.timestamp_millis(),
-                daemon_disruption: false,
-                signed_manifest_json: candidate.signed_manifest_json.clone(),
-            };
-            state.staged = Some(candidate);
-            state.phase = v1::UpdatePhase::Applying as i32;
-            state.active_update_id = Some(update_id.clone());
-            state.pending_target = Some(v1::UpdateApplyTarget::DesktopOnly as i32);
-            state.pending_desktop_handoff = None;
-            state.pending_daemon_activation = None;
-            state.last_error = None;
-            state.revision += 1;
-            settle_dropped_desktop_receipt(tx, &mut state);
-            state.pending_desktop_handoff = Some(record.clone());
-            state.pending_desktop_receipt = Some(pending_update_receipt(tx, request.meta.as_ref()));
-            store_update_state(tx, &state)?;
-            clear_error_overlay(&state_dir);
-
-            post_commit.arm(PostCommitJob::PublishDesktopHandoff {
-                committed_rev: state.revision,
-                record,
-            });
-            Ok(Accepted::intent(
-                state.revision,
-                Some(update_ref(tx.env, &update_id, state.revision)),
-            ))
-        }
         AdmittedUpdateOpKind::ApplyDaemonReady {
             state_dir,
             candidate,
@@ -300,11 +241,9 @@ pub fn apply_update(
             state.phase = v1::UpdatePhase::Draining as i32;
             state.active_update_id = Some(update_id.clone());
             state.pending_target = Some(v1::UpdateApplyTarget::Daemon as i32);
-            state.pending_desktop_handoff = None;
             state.pending_daemon_activation = Some(pending);
             state.last_error = None;
             state.revision += 1;
-            settle_dropped_desktop_receipt(tx, &mut state);
             store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(Accepted::intent(
@@ -351,11 +290,7 @@ pub fn cancel_update(
                     || state
                         .available
                         .as_ref()
-                        .is_some_and(|c| c.version == requested)
-                    || state
-                        .pending_desktop_handoff
-                        .as_ref()
-                        .is_some_and(|h| h.version == requested);
+                        .is_some_and(|c| c.version == requested);
                 if !matches_state {
                     return Err(not_found());
                 }
@@ -389,7 +324,6 @@ pub fn cancel_update(
                     if let Some(c) = state.staged.take() {
                         versions_to_clean.push(c.version);
                     }
-                    state.pending_desktop_handoff = None;
                     state.pending_daemon_activation = None;
                 }
                 Some(ver) => {
@@ -399,13 +333,6 @@ pub fn cancel_update(
                     }
                     if state.staged.as_ref().is_some_and(|c| c.version == ver) {
                         state.staged = None;
-                    }
-                    if state
-                        .pending_desktop_handoff
-                        .as_ref()
-                        .is_some_and(|h| h.version == ver)
-                    {
-                        state.pending_desktop_handoff = None;
                     }
                     if state
                         .pending_daemon_activation
@@ -419,28 +346,17 @@ pub fn cancel_update(
             versions_to_clean.sort();
             versions_to_clean.dedup();
 
-            // A surviving desktop handoff, like a surviving activation, keeps its update's phase, id and target.
-            let keeps_desktop_handoff = state.pending_desktop_handoff.is_some();
-            if !keeps_activation && !keeps_desktop_handoff {
+            if !keeps_activation {
                 state.phase = v1::UpdatePhase::Idle as i32;
                 state.progress = None;
                 state.active_update_id = None;
                 state.pending_target = None;
                 state.last_error = None;
-            }
-            if !keeps_activation {
                 state.cancel_epoch += 1;
             }
             state.revision += 1;
-            settle_dropped_desktop_receipt(tx, &mut state);
             store_update_state(tx, &state)?;
-            clear_runtime_stage_state(
-                &state_dir,
-                state
-                    .pending_desktop_handoff
-                    .as_ref()
-                    .map(|h| h.update_id.as_str()),
-            );
+            clear_runtime_stage_state(&state_dir);
 
             post_commit.arm(PostCommitJob::CleanupCancel {
                 committed_rev: state.revision,

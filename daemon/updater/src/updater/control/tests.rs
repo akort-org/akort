@@ -1,8 +1,5 @@
-use super::test_support::{
-    TempDir, candidate, draining_state, handoff_record, plant_handoff, test_verify_options,
-};
+use super::test_support::{candidate, draining_state};
 use super::*;
-use crate::updater::stage::UPDATES_DIR_NAME;
 
 #[test]
 fn an_updater_state_missing_any_field_is_refused() {
@@ -49,65 +46,29 @@ fn a_cancel_that_committed_first_aborts_a_claimed_dispatch() {
 }
 
 #[test]
-fn handoff_recovery_skips_live_claims_and_clears_dead_ones() {
-    let dir = TempDir::new("claims");
-    let updates = dir.0.join(UPDATES_DIR_NAME);
-    std::fs::create_dir_all(&updates).expect("updates");
-    let write_claim = |name: &str| {
-        let path = updates.join(format!("{DESKTOP_HANDOFF_CLAIM_PREFIX}{name}"));
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&handoff_record("upd-1")).expect("json"),
-        )
-        .expect("claim");
-        path
-    };
-    let live = HandoffClaim::hold(write_claim("live")).expect("hold");
-    let dead = write_claim("dead");
-    assert_eq!(
-        sweep_handoff_claims_locked(&updates).expect("sweep"),
-        [Some("upd-1".to_owned())]
-    );
-    assert!(live.path.exists(), "an in-flight claim is never stolen");
-    assert!(!dead.exists(), "a crashed consumer's claim is recovered");
-    drop(live.lock);
-    assert!(
-        sweep_handoff_claims_locked(&updates)
-            .expect("sweep")
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn a_missing_database_removes_a_stale_handoff() {
-    let dir = TempDir::new("missing-db");
-    let handoff = plant_handoff(&dir.0, "upd-m");
-    assert!(
-        read_desktop_handoff_with(&dir.0, &test_verify_options())
-            .await
-            .expect("read")
-            .is_none()
-    );
-    assert!(!handoff.exists(), "no committed intent means no handoff");
-    assert!(
-        claim_desktop_handoff_with(&dir.0, &test_verify_options())
-            .await
-            .expect("claim")
-            .is_none()
-    );
+fn the_release_key_is_the_builtin_one_unless_a_test_installs_another() {
+    let mut overrides = UpdaterRuntimeOverrides::default();
+    assert_eq!(public_key_for(&overrides), release_public_key());
+    overrides.public_key_b64url = Some("installed".into());
+    assert_eq!(public_key_for(&overrides), "installed");
 }
 
 #[test]
-fn a_handoff_for_another_update_is_rejected() {
-    let raw = serde_json::to_vec(&handoff_record("upd-other")).expect("json");
-    assert!(matches!(
-        parse_expected_handoff(&raw, "upd-committed"),
-        Err(DaemonError::QuarantineRejected(_))
-    ));
-    assert_eq!(
-        parse_expected_handoff(&raw, "upd-other")
-            .expect("matching id")
-            .update_id,
-        "upd-other"
-    );
+fn only_a_host_that_releases_ship_for_may_update_itself() {
+    for target in KNOWN_TARGETS {
+        let overrides = UpdaterRuntimeOverrides {
+            current_target: Some((*target).into()),
+            ..Default::default()
+        };
+        assert!(refuse_unsupported_host(&overrides).is_ok(), "{target}");
+    }
+    let windows = UpdaterRuntimeOverrides {
+        current_target: Some("windows-x86_64".into()),
+        ..Default::default()
+    };
+    let refusal = refuse_unsupported_host(&windows).expect_err("refused");
+    let issue = refusal.into_issue();
+    assert_eq!(issue.code, Some(IssueCode::GateBlocked as i32));
+    let reason = issue.provider.expect("a reason").reason_code;
+    assert_eq!(reason, "This build does not update itself.");
 }

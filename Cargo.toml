@@ -349,6 +349,11 @@ debug = 0
 opt-level = 2
 debug = 0
 
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

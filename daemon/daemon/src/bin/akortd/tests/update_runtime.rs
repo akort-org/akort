@@ -15,9 +15,7 @@ fn lock_state(
         state_dir: PathBuf::new(),
     };
     let mut state = UpdateLockState::draining(&plan, binary.to_path_buf(), 0).expect("lock state");
-    state.binary_swapped = true;
     state.db_restored = true;
-    state.binary_restored = true;
     state
 }
 
@@ -73,9 +71,12 @@ async fn rollback_restarts_the_install_path_unless_the_operator_asked_to_stop() 
     let install = std::env::temp_dir().join("install").join("akortd");
     let (runtime, operator_shutdown) = update_runtime(&dir, &install);
     assert_eq!(runtime.current_binary_path().unwrap(), install);
-    runtime.resume_after_rollback(true).await.unwrap();
-    assert!(*runtime.stop.borrow());
-    assert_eq!(runtime.take_restart(), Some(install.clone()));
+    for released in [false, true] {
+        runtime.stop.send_replace(false);
+        runtime.resume_after_rollback(released).await.unwrap();
+        assert!(*runtime.stop.borrow(), "released: {released}");
+        assert_eq!(runtime.take_restart(), Some(install.clone()));
+    }
 
     runtime.resume_after_rollback(true).await.unwrap();
     operator_shutdown.store(true, std::sync::atomic::Ordering::Release);

@@ -18,7 +18,7 @@ default = []
 dev-insecure-plaintext = []
 mesh-test-hooks = ["akort-daemon-kernel/mesh-test-hooks", "akort-daemon-mesh/mesh-test-hooks"]
 # Enable from [dev-dependencies] only; exposes test helpers to other crates' tests and defaults the credential vault to memory.
-test-support = ["akort-daemon-kernel/test-support", "akort-daemon-mesh/test-support", "akort-daemon-mission/test-support", "akort-daemon-plan-engine/test-support"]
+test-support = ["akort-daemon-kernel/test-support", "akort-daemon-mesh/test-support", "akort-daemon-mission/test-support", "akort-daemon-plan-engine/test-support", "akort-daemon-updater/test-support"]
 
 [dependencies]
 akort-accounts.workspace = true
@@ -65,6 +65,7 @@ akort-daemon-mesh = { workspace = true, features = ["mesh-test-hooks", "test-sup
 akort-daemon-mission = { workspace = true, features = ["test-support"] }
 akort-daemon-plan-engine = { workspace = true, features = ["test-support"] }
 akort-daemon-routing = { workspace = true, features = ["test-support"] }
+akort-daemon-updater = { workspace = true, features = ["test-support"] }
 bytes.workspace = true
 ed25519-dalek.workspace = true
 http-body-util.workspace = true

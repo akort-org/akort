@@ -136,7 +136,7 @@ async fn a_draining_daemon_refuses_new_work_but_still_takes_cancel_update() {
 }
 
 #[tokio::test]
-async fn only_an_accepted_daemon_apply_wakes_the_activation_dispatcher() {
+async fn only_an_accepted_apply_wakes_the_activation_dispatcher() {
     let dir = TempDir::new("apply-notify");
     let daemon = open_seeded(&dir);
     let receipt = |phase: v1::ReceiptPhase| v1::Receipt {
@@ -144,20 +144,6 @@ async fn only_an_accepted_daemon_apply_wakes_the_activation_dispatcher() {
         ..Default::default()
     };
     let actor = Actor::owner();
-    let desktop = v1::ApplyUpdateRequest {
-        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
-        ..Default::default()
-    };
-    assert!(desktop.settled_hook(&daemon, &actor).is_none());
-    assert!(
-        v1::ApplyUpdateRequest::default()
-            .settled_hook(&daemon, &actor)
-            .is_none()
-    );
-    let to_daemon = v1::ApplyUpdateRequest {
-        apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
-        ..Default::default()
-    };
     let woke = || async {
         tokio::time::timeout(
             std::time::Duration::ZERO,
@@ -166,14 +152,37 @@ async fn only_an_accepted_daemon_apply_wakes_the_activation_dispatcher() {
         .await
         .is_ok()
     };
-    to_daemon
-        .settled_hook(&daemon, &actor)
-        .expect("daemon target")(&receipt(v1::ReceiptPhase::Rejected));
-    assert!(!woke().await, "a rejected apply never dispatches");
-    to_daemon
-        .settled_hook(&daemon, &actor)
-        .expect("daemon target")(&receipt(v1::ReceiptPhase::Accepted));
-    assert!(woke().await, "an accepted intent wakes the dispatcher");
+    for apply_target in [None, Some(v1::UpdateApplyTarget::Daemon as i32)] {
+        let apply = v1::ApplyUpdateRequest {
+            apply_target,
+            ..Default::default()
+        };
+        let settle = |phase| {
+            let hook = apply.settled_hook(&daemon, &actor).expect("a hook");
+            hook(&receipt(phase));
+        };
+        settle(v1::ReceiptPhase::Rejected);
+        assert!(!woke().await, "a rejected apply never dispatches");
+        settle(v1::ReceiptPhase::Accepted);
+        assert!(woke().await, "an accepted intent wakes the dispatcher");
+    }
+
+    let target = v1::Target {
+        environment_id: daemon.environment_id().to_owned(),
+        ..Default::default()
+    };
+    let desktop_only = v1::ApplyUpdateRequest {
+        meta: cmd_meta(&actor, target, 0),
+        version: "9.0.0".into(),
+        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+        ..Default::default()
+    };
+    let refused = daemon.submit(&actor, desktop_only).await.expect("receipt");
+    assert_eq!(refused.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    assert!(
+        !woke().await,
+        "a refused desktop-only apply never dispatches"
+    );
     daemon.shutdown();
 }
 

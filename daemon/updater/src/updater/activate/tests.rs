@@ -17,7 +17,7 @@ impl Drop for TempDir {
     }
 }
 
-const ACTIVE_STATE: &str = r#"{"revision":4,"cancel_epoch":0,"policy":{"auto_check":true,"auto_stage":true,"channel":0,"drain_grace_secs":60,"manifest_url":null},"phase":5,"available":null,"staged":null,"progress":null,"last_error":null,"last_checked_at_ms":null,"active_update_id":"upd-1","pending_target":1,"pending_desktop_handoff":null,"pending_daemon_activation":null,"pending_desktop_receipt":null}"#;
+const ACTIVE_STATE: &str = r#"{"revision":4,"cancel_epoch":0,"policy":{"auto_check":true,"auto_stage":true,"channel":0,"drain_grace_secs":60,"manifest_url":null},"phase":5,"available":null,"staged":null,"progress":null,"last_error":null,"last_checked_at_ms":null,"active_update_id":"upd-1","pending_target":1,"pending_daemon_activation":null}"#;
 const ENV: &str = "env-activate";
 const OLD_BINARY: &[u8] = b"#!/bin/sh\necho old\n";
 const NEW_BINARY: &[u8] = b"#!/bin/sh\necho new\n";
@@ -29,6 +29,69 @@ struct Fixture {
     plan: ActivationPlan,
 }
 
+fn old_binary(name: &str) -> Vec<u8> {
+    if name == DAEMON_BINARY_NAME {
+        return OLD_BINARY.to_vec();
+    }
+    format!("#!/bin/sh\necho old {name}\n").into_bytes()
+}
+
+fn new_binary(name: &str) -> Vec<u8> {
+    if name == DAEMON_BINARY_NAME {
+        return NEW_BINARY.to_vec();
+    }
+    format!("#!/bin/sh\necho new {name}\n").into_bytes()
+}
+
+impl Fixture {
+    fn bin_dir(&self) -> &Path {
+        self.binary.parent().expect("bin dir")
+    }
+
+    fn installed(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.bin_dir().join(name)).ok()
+    }
+
+    fn assert_all_old(&self) {
+        for name in BUNDLE_BINARIES {
+            assert_eq!(self.installed(name), Some(old_binary(name)), "{name}");
+        }
+    }
+
+    fn assert_all_new(&self) {
+        for name in BUNDLE_BINARIES {
+            assert_eq!(self.installed(name), Some(new_binary(name)), "{name}");
+        }
+    }
+
+    /// Everything in the install folder beside the five binaries and the two lock files.
+    fn extra_files(&self) -> Vec<String> {
+        let mut extra: Vec<String> = std::fs::read_dir(self.bin_dir())
+            .expect("bin dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("utf8")
+            })
+            .filter(|name| {
+                !BUNDLE_BINARIES.contains(&name.as_str())
+                    && name != INSTALL_UPDATE_LOCK_FILE
+                    && name != INSTALL_IN_USE_LOCK_FILE
+            })
+            .collect();
+        extra.sort();
+        extra
+    }
+
+    fn journal(&self) -> BundleJournal {
+        read_install_journal(self.bin_dir())
+            .expect("journal")
+            .expect("a journal")
+    }
+}
+
 fn fixture_with_artifact(label: &str, artifact_bytes: &[u8]) -> Fixture {
     let root = TempDir::new(label);
     let state_dir = root.0.join("state");
@@ -36,7 +99,9 @@ fn fixture_with_artifact(label: &str, artifact_bytes: &[u8]) -> Fixture {
     let bin_dir = root.0.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("bin dir");
     let binary = bin_dir.join(DAEMON_BINARY_NAME);
-    std::fs::write(&binary, OLD_BINARY).expect("old binary");
+    for name in BUNDLE_BINARIES {
+        std::fs::write(bin_dir.join(name), old_binary(name)).expect("old binary");
+    }
     let artifact = root.0.join("artifact.bin");
     std::fs::write(&artifact, artifact_bytes).expect("artifact");
     let mut conn = Connection::open(state_dir.join(DATABASE_FILE)).expect("db");
@@ -68,7 +133,7 @@ fn fixture_with_artifact(label: &str, artifact_bytes: &[u8]) -> Fixture {
 }
 
 fn fixture(label: &str) -> Fixture {
-    fixture_with_artifact(label, NEW_BINARY)
+    fixture_with_artifact(label, &archive::bundle_zip())
 }
 
 fn entries() -> Vec<ResumeHandoffEntry> {
@@ -91,6 +156,8 @@ struct FakeRuntime {
     preflight_fails: bool,
     faults: HashMap<ActivationFaultPoint, FaultAction>,
     calls: Mutex<Vec<String>>,
+    /// The fence of a daemon that entered the folder at boot; `None` uses the default one.
+    fence: Option<Arc<InstallFence>>,
 }
 
 impl FakeRuntime {
@@ -100,7 +167,13 @@ impl FakeRuntime {
             preflight_fails: false,
             faults: HashMap::new(),
             calls: Mutex::new(Vec::new()),
+            fence: None,
         }
+    }
+
+    fn with_fault(mut self, point: ActivationFaultPoint, action: FaultAction) -> Self {
+        self.faults.insert(point, action);
+        self
     }
 
     fn call(&self, name: impl Into<String>) {
@@ -155,6 +228,13 @@ impl ActivationRuntimeHooks for FakeRuntime {
         Ok(self.binary.clone())
     }
 
+    fn install_fence(&self) -> Result<Arc<InstallFence>, DaemonError> {
+        match &self.fence {
+            Some(fence) => Ok(fence.clone()),
+            None => InstallFence::for_binary(&self.binary),
+        }
+    }
+
     fn run_candidate_preflight<'a>(
         &'a self,
         candidate: &'a Path,
@@ -197,8 +277,8 @@ fn updater_state(state_dir: &Path) -> serde_json::Value {
 }
 
 fn assert_rolled_back(fx: &Fixture) {
-    assert_eq!(std::fs::read(&fx.binary).expect("binary"), OLD_BINARY);
-    assert!(!prev_binary_path(&fx.binary).expect("prev").exists());
+    fx.assert_all_old();
+    assert_eq!(fx.extra_files(), Vec::<String>::new());
     assert!(
         !candidate_ran(&fx.state_dir),
         "the candidate's writes are gone"
@@ -219,8 +299,7 @@ fn assert_rolled_back(fx: &Fixture) {
 }
 
 async fn crash_at(fx: &Fixture, point: ActivationFaultPoint) {
-    let mut runtime = FakeRuntime::new(&fx.binary);
-    runtime.faults.insert(point, FaultAction::Crash);
+    let runtime = FakeRuntime::new(&fx.binary).with_fault(point, FaultAction::Crash);
     run_activation(&fx.plan, &runtime)
         .await
         .expect_err("crashed");
@@ -265,14 +344,16 @@ async fn a_crash_before_commit_rolls_back_on_the_next_boot() {
         .expect("lock")
         .expect("state");
     assert!(!lock.activation_committed);
-    assert_eq!(
-        lock.prev_binary_sha256.as_deref(),
-        Some(
-            storage::sha256_file_hex(&prev_binary_path(&fx.binary).expect("prev"))
-                .expect("sha")
-                .as_str()
-        )
-    );
+    let journal = fx.journal();
+    assert_eq!(journal.phase, BundlePhase::Swapping);
+    for member in &journal.members {
+        assert_eq!(
+            member.prev_sha256,
+            storage::sha256_file_hex(&fx.bin_dir().join(&member.prev)).ok(),
+            "{}",
+            member.name
+        );
+    }
     match recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("recover") {
         BootRecovery::RolledBack {
             relaunch_required,
@@ -297,9 +378,11 @@ async fn a_second_crash_mid_rollback_finishes_on_the_next_boot() {
         let mut guard = reclaim_update_lock(&fx.state_dir)
             .expect("reclaim")
             .expect("lock");
-        restore_pre_update_files(&mut guard).expect("restore");
+        let fence = InstallFence::own_within(&fx.binary, Duration::ZERO).expect("fence");
+        settle_bundle(&fence, CommitDecision::NotCommitted).expect("settle");
+        restore_pre_update_database(&mut guard).expect("restore");
         record_rolled_back(&fx.state_dir, "upd-1", "first attempt", true).expect("record");
-        assert!(guard.state.db_restored && guard.state.binary_restored);
+        assert!(guard.state.db_restored);
     }
     assert!(
         read_update_lock_state(&fx.state_dir)
@@ -321,8 +404,8 @@ async fn a_second_crash_mid_rollback_finishes_on_the_next_boot() {
 async fn rollback_refuses_a_predecessor_binary_that_is_not_the_recorded_one() {
     let fx = fixture("prev-tamper");
     crash_at(&fx, ActivationFaultPoint::AfterSwap).await;
-    let prev = prev_binary_path(&fx.binary).expect("prev");
-    std::fs::write(&prev, b"#!/bin/sh\necho older\n").expect("stale prev");
+    let prev = fx.journal().members[4].prev.clone();
+    std::fs::write(fx.bin_dir().join(prev), b"#!/bin/sh\necho older\n").expect("stale prev");
     assert!(matches!(
         recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0"),
         Err(DaemonError::QuarantineRejected(_))
@@ -331,35 +414,31 @@ async fn rollback_refuses_a_predecessor_binary_that_is_not_the_recorded_one() {
     let lock = read_update_lock_state(&fx.state_dir)
         .expect("lock")
         .expect("kept for the next attempt");
-    assert!(lock.db_restored && !lock.binary_restored);
+    assert!(!lock.db_restored, "the database waits for the binaries");
+    assert_eq!(fx.journal().phase, BundlePhase::Restoring);
 }
 
 #[tokio::test]
-async fn a_crash_before_the_swap_never_touches_an_older_prev() {
+async fn a_crash_before_the_swap_only_deletes_staged_files() {
     let fx = fixture("no-swap");
-    let prev = prev_binary_path(&fx.binary).expect("prev");
-    std::fs::write(&prev, b"#!/bin/sh\necho ancient\n").expect("older prev");
     crash_at(&fx, ActivationFaultPoint::AfterSnapshot).await;
+    assert_eq!(fx.journal().phase, BundlePhase::Staged);
     recover_interrupted_update_on_boot(&fx.state_dir, "1.0.0").expect("recover");
-    assert_eq!(std::fs::read(&fx.binary).expect("binary"), OLD_BINARY);
-    assert_eq!(
-        std::fs::read(&prev).expect("prev"),
-        b"#!/bin/sh\necho ancient\n"
-    );
+    assert_rolled_back(&fx);
 }
 
 #[tokio::test]
 async fn an_injected_failure_before_release_rolls_back_without_a_snapshot() {
     let fx = fixture("fail-after-drain");
-    let mut runtime = FakeRuntime::new(&fx.binary);
-    runtime.faults.insert(
+    let runtime = FakeRuntime::new(&fx.binary).with_fault(
         ActivationFaultPoint::AfterDrain,
         FaultAction::Fail("drain check".into()),
     );
     run_activation(&fx.plan, &runtime)
         .await
         .expect_err("failed");
-    assert_eq!(std::fs::read(&fx.binary).expect("binary"), OLD_BINARY);
+    fx.assert_all_old();
+    assert_eq!(fx.extra_files(), Vec::<String>::new());
     assert!(!fx.state_dir.join(UPDATE_LOCK_FILE).exists());
     assert!(read_resume_handoff(&fx.state_dir).expect("read").is_some());
     assert_eq!(
@@ -470,7 +549,8 @@ async fn a_crash_after_commit_recovers_forward_and_resumes_each_agent_once() {
         candidate_ran(&fx.state_dir),
         "the migrated candidate database is kept"
     );
-    assert_eq!(std::fs::read(&fx.binary).expect("binary"), NEW_BINARY);
+    fx.assert_all_new();
+    assert_eq!(fx.extra_files(), Vec::<String>::new());
     assert!(!fx.state_dir.join(PRE_UPDATE_DB_FILE).exists());
     let conn = Connection::open(fx.state_dir.join(DATABASE_FILE)).expect("db");
     assert!(
@@ -538,7 +618,7 @@ fn a_draining_state_carries_the_plan_and_nothing_done_yet() {
     assert_eq!((state.pid, state.started_at_ms), (std::process::id(), 42));
     assert_eq!(state.phase, UpdateLockPhase::Draining);
     assert!(!state.activation_committed);
-    assert!(!state.binary_swapped && !state.db_restored && !state.binary_restored);
+    assert!(!state.db_restored);
     assert_eq!(
         state.pre_update_db_path,
         fx.state_dir.join(PRE_UPDATE_DB_FILE)
@@ -548,12 +628,6 @@ fn a_draining_state_carries_the_plan_and_nothing_done_yet() {
         fx.state_dir.join(UPDATE_RESUME_HANDOFF_FILE)
     );
     assert_eq!(state.current_binary_path, fx.binary);
-    assert_eq!(
-        state.prev_binary_path,
-        fx.binary
-            .with_file_name(format!("{DAEMON_BINARY_NAME}.prev"))
-    );
-    assert_eq!(state.candidate_binary_path, fx.plan.artifact_path);
     assert!(matches!(
         UpdateLockState::draining(&fx.plan, PathBuf::from("/"), 42),
         Err(DaemonError::Invalid(_))
@@ -596,6 +670,8 @@ async fn a_live_update_lock_excludes_launches_and_new_activations() {
         runtime.calls.lock().is_empty(),
         "nothing ran under a held lock"
     );
+    fx.assert_all_old();
+    assert_eq!(fx.extra_files(), Vec::<String>::new());
     guard.clear().expect("clear");
     assert!(!is_activation_locked(&fx.state_dir));
     assert_eq!(
@@ -654,10 +730,9 @@ async fn a_foreign_environment_handoff_is_never_resumed() {
     assert!(boot.resumed.lock().is_empty());
 }
 
-struct TarEntry<'a> {
-    name: &'a str,
-    typeflag: u8,
-    data: &'a [u8],
-}
-
 mod archive;
+mod bundle;
+mod decision;
+#[cfg(unix)]
+mod image;
+mod install;

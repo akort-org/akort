@@ -34,11 +34,8 @@ fn assert_rolled_back_with_the_state_kept(fx: &Fixture, before: &[Rows], update_
         [(AGENT_1.to_owned(), "done".to_owned())],
         "its resume intents are retired"
     );
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY
-    );
-    assert!(!fx.prev().exists());
+    fx.assert_all_old();
+    fx.assert_settled();
     assert!(!fx.state_dir.join(PRE_UPDATE_DB_FILE).exists());
     assert!(!fx.state_dir.join(UPDATE_LOCK_FILE).exists());
     assert!(!is_activation_locked(&fx.state_dir));
@@ -73,11 +70,9 @@ fn assert_handed_to_the_predecessor(fx: &Fixture) {
     let lock = read_update_lock_state(&fx.state_dir)
         .expect("lock")
         .expect("kept for the predecessor");
-    assert!(lock.db_restored && lock.binary_restored && !lock.activation_committed);
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY
-    );
+    assert!(lock.db_restored && !lock.activation_committed);
+    fx.assert_all_old();
+    fx.assert_settled();
 }
 
 /// Crashes an activation of `update_id` after its candidate migrated the database.
@@ -200,9 +195,9 @@ async fn a_relaunching_akortd_releases_the_kept_lock_to_the_restored_binary() {
 #[tokio::test]
 async fn a_restored_binary_of_another_version_fails_instead_of_relaunching_forever() {
     let _serial = SERIAL.lock().await;
-    let fx = Fixture::new("relaunch-loop", "unused");
+    let replaced = Bundle::predecessor().with(DAEMON_BINARY_NAME, candidate_launcher());
+    let fx = Fixture::with_bundles("relaunch-loop", "unused", replaced, Bundle::candidate());
     seed_undecodable(&fx.db(), "upd-loop");
-    std::fs::write(&fx.binary, candidate_launcher()).expect("replaced while the daemon ran");
     crash_after_migration(&fx, "upd-loop").await;
     let booted = boot_akortd(&fx).await;
     let stderr = String::from_utf8_lossy(&booted.stderr);

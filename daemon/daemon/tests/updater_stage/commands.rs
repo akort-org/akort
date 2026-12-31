@@ -5,7 +5,7 @@ use akort_daemon_kernel::identity::Actor;
 use akort_daemon_runtime::bound::update_status::dispatch_pending_activation;
 use akort_daemon_runtime::fixture::ids;
 use akort_daemon_updater::updater::control::{
-    UpdaterRuntimeOverrides, install_runtime_overrides, read_desktop_handoff, wait_for_post_commit,
+    UpdaterRuntimeOverrides, install_runtime_overrides, wait_for_post_commit,
 };
 use akort_proto::v1;
 
@@ -95,7 +95,7 @@ async fn non_owner_callers_are_rejected_on_all_update_rpcs() {
                     v1::ApplyUpdateRequest {
                         meta: meta(),
                         version: "1.9.0".into(),
-                        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                        apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
                         drain_mode: None,
                         grace_secs: None,
                     },
@@ -243,36 +243,7 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
         "rejected stale CancelUpdate must never delete staged artifact"
     );
 
-    // 2) Stale ApplyUpdate(DesktopOnly) must NOT publish desktop-handoff.json.
-    let stale_desktop = daemon
-        .submit(
-            &owner,
-            v1::ApplyUpdateRequest {
-                meta: cmd_meta_rev(&owner, daemon.environment_id(), staged_rev - 1),
-                version: "1.6.5".into(),
-                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
-                drain_mode: None,
-                grace_secs: None,
-            },
-        )
-        .await
-        .expect("stale desktop apply");
-    assert_eq!(stale_desktop.phase, Some(v1::ReceiptPhase::Rejected as i32));
-    assert_eq!(
-        stale_desktop.issue.and_then(|i| i.code),
-        Some(v1::IssueCode::RevisionConflict as i32)
-    );
-    wait_for_post_commit(daemon.state_dir()).await;
-    assert!(
-        !daemon
-            .state_dir()
-            .join("updates")
-            .join("desktop-handoff.json")
-            .exists(),
-        "rejected stale ApplyUpdate must never publish desktop handoff"
-    );
-
-    // 3) Stale ApplyUpdate(Daemon) must NOT commit activation intent or fire activation hook.
+    // 2) Stale ApplyUpdate must NOT commit activation intent or fire activation hook.
     let stale_daemon = daemon
         .submit(
             &owner,
@@ -299,19 +270,19 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
     );
     assert_eq!(activation_calls.load(Ordering::SeqCst), 0);
 
-    // 4) Valid ApplyUpdate(DesktopOnly) publishes exact update_id; exact & conflicting replays preserve it.
+    // 3) A valid ApplyUpdate commits one update_id; exact and conflicting replays preserve it.
     let apply_meta = cmd_meta_rev(&owner, daemon.environment_id(), staged_rev);
     let apply_req = v1::ApplyUpdateRequest {
         meta: apply_meta.clone(),
         version: "1.6.5".into(),
-        apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+        apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
         drain_mode: None,
         grace_secs: None,
     };
     let apply = daemon
         .submit(&owner, apply_req.clone())
         .await
-        .expect("valid desktop apply");
+        .expect("valid apply");
     assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
     let winning_update_id = apply
         .result
@@ -320,32 +291,31 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
         .id
         .clone();
 
-    let handoff_before = read_desktop_handoff(daemon.state_dir())
-        .await
-        .expect("read winning handoff")
-        .expect("winning handoff present");
-    assert_eq!(handoff_before.update_id, winning_update_id);
+    let active_update_id = async || {
+        let status = daemon
+            .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
+            .await
+            .expect("status");
+        status.active_update_id.expect("an active update")
+    };
+    assert_eq!(active_update_id().await, winning_update_id);
 
-    // Exact replay: identical receipt AND published handoff still has the exact winning update_id.
+    // Exact replay: identical receipt AND the same active update_id.
     let replay = daemon
         .submit(&owner, apply_req)
         .await
         .expect("exact replay");
     assert_eq!(replay.result, apply.result);
-    let handoff_after_replay = read_desktop_handoff(daemon.state_dir())
-        .await
-        .expect("read handoff after replay")
-        .expect("handoff still present");
-    assert_eq!(handoff_after_replay.update_id, winning_update_id);
+    assert_eq!(active_update_id().await, winning_update_id);
 
-    // Conflicting replay (same client_request_id, different version): IdempotencyConflict, handoff untouched.
+    // Conflicting replay (same client_request_id, different version): IdempotencyConflict, update untouched.
     let conflict = daemon
         .submit(
             &owner,
             v1::ApplyUpdateRequest {
                 meta: apply_meta,
                 version: "9.9.9".into(),
-                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                apply_target: Some(v1::UpdateApplyTarget::Daemon as i32),
                 drain_mode: None,
                 grace_secs: None,
             },
@@ -357,11 +327,12 @@ async fn stale_revision_and_replayed_commands_never_leak_side_effects() {
         conflict.issue.and_then(|i| i.code),
         Some(v1::IssueCode::IdempotencyConflict as i32)
     );
-    let handoff_after_conflict = read_desktop_handoff(daemon.state_dir())
-        .await
-        .expect("read handoff after conflict")
-        .expect("handoff untouched");
-    assert_eq!(handoff_after_conflict.update_id, winning_update_id);
+    assert_eq!(active_update_id().await, winning_update_id);
+    let dispatched = dispatch_pending_activation(&daemon).await;
+    assert_eq!(dispatched.expect("dispatch"), Some(winning_update_id));
+    let repeated = dispatch_pending_activation(&daemon).await;
+    assert_eq!(repeated.expect("nothing left"), None);
+    assert_eq!(activation_calls.load(Ordering::SeqCst), 1);
 
     daemon.shutdown();
 }

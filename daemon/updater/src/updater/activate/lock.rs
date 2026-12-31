@@ -6,7 +6,10 @@ use std::time::Duration;
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 
-use super::{fsync_dir, prev_binary_path, read_optional, remove_if_exists};
+use super::faults::{ActivationFaultPoint, Faults, NO_FAULTS, StepError, checkpoint};
+use super::install_fence::Backoff;
+use super::void_marker::{forget_void_marker, is_void_marker, remember_void_marker};
+use super::{fsync_dir, read_optional, remove_if_exists};
 use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
 
@@ -20,15 +23,15 @@ pub const PRE_UPDATE_DB_FILE: &str = "akortd.sqlite3.pre-update";
 pub const CANDIDATE_PREFLIGHT_ARG: &str = "--update-preflight";
 /// Names the update a preflight belongs to, checked by [`verify_preflight_fence`].
 pub const PREFLIGHT_UPDATE_ID_ARG: &str = "--preflight-update-id";
-pub const UPDATE_LOCK_SCHEMA_VERSION: u32 = 1;
+pub const UPDATE_LOCK_SCHEMA_VERSION: u32 = 2;
 pub const RESUME_HANDOFF_SCHEMA_VERSION: u32 = 2;
-/// The daemon binary every release archive carries once.
+/// The daemon binary, which an update renames last.
 #[cfg(windows)]
 pub const DAEMON_BINARY_NAME: &str = "akortd.exe";
 #[cfg(not(windows))]
 pub const DAEMON_BINARY_NAME: &str = "akortd";
-pub const MAX_DAEMON_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
+pub(super) const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 pub(super) const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub(super) const MAX_ARCHIVE_TEXT_BYTES: u64 = 1024 * 1024;
@@ -79,14 +82,7 @@ pub struct UpdateLockState {
     #[serde(deserialize_with = "Option::deserialize")]
     pub pre_update_schema_version: Option<u32>,
     pub current_binary_path: PathBuf,
-    pub prev_binary_path: PathBuf,
-    pub candidate_binary_path: PathBuf,
-    /// Set once `prev_binary_path` is durably verified and right before the candidate replaces the binary.
-    pub binary_swapped: bool,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub prev_binary_sha256: Option<String>,
     pub db_restored: bool,
-    pub binary_restored: bool,
     pub handoff_path: PathBuf,
     #[serde(deserialize_with = "Option::deserialize")]
     pub handoff_sha256: Option<String>,
@@ -95,12 +91,17 @@ pub struct UpdateLockState {
 }
 
 impl UpdateLockState {
-    /// The state a new activation of `plan` starts from: draining, nothing swapped or committed.
+    /// The state a new activation of `plan` starts from: draining, nothing committed.
     pub fn draining(
         plan: &ActivationPlan,
         current_binary_path: PathBuf,
         started_at_ms: i64,
     ) -> Result<Self, DaemonError> {
+        if current_binary_path.file_name().is_none() {
+            return Err(DaemonError::Invalid(
+                "daemon binary path has no file name".into(),
+            ));
+        }
         Ok(Self {
             schema_version: UPDATE_LOCK_SCHEMA_VERSION,
             update_id: plan.update_id.clone(),
@@ -114,13 +115,8 @@ impl UpdateLockState {
             pre_update_db_path: plan.state_dir.join(PRE_UPDATE_DB_FILE),
             pre_update_db_sha256: None,
             pre_update_schema_version: None,
-            prev_binary_path: prev_binary_path(&current_binary_path)?,
             current_binary_path,
-            candidate_binary_path: plan.artifact_path.clone(),
-            binary_swapped: false,
-            prev_binary_sha256: None,
             db_restored: false,
-            binary_restored: false,
             handoff_path: plan.state_dir.join(UPDATE_RESUME_HANDOFF_FILE),
             handoff_sha256: None,
             last_error: None,
@@ -149,14 +145,36 @@ impl UpdateLockGuard {
 
     /// Applies `change` and persists the state atomically before returning.
     pub fn update(&mut self, change: impl FnOnce(&mut UpdateLockState)) -> Result<(), DaemonError> {
+        self.update_probed(change, NO_FAULTS, None)
+            .map_err(DaemonError::from)
+    }
+
+    /// Applies the change that commits the update, whose write a test may fail after its rename.
+    pub(super) fn commit(
+        &mut self,
+        change: impl FnOnce(&mut UpdateLockState),
+        faults: Faults<'_>,
+    ) -> Result<(), StepError> {
+        self.update_probed(change, faults, Some(ActivationFaultPoint::CommitMarkerSync))
+    }
+
+    fn update_probed(
+        &mut self,
+        change: impl FnOnce(&mut UpdateLockState),
+        faults: Faults<'_>,
+        renamed: Option<ActivationFaultPoint>,
+    ) -> Result<(), StepError> {
         let mut next = self.state.clone();
         change(&mut next);
         write_update_lock_state(&self.state_dir, &next)?;
+        if let Some(point) = renamed {
+            checkpoint(faults, point)?;
+        }
         self.state = next;
         Ok(())
     }
 
-    /// Reloads the state file after a helper of this holder (the preflight spawner) wrote it.
+    /// Reloads the state file, which a helper of this holder or a half-failed write may have changed.
     pub(super) fn refresh(&mut self) -> Result<(), DaemonError> {
         match read_update_lock_state(&self.state_dir)? {
             Some(state) if state.update_id == self.state.update_id => {
@@ -203,7 +221,12 @@ pub(super) fn write_update_lock_state(
     .map(drop)
 }
 
+/// Reads the marker; one this process could not delete after a failed start is void and reads as none.
 pub fn read_update_lock_state(state_dir: &Path) -> Result<Option<UpdateLockState>, DaemonError> {
+    Ok(read_marker_file(state_dir)?.filter(|state| !is_void_marker(state_dir, &state.update_id)))
+}
+
+fn read_marker_file(state_dir: &Path) -> Result<Option<UpdateLockState>, DaemonError> {
     let Some(raw) = read_optional(&state_dir.join(UPDATE_LOCK_FILE))? else {
         return Ok(None);
     };
@@ -220,33 +243,191 @@ pub fn read_update_lock_state(state_dir: &Path) -> Result<Option<UpdateLockState
 }
 
 /// Takes the update lock for a new activation; refuses while another process holds it or an interrupted update awaits recovery.
+///
+/// A failure leaves no marker behind, or one that this process treats as void.
 pub fn acquire_update_lock(
     state_dir: &Path,
     initial: UpdateLockState,
 ) -> Result<UpdateLockGuard, DaemonError> {
-    // Brief bounded retry only while no lock state file exists yet, so a concurrent shared read
-    // probe in `is_activation_locked` cannot spuriously fail a starting activation.
+    acquire_update_lock_probed(state_dir, initial, NO_FAULTS).map_err(DaemonError::from)
+}
+
+pub(super) fn acquire_update_lock_probed(
+    state_dir: &Path,
+    initial: UpdateLockState,
+    faults: Faults<'_>,
+) -> Result<UpdateLockGuard, StepError> {
+    // Retries only while no marker exists, so a shared probe of `is_activation_locked` cannot fail a starting activation.
     let mut held = try_hold_update_lock(state_dir)?;
-    if held.is_none() && !state_dir.join(UPDATE_LOCK_FILE).exists() {
+    if held.is_none() && read_update_lock_state(state_dir)?.is_none() {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(5));
             held = try_hold_update_lock(state_dir)?;
-            if held.is_some() || state_dir.join(UPDATE_LOCK_FILE).exists() {
+            if held.is_some() || read_update_lock_state(state_dir)?.is_some() {
                 break;
             }
         }
     }
     let lock = held.ok_or_else(lock_held_elsewhere)?;
     if read_update_lock_state(state_dir)?.is_some() {
-        return Err(DaemonError::Invalid(
+        return Err(StepError::Failed(DaemonError::Invalid(
             "an interrupted update must be recovered before another activation starts".into(),
-        ));
+        )));
     }
-    write_update_lock_state(state_dir, &initial)?;
-    Ok(UpdateLockGuard {
-        state_dir: state_dir.to_path_buf(),
-        _lock: lock,
-        state: initial,
+    delete_void_marker(state_dir, faults)?;
+    let written = write_update_lock_state(state_dir, &initial)
+        .map_err(StepError::from)
+        .and_then(|()| checkpoint(faults, ActivationFaultPoint::FirstMarkerSync));
+    match written {
+        Ok(()) => Ok(UpdateLockGuard {
+            state_dir: state_dir.to_path_buf(),
+            _lock: lock,
+            state: initial,
+        }),
+        Err(StepError::Failed(error)) => {
+            clean_up_first_marker(state_dir, &initial.update_id, faults)?;
+            Err(StepError::Failed(error))
+        }
+        Err(crashed) => Err(crashed),
+    }
+}
+
+/// Deletes the marker and syncs the folder; a failed sync is only logged, because the marker is gone for this boot.
+fn delete_marker(state_dir: &Path, faults: Faults<'_>) -> Result<(), StepError> {
+    checkpoint(faults, ActivationFaultPoint::MarkerDelete)?;
+    remove_if_exists(&state_dir.join(UPDATE_LOCK_FILE))?;
+    let synced = checkpoint(faults, ActivationFaultPoint::MarkerDeleteSync)
+        .and_then(|()| Ok(fsync_dir(state_dir)?));
+    if let Err(StepError::Failed(error)) = &synced {
+        tracing::warn!(
+            code = "update_marker_delete_unsynced",
+            state_dir = %state_dir.display(),
+            %error,
+            "deleted the marker of a failed update start, but a machine crash may bring it back"
+        );
+        return Ok(());
+    }
+    synced
+}
+
+/// Removes what a failed first write left; the caller still holds the OS lock.
+fn clean_up_first_marker(
+    state_dir: &Path,
+    update_id: &str,
+    faults: Faults<'_>,
+) -> Result<(), StepError> {
+    // The file may still be the void marker of an earlier update, whose id then stays void.
+    let left = match read_marker_file(state_dir) {
+        Ok(None) => return Ok(()),
+        Ok(Some(state)) => state.update_id,
+        Err(_) => update_id.to_owned(),
+    };
+    match delete_marker(state_dir, faults) {
+        Ok(()) => Ok(()),
+        Err(StepError::Failed(error)) => {
+            tracing::error!(
+                code = "update_marker_void",
+                state_dir = %state_dir.display(),
+                update_id = %left,
+                %error,
+                "could not delete the marker of a failed update start; this process ignores it"
+            );
+            remember_void_marker(state_dir, &left);
+            Ok(())
+        }
+        Err(crashed) => Err(crashed),
+    }
+}
+
+/// Deletes the marker an earlier start of this process left void; the caller holds the OS lock and writes its own next.
+fn delete_void_marker(state_dir: &Path, faults: Faults<'_>) -> Result<(), StepError> {
+    let is_void = read_marker_file(state_dir)?
+        .is_some_and(|state| is_void_marker(state_dir, &state.update_id));
+    if is_void {
+        match delete_marker(state_dir, faults) {
+            Ok(()) => {}
+            Err(StepError::Failed(error)) => tracing::warn!(
+                code = "update_marker_void",
+                state_dir = %state_dir.display(),
+                %error,
+                "could not delete a void update marker; the new marker replaces it"
+            ),
+            Err(crashed) => return Err(crashed),
+        }
+    }
+    forget_void_marker(state_dir);
+    Ok(())
+}
+
+/// Which side an update ends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitDecision {
+    NotCommitted,
+    Committed,
+}
+
+/// The only place that decides an update: reads the marker and writes it back unchanged, which makes what was read durable.
+///
+/// The caller holds the state folder's update lock. No marker, or one of another update, is `NotCommitted`.
+/// `Err`: undecided. The caller touches neither the bundle nor the database.
+pub fn commit_decision(state_dir: &Path, update_id: &str) -> Result<CommitDecision, DaemonError> {
+    commit_decision_probed(state_dir, update_id, NO_FAULTS).map_err(DaemonError::from)
+}
+
+pub(super) fn commit_decision_probed(
+    state_dir: &Path,
+    update_id: &str,
+    faults: Faults<'_>,
+) -> Result<CommitDecision, StepError> {
+    let undecided = |error: DaemonError| {
+        DaemonError::Invalid(format!(
+            "cannot decide whether update {update_id} was committed, because {} is unusable: {error}",
+            state_dir.join(UPDATE_LOCK_FILE).display()
+        ))
+    };
+    let marker = read_update_lock_state(state_dir)
+        .map_err(undecided)?
+        .filter(|state| state.update_id == update_id);
+    let Some(state) = marker else {
+        return Ok(CommitDecision::NotCommitted);
+    };
+    checkpoint(faults, ActivationFaultPoint::CommitDecisionWrite)?;
+    write_update_lock_state(state_dir, &state).map_err(undecided)?;
+    Ok(match state.activation_committed {
+        true => CommitDecision::Committed,
+        false => CommitDecision::NotCommitted,
+    })
+}
+
+/// A decision about another daemon's update, with that daemon's update lock held until it is acted on.
+pub(super) struct OwnerDecision {
+    pub(super) decision: CommitDecision,
+    _lock: Option<HeldFileLock>,
+}
+
+/// Decides for the state folder that owns an update; a folder that no longer exists committed nothing.
+pub(super) fn owner_commit_decision(
+    state_dir: &Path,
+    update_id: &str,
+) -> Result<OwnerDecision, DaemonError> {
+    if !state_dir.try_exists()? {
+        return Ok(OwnerDecision {
+            decision: CommitDecision::NotCommitted,
+            _lock: None,
+        });
+    }
+    let mut wait = Backoff::new(RECOVERY_STATE_LOCK_WAIT);
+    let lock = loop {
+        if let Some(lock) = try_hold_update_lock(state_dir)? {
+            break lock;
+        }
+        if !wait.pause() {
+            return Err(lock_held_elsewhere());
+        }
+    };
+    Ok(OwnerDecision {
+        decision: commit_decision(state_dir, update_id)?,
+        _lock: Some(lock),
     })
 }
 
@@ -264,6 +445,18 @@ pub(super) fn reclaim_update_lock(
     )
 }
 
+/// The marker of an interrupted update; `Err` means its activation is live. Decides nothing.
+pub(super) fn peek_interrupted_update(
+    state_dir: &Path,
+) -> Result<Option<UpdateLockState>, DaemonError> {
+    if !state_dir.join(UPDATE_LOCK_GUARD_FILE).exists()
+        && !state_dir.join(UPDATE_LOCK_FILE).exists()
+    {
+        return Ok(None);
+    }
+    Ok(reclaim_update_lock(state_dir)?.map(|guard| guard.state))
+}
+
 /// What a launching daemon or attaching desktop must do about a prior activation; `Err` means one is live.
 pub fn check_update_lock_for_launch(state_dir: &Path) -> Result<UpdateLaunchAction, DaemonError> {
     if !state_dir.join(UPDATE_LOCK_GUARD_FILE).exists()
@@ -271,17 +464,20 @@ pub fn check_update_lock_for_launch(state_dir: &Path) -> Result<UpdateLaunchActi
     {
         return Ok(UpdateLaunchAction::NormalBoot);
     }
-    let _lock = try_hold_update_lock(state_dir)?.ok_or_else(lock_held_elsewhere)?;
-    Ok(match read_update_lock_state(state_dir)? {
-        None => UpdateLaunchAction::NormalBoot,
-        Some(state) if state.activation_committed => UpdateLaunchAction::RecoverForward(state),
-        Some(state) => UpdateLaunchAction::RecoverRollback(state),
+    let Some(guard) = reclaim_update_lock(state_dir)? else {
+        return Ok(UpdateLaunchAction::NormalBoot);
+    };
+    Ok(match commit_decision(state_dir, &guard.state.update_id)? {
+        CommitDecision::Committed => UpdateLaunchAction::RecoverForward(guard.state),
+        CommitDecision::NotCommitted => UpdateLaunchAction::RecoverRollback(guard.state),
     })
 }
 
 /// True while an activation holds the lock or an interrupted one awaits recovery; unreadable state counts as locked.
+///
+/// Never writes: a void marker is skipped here and deleted only by [`acquire_update_lock`].
 pub fn is_activation_locked(state_dir: &Path) -> bool {
-    if state_dir.join(UPDATE_LOCK_FILE).exists() {
+    if !matches!(read_update_lock_state(state_dir), Ok(None)) {
         return true;
     }
     if !state_dir.join(UPDATE_LOCK_GUARD_FILE).exists() {
