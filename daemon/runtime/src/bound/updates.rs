@@ -1,8 +1,9 @@
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL,
-    MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, SlotTaken, check_expected_revision,
-    current_target_for, current_version_for, effective_overrides, read_current_schema_version,
-    read_persisted_state, recheck_candidate_policy, record_runtime_error, stage_policy_for,
+    MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, SlotTaken, UpdaterGate,
+    begin_manual_stage, check_expected_revision, current_target_for, current_version_for,
+    effective_overrides, is_still_wanted, read_current_schema_version, read_persisted_state,
+    recheck_candidate_policy, record_runtime_error, stage_policy_for, staged_files_are,
     try_begin_stage, wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
@@ -150,18 +151,17 @@ pub(crate) async fn admit_check_for_update(
     }
 
     let candidate = PersistedCandidate::from_verified(&verified, signed_manifest_json);
-    let already_staged = verify_staged_update(
-        &state_dir,
-        &candidate.version,
-        &candidate.sha256,
-        candidate.size_bytes,
-    )
-    .await
-    .is_ok_and(|s| {
-        s.source_sha == candidate.source_sha
-            && s.target == candidate.target
-            && s.min_schema_version == candidate.min_schema_version
-    });
+    // Only the transaction decides what is staged; it cannot hash, so it is told of files that only look right.
+    let is_corrupt = staged_files_are(&state_dir, &candidate.identity())
+        && verify_staged_update(
+            &state_dir,
+            &candidate.version,
+            &candidate.sha256,
+            candidate.size_bytes,
+        )
+        .await
+        .is_err();
+    UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
 
     let post_commit = prepare_post_commit_dispatcher(daemon);
     AdmittedUpdateOp(AdmittedUpdateOpKind::CheckAvailable {
@@ -169,7 +169,7 @@ pub(crate) async fn admit_check_for_update(
         verified: Box::new(verified),
         candidate,
         overrides,
-        already_staged,
+        is_corrupt,
         post_commit,
     })
 }
@@ -263,16 +263,7 @@ pub(crate) async fn admit_stage_update(
                         )));
                     }
                 };
-                let still_live = refreshed.cancel_epoch == cancel_epoch
-                    && (refreshed
-                        .available
-                        .as_ref()
-                        .is_some_and(|c| c.identity() == identity)
-                        || refreshed
-                            .staged
-                            .as_ref()
-                            .is_some_and(|c| c.identity() == identity));
-                if !still_live {
+                if !is_still_wanted(&refreshed, &identity, cancel_epoch) {
                     return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
                 }
                 if verify_staged_update(
@@ -284,11 +275,13 @@ pub(crate) async fn admit_stage_update(
                 .await
                 .is_ok()
                 {
+                    UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
                     return AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
                         state_dir,
-                        size_bytes: candidate.size_bytes,
                         candidate,
                         cancel_epoch,
+                        admitted_revision: persisted.revision,
+                        begun_revision: refreshed.revision,
                     });
                 }
                 match try_begin_stage(&state_dir, identity, cancel_epoch, None) {
@@ -307,12 +300,30 @@ pub(crate) async fn admit_stage_update(
             }
         };
 
-    let _guard = stage_guard;
+    // The saved state lets go of files before this download may replace them.
+    let begun = {
+        let candidate = candidate.clone();
+        daemon
+            .host(move |tx| begin_manual_stage(tx, &candidate, cancel_epoch))
+            .await
+    };
+    let begun_revision = match begun {
+        Ok(Ok(revision)) => revision,
+        Ok(Err(rejection)) => {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rejection));
+        }
+        Err(status) => {
+            record_runtime_error(&state_dir, persisted.revision, status.message());
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+
     let verified = candidate.to_verified();
     let stage_policy = stage_policy_for(&overrides, true);
     let now_ms = daemon.clock.now().timestamp_millis();
-
-    match stage_candidate(
+    let staged = stage_candidate(
         &state_dir,
         &verified,
         &stage_policy,
@@ -320,21 +331,23 @@ pub(crate) async fn admit_stage_update(
         Some(&progress_tx),
         Some(&mut cancel_rx),
     )
-    .await
-    {
-        Ok(staged) => AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
-            state_dir,
-            size_bytes: staged.size_bytes,
-            candidate,
-            cancel_epoch,
-        }),
-        Err(err) => {
-            record_runtime_error(&state_dir, persisted.revision, err.to_string());
-            AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
-                IssueCode::GateBlocked,
-            )))
-        }
+    .await;
+    // A waiting attempt may start before the commit below; the transaction looks at the files again.
+    drop(stage_guard);
+    if let Err(err) = staged {
+        record_runtime_error(&state_dir, begun_revision, err.to_string());
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+            IssueCode::GateBlocked,
+        )));
     }
+    UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
+    AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
+        state_dir,
+        candidate,
+        cancel_epoch,
+        admitted_revision: persisted.revision,
+        begun_revision,
+    })
 }
 
 pub(crate) async fn admit_apply_update(
@@ -436,6 +449,8 @@ pub(crate) async fn admit_apply_update(
             )));
         }
     };
+
+    UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
 
     let grace_secs = request
         .grace_secs

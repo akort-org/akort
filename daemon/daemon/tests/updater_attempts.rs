@@ -4,5 +4,11 @@
 #[path = "support/updater_host.rs"]
 mod updater_host;
 
+#[path = "updater_attempts/cancel.rs"]
+mod cancel;
+#[path = "updater_attempts/files.rs"]
+mod files;
+#[path = "updater_attempts/left_behind.rs"]
+mod left_behind;
 #[path = "updater_attempts/slot.rs"]
 mod slot;

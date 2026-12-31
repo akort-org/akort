@@ -39,7 +39,11 @@ async fn two_failures_of_one_candidate_are_two_attempts_and_two_rows() {
 }
 
 /// A host whose first download of release `a` has saved its end, but still has the slot.
-async fn ended_in_slot(label: &str, serve: Serve, phase: UpdatePhase) -> (Host, Arc<UpdaterGate>) {
+pub async fn ended_in_slot(
+    label: &str,
+    serve: Serve,
+    phase: UpdatePhase,
+) -> (Host, Arc<UpdaterGate>) {
     let gate = UpdaterGate::closed();
     let overrides = UpdaterRuntimeOverrides {
         stage_ended_gate: Some(Arc::clone(&gate)),

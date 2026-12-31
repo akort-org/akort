@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use super::{
     CandidateIdentity, PersistedCandidate, PersistedProgress, PersistedUpdateState, UpdaterRuntime,
-    read_persisted_state, runtime_for,
+    read_persisted_state, runtime_for, staged_files::let_go_of_replaced,
 };
 use crate::error::{DaemonError, Rejection, issue};
 use crate::storage::{self, Tx};
@@ -76,6 +76,7 @@ pub(super) fn arm_stage_attempt(
     state: &mut PersistedUpdateState,
     candidate: &PersistedCandidate,
 ) -> Result<(StageAttempt, LiveAttempt), Rejection> {
+    let_go_of_replaced(state, &candidate.identity());
     state.phase = v1::UpdatePhase::Staging as i32;
     state.progress = Some(PersistedProgress {
         downloaded_bytes: 0,

@@ -21,7 +21,7 @@ use crate::updater::stage::{
 
 #[doc(hidden)]
 pub struct ActiveStageHandle {
-    id: u64,
+    pub(super) id: u64,
     /// The background attempt that has the slot; `None` for a manual download.
     #[doc(hidden)]
     pub attempt_id: Option<String>,
@@ -304,34 +304,36 @@ pub fn try_begin_stage(
     ))
 }
 
+/// The downloads one cancel ended. Only these may be stopped for it, whatever else has the slot by then.
+#[derive(Debug, Clone, Default)]
 #[doc(hidden)]
-pub async fn cancel_active_stage(state_dir: &Path, target_version: Option<&str>) -> Option<String> {
-    let active = {
+pub struct CancelledDownload {
+    /// The saved attempt the cancel deleted.
+    pub(super) attempt_id: Option<String>,
+    /// The holder of the slot when the cancel was saved, if the cancel was meant for it.
+    pub(super) holder_id: Option<u64>,
+}
+
+/// Stops the holder of the slot if `cancelled` names it; false when it still had not stopped after the limit.
+#[doc(hidden)]
+pub async fn cancel_active_stage(state_dir: &Path, cancelled: &CancelledDownload) -> bool {
+    let holder = {
         let rt = runtime_for(state_dir);
         let guard = rt.inner.lock();
-        guard.active_stage.as_ref().and_then(|s| {
-            if target_version.is_none_or(|v| v == s.identity.version) {
-                Some((
-                    s.identity.version.clone(),
-                    s.cancel_tx.clone(),
-                    s.done_rx.clone(),
-                ))
-            } else {
-                None
-            }
+        guard.active_stage.as_ref().and_then(|holder| {
+            let is_ended = cancelled.holder_id == Some(holder.id)
+                || cancelled.attempt_id.is_some() && cancelled.attempt_id == holder.attempt_id;
+            is_ended.then(|| (holder.cancel_tx.clone(), holder.done_rx.clone()))
         })
     };
-    let (version, cancel_tx, mut done_rx) = active?;
+    let Some((cancel_tx, mut done_rx)) = holder else {
+        return true;
+    };
     let _ = cancel_tx.send(true);
-    let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, async {
-        while !*done_rx.borrow() {
-            if done_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await;
-    Some(version)
+    let stopped = done_rx.wait_for(|done| *done);
+    tokio::time::timeout(CANCEL_WAIT_TIMEOUT, stopped)
+        .await
+        .is_ok()
 }
 
 /// Post-commit job dispatched strictly after `writer.command_checked` releases `store.state`'s
@@ -344,6 +346,7 @@ pub enum PostCommitJob {
     },
     CleanupCancel {
         committed_rev: u64,
+        download: CancelledDownload,
         target_version: Option<String>,
         versions_to_clean: Vec<String>,
     },
@@ -410,14 +413,17 @@ pub enum AdmittedUpdateOpKind {
         verified: Box<VerifiedManifest>,
         candidate: PersistedCandidate,
         overrides: UpdaterRuntimeOverrides,
-        already_staged: bool,
+        /// The files looked complete when the check was admitted, but their hash was wrong.
+        is_corrupt: bool,
         post_commit: PostCommitArm,
     },
     StageCompleted {
         state_dir: PathBuf,
         candidate: PersistedCandidate,
-        size_bytes: u64,
         cancel_epoch: u64,
+        /// The revision the command was admitted at, and the one its own download left behind.
+        admitted_revision: u64,
+        begun_revision: u64,
     },
     ApplyDesktopReady {
         state_dir: PathBuf,

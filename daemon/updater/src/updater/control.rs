@@ -105,6 +105,10 @@ pub struct UpdaterRuntimeOverrides {
     pub stage_join_probe: Option<Arc<tokio::sync::Notify>>,
     /// Holds a background download after its end is saved and before its slot is free.
     pub stage_ended_gate: Option<Arc<UpdaterGate>>,
+    /// Holds a check, a manual download or an Install after it verified its files and before its transaction.
+    pub files_verified_gate: Option<Arc<UpdaterGate>>,
+    /// Holds the cleanup of a committed cancel before it signals a download.
+    pub cancel_cleanup_gate: Option<Arc<UpdaterGate>>,
     /// How many more transactions that end a background download are refused.
     pub failing_stage_ends: Option<Arc<AtomicUsize>>,
 }
@@ -237,8 +241,7 @@ pub enum DaemonActivationOutcome {
     Failed,
 }
 
-/// Saves `outcome` of `update_id` in the updater state and as the last outcome; false when another update is active.
-/// The caller holds one SQL transaction around it, and a host transaction then calls `outcome::announce_update_state`.
+/// Saves how `update_id` ended, in one SQL transaction of the caller; false when another update is active.
 pub fn record_daemon_activation_outcome(
     sql: &Connection,
     update_id: &str,
@@ -303,22 +306,36 @@ pub fn should_run_auto_check(
     let due = state
         .last_checked_at_ms
         .is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
-    Ok(auto_check_allowed(&state) && due)
+    Ok(due && auto_check_allowed(state_dir, sql, &state)?)
 }
 
-/// A staging, applying or draining update owns `phase`; a check must not overwrite it.
-fn update_in_flight(state: &PersistedUpdateState) -> bool {
-    [
-        v1::UpdatePhase::Staging,
-        v1::UpdatePhase::Applying,
-        v1::UpdatePhase::Draining,
-    ]
-    .iter()
-    .any(|phase| *phase as i32 == state.phase)
+/// Whether an Install or a download with a task owns `phase`; `Staging` without an attempt counts until the next start.
+fn update_in_flight(
+    state_dir: &Path,
+    sql: &Connection,
+    state: &PersistedUpdateState,
+) -> Result<bool, DaemonError> {
+    if state.phase == v1::UpdatePhase::Staging as i32 {
+        let attempt = read_stage_attempt(sql)?;
+        let rt = runtime_for(state_dir);
+        let inner = rt.inner.lock();
+        return Ok(attempt.is_none_or(|attempt| inner.is_live(&attempt)));
+    }
+    Ok(is_install_pending(state))
 }
 
-fn auto_check_allowed(state: &PersistedUpdateState) -> bool {
-    state.policy.auto_check && !update_in_flight(state)
+/// Whether an Install owns `phase`, from its commit until its outcome is saved.
+fn is_install_pending(state: &PersistedUpdateState) -> bool {
+    let phases = [v1::UpdatePhase::Applying, v1::UpdatePhase::Draining];
+    phases.iter().any(|phase| *phase as i32 == state.phase)
+}
+
+fn auto_check_allowed(
+    state_dir: &Path,
+    sql: &Connection,
+    state: &PersistedUpdateState,
+) -> Result<bool, DaemonError> {
+    Ok(state.policy.auto_check && !update_in_flight(state_dir, sql, state)?)
 }
 
 /// Marks one in-flight auto-check request so its commit re-checks the policy; unmarked on drop.
@@ -488,6 +505,7 @@ mod gate;
 mod handoff;
 mod persisted;
 mod runtime;
+mod staged_files;
 #[cfg(test)]
 mod tests;
 
@@ -520,10 +538,14 @@ use persisted::{
     verify_desktop_handoff_record_sync,
 };
 pub use runtime::{
-    ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind,
+    ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind, CancelledDownload,
     PendingDispatchGuard, PostCommitArm, PostCommitJob, RuntimeInner, SlotTaken, UpdaterRuntime,
     cancel_active_stage, clear_error_overlay, effective_overrides, publish_desktop_handoff,
     record_handoff_publish_error, record_runtime_error, runtime_for, stage_policy_for,
     try_begin_stage, wait_for_shutdown,
 };
 use runtime::{clear_runtime_stage_state, registry, runtime_for_key, runtime_key};
+pub use staged_files::{
+    begin_manual_stage, is_still_wanted, remove_unreferenced_versions, settle_stage_at_boot,
+    staged_files_are,
+};

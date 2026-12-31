@@ -177,9 +177,10 @@ pub async fn stage_candidate(
             emit_progress(progress, expected_size, expected_size);
             return Ok(existing);
         }
-        let _ = std::fs::remove_file(&meta_path);
-        let _ = std::fs::remove_file(&final_path);
     }
+    // `staged.json` goes first and comes back last, so it never describes an artifact of another candidate.
+    remove_if_present(&meta_path)?;
+    remove_if_present(&final_path)?;
 
     // Inspect any existing partial download for resumability.
     let (mut offset, mut hasher) =
@@ -463,8 +464,16 @@ pub fn remove_staged_version(state_dir: &Path, version: &str) -> Result<(), Daem
         return Ok(());
     }
     reject_if_symlink(&version_dir)?;
+    remove_if_present(&version_dir.join(METADATA_FILE_NAME))?;
     std::fs::remove_dir_all(&version_dir)?;
     Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), DaemonError> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
 }
 
 async fn commit_part_to_staged(

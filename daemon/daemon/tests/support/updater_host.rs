@@ -17,11 +17,12 @@ use akort_daemon_runtime::internal;
 use akort_daemon_updater::updater::control::{
     PersistedUpdateState, StageAttempt, UpdaterOverrideGuard, UpdaterRuntimeOverrides,
     install_runtime_overrides, read_persisted_state, read_stage_attempt, wait_for_active_stage,
-    write_persisted_state,
+    wait_for_post_commit, write_persisted_state,
 };
 use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
 };
+use akort_daemon_updater::updater::stage::verify_staged_update;
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use base64::Engine;
@@ -91,6 +92,8 @@ pub enum Serve {
     Refuse,
     /// Sends one half, and the other once the switch is on.
     HalfUntil(watch::Receiver<bool>),
+    /// Sends one half, and hangs up once the switch is on.
+    HalfThenHangUp(watch::Receiver<bool>),
 }
 
 #[derive(Default)]
@@ -223,8 +226,8 @@ async fn answer(mut stream: TcpStream, published: Arc<Mutex<Published>>) -> std:
     let (first, second) = bytes.split_at(size / 2);
     stream.write_all(first).await?;
     stream.flush().await?;
-    if let Serve::HalfUntil(mut open) = serve
-        && open.wait_for(|open| *open).await.is_err()
+    if let Serve::HalfUntil(mut open) | Serve::HalfThenHangUp(mut open) = serve.clone()
+        && (open.wait_for(|open| *open).await.is_err() || matches!(serve, Serve::HalfThenHangUp(_)))
     {
         return Ok(());
     }
@@ -408,6 +411,56 @@ impl Host {
         within("every download to end", wait_for_active_stage(&self.dir.0)).await;
     }
 
+    /// Waits until every cleanup and publication after a commit is done; downloads may go on.
+    pub async fn cleaned_up(&self) {
+        within("post-commit work", wait_for_post_commit(&self.dir.0)).await;
+    }
+
+    /// Waits until a commit leaves the saved state in `phase`.
+    pub async fn until_phase(&self, phase: v1::UpdatePhase) {
+        let mut commits = internal::commits(&self.daemon);
+        let reached = async {
+            while self.phase().await != phase {
+                commits.recv().await.expect("the daemon runs");
+            }
+        };
+        within(phase.as_str_name(), reached).await;
+    }
+
+    pub fn spawn_check(&self, name: &str) -> Submitted {
+        let (daemon, request) = (Arc::clone(&self.daemon), self.check_request(name));
+        tokio::spawn(async move { daemon.submit(&Actor::owner(), request).await })
+    }
+
+    pub fn spawn_stage(&self, version: &str) -> Submitted {
+        let (daemon, request) = (Arc::clone(&self.daemon), self.stage_request(version));
+        tokio::spawn(async move { daemon.submit(&Actor::owner(), request).await })
+    }
+
+    pub fn spawn_apply(&self, version: &str) -> Submitted {
+        let target = v1::UpdateApplyTarget::DesktopOnly;
+        let (daemon, request) = (
+            Arc::clone(&self.daemon),
+            self.apply_request(version, target),
+        );
+        tokio::spawn(async move { daemon.submit(&Actor::owner(), request).await })
+    }
+
+    pub fn version_dir(&self, version: &str) -> PathBuf {
+        self.dir.0.join("updates").join(version)
+    }
+
+    /// Asserts that the files in place are exactly those of `release`.
+    pub async fn assert_files_of(&self, release: &Release) {
+        let size = release.payload.len() as u64;
+        let sha256 = release.sha256();
+        let verified = verify_staged_update(&self.dir.0, release.version, &sha256, size);
+        let staged = within("a verification", verified).await.expect("verified");
+        assert_eq!(staged.source_sha, release.source_sha);
+        let artifact = std::fs::read(staged.artifact_path).expect("artifact");
+        assert_eq!(artifact, release.payload);
+    }
+
     pub async fn phase(&self) -> v1::UpdatePhase {
         phase_of(&self.state().await)
     }
@@ -425,6 +478,23 @@ impl Drop for Host {
 
 pub fn phase_of(state: &PersistedUpdateState) -> v1::UpdatePhase {
     v1::UpdatePhase::try_from(state.phase).expect("known phase")
+}
+
+pub type Submitted = tokio::task::JoinHandle<Result<v1::Receipt, tonic::Status>>;
+
+/// The receipt of a spawned command that must be accepted.
+pub async fn joined(submitted: Submitted) -> v1::Receipt {
+    accepted(async { submitted.await.expect("no panic") }).await
+}
+
+/// The issue of a spawned command that must be refused.
+pub async fn refused(submitted: Submitted) -> v1::Issue {
+    let receipt = within("a command", submitted)
+        .await
+        .expect("no panic")
+        .expect("receipt");
+    assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    receipt.issue.expect("an issue")
 }
 
 /// The receipt of a command that must be accepted within [`LIMIT`].

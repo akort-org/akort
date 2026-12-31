@@ -16,7 +16,7 @@ use crate::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, ReleaseManifest, TargetArtifact,
     VerifiedManifest, verify_manifest_with,
 };
-use crate::updater::stage::{UPDATES_DIR_NAME, verify_staged_update_sync};
+use crate::updater::stage::{StagedUpdate, UPDATES_DIR_NAME, verify_staged_update_sync};
 
 /// The `ApplyUpdate` receipt a desktop apply settles once the supervisor reports its outcome.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +218,19 @@ pub struct CandidateIdentity {
     target: String,
     sha256: String,
     pub(super) size_bytes: u64,
+}
+
+impl From<&StagedUpdate> for CandidateIdentity {
+    fn from(staged: &StagedUpdate) -> Self {
+        Self {
+            version: staged.version.clone(),
+            source_sha: staged.source_sha.clone(),
+            min_schema_version: staged.min_schema_version,
+            target: staged.target.clone(),
+            sha256: staged.sha256.clone(),
+            size_bytes: staged.size_bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

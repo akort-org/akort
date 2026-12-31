@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use akort_daemon_mission::remote;
+use akort_daemon_updater::updater::control::settle_stage_at_boot;
 use akort_daemon_updater::updater::outcome::{journal_update_outcome, refuse_unsaved};
 use akort_design_host::DesignJobs;
 use akort_proto::v1;
@@ -118,6 +119,7 @@ impl AkortDaemon {
                         mesh::credentials::settle_interrupted_refreshes(tx)?;
                         mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
                         crate::design::gate::record_workspace_roots(tx.sql, boot_workspaces.as_deref())?;
+                        settle_stage_at_boot(tx, &boot_state_dir)?;
                         // A rollback before the Store opened could save its outcome, but no event.
                         journal_update_outcome(tx)
                             .map_err(|error| refuse_unsaved("journal the last update outcome at boot", error))?;

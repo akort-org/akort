@@ -6,16 +6,15 @@ use akort_daemon_updater::updater::activate::{
     self, ActivationPlan, hook_registry, registry_key, run_activation,
 };
 use akort_daemon_updater::updater::control::{
-    ActivationClaim, DESKTOP_HANDOFF_FILE, DaemonActivationOutcome, DesktopHandoffRecord,
-    PendingDispatchGuard, PersistedCandidate, PersistedUpdateState, PostCommitArm, PostCommitJob,
-    ReconciledHandoff, acquire_desktop_handoff_lock, activation_still_current, cancel_active_stage,
-    clear_error_overlay, current_source_sha_for, current_target_for, current_version_for,
-    effective_overrides, handoff_artifacts_present, ms_to_timestamp, publish_desktop_handoff,
-    read_committed_state_from_path, read_current_schema_version, read_handoff_marker_locked,
-    read_persisted_state, read_stage_attempt, record_handoff_publish_error, record_runtime_error,
-    recover_pending_desktop_handoff_locked, remove_handoff_file_locked, runtime_for,
-    settle_pending_update_receipt, try_acquire_desktop_handoff_lock, update_ref,
-    wait_for_post_commit,
+    ActivationClaim, DaemonActivationOutcome, PendingDispatchGuard, PersistedCandidate,
+    PersistedUpdateState, PostCommitArm, PostCommitJob, ReconciledHandoff,
+    acquire_desktop_handoff_lock, activation_still_current, clear_error_overlay,
+    current_source_sha_for, current_target_for, current_version_for, effective_overrides,
+    handoff_artifacts_present, ms_to_timestamp, publish_desktop_handoff,
+    read_committed_state_from_path, read_current_schema_version, read_persisted_state,
+    read_stage_attempt, record_handoff_publish_error, record_runtime_error,
+    recover_pending_desktop_handoff_locked, runtime_for, settle_pending_update_receipt,
+    try_acquire_desktop_handoff_lock, update_ref, wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
@@ -24,10 +23,7 @@ use akort_daemon_updater::updater::manifest::{
 use akort_daemon_updater::updater::outcome::{
     OutcomeKind, UpdateOutcome, refuse_unsaved, store_update_state,
 };
-use akort_daemon_updater::updater::stage::{
-    ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StagedUpdate,
-    UPDATES_DIR_NAME, read_file_bounded_nofollow, remove_staged_version, verify_staged_update,
-};
+use akort_daemon_updater::updater::stage::{StagedUpdate, UPDATES_DIR_NAME, verify_staged_update};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use tokio::sync::oneshot;
@@ -38,8 +34,10 @@ use crate::error::{DaemonError, issue};
 use crate::storage::Projection;
 
 mod background;
+mod cleanup;
 
 use background::BackgroundStage;
+use cleanup::CancelCleanup;
 
 /// Runs a committed activation with the hooks installed for the daemon's state directory.
 pub async fn begin_daemon_activation(
@@ -358,67 +356,22 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
             }
             PostCommitJob::CleanupCancel {
                 committed_rev,
+                download,
                 target_version,
                 versions_to_clean,
             } => {
-                let _dispatch = dispatch;
-                let committed = match committed_state(state_lock, db_path).await {
-                    Ok(committed) if committed.revision >= committed_rev => committed,
-                    Ok(_) => return,
-                    Err(error) => {
-                        tracing::warn!(%error, "a cancelled download is not cleaned up; the state is unreadable");
-                        return;
-                    }
+                let committed = committed_state(state_lock, db_path.clone()).await;
+                let cleanup = CancelCleanup {
+                    daemon: weak,
+                    state_dir,
+                    db_path,
+                    download,
+                    target_version,
+                    versions: versions_to_clean,
                 };
-                let active_cancelled =
-                    cancel_active_stage(&state_dir, target_version.as_deref()).await;
-                let mut all_versions = versions_to_clean;
-                if let Some(v) = active_cancelled {
-                    all_versions.push(v);
-                }
-                all_versions.sort();
-                all_versions.dedup();
-                for version in &all_versions {
-                    let still_active = committed
-                        .available
-                        .as_ref()
-                        .is_some_and(|c| c.version == *version)
-                        || committed
-                            .staged
-                            .as_ref()
-                            .is_some_and(|c| c.version == *version);
-                    if !still_active {
-                        let _ = remove_staged_version(&state_dir, version);
-                    }
-                }
-
-                let cleanup_dir = state_dir.clone();
-                let committed_handoff_id = committed.pending_desktop_handoff.map(|h| h.update_id);
-                let _ = tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
-                    let _lock = acquire_desktop_handoff_lock(&cleanup_dir)?;
-                    let updates_dir = cleanup_dir.join(UPDATES_DIR_NAME);
-                    // Cancelling everything owes no file a parse, so a corrupt one cannot survive.
-                    if target_version.is_none() && committed_handoff_id.is_none() {
-                        return remove_handoff_file_locked(&updates_dir, DESKTOP_HANDOFF_FILE);
-                    }
-                    let Some(rec) = read_handoff_marker_locked::<DesktopHandoffRecord>(
-                        &updates_dir,
-                        DESKTOP_HANDOFF_FILE,
-                    )?
-                    else {
-                        return Ok(());
-                    };
-                    let matches_committed_handoff =
-                        committed_handoff_id.as_deref() == Some(rec.update_id.as_str());
-                    let matches_cancel_target = target_version
-                        .as_deref()
-                        .is_none_or(|ver| rec.version == ver);
-                    if !matches_committed_handoff && matches_cancel_target {
-                        remove_handoff_file_locked(&updates_dir, DESKTOP_HANDOFF_FILE)?;
-                    }
-                    Ok(())
-                })
-                .await;
+                let is_committed = |state: &PersistedUpdateState| state.revision >= committed_rev;
+                let committed = committed.map(|state| Some(state).filter(is_committed));
+                cleanup.run(committed, dispatch).await;
             }
             PostCommitJob::StartBackgroundStage {
                 attempt,
@@ -514,7 +467,7 @@ pub async fn get_update_status(
         .as_ref()
         .map(PersistedCandidate::identity);
 
-    let (active_progress, is_live, error_overlay) = {
+    let (active_progress, error_overlay) = {
         let rt = runtime_for(&state_dir);
         let guard = rt.inner.lock();
         let progress = guard.active_stage.as_ref().and_then(|s| {
@@ -527,7 +480,6 @@ pub async fn get_update_status(
             };
             matches.then(|| *s.progress_rx.borrow())
         });
-        let is_live = attempt.as_ref().is_some_and(|a| guard.is_live(a));
         let overlay = guard
             .last_error_overlay
             .as_ref()
@@ -543,10 +495,9 @@ pub async fn get_update_status(
                     })
                     .map(|(_, _, msg)| msg.clone())
             });
-        (progress, is_live, overlay)
+        (progress, overlay)
     };
 
-    let mut staged = persisted.staged.clone();
     let last_error = persisted.last_error.or(error_overlay);
     let (phase, progress) = if let Some(live) = active_progress {
         (
@@ -556,53 +507,6 @@ pub async fn get_update_status(
                 total_bytes: live.total_bytes,
             }),
         )
-    } else if persisted.phase == v1::UpdatePhase::Staging as i32
-        && !is_live
-        && let Some(avail) = persisted.available.as_ref()
-    {
-        // Restart reconciliation: inspect staged metadata or resumable partial progress on disk.
-        let version_dir = state_dir.join(UPDATES_DIR_NAME).join(&avail.version);
-        let meta_path = version_dir.join(METADATA_FILE_NAME);
-        let bin_path = version_dir.join(ARTIFACT_FILE_NAME);
-        let part_path = version_dir.join(PARTIAL_FILE_NAME);
-        let meta_matches = read_file_bounded_nofollow(&meta_path, MAX_METADATA_BYTES)
-            .await
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<StagedUpdate>(&raw).ok())
-            .is_some_and(|m| {
-                m.version == avail.version
-                    && m.sha256 == avail.sha256
-                    && m.size_bytes == avail.size_bytes
-                    && m.source_sha == avail.source_sha
-                    && m.target == avail.target
-            })
-            && std::fs::symlink_metadata(&bin_path)
-                .ok()
-                .is_some_and(|m| m.file_type().is_file() && m.len() == avail.size_bytes);
-        if meta_matches {
-            staged = Some(avail.clone());
-            (
-                v1::UpdatePhase::Staged as i32,
-                Some(v1::UpdateProgress {
-                    downloaded_bytes: avail.size_bytes,
-                    total_bytes: avail.size_bytes,
-                }),
-            )
-        } else if let Ok(part_meta) = std::fs::symlink_metadata(&part_path)
-            && part_meta.file_type().is_file()
-            && part_meta.len() > 0
-            && part_meta.len() <= avail.size_bytes
-        {
-            (
-                v1::UpdatePhase::Available as i32,
-                Some(v1::UpdateProgress {
-                    downloaded_bytes: part_meta.len(),
-                    total_bytes: avail.size_bytes,
-                }),
-            )
-        } else {
-            (v1::UpdatePhase::Available as i32, None)
-        }
     } else {
         (
             persisted.phase,
@@ -622,7 +526,7 @@ pub async fn get_update_status(
             .available
             .as_ref()
             .map(PersistedCandidate::to_proto),
-        staged: staged.as_ref().map(PersistedCandidate::to_proto),
+        staged: persisted.staged.as_ref().map(PersistedCandidate::to_proto),
         progress,
         last_error,
         last_checked_at: persisted.last_checked_at_ms.map(ms_to_timestamp),
