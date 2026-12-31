@@ -4,7 +4,7 @@ use rusqlite::params;
 
 use super::intents::AgentOutboxPayload;
 use super::threads::{MAX_QUEUE_PREVIEW, non_empty, truncate_utf8};
-use super::{delivery, queueing};
+use super::{delivery, person_work, queueing};
 use crate::error::{invalid, issue, not_found};
 use crate::ledger::{bump, expect_revision, mission_of_agent, revision, target};
 use crate::outbox::{OUTBOX_KIND_SEND, OUTBOX_KIND_STEER};
@@ -160,6 +160,9 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
             rev = revision(&updated.r#ref);
             result = updated.r#ref.clone();
         }
+    }
+    if unheld && let Some(mission_id) = stored_target.mission_id.as_deref() {
+        person_work::stamp(tx, mission_id)?;
     }
     Ok(Accepted::completed(rev, result))
 }

@@ -12,10 +12,10 @@ use super::start_gate::Start;
 use super::threads::{
     MAX_INLINE_EXCERPT, MAX_QUEUE_PREVIEW, non_empty, thread_agent, truncate_utf8,
 };
-use super::{citations, queueing};
+use super::{citations, person_work, queueing};
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found};
-use crate::ledger::{enum_field, target};
+use crate::ledger::{enum_field, mission_of_agent, target};
 use crate::outbox::OUTBOX_KIND_STEER;
 use crate::state::ref_id;
 use crate::storage::{Accepted, Decision, Tx};
@@ -180,5 +180,8 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         queueing::claim_item(tx, &agent_id, &item_id, command_id, Start::JoinTurn)?;
     }
     tx.put(item);
+    if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty()) {
+        person_work::stamp(tx, &mission_id)?;
+    }
     Ok(Accepted::intent(turn_generation, result))
 }

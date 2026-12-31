@@ -1,7 +1,7 @@
 use akort_proto::v1;
 use akort_proto::v1::AgentState;
 
-use super::{auto_pin, delivery, title};
+use super::{auto_pin, delivery, person_work, title};
 use crate::error::{invalid, not_found};
 use crate::ledger::{bump, enum_field, expect_revision, required, revision, target};
 use crate::scheduler;
@@ -222,7 +222,7 @@ fn create_mission_with_workspaces(
     tx.internal().agents.insert(
         root_id.clone(),
         AgentMeta {
-            mission_id,
+            mission_id: mission_id.clone(),
             turn_id: format!("turn-{root_id}-1"),
             turn_settled: true,
             ..Default::default()
@@ -236,6 +236,7 @@ fn create_mission_with_workspaces(
     } else if !auto_pin::pin_best_route(tx, &root_id, None, None)? {
         tracing::warn!(agent_id = %root_id, "mission created without a route pin; its first Send looks again");
     }
+    person_work::stamp(tx, &mission_id)?;
     Ok(Accepted::completed(1, result))
 }
 

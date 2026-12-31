@@ -10,6 +10,7 @@ use super::close_sends::{
 };
 use super::envelope::{ENVELOPE_ORIGIN, envelope, with_envelope};
 use super::owner_recovery::{agent_session_held, repin_after_stop};
+use super::person_work;
 use super::{citations, waves};
 use crate::clock::ts;
 use crate::error::{issue, not_found};
@@ -86,6 +87,9 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
         waves::continue_on_route(tx, &agent_id)?;
     }
     refresh_mission(tx, &mission_id);
+    if !mission_id.is_empty() {
+        person_work::stamp(tx, &mission_id)?;
+    }
     Ok(Accepted::intent(rev, agent.r#ref))
 }
 

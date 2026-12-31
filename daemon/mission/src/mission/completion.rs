@@ -3,7 +3,7 @@
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
-use super::{blockers, child_results, waves};
+use super::{ask, blockers, child_results, waves};
 use crate::error::{Rejection, issue};
 use crate::ledger::{bump, revision};
 use crate::state::{TurnEnd, agent_state};
@@ -54,6 +54,8 @@ pub fn finish(
     let rev = bump(&mut agent.r#ref);
     tx.put(agent);
     child_results::record(tx, agent_id, state, reason)?;
+    ask::withdraw_requests(tx, agent_id)?;
+    ask::reroute_from(tx, agent_id)?;
     waves::on_member_terminal(tx, agent_id)?;
     child_results::route_direct(tx, agent_id)?;
     if before == Some(AgentState::Running) {

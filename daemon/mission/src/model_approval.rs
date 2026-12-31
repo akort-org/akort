@@ -1,5 +1,5 @@
 use akort_proto::v1;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use crate::error::Rejection;
 use crate::mission::blockers::{Notice, close_request};
@@ -72,6 +72,17 @@ pub fn approve_model(
         v1::ApprovalDecision::AllowOnce,
         Some(&tuple),
     )?;
+    let mission_id: Option<String> = tx
+        .sql
+        .prepare_cached(
+            "SELECT requester_mission_id FROM model_approval_bindings WHERE approval_id = ?1",
+        )
+        .and_then(|mut statement| statement.query_row(params![request_id], |row| row.get(0)))
+        .optional()
+        .map_err(|error| write_rejection(GovernanceError::Db(error)))?;
+    if let Some(mission_id) = mission_id.as_deref().filter(|m| !m.is_empty()) {
+        crate::mission::person_work::stamp(tx, mission_id)?;
+    }
     Ok(crate::storage::Accepted::completed(
         1,
         Some(tx.make_ref("model_approvals", request_id, 1)),

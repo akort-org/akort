@@ -10,6 +10,7 @@ use super::citations::{
     validate_send_request_in_tx,
 };
 use super::completion::{self, Cause};
+use super::person_work;
 use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
 use super::start_gate::{Start, StartWait, start_waits, waits_for_wave};
 use super::{
@@ -160,6 +161,17 @@ pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision
 
 #[doc(hidden)]
 pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
+    let accepted = send_in_tx(tx, request)?;
+    if let Ok((agent, _)) = thread_agent(tx, target(&request.meta)?)
+        && let Some(mission_id) =
+            mission_of_agent(tx.state(), &ref_id(&agent.r#ref)).filter(|m| !m.is_empty())
+    {
+        person_work::stamp(tx, &mission_id)?;
+    }
+    Ok(accepted)
+}
+
+fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let mode = validate_send_request_in_tx(request)?;
     let message = request.message_ref.clone().ok_or_else(invalid)?;
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;

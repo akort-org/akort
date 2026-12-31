@@ -407,7 +407,10 @@ pub fn decide_run_now(tx: &mut Tx<'_>, req: &v1::RunScheduledTaskNowRequest) -> 
         .cloned()
         .ok_or_else(not_found)?;
     check_expected_revision(&req.meta, existing.revision)?;
-    let _ = fire_task_in_tx(tx, id, true)?;
+    let mission_id = fire_task_in_tx(tx, id, true)?;
+    if let Some(mission_id) = mission_id.as_deref().filter(|m| !m.is_empty()) {
+        crate::mission::person_work::stamp(tx, mission_id)?;
+    }
     let rev = tx
         .get::<v1::ScheduledTask>(id)
         .map_or(existing.revision.saturating_add(1), |t| t.revision);

@@ -14,6 +14,8 @@ pub use crate::outbox::{
 };
 
 mod agent_state;
+#[doc(hidden)]
+pub mod ask;
 mod attachments;
 mod auto_pin;
 pub mod blockers;
@@ -33,6 +35,8 @@ mod intents;
 mod outbox_decode;
 mod owner_recovery;
 mod pause;
+#[doc(hidden)]
+pub mod person_work;
 mod pr_history;
 mod queue_edit;
 #[cfg(any(test, feature = "test-support"))]

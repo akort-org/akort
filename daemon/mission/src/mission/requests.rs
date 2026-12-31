@@ -5,6 +5,7 @@ use super::blockers;
 use super::browser_grants::{
     BROWSER_NO_TAB_ATTACHED_CATEGORY, BROWSER_POPUP_TAB_ACTION_PREFIX, grant_popup_tab_for_answer,
 };
+use super::person_work;
 use crate::error::{conflict_with, invalid, issue, not_found};
 use crate::ledger::{enum_field, expect_revision, meta, mission_of_agent, revision};
 use crate::storage::{Accepted, Decision, Tx};
@@ -73,15 +74,15 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     }
     let source = owner_request.source_id.clone();
     let source_mission_id = owner_request.source_mission_id.clone();
+    let mission_id = mission_of_agent(tx.state(), &source)
+        .filter(|m| !m.is_empty())
+        .or_else(|| source_mission_id.filter(|m| !m.is_empty()));
     if let Some(option_key) = popup_tab_answer_key {
-        let Some(mission_id) = mission_of_agent(tx.state(), &source)
-            .filter(|m| !m.is_empty())
-            .or_else(|| source_mission_id.filter(|m| !m.is_empty()))
-        else {
+        let Some(mission_id) = mission_id.as_deref() else {
             tracing::warn!(source_id = %source, "cannot grant popup tabs: agent mission unknown");
             return Err(not_found());
         };
-        grant_popup_tab_for_answer(tx.sql, &mission_id, &source, &option_key)?;
+        grant_popup_tab_for_answer(tx.sql, mission_id, &source, &option_key)?;
     }
     let summary = match (action_prompt_label, &answer.answer) {
         (Some(label), _) => label,
@@ -98,5 +99,8 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         text: format!("Your request {request_id} was answered: {summary}."),
     };
     let result = blockers::close_request(tx, owner_request, answer, notice)?;
+    if let Some(mission_id) = mission_id.as_deref() {
+        person_work::stamp(tx, mission_id)?;
+    }
     Ok(Accepted::completed(revision(&result), result))
 }

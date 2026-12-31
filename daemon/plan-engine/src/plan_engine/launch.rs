@@ -214,6 +214,9 @@ pub fn launch_ready(
     if woke_agent {
         refresh_mission(tx, &mission_id);
     }
+    if launched_count > 0 {
+        crate::mission::person_work::stamp(tx, &mission_id)?;
+    }
     if !over_budget.is_empty() {
         tracing::warn!(
             code = DESIGN_VERIFICATION_BUDGET,

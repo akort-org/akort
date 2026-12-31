@@ -71,6 +71,15 @@ pub(crate) fn spawn_triggers_design_gate(request: &v1::SpawnRequest) -> bool {
 
 #[doc(hidden)]
 pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
+    let (accepted, mission_id) = spawn_in_tx(tx, request)?;
+    crate::mission::person_work::stamp(tx, &mission_id)?;
+    Ok(accepted)
+}
+
+fn spawn_in_tx(
+    tx: &mut Tx,
+    request: &v1::SpawnRequest,
+) -> Result<(Accepted, String), crate::error::Rejection> {
     let target = target(&request.meta)?.clone();
     if request.action == Some(v1::SpawnAction::Implement as i32)
         && !implement_slice_fits(request.owned_files.len())
@@ -168,7 +177,8 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             .and_then(|pin| pin.route.as_ref())
             .is_none_or(|route| cross_family_ok(tx.state(), author.as_deref(), route).is_ok());
         if warm_cross_family {
-            return reuse_reviewer(tx, &reviewer_id, binding, task);
+            return reuse_reviewer(tx, &reviewer_id, binding, task)
+                .map(|accepted| (accepted, mission_id));
         }
     }
     let active_in_mission = mission_active_agent_count(tx.state(), &mission_id);
@@ -391,5 +401,5 @@ pub fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         deliver_task(tx, &agent_id, &child_target, round, task)?;
     }
     refresh_mission(tx, &mission_id);
-    Ok(Accepted::intent(1, result))
+    Ok((Accepted::intent(1, result), mission_id))
 }

@@ -9,6 +9,7 @@ use super::completion::{self, Cause};
 use super::envelope::{ENVELOPE_ROTATION, encode_intent, with_envelope};
 use super::intents::{AgentOutboxPayload, RestartRotation, restart_intent_key};
 use super::owner_recovery::repin_after_stop;
+use super::person_work;
 use crate::clock::ts;
 use crate::error::{issue, not_found};
 use crate::ledger::{enum_field, mission_of_agent, pause_phase};
@@ -21,14 +22,19 @@ pub fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision
     // Unknown agent wins over a bad policy, as before the restart_in_tx split.
     tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
     let policy: v1::ContextPolicy = enum_field("context_policy", request.context_policy)?;
-    restart_in_tx(
+    let mission_id = mission_of_agent(tx.state(), &agent_id);
+    let accepted = restart_in_tx(
         tx,
         agent_id,
         policy,
         None,
         request.meta.as_ref(),
         Cause::Message,
-    )
+    )?;
+    if let Some(mission_id) = mission_id.filter(|m| !m.is_empty()) {
+        person_work::stamp(tx, &mission_id)?;
+    }
+    Ok(accepted)
 }
 
 pub(crate) fn restart_in_tx(

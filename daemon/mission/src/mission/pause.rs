@@ -2,7 +2,7 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
 use super::owner_recovery::drop_owner_recovery;
-use super::waves;
+use super::{person_work, waves};
 use crate::error::{issue, not_found};
 use crate::ledger::{bump, expect_revision, pause_phase, required, revision, target};
 use crate::state::agent_state;
@@ -101,6 +101,9 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
             true => drop_owner_recovery(tx, &agent_id),
             false => waves::on_parent_resumed(tx, &agent_id)?,
         }
+    }
+    if !pause {
+        person_work::stamp(tx, &mission_id)?;
     }
     if next == v1::PausePhase::PausePending {
         Ok(Accepted::intent(rev, result))
