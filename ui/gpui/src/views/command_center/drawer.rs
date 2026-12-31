@@ -75,11 +75,14 @@ pub(crate) fn render_drawer(
     let panel = if model.reduce_motion {
         panel.into_any_element()
     } else {
+        let tracker = ui.read(cx).tracker.clone();
         panel
             .with_animation(
                 "cc-drawer-enter",
                 Animation::new(Duration::from_millis(DRAWER_ANIM_MS)).with_easing(ease_out_quint),
                 move |panel, delta| {
+                    // The animation always ends with a frame at exactly 1.
+                    tracker.note_entrance(delta >= 1.0);
                     let slide = DRAWER_SLIDE_PX * (1.0 - delta);
                     panel.opacity(delta).left(px(rect.x + slide))
                 },

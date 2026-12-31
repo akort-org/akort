@@ -11,12 +11,12 @@ const HEADER: usize = Region::Header as usize;
 const CHAT: usize = Region::Chat as usize;
 const CENTER: usize = Region::Center as usize;
 
-fn row_id(cursor: u64) -> String {
+pub(super) fn row_id(cursor: u64) -> String {
     format!("{cursor:020}-{cursor:032x}")
 }
 
 /// Each row is about a thread of its own, so none folds into another.
-fn put_event(feed: &mut ActivityFeed, cursor: u64, kind: v1::ActivityKind) {
+pub(super) fn put_event(feed: &mut ActivityFeed, cursor: u64, kind: v1::ActivityKind) {
     let is_failure = kind == v1::ActivityKind::AgentFailed;
     let severity = if is_failure {
         v1::ActivitySeverity::Error

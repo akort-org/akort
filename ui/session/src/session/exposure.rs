@@ -40,10 +40,12 @@ pub struct RecentOnScreen {
     pub window_active: bool,
     /// A dialog or another layer lies over the whole list.
     pub covered: bool,
+    /// The list is still coming into view; none of its rows counts before a frame without this.
+    pub arriving: bool,
 }
 
 impl RecentOnScreen {
-    /// Whether the row at `index` would be on screen, in an uncovered list of the active window.
+    /// Whether the row at `index` is on screen, or will be once an arriving list stands, in an uncovered list of the active window.
     fn shows_row(&self, index: usize) -> bool {
         let (Some(first), Some(visible)) = (self.first_row, self.visible) else {
             return false;
@@ -218,6 +220,11 @@ impl DesktopSession {
 
     /// Shows each held toast whose row the frame did not have on screen.
     fn settle_held_toasts(&mut self, rows: &ExposedRows, cx: &mut Context<Self>) {
+        // The frame that decides is still to come; a hidden list never has one.
+        let waits = |list: &RecentOnScreen| list.arriving && list.window_active && !list.covered;
+        if self.center.exposure.recent.as_ref().is_some_and(waits) {
+            return;
+        }
         for held in std::mem::take(&mut self.center.exposure.held) {
             if !rows.events.contains(&EventKey::Device(held.row)) {
                 self.show_failure_toast(Some(held.row), held.title, held.detail, cx);

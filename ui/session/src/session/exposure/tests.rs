@@ -9,7 +9,7 @@ use std::time::Duration;
 use akort_client::{ActivityFeed, StoreSnapshot};
 use gpui::{Bounds, Entity, Pixels, TestAppContext, point, px, size};
 
-use super::{RecentOnScreen, RecentSurface};
+use super::{HOLD_TOAST, RecentOnScreen, RecentSurface};
 use crate::command_center::{EventKey, RecentFilter, RecentQuery, pulse, recent};
 use crate::session::{DesktopSession, ExposedRows, Failure, SessionEvent};
 use crate::test_support::test_session;
@@ -77,6 +77,7 @@ fn list() -> RecentOnScreen {
         covers: Vec::new(),
         window_active: true,
         covered: false,
+        arriving: false,
     }
 }
 
@@ -511,4 +512,49 @@ fn a_change_of_marks_alone_is_no_notify(cx: &mut TestAppContext) {
     session.update(cx, |s, cx| s.dismiss_event(&[two], cx));
     cx.run_until_parked();
     assert_eq!(heard.get(), (0, 2), "dismissed");
+}
+
+#[gpui::test]
+fn an_error_waits_for_the_first_frame_that_counts_while_the_list_arrives(cx: &mut TestAppContext) {
+    let arriving = || RecentOnScreen {
+        arriving: true,
+        ..list()
+    };
+    type End = fn(&mut DesktopSession, &mut gpui::Context<DesktopSession>);
+    let ends: [(&str, usize, End); 4] = [
+        ("its row shows", 0, |s, cx| {
+            let row = s.center.log[0].id;
+            s.set_recent_on_screen(list());
+            s.note_exposed(events([EventKey::Device(row)]), cx);
+        }),
+        ("its row does not show", 1, |s, cx| {
+            s.set_recent_on_screen(list());
+            s.note_exposed(ExposedRows::default(), cx);
+        }),
+        ("the list closes", 1, |s, cx| {
+            s.clear_recent_on_screen(RecentSurface::Drawer, cx);
+        }),
+        ("a layer covers the list", 1, |s, cx| {
+            s.set_recent_on_screen(RecentOnScreen {
+                arriving: true,
+                covered: true,
+                ..list()
+            });
+            s.note_exposed(ExposedRows::default(), cx);
+        }),
+    ];
+    for (name, toasts, end) in ends {
+        let session = session_with(cx, Vec::new());
+        session.update(cx, |s, cx| {
+            s.set_recent_on_screen(arriving());
+            fail_now(s, "Send", cx);
+            s.set_recent_on_screen(arriving());
+            s.note_exposed(ExposedRows::default(), cx);
+            assert!(s.toasts.is_empty(), "{name}: too early");
+            end(s, cx);
+            assert_eq!(s.toasts.len(), toasts, "{name}");
+        });
+        wait(cx, HOLD_TOAST);
+        assert_eq!(toast_ids(cx, &session).len(), toasts, "{name}, later");
+    }
 }

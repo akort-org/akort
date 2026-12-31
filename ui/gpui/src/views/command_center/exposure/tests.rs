@@ -382,3 +382,26 @@ fn row_zero_top_derives_from_scrolled_uniform_list_index() {
     assert_eq!(row_zero_top(540.0, 10, 44.0), 100.0);
     assert_eq!(row_zero_top(100.0, 10, 44.0), -340.0);
 }
+
+#[gpui::test]
+fn a_redraw_elsewhere_checks_no_row_again(cx: &mut TestAppContext) {
+    let mut fixture = Fixture::covered(cx);
+    let checks = |fixture: &Fixture| fixture.tracker.state.borrow().row_checks;
+    fixture.change(|host| host.covered = false);
+    assert_eq!(fixture.take_reports().len(), 1);
+    let known = checks(&fixture);
+    for _ in 0..3 {
+        fixture.change(|_| {});
+    }
+    assert_eq!(checks(&fixture), known);
+
+    fixture.repaint_list();
+    assert_eq!(checks(&fixture), known + 1, "it was painted again");
+    assert_eq!(fixture.take_reports(), [], "with the same rows");
+    fixture.change(|_| {});
+    assert_eq!(checks(&fixture), known + 1);
+
+    fixture.change(|host| host.covered = true);
+    assert_eq!(checks(&fixture), known + 2);
+    assert_eq!(fixture.take_reports().len(), 1);
+}

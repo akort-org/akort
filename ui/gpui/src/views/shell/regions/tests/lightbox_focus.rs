@@ -1,6 +1,6 @@
 //! Who has the keys while a picture lies over the Command Center drawer, in either order of opening.
 
-use gpui::{AppContext as _, FocusHandle, TestAppContext, VisualTestContext, WindowId};
+use gpui::{FocusHandle, TestAppContext, VisualTestContext, WindowId};
 
 use super::*;
 use crate::views::popout::PopoutView;

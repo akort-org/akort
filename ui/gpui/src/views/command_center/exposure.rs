@@ -37,6 +37,8 @@ pub(crate) struct ExposureReport {
     pub covers: Vec<Bounds<Pixels>>,
     pub window_active: bool,
     pub covered: bool,
+    /// The list was still coming into view, so none of its rows counts.
+    pub arriving: bool,
 }
 
 impl ExposureReport {
@@ -60,6 +62,7 @@ impl ExposureReport {
             covers: self.covers.clone(),
             window_active: self.window_active,
             covered: self.covered,
+            arriving: self.arriving,
         }
     }
 }
@@ -89,6 +92,7 @@ struct PaintedList {
     layout: ListLayout,
     /// The layout changed between two probes, so positions and offset do not belong together.
     is_torn: bool,
+    is_arriving: bool,
     visible: Option<Bounds<Pixels>>,
     first_event: Option<(usize, FirstEvent)>,
     rows: Vec<PaintedRow>,
@@ -138,8 +142,13 @@ impl PaintedList {
 struct TrackerState {
     /// Changes whenever earlier geometry stops being valid.
     revision: u64,
+    /// The frame being drawn is part of the list's entrance.
+    is_arriving: bool,
     painted: Option<PaintedList>,
-    last_delivered: Option<ExposureReport>,
+    /// The latest report, and the revision it was last found to hold for.
+    last_delivered: Option<(u64, ExposureReport)>,
+    #[cfg(test)]
+    row_checks: usize,
 }
 
 /// What one frame showed, on its way to the owner.
@@ -172,9 +181,15 @@ impl ExposureTracker {
         state.painted = None;
     }
 
+    /// Call from the entrance animation while the list is laid out; without it, a frame counts.
+    pub(crate) fn note_entrance(&self, is_over: bool) {
+        self.state.borrow_mut().is_arriving = !is_over;
+    }
+
     /// Call in each render of the list.
     pub(crate) fn begin_frame(&self, scroll: ScrollHandle, event_stride: f32) -> ExposureFrame {
         self.invalidate_geometry();
+        self.state.borrow_mut().is_arriving = false;
         ExposureFrame {
             revision: self.state.borrow().revision,
             tracker: self.clone(),
@@ -228,13 +243,28 @@ impl ExposureTracker {
         covers: Vec<Bounds<Pixels>>,
         window: &Window,
     ) -> Option<Observation> {
-        let state = self.state.borrow();
+        let window_active = window.is_window_active();
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
         let painted = state
             .painted
             .as_ref()
             .filter(|list| list.still_fits(window))?;
-        let window_active = window.is_window_active();
-        let exposed = if window_active && !covered {
+        // A redraw elsewhere in the window changes none of these, and the owner has the report.
+        let is_known = |(revision, report): &(u64, ExposureReport)| {
+            *revision == state.revision
+                && report.window_active == window_active
+                && report.covered == covered
+                && report.covers == covers
+        };
+        if state.last_delivered.as_ref().is_some_and(is_known) {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            state.row_checks += 1;
+        }
+        let exposed = if window_active && !covered && !painted.is_arriving {
             painted.exposed(&covers)
         } else {
             ExposedRows::default()
@@ -249,6 +279,7 @@ impl ExposureTracker {
                 covers,
                 window_active,
                 covered,
+                arriving: painted.is_arriving,
             },
         })
     }
@@ -261,10 +292,16 @@ impl ExposureTracker {
                 .painted
                 .as_ref()
                 .is_some_and(|list| list.still_fits(window));
-        if !is_current || state.last_delivered.as_ref() == Some(&seen.report) {
+        if !is_current {
             return None;
         }
-        state.last_delivered = Some(seen.report.clone());
+        if let Some((revision, report)) = &mut state.last_delivered
+            && *report == seen.report
+        {
+            *revision = seen.revision;
+            return None;
+        }
+        state.last_delivered = Some((seen.revision, seen.report.clone()));
         Some(seen.report)
     }
 }
@@ -351,11 +388,13 @@ impl ExposureFrame {
             return;
         }
         let layout = ListLayout::of(&self.scroll, window);
+        let is_arriving = state.is_arriving;
         let list = state.painted.get_or_insert_with(|| PaintedList {
             view: window.current_view(),
             scroll: self.scroll.clone(),
             layout,
             is_torn: false,
+            is_arriving,
             visible: None,
             first_event: None,
             rows: Vec::new(),
