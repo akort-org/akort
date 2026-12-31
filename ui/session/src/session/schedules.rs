@@ -85,7 +85,10 @@ impl DesktopSession {
                 Err(join) => Some(join.to_string()),
             };
             this.update(cx, |session, cx| {
+                // The store has the rows of an overtaken answer too; only its failure is out of date.
+                session.schedules_ui.is_listed |= is_full_list && failure.is_none();
                 if seq < session.schedules_ui.list_settled_seq {
+                    cx.notify();
                     return;
                 }
                 session.schedules_ui.list_settled_seq = seq;
@@ -100,7 +103,6 @@ impl DesktopSession {
                         );
                     }
                 }
-                session.schedules_ui.is_listed |= is_full_list && failure.is_none();
                 session.schedules_ui.list_error = failure;
                 cx.notify();
             })

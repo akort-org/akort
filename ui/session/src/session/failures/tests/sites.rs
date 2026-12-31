@@ -291,6 +291,40 @@ fn late_schedule_list_failure_does_not_overwrite_later_success(cx: &mut TestAppC
     });
 }
 
+/// The store shows the rows of an overtaken full list, so the page must not go on loading.
+#[gpui::test]
+fn a_full_schedule_list_counts_although_a_later_request_was_faster(cx: &mut TestAppContext) {
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    let (full, full_reply) = tokio::sync::oneshot::channel();
+    let (project, project_reply) = tokio::sync::oneshot::channel();
+    env.faults
+        .schedule_replies
+        .lock()
+        .extend([full_reply, project_reply]);
+    env.session.update(cx, |s, cx| {
+        s.refresh_scheduled_tasks(None, cx);
+        s.refresh_scheduled_tasks(Some("project".to_owned()), cx);
+    });
+    project
+        .send(Err(ClientError::Transport("offline".into())))
+        .expect("fail the later request");
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.schedules_ui.list_error.is_some()
+    });
+    assert!(!env.session.read_with(cx, |s, _| s.schedules_ui.is_listed));
+
+    full.send(Ok(v1::ListScheduledTasksResponse::default()))
+        .expect("answer the full list");
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.schedules_ui.is_listed
+    });
+    let is_error_kept = env
+        .session
+        .read_with(cx, |s, _| s.schedules_ui.list_error.is_some());
+    assert!(is_error_kept, "the later request did fail");
+}
+
 #[gpui::test]
 fn pr_guide_success_does_not_clear_another_pr_guides_same_text_error(cx: &mut TestAppContext) {
     let env = intercepted_session(cx);
