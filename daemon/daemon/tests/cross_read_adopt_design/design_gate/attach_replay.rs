@@ -60,6 +60,7 @@ async fn an_answered_attach_without_its_receipt_is_a_conflict() {
     let refused = host(&workspace.daemon, move |tx| {
         let admitted = AdmittedDesignAttachment {
             agent_id: None,
+            fence: None,
             result: Ok(VerifiedDesign::Answered),
         };
         attach_design_command(tx, &request, admitted).map(drop)

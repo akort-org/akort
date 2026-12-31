@@ -1,6 +1,7 @@
 use akort_daemon_authz::authz::ActorKind;
 use akort_daemon_workspace::artifacts::staged::stage_artifact_blob;
 use akort_daemon_workspace::design::source::RootedFs;
+use akort_daemon_workspace::harness::workspace::{CheckoutFence, agent_checkout_fence};
 use akort_design::ErrorCode;
 use akort_design_host::{Companions, DesignHostError, capture};
 use akort_proto::v1;
@@ -133,9 +134,14 @@ pub(crate) async fn admit_attach_design(
         ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
         ActorKind::Owner | ActorKind::Device | ActorKind::Bridge { .. } => None,
     };
+    let (fence, result) = match verify_attachment(daemon, actor, agent_id, request).await {
+        Ok((fence, verified)) => (fence, Ok(verified)),
+        Err(rejection) => (None, Err(rejection)),
+    };
     let admitted = AdmittedDesignAttachment {
         agent_id: agent_id.map(str::to_owned),
-        result: verify_attachment(daemon, actor, agent_id, request).await,
+        fence,
+        result,
     };
     #[cfg(any(test, feature = "test-support"))]
     test_support::reached(daemon.state_dir(), test_support::Point::Admitted);
@@ -147,14 +153,14 @@ async fn verify_attachment(
     actor: &Actor,
     agent_id: Option<&str>,
     request: &v1::AttachDesignRequest,
-) -> Result<VerifiedDesign, Rejection> {
+) -> Result<(Option<CheckoutFence>, VerifiedDesign), Rejection> {
     let request_id = &request.meta.as_ref().ok_or_else(invalid)?.client_request_id;
     let is_answered = daemon
         .has_receipt_for_request(actor, request_id)
         .await
         .map_err(|error| ledger_unreadable("receipts", &error))?;
     if is_answered {
-        return Ok(VerifiedDesign::Answered);
+        return Ok((None, VerifiedDesign::Answered));
     }
     let node_id = crate::plan_engine::node_target(&request.meta)?;
     let source = request.source.as_ref().ok_or_else(invalid)?;
@@ -178,7 +184,7 @@ async fn verify_attachment(
                 .as_deref()
                 .is_none_or(|mission| mission == meta.mission_id)
         });
-        if let Some(agent_id) = agent_id {
+        let fence = if let Some(agent_id) = agent_id {
             let node = state.get::<v1::PlanNode>(&node_id);
             let may_attach = meta.zip(node).is_some_and(|(meta, node)| {
                 agent_may_attach(state, agent_id, &meta.mission_id, node)
@@ -186,7 +192,18 @@ async fn verify_attachment(
             if !may_attach {
                 return Err(issue(v1::IssueCode::PermissionDenied));
             }
-        }
+            agent_checkout_fence(state, agent_id).map_err(|error| {
+                tracing::warn!(
+                    code = "design_attach_checkout_unavailable",
+                    agent_id,
+                    %error,
+                    "agent worktree is not ready for design attachment"
+                );
+                unsupported().with_reason(&error.to_string())
+            })?
+        } else {
+            None
+        };
         let meta = meta.ok_or_else(not_found)?;
         let project_id = state
             .get::<v1::Mission>(&meta.mission_id)
@@ -200,31 +217,41 @@ async fn verify_attachment(
                 project_id.clone(),
                 Some(meta.mission_id.clone()),
             );
-            (project_id, workspace)
+            (project_id, workspace, fence)
         }))
     })?;
     let path = match source {
-        v1::attach_design_request::Source::ExternalRef(_) => return Ok(VerifiedDesign::External),
+        v1::attach_design_request::Source::ExternalRef(_) => {
+            return Ok((None, VerifiedDesign::External));
+        }
         v1::attach_design_request::Source::Path(path) => path.clone(),
     };
-    let (project_id, workspace) = selected.ok_or_else(unsupported)?;
+    let (project_id, workspace, fence) = selected.ok_or_else(unsupported)?;
     let bound_project = project_id.clone();
     let repo_root = daemon
         .query_ledger(move |sql| Ok(crate::docs::bound_root(sql, &bound_project)?))
         .await
         .map_err(|error| ledger_unreadable("repo binding", &error))?;
     let expected_digest = request.content_digest.clone();
-    let source_key = format!("attach\0{project_id}\0{path}");
+    let folder_key = fence
+        .as_ref()
+        .map(|fence| fence.cwd.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let source_key = format!("attach\0{project_id}\0{folder_key}\0{path}");
+    let checkout_cwd = fence.as_ref().map(|fence| fence.cwd.clone());
     // Equal keys only wait for each other, so every request gets a blob of its own.
     let attached = daemon
         .design_jobs()
         .run(source_key, move || {
-            let root = match workspace.resolve() {
-                Ok(root) => root,
-                Err(error) => {
-                    tracing::warn!(code = "design_attach_failed", %error, "the mission has no usable folder");
-                    return Ok(Err(unsupported()));
-                }
+            let root = match checkout_cwd {
+                Some(cwd) => cwd,
+                None => match workspace.resolve() {
+                    Ok(root) => root,
+                    Err(error) => {
+                        tracing::warn!(code = "design_attach_failed", %error, "the mission has no usable folder");
+                        return Ok(Err(unsupported()));
+                    }
+                },
             };
             #[cfg(any(test, feature = "test-support"))]
             test_support::reached(&state_dir, test_support::Point::Capture);
@@ -245,7 +272,9 @@ async fn verify_attachment(
             }))
         })
         .await;
-    attached.unwrap_or_else(|error| Err(refused(&error)))
+    attached
+        .unwrap_or_else(|error| Err(refused(&error)))
+        .map(|verified| (fence, verified))
 }
 
 fn ledger_unreadable(what: &str, error: &dyn std::fmt::Display) -> Rejection {

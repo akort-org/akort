@@ -66,13 +66,14 @@ impl<'a> Runner<'a> {
 }
 
 impl NativeBindingMeta {
-    /// Whether launch would use `root` for the mission and project of `runner`, and the node's project still has the same repo binding.
+    /// Whether launch would use `root` for `runner` or a ready checkout of the node's mission, and the repo binding still holds.
     pub(super) fn is_current(&self, folders: &FolderView, runner: Option<(&str, &str)>) -> bool {
         folders.project.as_deref() == Some(self.project_id.as_str())
             && folders.bound_root == self.repo_root
             && runner.is_some_and(|runner| {
                 let root = strip_windows_verbatim(&self.root);
                 folders.launch_folder(runner) == Some(root.as_path())
+                    || folders.has_checkout(root.as_path())
             })
     }
 }

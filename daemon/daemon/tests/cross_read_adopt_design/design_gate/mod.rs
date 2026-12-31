@@ -6,6 +6,7 @@ mod attach_agents;
 mod attach_commit;
 mod attach_queue;
 mod attach_replay;
+mod attach_worktrees;
 mod budget;
 mod changes;
 mod list;

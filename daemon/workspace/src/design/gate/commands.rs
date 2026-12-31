@@ -15,8 +15,12 @@ use super::snapshot::register_design_snapshot;
 use super::{bind, next_revision, node_meta, sql_failed, sql_revision};
 use crate::artifacts::staged::StagedBlob;
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found, revision_conflict};
+use crate::harness::workspace::{CheckoutFence, agent_checkout_fence};
 use crate::state::{DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::{Accepted, Decision, Tx};
+
+const WORKTREE_CHANGED_REASON: &str =
+    "your worktree changed while the design was read; attach it again";
 
 pub enum DesignSource<'a> {
     /// A repo-relative `.akd`, `.akdesign` or `.fig` file.
@@ -118,6 +122,9 @@ pub struct AdmittedDesignAttachment {
     /// The agent that asks; `None` for the owner or a device.
     #[doc(hidden)]
     pub agent_id: Option<String>,
+    /// The worktree fence captured at admission; `None` for owner, devices, or agents in the mission's folder.
+    #[doc(hidden)]
+    pub fence: Option<CheckoutFence>,
     #[doc(hidden)]
     pub result: Result<VerifiedDesign, Rejection>,
 }
@@ -168,6 +175,23 @@ pub fn attach_design_command(
                 bundle_bytes,
             },
         ) => {
+            if let Some(agent_id) = &admitted.agent_id {
+                match agent_checkout_fence(tx.state(), agent_id) {
+                    Ok(current) if current == admitted.fence => {}
+                    Ok(_) => {
+                        return Err(revision_conflict(0).with_reason(WORKTREE_CHANGED_REASON));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            code = "design_attach_checkout_changed",
+                            agent_id,
+                            %error,
+                            "agent worktree is no longer ready at design attach commit"
+                        );
+                        return Err(revision_conflict(0).with_reason(WORKTREE_CHANGED_REASON));
+                    }
+                }
+            }
             require_current(tx, &meta.mission_id, &node_id, &binding)?;
             let source = DesignSource::Path(path);
             let rev = attach_design(tx, &node_id, source, blob.sha256())?;

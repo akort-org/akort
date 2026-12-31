@@ -154,6 +154,7 @@ impl Workspace {
             };
             let admitted = AdmittedDesignAttachment {
                 agent_id: None,
+                fence: None,
                 result: Ok(VerifiedDesign::Local {
                     binding: Box::new(binding),
                     blob,

@@ -4,7 +4,7 @@ use std::path::Path;
 use super::super::roots::record_workspace_roots;
 use super::*;
 use crate::harness::workspace::{WorkspaceResolver, resolve_mission_or_project_workspace};
-use crate::state::AgentMeta;
+use crate::state::{AgentCheckout, AgentMeta, CheckoutState};
 use crate::test_support::TempDir;
 
 const PROJECT: &str = "p1";
@@ -446,4 +446,93 @@ fn an_owner_without_a_mission_closes_the_gate() {
     assert!(is_open(&binding, &host));
     host.runner = Runner::Agent("nobody");
     assert!(!is_open(&binding, &host));
+}
+
+#[test]
+fn is_current_accepts_a_ready_worktree_of_the_nodes_mission_only() {
+    let world = World::new();
+    let mut host = world.start(setup(A, None, &[]).owned_from(&[]));
+    let own_tree = world.folders[0].parent().expect("parent").join("wt-own");
+    let other_tree = world.folders[0].parent().expect("parent").join("wt-other");
+    std::fs::create_dir(&own_tree).expect("own tree");
+    std::fs::create_dir(&other_tree).expect("other tree");
+
+    let ready_checkout = |cwd: &Path| AgentCheckout {
+        state: CheckoutState::Ready,
+        generation: 1,
+        path: cwd.to_str().expect("utf-8").to_owned(),
+        cwd: cwd.to_str().expect("utf-8").to_owned(),
+        ..Default::default()
+    };
+    host.state.internal.agents.insert(
+        "agent-m1".into(),
+        AgentMeta {
+            mission_id: MISSION.into(),
+            checkout: Some(ready_checkout(&own_tree)),
+            ..Default::default()
+        },
+    );
+    host.state
+        .internal
+        .agents
+        .get_mut(OTHER_AGENT)
+        .expect("other agent")
+        .checkout = Some(ready_checkout(&other_tree));
+
+    let own_binding = attached(&own_tree, &host);
+    let other_binding = attached(&other_tree, &host);
+    assert!(
+        is_open(&own_binding, &host),
+        "ready worktree of node's mission"
+    );
+    assert!(
+        !is_open(&other_binding, &host),
+        "worktree of another mission is refused"
+    );
+
+    host.runner = Runner::Agent("nobody");
+    assert!(
+        !is_open(&own_binding, &host),
+        "runner without mission stays closed"
+    );
+    host.runner = Runner::Mission(MISSION);
+
+    for non_ready in [
+        CheckoutState::Provisioning,
+        CheckoutState::Removing,
+        CheckoutState::Removed,
+        CheckoutState::Failed,
+    ] {
+        host.state
+            .internal
+            .agents
+            .get_mut("agent-m1")
+            .expect("agent-m1")
+            .checkout
+            .as_mut()
+            .expect("checkout")
+            .state = non_ready;
+        assert!(
+            !is_open(&own_binding, &host),
+            "non-ready worktree {non_ready:?} is refused"
+        );
+    }
+
+    host.state
+        .internal
+        .agents
+        .get_mut("agent-m1")
+        .expect("agent-m1")
+        .checkout
+        .as_mut()
+        .expect("checkout")
+        .state = CheckoutState::Ready;
+    assert!(is_open(&own_binding, &host));
+    host.sql
+        .execute("DELETE FROM meta", [])
+        .expect("clear configured");
+    assert!(
+        !is_open(&own_binding, &host),
+        "unknown configured folders closes worktree bindings too"
+    );
 }
