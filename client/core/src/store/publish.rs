@@ -108,6 +108,7 @@ impl Inner {
                 std::mem::take(&mut listed.rows),
                 &mut view.rejected_malformed_events,
             );
+            let before = Arc::clone(&view.projects);
             project_sync.reconcile_listing(
                 &mut view.projects,
                 rows.clone(),
@@ -116,6 +117,7 @@ impl Inner {
                 None,
                 prune_floor,
             );
+            view.note_projects_since(&before);
             view.projects_hydrated = true;
             rows
         };

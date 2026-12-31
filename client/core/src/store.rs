@@ -16,6 +16,7 @@ mod api;
 mod bounded;
 mod bounded_rows;
 mod cursor_flush;
+mod design_gates;
 mod fetch;
 mod history;
 mod hot_tail;
@@ -45,6 +46,7 @@ mod validate;
 
 pub use activity::ActivityFeed;
 pub use api::{ActivityMarks, ResumedRecovery};
+pub use design_gates::{DesignGateNeed, DesignGatesRead};
 pub use hot_tail::ThreadPin;
 pub use limits::*;
 pub use named_login::{NamedLoginOutcome, named_login_outcome};
@@ -135,6 +137,10 @@ pub struct StoreSnapshot {
     pub thread_read_grants: Arc<BTreeMap<String, v1::ThreadReadGrant>>,
     pub plan_adoptions: Arc<BTreeMap<String, v1::PlanAdoption>>,
     pub design_gates: Arc<BTreeMap<String, v1::DesignGate>>,
+    /// By step, from the last list of its mission; a step without an entry was not listed.
+    pub design_gate_needs: Arc<BTreeMap<String, DesignGateNeed>>,
+    /// Rises with everything that can change what a design gate says; a reader that has seen fewer lists the gates again.
+    pub design_gate_epoch: u64,
     /// Lightweight design metadata only; design bytes are fetched out of band and never cached here.
     pub design_artifacts: Arc<BTreeMap<String, v1::DesignArtifact>>,
     pub update_status: Option<Arc<v1::UpdateStatus>>,

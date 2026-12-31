@@ -105,6 +105,9 @@ impl PartialEq for SnapshotArcs {
             thread_read_grants,
             plan_adoptions,
             design_gates,
+            design_gate_needs,
+            // Compared, because a surface that shows gates lists them again only when it is drawn.
+            design_gate_epoch,
             design_artifacts,
             update_status,
             import_manifests,
@@ -148,6 +151,7 @@ impl PartialEq for SnapshotArcs {
                 projects_hydrated,
                 usage_pages_complete,
                 rejected_malformed_events,
+                design_gate_epoch,
             )
             && all_ptr_eq!(other;
                 projects, missions, agents, waves, queue, threads_with_older, truncated_lists,
@@ -156,7 +160,8 @@ impl PartialEq for SnapshotArcs {
                 usage_samples, environments, connection_routes, recovery_batches, recovery_leads,
                 recovery_outcomes, dismissed_recoveries, receipts, pending, drafts, stale,
                 account_sources, model_approval_policies, tab_bindings, thread_read_grants,
-                plan_adoptions, design_gates, design_artifacts, import_manifests, import_items,
+                plan_adoptions, design_gates, design_gate_needs, design_artifacts, import_manifests,
+                import_items,
                 pr_guides, pr_checks, pr_threads, pr_changes, pr_hunks, markers, scheduled_tasks,
                 stale_pr_guides,
             )

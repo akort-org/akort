@@ -50,6 +50,13 @@ macro_rules! impl_scripted_client {
                 self.call("list_project_records", request.encode_to_vec())
             }
 
+            fn list_design_gates(
+                &self,
+                request: v1::ListDesignGatesRequest,
+            ) -> Rpc<v1::ListDesignGatesResponse> {
+                self.call("list_design_gates", request.encode_to_vec())
+            }
+
             fn list_scheduled_tasks(
                 &self,
                 request: v1::ListScheduledTasksRequest,

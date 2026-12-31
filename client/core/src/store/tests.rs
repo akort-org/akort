@@ -1,6 +1,8 @@
 mod commands;
 mod connections;
 mod design;
+mod design_gate_epoch;
+mod design_gate_lists;
 mod efficiency;
 mod feeds;
 mod generations;

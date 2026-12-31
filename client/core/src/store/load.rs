@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use super::activity::check_answer;
 use super::bounded::{admit_rows, rid, rrev, upsert};
+use super::design_gates::LockListing;
 use super::listing::{ListReport, ListSource};
 use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
@@ -200,9 +202,14 @@ impl Inner {
                 return;
             };
             state.follow_feeds();
+            let mut listed_locks = Vec::new();
+            let mut listed_nodes = BTreeSet::new();
             for row in rows {
                 match row {
                     Loaded::Change(change) => {
+                        if let Change::PlanNode(node) = &change {
+                            listed_nodes.insert(node.id.clone());
+                        }
                         let State { view, seen, .. } = &mut *state;
                         let _ = view.apply_change_with_seen(change, seen);
                     }
@@ -242,6 +249,7 @@ impl Inner {
                                 view, project_sync, ..
                             } = &mut *state;
                             let admitted = admit_rows(rows, &mut view.rejected_malformed_events);
+                            let before = Arc::clone(&view.projects);
                             project_sync.reconcile_listing(
                                 &mut view.projects,
                                 admitted,
@@ -250,6 +258,7 @@ impl Inner {
                                 scoped_project_id.as_deref(),
                                 prune_floor,
                             );
+                            view.note_projects_since(&before);
                             if scoped_project_id.is_none() {
                                 view.projects_hydrated = true;
                             }
@@ -292,17 +301,7 @@ impl Inner {
                         let rev = rrev(&pool.r#ref);
                         upsert(&mut state.view.pools, &id, rev, pool, |x| rrev(&x.r#ref));
                     }
-                    Loaded::FileLock(lock) => {
-                        let id = if rid(&lock.r#ref).is_empty() {
-                            format!("{}:{}", lock.repo_id, lock.canonical_path)
-                        } else {
-                            rid(&lock.r#ref).to_owned()
-                        };
-                        let rev = rrev(&lock.r#ref);
-                        upsert(&mut state.view.file_locks, &id, rev, lock, |x| {
-                            rrev(&x.r#ref)
-                        });
-                    }
+                    Loaded::FileLock(lock) => listed_locks.push(lock),
                     Loaded::UsageSample(sample) => {
                         let id = if rid(&sample.r#ref).is_empty() {
                             sample.event_id.clone()
@@ -451,6 +450,14 @@ impl Inner {
                         );
                     }
                 }
+            }
+            if matches!(spec.collection, Collection::All | Collection::Plan) {
+                let listing = LockListing {
+                    spec: &spec,
+                    generation: generation_fetch,
+                    nodes: &listed_nodes,
+                };
+                state.install_file_locks(listing, listed_locks);
             }
             for (at, event) in events {
                 state.apply_delta(event, at, cursor);

@@ -21,7 +21,9 @@ use std::collections::HashSet;
 use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
 use akort_ui_kit::layout::{LayoutRects, compute_layout_full};
-use akort_ui_session::session::{DesktopSession, ManagementView, SettingsAnchor, SettingsPage};
+use akort_ui_session::session::{
+    DesktopSession, ManagementView, MenuAnchor, SettingsAnchor, SettingsPage,
+};
 
 use crate::views::command_center::keys::CenterUi;
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
@@ -78,6 +80,13 @@ pub fn should_start_setup(session: &DesktopSession) -> bool {
         && matches!(session.active_management, None | Some(ManagementView::Home))
 }
 
+/// The open menu of a thread in the rail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadMenu {
+    pub thread_id: String,
+    pub anchor: MenuAnchor,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ShellUiState {
     pub(crate) pause_menu_open: bool,
@@ -85,16 +94,21 @@ pub(crate) struct ShellUiState {
     pub(crate) collapsed_projects: HashSet<String>,
     pub(crate) filter_active_missions: bool,
     pub(crate) archived_projects_expanded: bool,
+    /// Projects whose archived threads are unfolded.
+    #[expect(dead_code, reason = "the rail does not list archived threads yet")]
+    pub(crate) archived_threads: HashSet<String>,
+    pub(crate) thread_menu: Option<ThreadMenu>,
 }
 
 impl ShellUiState {
     fn has_open_menu(&self) -> bool {
-        self.pause_menu_open
+        self.pause_menu_open || self.thread_menu.is_some()
     }
 
     pub(crate) fn close_menus(&mut self) -> bool {
-        let was_open = self.pause_menu_open;
+        let was_open = self.has_open_menu();
         self.pause_menu_open = false;
+        self.thread_menu = None;
         self.stop_all_armed = false;
         was_open
     }

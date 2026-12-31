@@ -10,7 +10,10 @@ use crate::{ClientError, v1};
 
 impl StoreSnapshot {
     pub fn apply_project(&mut self, project: v1::Project) -> Result<(), ClientError> {
-        upsert_bounded(&mut self.projects, project)
+        let before = Arc::clone(&self.projects);
+        upsert_bounded(&mut self.projects, project)?;
+        self.note_projects_since(&before);
+        Ok(())
     }
 
     pub fn apply_account_source(&mut self, source: v1::AccountSource) -> Result<(), ClientError> {

@@ -53,10 +53,15 @@ impl StoreSnapshot {
                     self.mark_stale("projects");
                 }
                 self.note_rejection(checked)?;
+                let before = Arc::clone(&self.projects);
                 upsert_admitted(&mut self.projects, project);
+                self.note_projects_since(&before);
             }
             Change::Agent(a) => {
                 let (id, rev) = (rid(&a.r#ref).to_owned(), rrev(&a.r#ref));
+                if !id.is_empty() && !self.agents.contains_key(&id) {
+                    self.raise_design_gate_epoch();
+                }
                 upsert(&mut self.agents, &id, rev, a, |x| rrev(&x.r#ref));
             }
             Change::Mission(m) => {
@@ -87,6 +92,8 @@ impl StoreSnapshot {
                 if stale_or_unchanged(&self.plan_nodes, &id, rev, &n, |x| x.revision) {
                     return Ok(());
                 }
+                // A finished step differs from an unfinished one only in its revision.
+                self.raise_design_gate_epoch();
                 remove_row(&mut self.lane_gates, n.id.as_str());
                 upsert(&mut self.plan_nodes, &id, rev, n, |x| x.revision);
             }
@@ -180,7 +187,15 @@ impl StoreSnapshot {
                 }
             }
             Change::Invalidated(r) => {
-                self.mark_stale(&r.kind);
+                // These raise the epoch instead: no read removes a kind from `stale`.
+                if matches!(
+                    r.kind.as_str(),
+                    "file_lock" | "file_locks" | "design_gate" | "design_gates"
+                ) {
+                    self.raise_design_gate_epoch();
+                } else {
+                    self.mark_stale(&r.kind);
+                }
                 if !self.lane_gates.is_empty()
                     && matches!(
                         r.kind.as_str(),

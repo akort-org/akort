@@ -11,7 +11,11 @@ impl StoreSnapshot {
             remove_row(map, id);
         }
         match r.kind.as_str() {
-            "projects" => remove(&mut self.projects, &r.id),
+            "projects" => {
+                let before = Arc::clone(&self.projects);
+                remove(&mut self.projects, &r.id);
+                self.note_projects_since(&before);
+            }
             "agent" | "agents" => remove(&mut self.agents, &r.id),
             "mission" | "missions" => remove(&mut self.missions, &r.id),
             "wave" | "waves" => remove(&mut self.waves, &r.id),
@@ -26,6 +30,8 @@ impl StoreSnapshot {
                 remove(&mut self.lane_gates, &r.id);
                 remove(&mut self.plan_adoptions, &r.id);
                 remove(&mut self.design_gates, &r.id);
+                remove(&mut self.design_gate_needs, &r.id);
+                self.raise_design_gate_epoch();
             }
             "edge" | "edges" => remove(&mut self.plan_edges, &r.id),
             "finding" | "findings" => {
@@ -35,7 +41,10 @@ impl StoreSnapshot {
                 remove(&mut self.findings, &r.id);
             }
             "lane_gate" | "lane_gates" => remove(&mut self.lane_gates, &r.id),
-            "file_lock" | "file_locks" => remove(&mut self.file_locks, &r.id),
+            "file_lock" | "file_locks" => {
+                remove(&mut self.file_locks, &r.id);
+                self.raise_design_gate_epoch();
+            }
             "pull_request" | "prs" => {
                 if let Some(lane_id) = self.prs.get(&r.id).map(|pr| pr.lane_id.clone()) {
                     remove(&mut self.lane_gates, &lane_id);
@@ -82,7 +91,11 @@ impl StoreSnapshot {
             "plan_adoption" | "plan_adoptions" | "adoption" => {
                 remove(&mut self.plan_adoptions, &r.id)
             }
-            "design_gate" | "design_gates" => remove(&mut self.design_gates, &r.id),
+            "design_gate" | "design_gates" => {
+                remove(&mut self.design_gates, &r.id);
+                remove(&mut self.design_gate_needs, &r.id);
+                self.raise_design_gate_epoch();
+            }
             "design_artifact" | "design_artifacts" => remove(&mut self.design_artifacts, &r.id),
             "import_manifest" | "import_manifests" | "import" | "imports" => {
                 remove(&mut self.import_manifests, &r.id);

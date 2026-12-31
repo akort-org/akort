@@ -5,6 +5,8 @@ pub(crate) use akort_client::v1;
 pub mod command_center;
 #[doc(hidden)]
 pub mod composer;
+#[doc(hidden)]
+pub mod design_gates;
 pub mod favicon_cache;
 #[doc(hidden)]
 pub mod live_slot;

@@ -1,7 +1,8 @@
 use crate::client::Rpc;
 use crate::command::Command;
-use crate::store::AkortStore;
 use crate::store::bounded::check_row;
+use crate::store::validate::require_text;
+use crate::store::{AkortStore, DesignGatesRead};
 use crate::v1;
 
 impl AkortStore {
@@ -35,6 +36,21 @@ impl AkortStore {
                 view.apply_design_gate(gate.clone())
             })?;
             Ok(gate)
+        })
+    }
+
+    /// Lists the design gates of a mission and publishes them all at once; rows that are not current are left as they were and reported `stale`.
+    pub fn design_gates(&self, mission_id: &str) -> Rpc<DesignGatesRead> {
+        let inner = self.inner.clone();
+        let target = v1::Target {
+            mission_id: Some(mission_id.to_owned()),
+            ..self.target()
+        };
+        let asked = require_text("mission_id", mission_id);
+        let mission_id = mission_id.to_owned();
+        Box::pin(async move {
+            asked?;
+            inner.read_design_gates(&mission_id, target).await
         })
     }
 
