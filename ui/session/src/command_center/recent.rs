@@ -83,8 +83,8 @@ pub(super) fn unread_failure_count(session: &DesktopSession) -> usize {
         .iter()
         .filter(|(id, row)| {
             row.severity == Some(v1::ActivitySeverity::Error as i32)
-                && !marks.read.contains(id.as_str())
-                && !marks.dismissed.contains(id.as_str())
+                && !marks.is_read(id)
+                && !marks.is_dismissed(id)
         })
         .count();
     let device = session.center.log.iter().filter(|e| e.unread).count();
@@ -195,7 +195,7 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
         if let Some(ms) = parsed_ts {
             last_ts = ms;
         }
-        if marks.dismissed.contains(id.as_str()) {
+        if marks.is_dismissed(id) {
             continue;
         }
         if let Some(project_id) = project_filter
@@ -214,7 +214,7 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
             .severity
             .and_then(|s| v1::ActivitySeverity::try_from(s).ok())
             .map_or_else(|| default_severity(kind), map_severity);
-        let unread = severity == Severity::Error && !marks.read.contains(id.as_str());
+        let unread = severity == Severity::Error && !marks.is_read(id);
         let times = row.count.max(1);
         let (at_ms, sort_ms, has_timestamp) = match parsed_ts {
             Some(ms) => (ms, ms, true),

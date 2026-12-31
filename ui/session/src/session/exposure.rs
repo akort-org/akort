@@ -219,8 +219,8 @@ impl DesktopSession {
                 EventKey::Host(id) => {
                     let marks = &self.center.marks;
                     if self.snapshot.activity.rows.contains_key(id)
-                        && !marks.dismissed.contains(id)
-                        && !marks.read.contains(id)
+                        && !marks.is_dismissed(id)
+                        && !marks.is_read(id)
                     {
                         Arc::make_mut(&mut self.center.marks)
                             .read

@@ -20,7 +20,7 @@ const BASE_S: i64 = 1_778_544_000;
 const NOW_MS: i64 = BASE_S * 1_000;
 
 fn row_id(cursor: u64) -> String {
-    format!("{cursor:020}-u{cursor}")
+    format!("{cursor:020}-{cursor:032x}")
 }
 
 /// A failed agent of `mission`, `after_s` seconds after `BASE_S`.

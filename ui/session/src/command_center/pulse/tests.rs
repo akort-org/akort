@@ -73,11 +73,11 @@ fn pulse_counts_requests_recovery_failures_running_and_job(cx: &mut TestAppConte
                 let feed = Arc::make_mut(&mut snap.activity);
                 feed.rows.clear();
                 feed.rows.insert(
-                    "00000000000000000001-a".to_owned(),
+                    "00000000000000000001-00000000000000000000000000000001".to_owned(),
                     v1::ActivityEvent {
                         r#ref: Some(v1::Ref {
                             kind: "activity".to_owned(),
-                            id: "00000000000000000001-a".to_owned(),
+                            id: "00000000000000000001-00000000000000000000000000000001".to_owned(),
                             ..Default::default()
                         }),
                         kind: Some(v1::ActivityKind::AgentFailed as i32),
@@ -86,11 +86,11 @@ fn pulse_counts_requests_recovery_failures_running_and_job(cx: &mut TestAppConte
                     },
                 );
                 feed.rows.insert(
-                    "00000000000000000002-b".to_owned(),
+                    "00000000000000000002-00000000000000000000000000000002".to_owned(),
                     v1::ActivityEvent {
                         r#ref: Some(v1::Ref {
                             kind: "activity".to_owned(),
-                            id: "00000000000000000002-b".to_owned(),
+                            id: "00000000000000000002-00000000000000000000000000000002".to_owned(),
                             ..Default::default()
                         }),
                         kind: Some(v1::ActivityKind::ThreadFinished as i32),
@@ -144,7 +144,7 @@ fn pulse_counts_requests_recovery_failures_running_and_job(cx: &mut TestAppConte
     session.update(cx, |s, _| {
         Arc::make_mut(&mut s.center.marks)
             .read
-            .insert("00000000000000000001-a".to_owned());
+            .insert("00000000000000000001-00000000000000000000000000000001".to_owned());
     });
     check(cx, &mut cache);
     assert_eq!(
@@ -167,11 +167,11 @@ fn pulse_counts_requests_recovery_failures_running_and_job(cx: &mut TestAppConte
         s.publish_edit_for_test(
             |snap| {
                 Arc::make_mut(&mut snap.activity).rows.insert(
-                    "00000000000000000003-c".to_owned(),
+                    "00000000000000000003-00000000000000000000000000000003".to_owned(),
                     v1::ActivityEvent {
                         r#ref: Some(v1::Ref {
                             kind: "activity".to_owned(),
-                            id: "00000000000000000003-c".to_owned(),
+                            id: "00000000000000000003-00000000000000000000000000000003".to_owned(),
                             ..Default::default()
                         }),
                         kind: Some(v1::ActivityKind::AgentFailed as i32),

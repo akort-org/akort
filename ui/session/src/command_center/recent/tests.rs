@@ -16,7 +16,7 @@ fn activity_row(
     mission_id: Option<&str>,
     mission_title: &str,
 ) -> (String, v1::ActivityEvent) {
-    let id = format!("{cursor:020}-u{cursor}");
+    let id = format!("{cursor:020}-{cursor:032x}");
     let row = v1::ActivityEvent {
         r#ref: Some(v1::Ref {
             kind: "activity".to_owned(),
