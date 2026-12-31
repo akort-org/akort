@@ -404,6 +404,8 @@ fn handle_key(
 fn set_filter(session: &mut DesktopSession, filter: InboxFilter, cx: &mut Context<DesktopSession>) {
     cx.default_global::<NeedsYouUiState>().selection.restart();
     session.set_inbox_filter(filter, cx);
+    // The restarted selection shows even if the filter was active already.
+    cx.notify();
 }
 
 fn toolbar_summary(shown: &[&v1::OwnerRequest]) -> String {
