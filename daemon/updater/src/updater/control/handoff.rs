@@ -1,16 +1,15 @@
 //! Verified desktop handoff reading, claiming, completion, and reconciliation.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use super::{
     DESKTOP_HANDOFF_CLAIM_PREFIX, DESKTOP_HANDOFF_CONSUMED_FILE, DESKTOP_HANDOFF_FAILED_FILE,
     DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_LOCK_FILE, DesktopHandoffRecord,
-    DesktopHandoffVerifyOptions, HANDOFF_LOCK_LIMIT, MAX_CONSUMED_HANDOFF_IDS, current_target_for,
-    current_version_for, desktop_handoff_path, effective_overrides, read_committed_state_from_path,
-    runtime_for, verify_desktop_handoff_record_sync, wait_for_prior_commands,
+    DesktopHandoffVerifyOptions, MAX_CONSUMED_HANDOFF_IDS, current_target_for, current_version_for,
+    desktop_handoff_path, effective_overrides, read_committed_state_from_path, runtime_for,
+    verify_desktop_handoff_record_sync, wait_for_post_commit,
 };
 use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
@@ -28,7 +27,7 @@ pub async fn read_desktop_handoff_with(
     state_dir: &Path,
     options: &DesktopHandoffVerifyOptions<'_>,
 ) -> Result<Option<DesktopHandoffRecord>, DaemonError> {
-    wait_for_prior_commands(state_dir).await;
+    wait_for_post_commit(state_dir).await;
     let state_dir = state_dir.to_path_buf();
     let opts = OwnedVerifyOptions::from(options);
     run_blocking("desktop handoff read", move || {
@@ -73,7 +72,7 @@ pub async fn claim_desktop_handoff_with(
     state_dir: &Path,
     options: &DesktopHandoffVerifyOptions<'_>,
 ) -> Result<Option<DesktopHandoffClaim>, DaemonError> {
-    wait_for_prior_commands(state_dir).await;
+    wait_for_post_commit(state_dir).await;
     let state_dir = state_dir.to_path_buf();
     let opts = OwnedVerifyOptions::from(options);
     run_blocking("desktop handoff claim", move || {
@@ -193,7 +192,7 @@ pub async fn complete_desktop_handoff_if_installed(
     state_dir: &Path,
     installed_version: &str,
 ) -> Result<Option<String>, DaemonError> {
-    wait_for_prior_commands(state_dir).await;
+    wait_for_post_commit(state_dir).await;
     let state_dir = state_dir.to_path_buf();
     let installed_version = installed_version.to_owned();
     run_blocking("desktop handoff install recovery", move || {
@@ -308,34 +307,6 @@ pub fn acquire_desktop_handoff_lock(state_dir: &Path) -> Result<HeldFileLock, Da
     Ok(HeldFileLock::exclusive(open_desktop_handoff_lock_file(
         state_dir,
     )?)?)
-}
-
-/// The handoff lock for post-commit work of the daemon, which no desktop may hold up for longer than a limit.
-#[doc(hidden)]
-pub fn acquire_desktop_handoff_lock_for_daemon(
-    state_dir: &Path,
-) -> Result<HeldFileLock, DaemonError> {
-    acquire_desktop_handoff_lock_within(state_dir, HANDOFF_LOCK_LIMIT)
-}
-
-pub(super) fn acquire_desktop_handoff_lock_within(
-    state_dir: &Path,
-    limit: Duration,
-) -> Result<HeldFileLock, DaemonError> {
-    let deadline = std::time::Instant::now() + limit;
-    let mut file = open_desktop_handoff_lock_file(state_dir)?;
-    loop {
-        file = match HeldFileLock::try_exclusive(file)? {
-            Ok(lock) => return Ok(lock),
-            Err(busy) => busy,
-        };
-        if std::time::Instant::now() >= deadline {
-            return Err(DaemonError::Invalid(format!(
-                "the desktop handoff lock is still held after {limit:?}"
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// The handoff lock if it is free right now; `None` while another reader or claimer holds it.

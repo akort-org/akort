@@ -5,24 +5,24 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use akort_daemon_kernel::event_scope::UPDATE_STATUS_KIND;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
+use akort_proto::v1::event::Change;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::error::{DaemonError, Rejection, issue, revision_conflict};
-use crate::storage;
+use crate::storage::{self, Tx};
 use crate::updater::activate::{self, ActivationPlan};
 use crate::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
     current_target, parse_verifying_key, validate_safe_version, validate_update_url,
     verify_manifest_with,
 };
-use crate::updater::outcome::{OutcomeKind, UpdateOutcome, refuse_unsaved};
 
 pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
 pub const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
@@ -40,11 +40,7 @@ pub const MAX_DRAIN_GRACE_SECS: u32 = 3600;
 
 const UPDATER_STATE_META_KEY: &str = "updater.state.v1";
 const UPDATE_REF_KIND: &str = "update";
-/// How long anybody waits for a cancelled download to stop.
-#[doc(hidden)]
-pub const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long the daemon waits for a desktop to release the handoff lock.
-const HANDOFF_LOCK_LIMIT: Duration = Duration::from_secs(5);
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Verified handoff record written post-commit on desktop-only `ApplyUpdate` and exclusively
 /// claimed by the desktop supervisor with zero daemon disruption.
@@ -107,24 +103,6 @@ pub struct UpdaterRuntimeOverrides {
     pub activation_hook: Option<ActivationHook>,
     /// Notified once a concurrent `StageUpdate` has joined the active stage's completion watch.
     pub stage_join_probe: Option<Arc<tokio::sync::Notify>>,
-    /// Holds a manual download that has read the state, before it looks for a cancel or the slot.
-    pub manual_admitted_gate: Option<Arc<UpdaterGate>>,
-    /// Runs in the transaction of a cancel once it has marked its downloads.
-    pub cancel_marked_probe: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Holds a manual download that has the slot, before its begin transaction.
-    pub slot_taken_gate: Option<Arc<UpdaterGate>>,
-    /// Holds a manual download after its begin transaction, before it touches a file.
-    pub download_begun_gate: Option<Arc<UpdaterGate>>,
-    /// Runs while a status is read, between the saved state and the runtime.
-    pub status_probe: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// Holds a background download after its end is saved and before its slot is free.
-    pub stage_ended_gate: Option<Arc<UpdaterGate>>,
-    /// Holds a check, a manual download or an Install after it verified its files and before its transaction.
-    pub files_verified_gate: Option<Arc<UpdaterGate>>,
-    /// Holds the cleanup of a cancel before it looks whether that cancel was committed.
-    pub cancel_cleanup_gate: Option<Arc<UpdaterGate>>,
-    /// How many more transactions that end a background download are refused.
-    pub failing_stage_ends: Option<Arc<AtomicUsize>>,
 }
 
 /// RAII guard that removes installed [`UpdaterRuntimeOverrides`] for `state_dir` on drop.
@@ -152,53 +130,41 @@ pub fn install_runtime_overrides(
     UpdaterOverrideGuard { key }
 }
 
-/// Waits for everything that follows a commit in `state_dir`, the cleanup of a cancel included.
+/// Waits for all committed post-commit dispatches (handoff publish, cancel cleanup, background arm)
+/// for `state_dir` to finish.
 pub async fn wait_for_post_commit(state_dir: &Path) {
-    wait_for_dispatches(state_dir, DispatchStage::Done).await;
-}
-
-/// Waits only for the post-commit work that a command must see done; each has a limit of its own.
-#[doc(hidden)]
-pub async fn wait_for_prior_commands(state_dir: &Path) {
-    wait_for_dispatches(state_dir, DispatchStage::HoldsUpNobody).await;
-}
-
-async fn wait_for_dispatches(state_dir: &Path, stage: DispatchStage) {
     loop {
-        let waiters: Vec<watch::Receiver<DispatchStage>> = {
+        let waiters: Vec<watch::Receiver<bool>> = {
             let rt = runtime_for(state_dir);
             let guard = rt.inner.lock();
-            let dispatches = guard.pending_dispatches.values();
-            dispatches
-                .filter(|dispatch| *dispatch.borrow() < stage)
-                .cloned()
-                .collect()
+            guard.pending_dispatches.values().cloned().collect()
         };
         if waiters.is_empty() {
             return;
         }
-        for mut dispatch in waiters {
-            let _ = dispatch.wait_for(|reached| *reached >= stage).await;
+        for mut rx in waiters {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
         }
     }
 }
 
-/// Waits until no post-commit dispatch, background download or holder of the download slot is left for `state_dir`.
+/// Waits for any post-commit dispatch and any active staging task for `state_dir` to finish.
 pub async fn wait_for_active_stage(state_dir: &Path) {
-    loop {
-        wait_for_post_commit(state_dir).await;
-        let waiters: Vec<watch::Receiver<bool>> = {
-            let rt = runtime_for(state_dir);
-            let guard = rt.inner.lock();
-            let live = guard.live_attempts.values().cloned();
-            live.chain(guard.active_stage.as_ref().map(|s| s.done_rx.clone()))
-                .collect()
-        };
-        if waiters.is_empty() {
-            return;
-        }
-        for mut done_rx in waiters {
-            let _ = done_rx.wait_for(|done| *done).await;
+    wait_for_post_commit(state_dir).await;
+    let done_rx = {
+        let rt = runtime_for(state_dir);
+        let guard = rt.inner.lock();
+        guard.active_stage.as_ref().map(|s| s.done_rx.clone())
+    };
+    if let Some(mut rx) = done_rx {
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                break;
+            }
         }
     }
 }
@@ -218,8 +184,22 @@ pub fn write_persisted_state(
 ) -> Result<(), Rejection> {
     let encoded = serde_json::to_string(state).map_err(|_| issue(IssueCode::GateBlocked))?;
     storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)
-        .and_then(|()| attempt::drop_ended_attempt(sql, state))
-        .map_err(|error| refuse_unsaved("save the updater state", error))
+        .map_err(|_| issue(IssueCode::GateBlocked))
+}
+
+/// [`write_persisted_state`] for a host transaction, which signals the change to clients.
+#[doc(hidden)]
+pub fn store_update_state(tx: &mut Tx, state: &PersistedUpdateState) -> Result<(), Rejection> {
+    write_persisted_state(tx.sql, state)?;
+    signal_update_status(tx);
+    Ok(())
+}
+
+/// Tells the owner's clients to read the update status again; call it once per transaction that writes the state.
+#[doc(hidden)]
+pub fn signal_update_status(tx: &mut Tx) {
+    let changed = tx.make_ref(UPDATE_STATUS_KIND, "current", 0);
+    tx.emit(Change::Invalidated(changed));
 }
 
 #[doc(hidden)]
@@ -264,7 +244,7 @@ pub enum DaemonActivationOutcome {
     Failed,
 }
 
-/// Saves how `update_id` ended, in one SQL transaction of the caller; false when another update is active.
+/// Durably records `outcome` for `update_id` in the updater state; false when another update is active.
 pub fn record_daemon_activation_outcome(
     sql: &Connection,
     update_id: &str,
@@ -275,33 +255,23 @@ pub fn record_daemon_activation_outcome(
     if state.active_update_id.as_deref() != Some(update_id) {
         return Ok(false);
     }
-    let (phase, kind) = match outcome {
-        DaemonActivationOutcome::Completed => (v1::UpdatePhase::Idle, OutcomeKind::Installed),
-        DaemonActivationOutcome::RolledBack => {
-            (v1::UpdatePhase::RolledBack, OutcomeKind::RolledBack)
-        }
-        DaemonActivationOutcome::Failed => (v1::UpdatePhase::Failed, OutcomeKind::Failed),
-    };
-    let pending = state.pending_daemon_activation.as_ref();
-    let version = pending
-        .map(|pending| pending.version.as_str())
-        .or(state.staged.as_ref().map(|staged| staged.version.as_str()));
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    UpdateOutcome::of_update(update_id, kind, version, now_ms).save(sql)?;
-    let is_completed = outcome == DaemonActivationOutcome::Completed;
-    let version = version.map(str::to_owned).filter(|_| !is_completed);
-    if is_completed {
+    state.phase = match outcome {
+        DaemonActivationOutcome::Completed => v1::UpdatePhase::Idle,
+        DaemonActivationOutcome::RolledBack => v1::UpdatePhase::RolledBack,
+        DaemonActivationOutcome::Failed => v1::UpdatePhase::Failed,
+    } as i32;
+    if outcome == DaemonActivationOutcome::Completed {
         state.available = None;
         state.staged = None;
     }
-    state.claim(phase, version.as_deref(), None, error.map(str::to_owned));
+    state.progress = None;
     state.active_update_id = None;
     state.pending_target = None;
     state.pending_daemon_activation = None;
+    state.last_error = error.map(str::to_owned);
     state.revision += 1;
     let encoded = serde_json::to_string(&state)?;
     storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)?;
-    attempt::drop_ended_attempt(sql, &state)?;
     Ok(true)
 }
 
@@ -328,25 +298,22 @@ pub fn should_run_auto_check(
     let due = state
         .last_checked_at_ms
         .is_none_or(|last| now_ms.saturating_sub(last) >= interval_ms);
-    Ok(due && auto_check_allowed(state_dir, sql, &state)?)
+    Ok(auto_check_allowed(&state) && due)
 }
 
-/// Whether an Install owns the state and its files, from its commit until its outcome is saved.
-#[doc(hidden)]
-pub fn is_install_pending(state: &PersistedUpdateState) -> bool {
-    let phases = [v1::UpdatePhase::Applying, v1::UpdatePhase::Draining];
-    phases.iter().any(|phase| *phase as i32 == state.phase)
-        || state.pending_desktop_handoff.is_some()
-        || state.pending_daemon_activation.is_some()
+/// A staging, applying or draining update owns `phase`; a check must not overwrite it.
+fn update_in_flight(state: &PersistedUpdateState) -> bool {
+    [
+        v1::UpdatePhase::Staging,
+        v1::UpdatePhase::Applying,
+        v1::UpdatePhase::Draining,
+    ]
+    .iter()
+    .any(|phase| *phase as i32 == state.phase)
 }
 
-fn auto_check_allowed(
-    state_dir: &Path,
-    sql: &Connection,
-    state: &PersistedUpdateState,
-) -> Result<bool, DaemonError> {
-    let owners = Owners::read(sql, state_dir, state)?;
-    Ok(state.policy.auto_check && may_touch(&Party::Check, &Subject::State(&owners)).is_ok())
+fn auto_check_allowed(state: &PersistedUpdateState) -> bool {
+    state.policy.auto_check && !update_in_flight(state)
 }
 
 /// Marks one in-flight auto-check request so its commit re-checks the policy; unmarked on drop.
@@ -510,33 +477,19 @@ pub use saved_state::{check_saved_state, read_committed_state_from_path};
 #[doc(hidden)]
 pub mod test_support;
 
-mod attempt;
-#[cfg(test)]
-mod cancel_tests;
-mod claim;
 mod commands;
-mod gate;
 mod handoff;
-mod manual;
-mod ownership;
 mod persisted;
 mod runtime;
-mod staged_files;
 #[cfg(test)]
 mod tests;
 
-pub use attempt::{
-    LiveAttempt, StageAttempt, StageEnd, begin_stage_attempt, end_stage_attempt, read_stage_attempt,
-};
-pub use claim::PhaseClaim;
 pub use commands::{
     apply_update, cancel_update, check_for_update, set_update_policy, stage_update,
 };
-pub use gate::UpdaterGate;
 #[cfg(any(test, feature = "test-support"))]
 use handoff::DesktopHandoffFailure;
-#[doc(hidden)]
-pub use handoff::acquire_desktop_handoff_lock_for_daemon;
+use handoff::read_consumed_handoff_ids_locked;
 pub use handoff::{
     DesktopHandoffClaim, ReconciledHandoff, acquire_desktop_handoff_lock, claim_desktop_handoff,
     claim_desktop_handoff_with, complete_desktop_handoff_if_installed, handoff_artifacts_present,
@@ -546,9 +499,6 @@ pub use handoff::{
 };
 #[cfg(test)]
 use handoff::{HandoffClaim, parse_expected_handoff, sweep_handoff_claims_locked};
-use handoff::{acquire_desktop_handoff_lock_within, read_consumed_handoff_ids_locked};
-pub use manual::ManualDownload;
-use ownership::{Owners, Party, Subject, may_touch};
 pub use persisted::{
     ActivationClaim, CandidateIdentity, PendingUpdateReceipt, PersistedCandidate, PersistedPolicy,
     PersistedProgress, PersistedUpdateState, activation_still_current,
@@ -559,13 +509,10 @@ use persisted::{
     verify_desktop_handoff_record_sync,
 };
 pub use runtime::{
-    ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind, CancelledDownload,
-    CommitProof, DispatchStage, DownloadBy, PendingDispatchGuard, PostCommitArm, PostCommitJob,
-    RuntimeInner, SlotTaken, UpdaterRuntime, cancel_active_stage, clear_error_overlay,
-    effective_overrides, publish_desktop_handoff, record_handoff_publish_error,
-    record_runtime_error, runtime_for, stage_policy_for, try_begin_stage, wait_for_shutdown,
+    ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind,
+    CompletedBackgroundStage, PendingDispatchGuard, PostCommitArm, PostCommitJob, RuntimeInner,
+    UpdaterRuntime, cancel_active_stage, clear_error_overlay, effective_overrides,
+    publish_desktop_handoff, record_handoff_publish_error, record_runtime_error, runtime_for,
+    stage_policy_for, try_begin_stage, wait_for_shutdown,
 };
-use runtime::{registry, runtime_for_key, runtime_key};
-pub use staged_files::{
-    begin_manual_stage, remove_unreferenced_versions, settle_stage_at_boot, staged_files_are,
-};
+use runtime::{clear_runtime_stage_state, registry, runtime_for_key, runtime_key};

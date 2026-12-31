@@ -8,8 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_DRAIN_GRACE_SECS, DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_SCHEMA_VERSION,
-    DesktopHandoffRecord, DesktopHandoffVerifyOptions, PendingDaemonActivation, PhaseClaim,
-    runtime_for,
+    DesktopHandoffRecord, DesktopHandoffVerifyOptions, PendingDaemonActivation, runtime_for,
 };
 use crate::error::DaemonError;
 use crate::storage::Tx;
@@ -17,7 +16,7 @@ use crate::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, ReleaseManifest, TargetArtifact,
     VerifiedManifest, verify_manifest_with,
 };
-use crate::updater::stage::{StagedUpdate, UPDATES_DIR_NAME, verify_staged_update_sync};
+use crate::updater::stage::{UPDATES_DIR_NAME, verify_staged_update_sync};
 
 /// The `ApplyUpdate` receipt a desktop apply settles once the supervisor reports its outcome.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,29 +208,15 @@ pub(super) fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
     state_dir.join(UPDATES_DIR_NAME).join(DESKTOP_HANDOFF_FILE)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[doc(hidden)]
 pub struct CandidateIdentity {
-    #[doc(hidden)]
-    pub version: String,
+    pub(super) version: String,
     source_sha: String,
     min_schema_version: u32,
     target: String,
     sha256: String,
     pub(super) size_bytes: u64,
-}
-
-impl From<&StagedUpdate> for CandidateIdentity {
-    fn from(staged: &StagedUpdate) -> Self {
-        Self {
-            version: staged.version.clone(),
-            source_sha: staged.source_sha.clone(),
-            min_schema_version: staged.min_schema_version,
-            target: staged.target.clone(),
-            sha256: staged.sha256.clone(),
-            size_bytes: staged.size_bytes,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -412,10 +397,6 @@ pub struct PersistedUpdateState {
     #[doc(hidden)]
     #[serde(deserialize_with = "Option::deserialize")]
     pub pending_desktop_receipt: Option<PendingUpdateReceipt>,
-    /// `None` only in a state saved before phases named their version; a start replaces it unless an Install is active.
-    #[doc(hidden)]
-    #[serde(default)]
-    pub claim: Option<PhaseClaim>,
 }
 
 impl Default for PersistedUpdateState {
@@ -435,7 +416,6 @@ impl Default for PersistedUpdateState {
             pending_desktop_handoff: None,
             pending_daemon_activation: None,
             pending_desktop_receipt: None,
-            claim: Some(PhaseClaim::default()),
         }
     }
 }

@@ -3,5 +3,4 @@
 pub mod activate;
 pub mod control;
 pub mod manifest;
-pub mod outcome;
 pub mod stage;

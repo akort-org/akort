@@ -38,8 +38,6 @@ use transfer::{
 pub const UPDATES_DIR_NAME: &str = "updates";
 pub const ARTIFACT_FILE_NAME: &str = "artifact.bin";
 pub const PARTIAL_FILE_NAME: &str = "artifact.part";
-/// Holds the SHA-256 of the whole artifact that `artifact.part` is the beginning of.
-const PARTIAL_DIGEST_FILE_NAME: &str = "artifact.part.sha256";
 pub const METADATA_FILE_NAME: &str = "staged.json";
 pub const MAX_STAGE_SIZE_BYTES: u64 = MAX_ARTIFACT_SIZE_BYTES;
 pub const MAX_METADATA_BYTES: u64 = 512 * 1024;
@@ -164,32 +162,25 @@ pub async fn stage_candidate(
     reject_if_symlink(&meta_path)?;
 
     // Idempotent fast path: if already staged and on-disk SHA-256 verifies, reuse it.
-    if meta_path.exists()
-        && final_path.exists()
-        && let Ok(existing) = verify_staged_update(
+    if meta_path.exists() && final_path.exists() {
+        if let Ok(existing) = verify_staged_update(
             state_dir,
             &verified.manifest.version,
             &verified.artifact.sha256,
             expected_size,
         )
         .await
-        && existing.source_sha == verified.manifest.source_sha
-        && existing.target == verified.target
-        && existing.min_schema_version == verified.manifest.min_schema_version
-    {
-        emit_progress(progress, expected_size, expected_size);
-        return Ok(existing);
+            && existing.source_sha == verified.manifest.source_sha
+            && existing.target == verified.target
+            && existing.min_schema_version == verified.manifest.min_schema_version
+        {
+            emit_progress(progress, expected_size, expected_size);
+            return Ok(existing);
+        }
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_file(&final_path);
     }
-    // `staged.json` goes first and comes back last, so it never describes an artifact of another candidate.
-    remove_if_present(&meta_path)?;
-    remove_if_present(&final_path)?;
 
-    // Another candidate's half would only fail this one's hash at the end; the digest is on disk before any byte is.
-    if !is_part_of(&version_dir, &verified.artifact.sha256) {
-        discard_part(&part_path, "it was begun for another artifact")?;
-        let digest_path = version_dir.join(PARTIAL_DIGEST_FILE_NAME);
-        atomic_write_secure_file(&digest_path, verified.artifact.sha256.as_bytes())?;
-    }
     // Inspect any existing partial download for resumability.
     let (mut offset, mut hasher) =
         inspect_partial_file(&part_path, expected_size, effective_max).await?;
@@ -207,7 +198,7 @@ pub async fn stage_candidate(
             )
             .await;
         }
-        discard_part(&part_path, "it is complete, but its hash is wrong")?;
+        let _ = tokio::fs::remove_file(&part_path).await;
         offset = 0;
         hasher = Sha256::new();
     }
@@ -232,7 +223,7 @@ pub async fn stage_candidate(
             )
             .await?;
             if written > 0 && resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
-                discard_part(&part_path, "the server refused to continue it")?;
+                let _ = tokio::fs::remove_file(&part_path).await;
                 written = 0;
                 hasher = Sha256::new();
                 emit_progress(progress, 0, expected_size);
@@ -472,28 +463,8 @@ pub fn remove_staged_version(state_dir: &Path, version: &str) -> Result<(), Daem
         return Ok(());
     }
     reject_if_symlink(&version_dir)?;
-    remove_if_present(&version_dir.join(METADATA_FILE_NAME))?;
     std::fs::remove_dir_all(&version_dir)?;
     Ok(())
-}
-
-/// Removes a partial download that cannot be resumed, and says why if there was one.
-fn discard_part(path: &Path, reason: &'static str) -> Result<(), DaemonError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {
-            tracing::warn!(path = %path.display(), reason, "a partial update download is thrown away");
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn remove_if_present(path: &Path) -> Result<(), DaemonError> {
-    match std::fs::remove_file(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
 }
 
 async fn commit_part_to_staged(
@@ -511,7 +482,6 @@ async fn commit_part_to_staged(
     drop(f);
 
     std::fs::rename(part_path, final_path)?;
-    remove_if_present(&version_dir.join(PARTIAL_DIGEST_FILE_NAME))?;
     fsync_dir(version_dir)?;
 
     let staged = StagedUpdate {
@@ -537,19 +507,6 @@ async fn commit_part_to_staged(
     Ok(staged)
 }
 
-/// Whether an `artifact.part` in `version_dir` was begun for the artifact `sha256`; without a digest it was not.
-pub(crate) fn is_part_of(version_dir: &Path, sha256: &str) -> bool {
-    let digest_path = version_dir.join(PARTIAL_DIGEST_FILE_NAME);
-    match read_file_bounded_nofollow_sync(&digest_path, sha256.len() as u64) {
-        Ok(digest) => digest == sha256.as_bytes(),
-        Err(DaemonError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            tracing::warn!(%error, "the digest of a partial update is unusable; the download starts again");
-            false
-        }
-    }
-}
-
 async fn inspect_partial_file(
     part_path: &Path,
     expected_size: u64,
@@ -570,7 +527,7 @@ async fn inspect_partial_file(
         return Ok((0, Sha256::new()));
     }
     if len > expected_size || len > max_bytes {
-        discard_part(part_path, "it is longer than the artifact")?;
+        let _ = tokio::fs::remove_file(part_path).await;
         return Ok((0, Sha256::new()));
     }
     let mut file = open_readonly_nofollow(part_path).await?;
@@ -585,7 +542,7 @@ async fn inspect_partial_file(
         hashed = hashed.saturating_add(n as u64);
         if hashed > expected_size || hashed > max_bytes {
             drop(file);
-            discard_part(part_path, "it grew longer than the artifact")?;
+            let _ = tokio::fs::remove_file(part_path).await;
             return Ok((0, Sha256::new()));
         }
         hasher.update(&buf[..n]);

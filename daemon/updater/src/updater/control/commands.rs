@@ -3,23 +3,15 @@
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use super::attempt::arm_stage_attempt;
-use super::claim::InPlace;
-use super::manual::end_downloads;
-use super::ownership::{Download, Owners, Party, Subject, may_touch};
-use super::staged_files::{
-    files_changed, let_go_of_replaced, permit_manual, settle_interrupted_stage,
-};
 use super::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DESKTOP_HANDOFF_SCHEMA_VERSION, DesktopHandoffRecord,
-    PendingDaemonActivation, PostCommitJob, auto_check_allowed, check_expected_revision,
-    clear_error_overlay, effective_overrides, is_auto_check_request, pending_update_receipt,
-    read_persisted_state, read_stage_attempt, refuse_if_daemon_activation_in_progress,
-    settle_dropped_desktop_receipt, staged_files_are, update_ref,
+    PendingDaemonActivation, PersistedProgress, PostCommitJob, auto_check_allowed,
+    check_expected_revision, clear_error_overlay, clear_runtime_stage_state, is_auto_check_request,
+    pending_update_receipt, read_persisted_state, refuse_if_daemon_activation_in_progress,
+    runtime_for, settle_dropped_desktop_receipt, store_update_state, update_in_flight, update_ref,
 };
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::storage::{Accepted, Decision, Tx};
-use crate::updater::outcome::{refuse_unsaved, store_update_state};
 
 #[doc(hidden)]
 pub fn check_for_update(
@@ -37,16 +29,10 @@ pub fn check_for_update(
     };
     if let Some(state_dir) = state_dir {
         // The owner may have disabled auto-check, or an update started, while the manifest fetch was in flight.
-        let refuse = |error| refuse_unsaved("read whether an update is in flight", error);
-        if is_auto_check_request(&state_dir, request.meta.as_ref())
-            && !auto_check_allowed(&state_dir, tx.sql, &state).map_err(refuse)?
-        {
+        if is_auto_check_request(&state_dir, request.meta.as_ref()) && !auto_check_allowed(&state) {
             return Err(issue(IssueCode::GateBlocked));
         }
-        let owners = Owners::read(tx.sql, &state_dir, &state).map_err(refuse)?;
-        let is_in_flight = may_touch(&Party::Check, &Subject::State(&owners)).is_err();
-        drop(owners);
-        if is_in_flight {
+        if update_in_flight(&state) {
             state.last_checked_at_ms = Some(tx.now.timestamp_millis());
             state.revision += 1;
             store_update_state(tx, &state)?;
@@ -55,24 +41,19 @@ pub fn check_for_update(
                 Some(update_ref(tx.env, "current", state.revision)),
             ));
         }
-        if state.phase == v1::UpdatePhase::Staging as i32 {
-            tracing::warn!(
-                "a background download was left behind without an end; this check settles it"
-            );
-            settle_interrupted_stage(&state_dir, &mut state);
-        }
     }
 
     match admitted.0 {
         AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
         AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
         AdmittedUpdateOpKind::CheckUpToDate { state_dir } => {
+            state.phase = v1::UpdatePhase::Idle as i32;
             state.available = None;
-            state.claim(v1::UpdatePhase::Idle, None, None, None);
+            state.last_error = None;
             state.last_checked_at_ms = Some(tx.now.timestamp_millis());
             state.revision += 1;
             store_update_state(tx, &state)?;
-            clear_error_overlay(tx, &state_dir, None);
+            clear_error_overlay(&state_dir);
             Ok(Accepted::completed(
                 state.revision,
                 Some(update_ref(tx.env, "current", state.revision)),
@@ -83,37 +64,68 @@ pub fn check_for_update(
             verified,
             candidate,
             overrides,
-            is_corrupt,
+            already_staged,
             post_commit,
         } => {
             let version = candidate.version.clone();
             let identity = candidate.identity();
-            let in_place = InPlace::of(&state_dir, &candidate).filter(|_| !is_corrupt);
+            let cancel_epoch = state.cancel_epoch;
+
+            // Preserve matching in-flight or already-completed background staging across repeated checks.
+            let (same_stage_active, same_bg_completed) = {
+                let rt = runtime_for(&state_dir);
+                let guard = rt.inner.lock();
+                let active = guard
+                    .active_stage
+                    .as_ref()
+                    .is_some_and(|s| s.identity == identity && s.cancel_epoch == cancel_epoch);
+                let completed = guard.completed_background.as_ref().is_some_and(|bg| {
+                    bg.identity == identity && bg.cancel_epoch == cancel_epoch && bg.outcome.is_ok()
+                });
+                (active, completed)
+            };
 
             state.available = Some(candidate.clone());
+            state.last_error = None;
             state.last_checked_at_ms = Some(tx.now.timestamp_millis());
-            state.revision += 1;
 
-            if let Some(in_place) = in_place {
-                state.claim_staged(in_place);
-                store_update_state(tx, &state)?;
+            let should_arm_background = if already_staged || same_bg_completed {
+                state.phase = v1::UpdatePhase::Staged as i32;
+                state.staged = Some(candidate.clone());
+                state.progress = Some(PersistedProgress {
+                    downloaded_bytes: candidate.size_bytes,
+                    total_bytes: candidate.size_bytes,
+                });
+                false
+            } else if same_stage_active {
+                state.phase = v1::UpdatePhase::Staging as i32;
+                false
             } else if state.policy.auto_stage {
-                let (attempt, live) = arm_stage_attempt(tx, &state_dir, &mut state, &candidate)?;
-                post_commit.arm(
-                    tx,
-                    PostCommitJob::StartBackgroundStage {
-                        attempt,
-                        live,
-                        verified,
-                        overrides,
-                    },
-                );
+                state.phase = v1::UpdatePhase::Staging as i32;
+                state.progress = Some(PersistedProgress {
+                    downloaded_bytes: 0,
+                    total_bytes: candidate.size_bytes,
+                });
+                true
             } else {
-                let_go_of_replaced(&mut state, &identity, false);
-                state.claim(v1::UpdatePhase::Available, Some(&version), None, None);
-                store_update_state(tx, &state)?;
+                state.phase = v1::UpdatePhase::Available as i32;
+                state.progress = None;
+                false
+            };
+
+            state.revision += 1;
+            store_update_state(tx, &state)?;
+            clear_error_overlay(&state_dir);
+
+            if should_arm_background {
+                post_commit.arm(PostCommitJob::StartBackgroundStage {
+                    committed_rev: state.revision,
+                    cancel_epoch,
+                    verified,
+                    candidate,
+                    overrides,
+                });
             }
-            clear_error_overlay(tx, &state_dir, None);
 
             Ok(Accepted::completed(
                 state.revision,
@@ -131,29 +143,7 @@ pub fn stage_update(
     admitted: AdmittedUpdateOp,
 ) -> Decision {
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
-    let mut leaves_phase = false;
-    if let AdmittedUpdateOpKind::StageCompleted {
-        state_dir,
-        candidate,
-        download,
-        own_revision,
-    } = &admitted.0
-    {
-        let identity = candidate.identity();
-        let owners = Owners::read(tx.sql, state_dir, &state)
-            .map_err(|error| refuse_unsaved("read who owns the update", error))?;
-        // First, because an Install committed during the download also moved the revision, which would hide the reason.
-        permit_manual(state_dir, &owners, state.revision, download, &identity)?;
-        // Its begin transaction checked the revision it was asked for, and only what that itself wrote is no conflict.
-        if *own_revision != Some(state.revision) {
-            check_expected_revision(request.meta.as_ref(), state.revision)?;
-        }
-        let other = owners.attempt.as_ref().map(Download::of_attempt);
-        let manual = Party::Manual(download, &identity);
-        leaves_phase = other.is_some_and(|o| may_touch(&manual, &Subject::Download(o)).is_err());
-    } else {
-        check_expected_revision(request.meta.as_ref(), state.revision)?;
-    }
+    check_expected_revision(request.meta.as_ref(), state.revision)?;
 
     match admitted.0 {
         AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
@@ -161,21 +151,33 @@ pub fn stage_update(
         AdmittedUpdateOpKind::StageCompleted {
             state_dir,
             candidate,
-            ..
+            size_bytes,
+            cancel_epoch,
         } => {
-            let Some(in_place) = InPlace::of(&state_dir, &candidate) else {
-                return Err(files_changed(&state_dir, state.revision));
-            };
-            let version = candidate.version.clone();
-            if leaves_phase {
-                state.staged = Some(candidate);
-                state.forget_end(&version);
-            } else {
-                state.claim_staged(in_place);
+            let identity = candidate.identity();
+            let still_live = state.cancel_epoch == cancel_epoch
+                && (state
+                    .available
+                    .as_ref()
+                    .is_some_and(|c| c.identity() == identity)
+                    || state
+                        .staged
+                        .as_ref()
+                        .is_some_and(|c| c.identity() == identity));
+            if !still_live {
+                return Err(not_found());
             }
+            let version = candidate.version.clone();
+            state.phase = v1::UpdatePhase::Staged as i32;
+            state.staged = Some(candidate);
+            state.progress = Some(PersistedProgress {
+                downloaded_bytes: size_bytes,
+                total_bytes: size_bytes,
+            });
+            state.last_error = None;
             state.revision += 1;
             store_update_state(tx, &state)?;
-            clear_error_overlay(tx, &state_dir, None);
+            clear_error_overlay(&state_dir);
             Ok(Accepted::completed(
                 state.revision,
                 Some(update_ref(tx.env, &version, state.revision)),
@@ -215,9 +217,6 @@ pub fn apply_update(
                 return Err(not_found());
             }
             refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
-            if !staged_files_are(&state_dir, &candidate.identity()) {
-                return Err(files_changed(&state_dir, state.revision));
-            }
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let record = DesktopHandoffRecord {
                 schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
@@ -233,28 +232,24 @@ pub fn apply_update(
                 daemon_disruption: false,
                 signed_manifest_json: candidate.signed_manifest_json.clone(),
             };
-            let progress = state.progress;
-            let version = candidate.version.clone();
             state.staged = Some(candidate);
-            state.claim(v1::UpdatePhase::Applying, Some(&version), progress, None);
+            state.phase = v1::UpdatePhase::Applying as i32;
             state.active_update_id = Some(update_id.clone());
             state.pending_target = Some(v1::UpdateApplyTarget::DesktopOnly as i32);
             state.pending_desktop_handoff = None;
             state.pending_daemon_activation = None;
+            state.last_error = None;
             state.revision += 1;
             settle_dropped_desktop_receipt(tx, &mut state);
             state.pending_desktop_handoff = Some(record.clone());
             state.pending_desktop_receipt = Some(pending_update_receipt(tx, request.meta.as_ref()));
             store_update_state(tx, &state)?;
-            clear_error_overlay(tx, &state_dir, None);
+            clear_error_overlay(&state_dir);
 
-            post_commit.arm(
-                tx,
-                PostCommitJob::PublishDesktopHandoff {
-                    committed_rev: state.revision,
-                    record,
-                },
-            );
+            post_commit.arm(PostCommitJob::PublishDesktopHandoff {
+                committed_rev: state.revision,
+                record,
+            });
             Ok(Accepted::intent(
                 state.revision,
                 Some(update_ref(tx.env, &update_id, state.revision)),
@@ -278,9 +273,6 @@ pub fn apply_update(
                 return Err(not_found());
             }
             refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
-            if !staged_files_are(&state_dir, &candidate.identity()) {
-                return Err(files_changed(&state_dir, state.revision));
-            }
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let pending = PendingDaemonActivation {
                 update_id: update_id.clone(),
@@ -295,18 +287,17 @@ pub fn apply_update(
                 requested_at_ms: tx.now.timestamp_millis(),
                 signed_manifest_json: candidate.signed_manifest_json.clone(),
             };
-            let progress = state.progress;
-            let version = candidate.version.clone();
             state.staged = Some(candidate);
-            state.claim(v1::UpdatePhase::Draining, Some(&version), progress, None);
+            state.phase = v1::UpdatePhase::Draining as i32;
             state.active_update_id = Some(update_id.clone());
             state.pending_target = Some(v1::UpdateApplyTarget::Daemon as i32);
             state.pending_desktop_handoff = None;
             state.pending_daemon_activation = Some(pending);
+            state.last_error = None;
             state.revision += 1;
             settle_dropped_desktop_receipt(tx, &mut state);
             store_update_state(tx, &state)?;
-            clear_error_overlay(tx, &state_dir, None);
+            clear_error_overlay(&state_dir);
             Ok(Accepted::intent(
                 state.revision,
                 Some(update_ref(tx.env, &update_id, state.revision)),
@@ -333,17 +324,17 @@ pub fn cancel_update(
             cancelled_version,
             post_commit,
         } => {
-            let requested = cancelled_version.as_deref();
-            let attempt = read_stage_attempt(tx.sql)
-                .map_err(|error| refuse_unsaved("read the download attempt", error))?;
-            let ended = end_downloads(tx, &state_dir, requested, attempt.as_ref());
-            if let Some(probe) = effective_overrides(&state_dir).cancel_marked_probe {
-                probe();
-            }
-            let keeps_attempt = attempt.is_some() && ended.download.attempt_id.is_none();
+            let active_version = {
+                let rt = runtime_for(&state_dir);
+                let guard = rt.inner.lock();
+                guard
+                    .active_stage
+                    .as_ref()
+                    .map(|s| s.identity.version.clone())
+            };
 
             if let Some(requested) = cancelled_version.as_deref() {
-                let matches_state = ended.is_any
+                let matches_state = active_version.as_deref() == Some(requested)
                     || state
                         .staged
                         .as_ref()
@@ -380,8 +371,8 @@ pub fn cancel_update(
             let mut versions_to_clean = Vec::new();
             match cancelled_version.as_deref() {
                 None => {
-                    if let Some(version) = &ended.holder_version {
-                        versions_to_clean.push(version.clone());
+                    if let Some(v) = active_version {
+                        versions_to_clean.push(v);
                     }
                     if let Some(c) = state.available.take() {
                         versions_to_clean.push(c.version);
@@ -421,30 +412,32 @@ pub fn cancel_update(
 
             // A surviving desktop handoff, like a surviving activation, keeps its update's phase, id and target.
             let keeps_desktop_handoff = state.pending_desktop_handoff.is_some();
-            let keeps_install = keeps_activation || keeps_desktop_handoff;
-            if !keeps_install && !keeps_attempt {
+            if !keeps_activation && !keeps_desktop_handoff {
+                state.phase = v1::UpdatePhase::Idle as i32;
+                state.progress = None;
                 state.active_update_id = None;
                 state.pending_target = None;
-                state.settle_claim(&state_dir);
+                state.last_error = None;
             }
-            // The epoch ends what is under way, so it stays while something of another version goes on.
-            if !keeps_install && !keeps_attempt && !ended.spares_holder {
+            if !keeps_activation {
                 state.cancel_epoch += 1;
             }
             state.revision += 1;
             settle_dropped_desktop_receipt(tx, &mut state);
             store_update_state(tx, &state)?;
-            let pending = state.pending_desktop_handoff.as_ref();
-            clear_error_overlay(tx, &state_dir, pending.map(|h| h.update_id.as_str()));
-
-            post_commit.arm(
-                tx,
-                PostCommitJob::CleanupCancel {
-                    download: ended.download,
-                    target_version: cancelled_version.clone(),
-                    versions_to_clean,
-                },
+            clear_runtime_stage_state(
+                &state_dir,
+                state
+                    .pending_desktop_handoff
+                    .as_ref()
+                    .map(|h| h.update_id.as_str()),
             );
+
+            post_commit.arm(PostCommitJob::CleanupCancel {
+                committed_rev: state.revision,
+                target_version: cancelled_version.clone(),
+                versions_to_clean,
+            });
 
             let id = cancelled_version.as_deref().unwrap_or("active");
             Ok(Accepted::completed(
@@ -472,7 +465,7 @@ pub fn set_update_policy(
             state.policy = policy;
             state.revision += 1;
             store_update_state(tx, &state)?;
-            clear_error_overlay(tx, &state_dir, None);
+            clear_error_overlay(&state_dir);
             Ok(Accepted::completed(
                 state.revision,
                 Some(update_ref(tx.env, "policy", state.revision)),

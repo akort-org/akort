@@ -16,7 +16,6 @@ use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
 use crate::storage::{self, DATABASE_FILE};
 use crate::updater::control::{self, DaemonActivationOutcome};
-use crate::updater::outcome::{OutcomeKind, UpdateOutcome};
 use crate::updater::stage::fsync_dir;
 
 /// The one commit point: the database records the activation, then the lock flips to forward-only.
@@ -151,8 +150,7 @@ pub(super) fn record_rolled_back(
         );
         return Ok(false);
     }
-    let sql = conn.unchecked_transaction()?;
-    storage::abandon_update_resume_intents(&sql, update_id)?;
+    storage::abandon_update_resume_intents(&conn, update_id)?;
     // The files are already restored, so a state its own version cannot decode must not keep the lock.
     if let Some(defect) = defect {
         tracing::error!(
@@ -161,19 +159,14 @@ pub(super) fn record_rolled_back(
             defect,
             "rolled back, but the saved updater state does not decode and was left unchanged"
         );
-        let lock = read_update_lock_state(state_dir)?.filter(|lock| lock.update_id == update_id);
-        let version = lock.as_ref().map(|lock| lock.to_version.as_str());
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        UpdateOutcome::of_update(update_id, OutcomeKind::RolledBack, version, now_ms).save(&sql)?;
-    } else {
-        control::record_daemon_activation_outcome(
-            &sql,
-            update_id,
-            DaemonActivationOutcome::RolledBack,
-            Some(reason),
-        )?;
+        return Ok(true);
     }
-    sql.commit()?;
+    control::record_daemon_activation_outcome(
+        &conn,
+        update_id,
+        DaemonActivationOutcome::RolledBack,
+        Some(reason),
+    )?;
     Ok(true)
 }
 

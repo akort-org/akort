@@ -23,9 +23,6 @@ fn an_updater_state_missing_any_field_is_refused() {
     for pointer in ["", "/policy", "/available"] {
         let object = written.pointer(pointer).and_then(|v| v.as_object());
         for key in object.expect("object").keys() {
-            if key == "claim" {
-                continue;
-            }
             let mut body = written.clone();
             let object = body.pointer_mut(pointer).and_then(|v| v.as_object_mut());
             object.expect("object").remove(key);
@@ -113,25 +110,4 @@ fn a_handoff_for_another_update_is_rejected() {
             .update_id,
         "upd-other"
     );
-}
-
-#[test]
-fn an_install_is_pending_by_its_phase_or_by_either_saved_field() {
-    let none = PersistedUpdateState::default();
-    assert!(!is_install_pending(&none));
-    let by_phase = |phase: v1::UpdatePhase| PersistedUpdateState {
-        phase: phase as i32,
-        ..Default::default()
-    };
-    assert!(is_install_pending(&by_phase(v1::UpdatePhase::Applying)));
-    assert!(is_install_pending(&by_phase(v1::UpdatePhase::Draining)));
-    assert!(!is_install_pending(&by_phase(v1::UpdatePhase::Staged)));
-    assert!(is_install_pending(&PersistedUpdateState {
-        pending_desktop_handoff: Some(handoff_record("upd-1")),
-        ..Default::default()
-    }));
-    assert!(is_install_pending(&PersistedUpdateState {
-        phase: v1::UpdatePhase::Staged as i32,
-        ..draining_state("upd-1")
-    }));
 }

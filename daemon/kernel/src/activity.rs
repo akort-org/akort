@@ -8,12 +8,9 @@ mod tests;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 
-use akort_proto::MAX_ACTIVITY_ROW_BYTES;
 use akort_proto::v1;
 use akort_proto::v1::{ActivityKind, ActivitySeverity};
-use prost::Message;
 
-use crate::event_scope::activity_floor;
 use crate::import_scope::ImportOrigin;
 use crate::ledger::pause_phase;
 use crate::state::{Entity, TableEntity, account_status, agent_state};
@@ -211,39 +208,6 @@ impl Tx<'_> {
         self.journal.pushed.collector.take(kind, row);
     }
 
-    /// Records an event that was saved earlier, with the time it happened; `false` when its row could not be written.
-    ///
-    /// - Only the updater may call it: a rollback ends an update where no event can be written, so it saves its outcome
-    ///   and journals it at a later boot. Every other event happens in its own transaction and has that time.
-    /// - After `false` nothing is recorded or counted as lost; keep the saved event and try again later.
-    pub fn record_saved_activity(
-        &mut self,
-        draft: ActivityDraft,
-        occurred_at: prost_types::Timestamp,
-    ) -> bool {
-        let kind = draft.kind.as_str_name();
-        if let Err(error) = activity_floor(self.sql()) {
-            tracing::error!(kind, %error, "the activity journal is unusable; a saved event is not recorded yet");
-            return false;
-        }
-        let row = self.activity_row(draft, self.rows::<v1::Agent>(), &mut Origins::new());
-        let Some(row) = row.map(|row| v1::ActivityEvent {
-            occurred_at: Some(occurred_at),
-            ..row
-        }) else {
-            return false;
-        };
-        if !fits_at_any_floor(&row) {
-            tracing::error!(
-                kind,
-                "a saved event does not fit a journal row; it is not recorded yet"
-            );
-            return false;
-        }
-        self.journal.pushed.collector.push(row);
-        true
-    }
-
     /// Notes that the provider completed `turn_id` of `agent_id`; call it only where a turn settles as completed.
     ///
     /// - It is no event yet. "Thread finished" is recorded at the end of the transaction, and only if the agent is a
@@ -413,21 +377,6 @@ impl Tx<'_> {
             }
         }
     }
-}
-
-/// Whether `row` can be stored with any count and floor, once its texts are cut as far as needed.
-fn fits_at_any_floor(row: &v1::ActivityEvent) -> bool {
-    let bare = v1::ActivityEvent {
-        mission_title: String::new(),
-        agent_title: String::new(),
-        subject_title: String::new(),
-        project_name: String::new(),
-        detail: String::new(),
-        count: u32::MAX,
-        evicted_through: u64::MAX,
-        ..row.clone()
-    };
-    bare.encoded_len() <= MAX_ACTIVITY_ROW_BYTES
 }
 
 /// Adds the event of every noted row in `rows` that means another one now than before.

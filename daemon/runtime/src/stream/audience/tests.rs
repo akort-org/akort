@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use akort_daemon_updater::updater::control::PersistedUpdateState;
-use akort_daemon_updater::updater::outcome::store_update_state;
+use akort_daemon_updater::updater::control::{PersistedUpdateState, store_update_state};
 use akort_proto::v1::event::Change;
 use akort_proto::v1::server_frame::Frame;
 use tokio::sync::mpsc;
