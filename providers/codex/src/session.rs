@@ -44,9 +44,19 @@ pub(super) struct Session {
     pub(super) observer: Option<Arc<dyn TurnObserver>>,
     /// Created by this daemon, so it cannot hold a turn this daemon did not deliver.
     pub(super) fresh: bool,
+    /// Sent with every `turn/start`; `None` leaves the choice to codex.
+    pub(super) effort: Option<String>,
     /// Serialises `turn/start` per session so a retried intent is never sent twice.
     pub(super) delivery: tokio::sync::Mutex<()>,
     pub(super) pump: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// What a session is built from once its thread is known.
+struct OpenedThread {
+    thread_id: String,
+    fresh: bool,
+    effort: Option<String>,
+    counted: u64,
 }
 
 impl Session {
@@ -110,10 +120,13 @@ impl CodexAppServer {
     async fn bound_host(
         &self,
         key: &SessionKey,
+        spec: &LaunchSpec,
         binding: &SessionBinding,
     ) -> Result<Arc<HostInstance<CodexHost>>, PoolError> {
         let slot = host_slot(&key.account_key, &key.agent_id);
-        self.supervisor.reserve_binding(&slot, binding).await?;
+        self.supervisor
+            .reserve_binding(&slot, binding, &spec.ticket)
+            .await?;
         let instance = self.supervisor.ensure(&slot).await?;
         if binding.control_channel_uri.as_deref() != Some(&instance.control_channel_uri) {
             return Err(PoolError::BindingMismatch(
@@ -140,7 +153,7 @@ impl CodexAppServer {
             None,
         )?;
         let mcp_config = launcher.thread_mcp_config(key, spec)?;
-        let instance = self.bound_host(key, binding).await?;
+        let instance = self.bound_host(key, spec, binding).await?;
         instance.handle.check_cwd(&spec.cwd)?;
         let mut params = json!({ "cwd": spec.cwd, "approvalPolicy": "never" });
         if let Some(model) = &spec.model {
@@ -162,6 +175,8 @@ impl CodexAppServer {
                 "thread/start"
             }
         };
+        let bindings = instance.handle.bindings();
+        bindings.update(binding, |record| record.effort.clone_from(&spec.effort))?;
         let opened = match instance.handle.conn.request(method, params).await {
             Ok(opened) => opened,
             // An error can follow thread creation, so the binding stays held for reattach to judge.
@@ -173,22 +188,33 @@ impl CodexAppServer {
                 PoolError::BindingMismatch(format!("codex {method} returned another thread"))
             })?
             .to_owned();
-        match instance.handle.read_record(&binding.session_bind_token) {
-            Ok(Some(mut record)) => {
-                record.thread_id = Some(thread_id.clone());
-                if let Err(error) = instance.handle.write_record(&record) {
-                    tracing::warn!(%error, "codex binding left unconfirmed; reattach falls back to its tag");
-                }
+        match bindings.update(binding, |record| record.thread_id = Some(thread_id.clone())) {
+            Ok(()) => {}
+            // Deleted or unbound during the session RPC.
+            Err(error @ PoolError::BindingMismatch(_)) => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, "codex binding left unconfirmed; reattach falls back to its tag");
             }
-            Ok(None) => {
-                return Err(PoolError::BindingMismatch(
-                    "codex binding record vanished during the session RPC".into(),
-                ));
-            }
-            Err(error) => tracing::warn!(%error, "codex binding record unreadable"),
+        }
+        if resume.is_some()
+            && spec.effort.is_none()
+            && let Some(effort) = str_at(&opened, "/reasoningEffort")
+        {
+            tracing::warn!(
+                code = "codex_resumed_effort_not_reset",
+                ?key,
+                effort,
+                "the launch names no reasoning effort and codex cannot clear one, so the thread keeps its own"
+            );
         }
         let counted = self.counted_before(key, &thread_id).await;
-        let session = self.attach(key, binding, instance, thread_id, resume.is_none(), counted)?;
+        let thread = OpenedThread {
+            thread_id,
+            fresh: resume.is_none(),
+            effort: spec.effort.clone(),
+            counted,
+        };
+        let session = self.attach(key, binding, instance, thread)?;
         if let Some(model) = str_at(&opened, "/model") {
             *session.core.model.lock() = model.to_owned();
         }
@@ -217,10 +243,14 @@ impl CodexAppServer {
         key: &SessionKey,
         binding: &SessionBinding,
         instance: Arc<HostInstance<CodexHost>>,
-        thread_id: String,
-        fresh: bool,
-        counted: u64,
+        thread: OpenedThread,
     ) -> Result<Arc<Session>, PoolError> {
+        let OpenedThread {
+            thread_id,
+            fresh,
+            effort,
+            counted,
+        } = thread;
         let events = Inbox::new(instance.handle.conn.space.clone());
         if !instance.handle.conn.route(&thread_id, events.clone()) {
             return Err(PoolError::Launch("codex host connection closed".into()));
@@ -253,6 +283,7 @@ impl CodexAppServer {
             events,
             observer: self.observer.clone(),
             fresh,
+            effort,
             delivery: tokio::sync::Mutex::new(()),
             pump: Mutex::new(Some(pump)),
         });
@@ -329,6 +360,15 @@ impl CodexAppServer {
             if let Some(refused) = self.unverified(&dirs, key, binding) {
                 return Err(refused);
             }
+            // A host retired after the unbind no longer answers, but its record still does.
+            match Bindings(&dirs.meta).unbound(binding) {
+                Ok(true) => return Err(ReattachRefused::Absent),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(code = "codex_binding_record_unreadable", ?key, %error, "a session whose binding record cannot be read is not reattached");
+                    return Err(ReattachRefused::Mismatch);
+                }
+            }
         }
         let target = self
             .supervisor
@@ -336,15 +376,21 @@ impl CodexAppServer {
             .await?;
         let conn = target.instance.handle.conn.clone();
         let counted = self.counted_before(key, &target.external_session_id).await;
+        let effort = match target.instance.handle.bindings().open_record(binding) {
+            Ok(record) => record.effort,
+            Err(error) => {
+                tracing::warn!(code = "codex_reattach_record_unusable", ?key, %error, "a session whose binding record cannot be used is not reattached");
+                return Err(ReattachRefused::Mismatch);
+            }
+        };
+        let thread = OpenedThread {
+            thread_id: target.external_session_id.clone(),
+            fresh: false,
+            effort,
+            counted,
+        };
         let session = self
-            .attach(
-                key,
-                binding,
-                target.instance,
-                target.external_session_id.clone(),
-                false,
-                counted,
-            )
+            .attach(key, binding, target.instance, thread)
             .map_err(|_| ReattachRefused::Mismatch)?;
         // A new connection only sees a loaded thread's events once it resumes (subscribes to) it.
         let mut subscribe = json!({ "threadId": target.external_session_id, "excludeTurns": true });
@@ -365,6 +411,17 @@ impl CodexAppServer {
         };
         if let Some(model) = str_at(&subscribed, "/model") {
             model.clone_into(&mut session.core.model.lock());
+        }
+        // A detached terminate takes no slot lock: its unbind is seen here, or it finds the session published above.
+        if let Err(error) = session.instance.handle.bindings().open_record(binding) {
+            tracing::warn!(code = "codex_reattach_raced_unbind", ?key, %error, "the binding was unbound during its reattach");
+            self.sessions.lock().remove(&binding.session_bind_token);
+            self.detach(&session, "codex binding was unbound during reattach");
+            let unbound = session.instance.handle.bindings().unbound(binding);
+            return Err(match unbound {
+                Ok(true) => ReattachRefused::Absent,
+                _ => ReattachRefused::Mismatch,
+            });
         }
         Ok(Reattached {
             launch: session.launch(),

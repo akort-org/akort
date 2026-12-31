@@ -9,17 +9,7 @@ fn bare_conn() -> (Arc<Conn>, fifo::Receiver, PathBuf) {
     fifo::create(&dir.join(STDIN_FIFO)).unwrap();
     let drain = fifo::open_receiver(&dir.join(STDIN_FIFO)).unwrap();
     let writer = fifo::open_sender(&dir.join(STDIN_FIFO)).unwrap();
-    let conn = Arc::new(Conn {
-        dir: dir.clone(),
-        writer: tokio::sync::Mutex::new(writer),
-        pending: Mutex::new(HashMap::new()),
-        sessions: Mutex::new(HashMap::new()),
-        models: Mutex::new(HashMap::new()),
-        observations: Mutex::new(HashMap::new()),
-        observer: None,
-        closed: Mutex::new(None),
-        bindings_lock: FOLDER_LOCKS.of(&dir),
-    });
+    let conn = Arc::new(Conn::new(&dir, writer, Wiring::default()));
     (conn, drain, dir)
 }
 

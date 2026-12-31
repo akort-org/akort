@@ -55,7 +55,8 @@ impl CodexLauncher {
         Ok(HostContext {
             account_key: key.account_key.clone(),
             agent_id: key.agent_id.clone(),
-            worktree: spec.cwd.clone(),
+            rw_dirs: checkout_mounts(&spec.env, &self.config.daemon_state())?,
+            start: host_start(spec),
             mcp_sock: self.mcp_sock(key, spec)?,
             bearer: spec
                 .env
@@ -114,7 +115,7 @@ impl CodexLauncher {
             PoolError::Launch(format!("codex: {}: {error}", codex_home.display()))
         })?;
         let codex_home = codex_home.as_path();
-        let mut sandbox = WorkerSandboxSpec::new(&context.agent_id, &context.worktree, &sock_dir)
+        let mut sandbox = WorkerSandboxSpec::new(&context.agent_id, &context.start.cwd, &sock_dir)
             .with_allow_uncontained_local_workers(
                 config.containment.allow_uncontained_local_workers,
             )
@@ -142,6 +143,9 @@ impl CodexLauncher {
             true => sandbox.with_rw_path(codex_home),
             false => sandbox.with_allowed_rw_path(codex_home),
         };
+        for dir in &context.rw_dirs {
+            sandbox = sandbox.with_allowed_rw_path(dir);
+        }
         let bridge = config
             .mcp_bridge
             .as_ref()
@@ -461,7 +465,7 @@ impl CodexLauncher {
         Ok(record)
     }
 
-    fn host_exited(&self, record: &HostRecord) -> bool {
+    pub(super) fn host_exited(&self, record: &HostRecord) -> bool {
         matches!(
             self.host.inspect(record.pid, &record.start_identity),
             Liveness::Exited | Liveness::Reused
@@ -483,10 +487,10 @@ impl CodexLauncher {
             return false;
         }
         self.host_exited(&record)
-            || read_record(dir, &binding.session_bind_token)
-                .ok()
-                .flatten()
-                .is_some_and(|stored| stored.unbound && stored.binding() == *binding)
+            || Bindings(dir).unbound(binding).unwrap_or_else(|error| {
+                tracing::warn!(code = "codex_binding_record_unreadable", %error, "an unreadable binding record proves nothing gone");
+                false
+            })
     }
 
     /// Detached teardown on a host that fails reattach verification: the exact binding is durably unbound over a
@@ -508,7 +512,8 @@ impl CodexLauncher {
         if self.host_exited(&record) {
             return Ok(TerminateOutcome::NotRunning);
         }
-        let stored = read_record(&dirs.meta, session_bind_token)?
+        let stored = Bindings(&dirs.meta)
+            .read(session_bind_token)?
             .filter(|stored| {
                 stored.session_bind_token == session_bind_token
                     && stored.control_channel_uri.as_deref() == Some(uri)

@@ -50,7 +50,7 @@ async fn open_bindings_are_read_from_the_sidecar_and_a_lost_one_is_an_error() {
     std::fs::remove_file(&sidecar).unwrap();
     let lost = launcher.open_bindings(&host).await;
     assert!(matches!(lost, Err(PoolError::Unverified(_))), "{lost:?}");
-    assert!(launcher.has_active_bindings(&host.dir).is_err());
+    assert!(launcher.open_bindings_in_dir(&host.dir).is_err());
     assert!(launcher.write_binding(&host, &second).await.is_err());
     assert!(!sidecar.exists(), "a lost sidecar is not recreated");
     std::fs::create_dir(&sidecar).unwrap();

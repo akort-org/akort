@@ -303,6 +303,10 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         })
     }
 
+    fn attachments_readable(&self, _launch: &SessionLaunch) -> Result<(), String> {
+        Err("this provider cannot open attachments".into())
+    }
+
     fn probe<'a>(&'a self, target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         let account_key = target.account_key.as_str();
         Box::pin(async move {

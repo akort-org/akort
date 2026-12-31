@@ -105,12 +105,7 @@ impl Covers {
 
     /// Refuses when something the process needs would be hidden from it; bubblewrap itself would not complain.
     pub(crate) fn check_visible(&self, what: &str, path: &Path) -> Result<(), String> {
-        let resolved = resolve(path)?;
-        match self
-            .folders
-            .iter()
-            .find(|cover| path.starts_with(cover) || resolved.starts_with(cover))
-        {
+        match hiding(&self.folders, path)? {
             None => Ok(()),
             Some(cover) => Err(format!(
                 "{} must be hidden from Antigravity, because it can lead to another account's login, but it holds {what} {}",
@@ -118,6 +113,10 @@ impl Covers {
                 path.display()
             )),
         }
+    }
+
+    pub(crate) fn into_folders(self) -> Vec<PathBuf> {
+        self.folders
     }
 
     /// Bubblewrap's options, in the order it has to apply them.
@@ -141,6 +140,15 @@ impl Covers {
         }
         Ok(args)
     }
+}
+
+/// The one of `covers` that hides `path` or what it leads to.
+pub(crate) fn hiding<'a>(covers: &'a [PathBuf], path: &Path) -> Result<Option<&'a Path>, String> {
+    let resolved = resolve(path)?;
+    Ok(covers
+        .iter()
+        .find(|cover| path.starts_with(cover) || resolved.starts_with(cover))
+        .map(PathBuf::as_path))
 }
 
 /// The real folder behind `path`, or `None` when there is nothing; anything that cannot be covered is an error.

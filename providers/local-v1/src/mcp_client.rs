@@ -24,6 +24,21 @@ const MAX_LIST_PAGES: usize = 32;
 const NAME_MAX: usize = 64;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The `tool` message content paired with whether the call succeeded, carried from where error replies are built.
+pub(super) struct ToolReply {
+    pub(super) succeeded: bool,
+    pub(super) content: String,
+}
+
+impl ToolReply {
+    pub(super) fn err(content: String) -> Self {
+        Self {
+            succeeded: false,
+            content,
+        }
+    }
+}
+
 /// A structured tool error the model can read as the `tool` message content.
 pub(super) fn error_content(code: &str, message: &str) -> String {
     json!({ "error": { "code": code, "message": message } }).to_string()
@@ -113,7 +128,7 @@ pub(super) fn unique_function_name(mcp_name: &str, taken: &BTreeMap<String, Stri
 }
 
 /// The content of a `tools/call` result: its text parts (other parts as JSON), marked when `isError`.
-fn result_content(result: &Value) -> String {
+fn result_content(result: &Value) -> ToolReply {
     let parts: Vec<String> = result["content"]
         .as_array()
         .into_iter()
@@ -134,9 +149,12 @@ fn result_content(result: &Value) -> String {
         parts.join("\n")
     };
     if result["isError"] == json!(true) {
-        format!("Tool call failed: {text}")
+        ToolReply::err(format!("Tool call failed: {text}"))
     } else {
-        text
+        ToolReply {
+            succeeded: true,
+            content: text,
+        }
     }
 }
 
@@ -236,7 +254,7 @@ impl McpBinding {
     }
 
     /// The `tool` message content for one call; every failure is a structured error, never a hang.
-    pub(super) async fn call_tool(&self, name: &str, arguments: Value) -> String {
+    pub(super) async fn call_tool(&self, name: &str, arguments: Value) -> ToolReply {
         let reply = self
             .rpc(
                 "tools/call",
@@ -245,14 +263,17 @@ impl McpBinding {
             .await;
         match reply.map(|reply| reply.message) {
             Ok(Some(message)) => match message.get("error") {
-                Some(error) => json!({ "error": error }).to_string(),
+                Some(error) => ToolReply::err(json!({ "error": error }).to_string()),
                 None => result_content(&message["result"]),
             },
-            Ok(None) => error_content("TRANSPORT", "the MCP gateway sent no response"),
-            Err(error) => error_content(
+            Ok(None) => ToolReply::err(error_content(
+                "TRANSPORT",
+                "the MCP gateway sent no response",
+            )),
+            Err(error) => ToolReply::err(error_content(
                 "TRANSPORT",
                 &format!("the tool call may or may not have run: {error}"),
-            ),
+            )),
         }
     }
 

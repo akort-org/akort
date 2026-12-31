@@ -7,15 +7,19 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::folder::{CheckedDir, FileId, FolderRule, Problem, Refused};
-use super::{FoundLogin, plain_absolute};
+use super::{FoundLogin, Origin, plain_absolute};
 use crate::routing::accounts::AccountError;
 use crate::routing::provider_port::AccountProviders;
 
 #[derive(PartialEq, Eq)]
-struct Mark {
-    name: &'static str,
-    file: FileId,
-    content: [u8; 32],
+enum Mark {
+    File {
+        name: &'static str,
+        file: FileId,
+        content: [u8; 32],
+    },
+    /// The provider's own mark of the sign-in, kept also when nobody is signed in.
+    Derived([u8; 32]),
 }
 
 /// Holds digests only.
@@ -50,11 +54,15 @@ pub fn snapshot_home_login(
             Err(refused) if known(&refused) => return Ok(()),
             Err(refused) => return Err(refused),
         };
+        // Any failure here is an error: the same login may well be readable again after the sign-in.
+        if let Some((_, mark)) = folder.derived_login(port, provider)? {
+            marks.push(Mark::Derived(mark));
+        }
         for file in layout.files {
             let name = Path::new(file.name);
             let read = folder.read_identified(name, file.max_bytes, &mut { usize::MAX });
             match read {
-                Ok(Some((id, bytes))) => marks.push(Mark {
+                Ok(Some((id, bytes))) => marks.push(Mark::File {
                     name: file.name,
                     file: id,
                     content: Sha256::digest(bytes.as_slice()).into(),
@@ -73,17 +81,37 @@ pub fn snapshot_home_login(
     Ok(LoginSnapshot(marks))
 }
 
+impl LoginSnapshot {
+    /// The first derived login of a home is old too when it only repeats a file, as after a CLI moved its files into a database.
+    fn saw_derived(&self, mark: [u8; 32], name: &str, content: [u8; 32]) -> bool {
+        let mut derived = self
+            .0
+            .iter()
+            .filter(|seen| matches!(seen, Mark::Derived(_)));
+        match derived.next() {
+            Some(seen) => *seen == Mark::Derived(mark),
+            None => self.0.iter().any(|seen| {
+                matches!(seen, Mark::File { name: of, content: was, .. } if *of == name && *was == content)
+            }),
+        }
+    }
+}
+
 impl FoundLogin {
     /// Only the files that are not what `before` saw: another file, or other content.
     pub fn written_since(&self, before: &LoginSnapshot) -> LoginFiles {
         let mut written = Vec::new();
-        for ((name, bytes), (_, file)) in self.files().iter().zip(&self.ids) {
-            let now = Mark {
-                name,
-                file: *file,
-                content: Sha256::digest(bytes).into(),
+        for (index, (name, bytes)) in self.files().iter().enumerate() {
+            let content: [u8; 32] = Sha256::digest(bytes).into();
+            let old = match &self.origin {
+                Origin::Files(ids) => before.0.contains(&Mark::File {
+                    name,
+                    file: ids[index].1,
+                    content,
+                }),
+                Origin::Derived(mark) => before.saw_derived(*mark, name, content),
             };
-            if !before.0.contains(&now) {
+            if !old {
                 written.push((name, Zeroizing::new(bytes.to_vec())));
             }
         }

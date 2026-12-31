@@ -91,13 +91,15 @@ expect '"method":"initialized"'
 expect '"method":"model/list"'
 echo '{"method":"remoteControl/status/changed","params":{}}'
 echo '{"id":2,"method":"currentTime/read","params":{}}'
-echo '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","displayName":"Sol"},{"model":"gpt-secret","displayName":"S","hidden":true}],"nextCursor":"page-2"}}'
+echo '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","displayName":"Sol","supportedReasoningEfforts":[{"reasoningEffort":"xhigh","description":"x"},{"reasoningEffort":"low","description":"l"}]},{"model":"gpt-secret","displayName":"S","hidden":true}],"nextCursor":"page-2"}}'
 expect '"cursor":"page-2"'
 echo '{"id":3,"result":{"data":[{"model":"gpt-7","displayName":"GPT-7","hidden":false},{"model":"gpt-6.2-sol","displayName":"Again"}],"nextCursor":null}}'"#,
     )
     .await;
     let expected = [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-7", "GPT-7")];
-    assert_eq!(listing, ModelListing::from_table(&expected));
+    let mut expected = ModelListing::from_table(&expected);
+    expected.models[0].efforts = vec!["xhigh".into(), "low".into()];
+    assert_eq!(listing, expected, "the provider's own order is kept");
 }
 
 #[tokio::test]

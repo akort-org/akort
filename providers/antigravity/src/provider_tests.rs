@@ -68,6 +68,16 @@ fn meta_keeps_its_published_values() {
 }
 
 #[test]
+fn the_runtime_asks_the_broker_it_was_wired_to() {
+    let world = World::new();
+    let provider = AntigravityProvider::new(&settings(&world), isolated());
+    let wiring = wiring();
+    let runtime = provider.adapter(&wiring);
+    let asked = runtime.permissions().unwrap();
+    assert!(Arc::ptr_eq(asked, &wiring.permissions));
+}
+
+#[test]
 fn hooks_follow_the_keyring_proof() {
     for (keyring, isolated) in [(held(), false), (isolated(), true)] {
         let settings = ProviderSettings {

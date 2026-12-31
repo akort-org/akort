@@ -153,7 +153,9 @@ impl ClaudeProvider {
     }
 
     fn adapter(&self, wiring: &RuntimeWiring) -> ClaudeCli {
-        ClaudeCli::new(wiring.host.clone(), self.config.clone()).observed(wiring.observer.as_ref())
+        ClaudeCli::new(wiring.host.clone(), self.config.clone())
+            .with_permissions(wiring.permissions.clone())
+            .observed(wiring.observer.as_ref())
     }
 }
 

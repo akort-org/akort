@@ -1,9 +1,12 @@
 //! `codex app-server`: one bubblewrap-contained host per (account, agent), driven over its WebSocket-over-UDS control socket.
 
 mod adapter;
+mod bindings;
 mod events;
 mod host;
+mod launched;
 mod launcher;
+mod lifecycle;
 mod models;
 pub mod provider;
 mod session;
@@ -16,18 +19,19 @@ pub use host::CodexHost;
 pub use launcher::CodexLauncher;
 pub use session::{CODEX_API_BASE, CodexAppServer};
 
+use bindings::Bindings;
 use events::{TurnStatus, apply, rejection_signal, turn_outcome, turn_signal, turn_status};
 #[cfg(all(test, unix))]
 use events::{changed_lines, provider_signal, retry_hint};
-use host::{
-    BindingRecord, HostRecord, PinnedHome, read_record, unbind_over_teardown_conn, write_durably,
-};
+use host::{HostRecord, PinnedHome, unbind_over_teardown_conn, write_durably};
+use launched::{checkout_mounts, host_start};
+use lifecycle::report_retired;
 #[cfg(all(test, unix))]
 use session::{Book, thread_config};
 use session::{Core, Delivered, Session};
 #[cfg(all(test, unix))]
 use transport::ws;
-use transport::{Conn, Inbound, Inbox, Ingress, RpcError};
+use transport::{ClaimOrigin, Conn, Inbound, Inbox, Ingress, RpcError};
 use turns::{LiveTurn, ack_id, cancel_requested, deliver, find_turn, pump, settle, settled};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -61,18 +65,21 @@ use akort_daemon_kernel::session::{ProviderSignal, QuotaWindowKind};
 use akort_daemon_kernel::usage::{CallUsage, CommandSample, SampleSession, UsageSample};
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::agent_mcp_endpoint;
-use akort_providers::launch_env::{ENV_FOLDERS_MANIFEST, launch_folder_env};
+use akort_providers::launch_env::{
+    ENV_CHECKOUT_FENCE, ENV_CHECKOUT_RW_DIRS, ENV_FOLDERS_MANIFEST, checkout_rw_dirs,
+    launch_folder_env,
+};
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
-    CancelOutcome, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused, Reattached,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, StrayProcess,
-    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
-    TurnReconcile, TurnRequest, in_process_launch, terminate_verified,
+    AccountStamp, CancelOutcome, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused,
+    Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    StrayProcess, TerminateOutcome, ToolCallEvent, ToolResultEvent, TurnAccepted, TurnAttempt,
+    TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, in_process_launch, terminate_verified,
 };
 use akort_providers::replay::render_replay;
 use akort_providers::sandbox_launch::{contained_launch_error, refuse_hidden_program};
 use akort_providers::shared_host::{
-    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
+    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof, Retired,
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use akort_providers::shim::{EGRESS_SOCKET_FILE, McpBridge};
@@ -81,6 +88,8 @@ const SOCKET_FILE: &str = "app.sock";
 const HOST_FILE: &str = "host.json";
 const LOG_FILE: &str = "app-server.log";
 const BINDINGS_DIR: &str = "bindings";
+/// The tokens of every binding record written, beside [`BINDINGS_DIR`].
+const BINDING_LIST: &str = "bindings.json";
 /// Per-agent host instances live in `agent-home/<agent_id>/cx/<id>`, short so `app.sock` fits `sun_path`.
 const HOSTS_DIR: &str = "cx";
 const INSTANCE_ID_LEN: usize = 12;
@@ -229,7 +238,9 @@ fn state_owned_home(daemon_state: &Path, agent_id: &str, home: &Path) -> bool {
 struct HostContext {
     account_key: String,
     agent_id: String,
-    worktree: PathBuf,
+    /// Worktree, checkout variables and account numbers, compared with every later launch.
+    start: LaunchSpec,
+    rw_dirs: Vec<PathBuf>,
     mcp_sock: Option<PathBuf>,
     bearer: Option<Zeroizing<String>>,
     folder_env: BTreeMap<String, String>,
@@ -426,6 +437,12 @@ mod test_support;
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod tool_result_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod live_session_tests;
 
 #[cfg(all(test, unix))]
 mod tests_e2e;

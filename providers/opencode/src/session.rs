@@ -46,11 +46,26 @@ pub(super) struct ActiveTurn {
     pub(super) stream: Option<u64>,
 }
 
+pub(super) struct ToolCall {
+    /// Unknown for a call of a resumed turn that started before this process listened.
+    name: Option<String>,
+    stage: CallStage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallStage {
+    Started,
+    /// Reported to the observer.
+    Called,
+    Ended,
+}
+
 #[derive(Default)]
 pub(super) struct TurnState {
     pub(super) active: Option<ActiveTurn>,
     pub(super) accepted: VecDeque<(String, TurnAccepted)>,
-    pub(super) tool_names: BTreeMap<String, String>,
+    /// The active turn's tool calls by id, kept past their end so that a second result is noticed.
+    pub(super) tools: BTreeMap<String, ToolCall>,
     /// `provider/model` of each step this process saw start, by assistant message id; a step first seen ending has no model and reports no usage.
     pub(super) step_models: BTreeMap<String, String>,
     pub(super) cumulative_input_tokens: u64,
@@ -68,12 +83,14 @@ pub(super) struct SessionSlot {
     pub(super) turn: Mutex<TurnState>,
     /// Serialises delivery and cancellation so a cancel never slips in before an acceptance.
     pub(super) delivering: tokio::sync::Mutex<()>,
+    pub(super) permissions: Permissions,
 }
 
 /// What one host event means for the session it names.
 pub(super) enum Effect {
     Text(TurnAttempt, String),
     Tool(TurnAttempt, ToolCallEvent),
+    ToolResult(TurnAttempt, ToolResultEvent),
     Usage(TurnAttempt, UsageSample),
     /// A failed turn carries the provider evidence, reported before the settle.
     Settled(TurnAttempt, TurnOutcome, Option<ProviderSignal>),
@@ -98,6 +115,8 @@ impl SessionSlot {
         }
         let active = turn.active.as_mut().filter(|active| active.delivered)?;
         let attempt = active.attempt.clone();
+        // Only an adopted turn is bound to a stream.
+        let resumed = active.stream.is_some();
         match kind {
             "session.step.started" => {
                 let step = data["assistantMessageID"].as_str()?;
@@ -113,18 +132,73 @@ impl SessionSlot {
             }
             "session.tool.input.started" => {
                 let (id, name) = (data["id"].as_str()?, data["name"].as_str()?);
-                turn.tool_names.insert(id.to_owned(), name.to_owned());
+                turn.tools.entry(id.to_owned()).or_insert(ToolCall {
+                    name: Some(name.to_owned()),
+                    stage: CallStage::Started,
+                });
                 None
             }
             "session.tool.called" => {
                 let id = data["id"].as_str()?.to_owned();
-                let name = turn.tool_names.remove(&id)?;
+                let Some(call) = turn.tools.get_mut(&id) else {
+                    tracing::warn!(
+                        code = "opencode_tool_call_without_name",
+                        call_id = %id,
+                        "opencode ran a tool whose start was not seen; the call is not reported"
+                    );
+                    return None;
+                };
+                if call.stage != CallStage::Started {
+                    return None;
+                }
+                call.stage = CallStage::Called;
+                let name = call.name.clone()?;
                 Some(Effect::Tool(
                     attempt,
                     ToolCallEvent {
                         id,
                         name,
                         arguments_json: data["input"].to_string(),
+                    },
+                ))
+            }
+            "session.tool.success" | "session.tool.failed" => {
+                let id = data["id"].as_str()?;
+                match turn.tools.get(id).map(|call| call.stage) {
+                    Some(CallStage::Called) => {}
+                    Some(CallStage::Ended) => {
+                        tracing::warn!(
+                            code = "tool_result_repeated",
+                            call_id = id,
+                            "opencode ended a tool call twice; the later result is dropped"
+                        );
+                        return None;
+                    }
+                    None if resumed => tracing::warn!(
+                        code = "tool_result_of_resumed_turn",
+                        call_id = id,
+                        "this daemon did not see the tool call; the ledger decides on its result"
+                    ),
+                    Some(CallStage::Started) | None => {
+                        tracing::warn!(
+                            code = "tool_result_without_call",
+                            call_id = id,
+                            "opencode ended a tool call this turn never reported; its result is dropped"
+                        );
+                        return None;
+                    }
+                }
+                let ended = turn.tools.entry(id.to_owned()).or_insert(ToolCall {
+                    name: None,
+                    stage: CallStage::Ended,
+                });
+                ended.stage = CallStage::Ended;
+                Some(Effect::ToolResult(
+                    attempt,
+                    ToolResultEvent {
+                        id: id.to_owned(),
+                        succeeded: kind == "session.tool.success",
+                        output: tool_output(id, data),
                     },
                 ))
             }
@@ -180,7 +254,7 @@ impl SessionSlot {
         outcome: TurnOutcome,
         signal: Option<ProviderSignal>,
     ) -> Option<Effect> {
-        turn.tool_names.clear();
+        turn.tools.clear();
         turn.step_models.clear();
         turn.active
             .take()
@@ -224,6 +298,19 @@ impl SessionSlot {
         }
     }
 
+    /// The host proved that `attempt`'s prompt left the inbox.
+    pub(super) fn mark_delivered(&self, attempt: &TurnAttempt) {
+        if let Some(active) = self.turn.lock().active.as_mut()
+            && active.attempt == *attempt
+        {
+            active.delivered = true;
+        }
+    }
+
+    pub(super) fn tool_name(&self, call_id: &str) -> Option<String> {
+        self.turn.lock().tools.get(call_id)?.name.clone()
+    }
+
     pub(super) fn accepted(&self, intent_key: &str) -> Option<TurnAccepted> {
         self.turn
             .lock()
@@ -240,6 +327,31 @@ impl SessionSlot {
         if turn.accepted.len() > ACCEPTED_INTENTS_KEPT {
             turn.accepted.pop_front();
         }
+    }
+}
+
+/// The text of a finished call's `content`, else its `error.message`.
+fn tool_output(id: &str, data: &Value) -> String {
+    let parts = data["content"].as_array().map_or(&[][..], Vec::as_slice);
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    if texts.len() < parts.len() {
+        tracing::warn!(
+            code = "opencode_tool_result_not_text",
+            call_id = id,
+            left_out = parts.len() - texts.len(),
+            "opencode tool result holds content that is not text; only its text is reported"
+        );
+    }
+    let text = texts.join("\n");
+    match text.is_empty() {
+        true => data["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        false => text,
     }
 }
 
@@ -305,6 +417,8 @@ pub(super) fn failure_signal(error: &Value) -> Option<ProviderSignal> {
 pub(super) struct Shared {
     pub(super) sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
     pub(super) observer: Option<Arc<dyn TurnObserver>>,
+    pub(super) permissions: Option<Arc<dyn PermissionBroker>>,
+    pub(super) missing_broker_logged: std::sync::atomic::AtomicBool,
     /// The event stream currently attached to each host, by control channel URI; a stream drops out the moment it ends.
     pub(super) live_streams: Mutex<BTreeMap<String, u64>>,
     pub(super) next_stream: std::sync::atomic::AtomicU64,
@@ -318,6 +432,9 @@ impl Shared {
         match effect {
             Effect::Text(attempt, delta) => observer.on_text(agent_id, &attempt, &delta).await,
             Effect::Tool(attempt, call) => observer.on_tool_call(agent_id, &attempt, call).await,
+            Effect::ToolResult(attempt, result) => {
+                observer.on_tool_result(agent_id, &attempt, result).await;
+            }
             Effect::Usage(attempt, sample) => {
                 observer.on_attempt_usage(agent_id, &attempt, sample).await;
             }
@@ -330,7 +447,7 @@ impl Shared {
         }
     }
 
-    pub(super) async fn dispatch(&self, stream: u64, payload: &str) {
+    pub(super) async fn dispatch(self: &Arc<Self>, stream: u64, payload: &str) {
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             return;
         };
@@ -342,6 +459,13 @@ impl Shared {
         let Some(slot) = self.sessions.lock().get(session_id).cloned() else {
             return;
         };
+        // Before the fold, which drops every event outside a delivered attempt.
+        if self
+            .on_permission(session_id, &slot, stream, kind, &event["data"])
+            .await
+        {
+            return;
+        }
         if let Some(effect) = slot.apply_from(stream, kind, &event["data"]) {
             self.report(&slot.agent_id, effect).await;
         }
@@ -396,6 +520,7 @@ impl Shared {
             Some(active) if current && active.speculative && active.attempt == *attempt => {
                 active.speculative = false;
                 active.delivered = delivered;
+                slot.permissions.decide();
                 true
             }
             _ => false,

@@ -7,6 +7,7 @@ async fn daemon_records_stay_outside_the_sandbox_and_decoys_there_change_nothing
     let adapter = scratch.adapter(&recorder);
     let a = key("agent-a");
     let (binding, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let (_, _keep_alive) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = launch.control_channel_uri.clone().unwrap();
     let (meta, sandboxed) = (scratch.meta_dir(&uri), socket_dir(&uri));
     let agent_home = scratch.state_dir().join("agent-home");
@@ -412,6 +413,12 @@ async fn spawn_and_resume_hand_the_contained_host_a_working_akort_bridge() {
     rig.assert_thread_configured(&uri, "thread/start");
     rig.call_through_bridge(&first, "via-start").await;
 
+    let keep_binding = rig.bind(99).await;
+    let _keep_alive = rig
+        .adapter
+        .spawn(&k, &rig.spec(), &keep_binding)
+        .await
+        .unwrap();
     assert_eq!(
         rig.adapter.terminate(&first).await,
         Ok(TerminateOutcome::NotRunning)

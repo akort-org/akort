@@ -256,6 +256,7 @@ async fn terminate_with_a_running_turn_reports_no_terminal() {
     let adapter = scratch.adapter(&recorder);
     let a = key("agent-a");
     let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let (_, _keep_alive) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let uri = launch.control_channel_uri.clone().unwrap();
     let pid = host_pid_in(&scratch.meta_dir(&uri)).unwrap();
     let open = attempt("open");

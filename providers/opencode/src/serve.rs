@@ -41,10 +41,7 @@ impl ProcessServe {
         }
         #[cfg(unix)]
         {
-            let mcp_sock = serve.mcp_endpoint.map_or_else(
-                || sock_dir.join(akort_providers::agent_endpoint::MCP_SOCKET_FILE),
-                PathBuf::from,
-            );
+            let mcp_sock = mcp_sock(serve, &sock_dir);
             if mcp_sock.exists() {
                 sandbox = sandbox.with_mcp_sock_path(&mcp_sock);
             } else if config.mcp_bridge.is_some() {
@@ -69,6 +66,9 @@ impl ProcessServe {
         }
         let mut sanitized_env = serve.env.clone();
         home::apply_isolated_env(&mut sanitized_env, serve.runtime_home);
+        for dir in serve.checkout_dirs {
+            sandbox = sandbox.with_allowed_rw_path(dir);
+        }
         for (name, value) in sanitized_env {
             if name != ENV_AGENT_TOKEN && name != ENV_SERVER_PASSWORD {
                 if name == ENV_FOLDERS_MANIFEST {
@@ -203,6 +203,14 @@ impl ProcessServe {
     }
 }
 
+#[cfg(unix)]
+fn mcp_sock(serve: &AgentServe<'_>, sock_dir: &Path) -> PathBuf {
+    serve.mcp_endpoint.map_or_else(
+        || sock_dir.join(akort_providers::agent_endpoint::MCP_SOCKET_FILE),
+        PathBuf::from,
+    )
+}
+
 /// A pipe already holding `password` and its EOF, for the sandbox's fd 9.
 #[cfg(unix)]
 fn password_pipe(
@@ -265,6 +273,29 @@ impl ServeBackend for ProcessServe {
 
     fn uses_contained_launch(&self) -> bool {
         true
+    }
+
+    fn unsandboxed(&self) -> bool {
+        probe_containment_available(&self.config.containment).is_err()
+    }
+
+    /// The sandbox mounts that folder only when it grants both sockets, and both lie in it.
+    fn shows_socket_dir(&self, serve: &AgentServe<'_>) -> bool {
+        if self.unsandboxed() {
+            return true;
+        }
+        #[cfg(unix)]
+        if self.config.egress_proxy
+            && let Ok(sock_dir) =
+                ensure_agent_socket_dir(self.config.daemon_state_dir(), serve.agent_id)
+        {
+            let mcp_sock = mcp_sock(serve, &sock_dir);
+            let folder = |path: &Path| std::fs::canonicalize(path).ok();
+            return mcp_sock.exists() && mcp_sock.parent().and_then(folder) == folder(&sock_dir);
+        }
+        #[cfg(not(unix))]
+        let _ = serve;
+        false
     }
 
     fn start_for_agent<'a>(

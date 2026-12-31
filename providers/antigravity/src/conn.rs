@@ -1,16 +1,45 @@
 use super::*;
 
 impl Conn {
+    pub(super) fn new(dir: &Path, writer: fifo::Sender, wiring: Wiring) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            writer: tokio::sync::Mutex::new(writer),
+            pending: Mutex::default(),
+            sessions: Mutex::default(),
+            models: Mutex::default(),
+            observations: Mutex::default(),
+            observer: wiring.observer,
+            permissions: wiring.permissions,
+            broker_missing_logged: AtomicBool::new(false),
+            closed: Mutex::default(),
+            bindings_lock: FOLDER_LOCKS.of(dir),
+        }
+    }
+
     pub(super) async fn send(&self, message: &Value) -> Result<(), PoolError> {
+        self.send_if(message, || true).await.map(|_| ())
+    }
+
+    /// Sends `message` if `wanted` still says so once the pipe is ours, so nothing written before it can have outdated it.
+    pub(super) async fn send_if(
+        &self,
+        message: &Value,
+        wanted: impl FnOnce() -> bool + Send,
+    ) -> Result<bool, PoolError> {
         let mut line = message.to_string().into_bytes();
         line.push(b'\n');
         let mut writer = self.writer.lock().await;
+        if !wanted() {
+            return Ok(false);
+        }
         let written = async {
             writer.write_all(&line).await?;
             writer.flush().await
         };
         written
             .await
+            .map(|()| true)
             .map_err(|error| PoolError::Launch(format!("acp: write to host: {error}")))
     }
 
@@ -261,7 +290,7 @@ pub(super) async fn read_loop(conn: Arc<Conn>, reader: fifo::Receiver) {
     conn.models.lock().clear();
 }
 
-pub(super) async fn handle_message(conn: &Conn, message: Value) {
+pub(super) async fn handle_message(conn: &Arc<Conn>, message: Value) {
     let method = message.get("method").and_then(Value::as_str);
     let id = message.get("id").cloned();
     match (method, id) {
@@ -311,29 +340,16 @@ fn adopt_orphan_response(conn: &Conn, id: &str, outcome: Result<Value, RpcFailur
     }
 }
 
-/// Deny-by-default client: permission requests pick a reject option, everything else is method-not-found.
-async fn answer_agent_request(conn: &Conn, method: &str, id: Value, params: &Value) {
-    let reply = match method {
-        "session/request_permission" => {
-            let options = params["options"].as_array().cloned().unwrap_or_default();
-            let reject = ["reject_once", "reject_always"].iter().find_map(|kind| {
-                options
-                    .iter()
-                    .find(|option| option["kind"] == *kind)
-                    .and_then(|option| option["optionId"].as_str())
-            });
-            let outcome = match reject {
-                Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
-                None => json!({ "outcome": "cancelled" }),
-            };
-            json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
-        }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("akort does not serve {method}") },
-        }),
-    };
+/// Serves permission requests only; everything else is method-not-found.
+async fn answer_agent_request(conn: &Arc<Conn>, method: &str, id: Value, params: &Value) {
+    if method == "session/request_permission" {
+        return permissions::on_request(conn, id, params).await;
+    }
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": -32601, "message": format!("akort does not serve {method}") },
+    });
     if let Err(error) = conn.send(&reply).await {
         tracing::warn!(method, %error, "acp: could not answer an agent request");
     }

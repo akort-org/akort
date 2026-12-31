@@ -466,6 +466,7 @@ async fn native_resume_baseline(replays_on_resume: bool) {
     });
     let a = key("agent-a");
     let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let (_, _keep_alive) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     adapter
         .deliver_turn(&launch, &turn(&attempt("first"), "first"))
         .await

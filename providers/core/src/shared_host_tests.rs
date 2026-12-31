@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::pool::{Prepared, new_bind_token};
+use crate::pool::{LaunchTicket, Prepared, new_bind_token};
 
 /// Hosts that outlive any one supervisor, as detached UDS hosts outlive akortd.
 #[derive(Default)]
@@ -43,6 +43,7 @@ struct FakeLauncher {
     fail_stop: AtomicBool,
     empty_uri: AtomicBool,
     fail_bindings: AtomicBool,
+    proves_gone: AtomicBool,
     /// Bindings come from akortd-side records, like ACP's, with no durable host records.
     local_records: bool,
     stop_gate: Option<Arc<Notify>>,
@@ -98,6 +99,10 @@ impl HostLauncher for FakeLauncher {
         })
     }
 
+    fn proven_gone<'a>(&'a self, _uri: &'a str) -> Io<'a, Result<bool, PoolError>> {
+        Box::pin(async { Ok(self.proves_gone.load(Ordering::SeqCst)) })
+    }
+
     fn is_alive(&self, handle: &Arc<FakeHost>) -> bool {
         handle.alive.load(Ordering::SeqCst)
     }
@@ -123,6 +128,9 @@ impl HostLauncher for FakeLauncher {
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
             let mut bindings = handle.bindings.lock();
+            if bindings.iter().any(|held| held.binding == *binding) {
+                return Ok(());
+            }
             // Like the real hosts, which keep one record per token.
             bindings.retain(|held| held.binding.session_bind_token != binding.session_bind_token);
             bindings.push(HostBinding {
@@ -257,7 +265,10 @@ async fn crashed_host_restarts_with_a_new_uri_and_old_bindings_never_reattach() 
     let supervisor = supervisor(&world);
     let old = supervisor.ensure("acct").await.unwrap();
     let binding = binding_on(&old, 1);
-    supervisor.reserve_binding("acct", &binding).await.unwrap();
+    supervisor
+        .reserve_binding("acct", &binding, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(&old.control_channel_uri, &binding.session_bind_token, "s1");
     world.crash(&old.control_channel_uri);
     let new = supervisor.ensure("acct").await.unwrap();
@@ -303,7 +314,10 @@ async fn reattach_replaces_a_dead_slot_host_only_once_its_stop_proves_exit() {
     let other = supervisor(&world);
     let live = other.ensure("acct").await.unwrap();
     let binding = binding_on(&live, 2);
-    other.reserve_binding("acct", &binding).await.unwrap();
+    other
+        .reserve_binding("acct", &binding, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(&live.control_channel_uri, &binding.session_bind_token, "s1");
 
     let supervisor = supervisor(&world);
@@ -317,7 +331,7 @@ async fn reattach_replaces_a_dead_slot_host_only_once_its_stop_proves_exit() {
         supervisor.reattach("acct", &binding).await,
         Err(ReattachRefused::Mismatch)
     ));
-    let slot = supervisor.slot("acct");
+    let slot = supervisor.shared.slot("acct");
     assert!(Arc::ptr_eq(slot.lock.lock().await.as_ref().unwrap(), &dead));
     assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 0);
 
@@ -342,13 +356,16 @@ async fn reattach_over_a_dropped_link_to_the_same_live_host_never_stops_it() {
     let supervisor = supervisor(&world);
     let host = supervisor.ensure("acct").await.unwrap();
     let binding = binding_on(&host, 3);
-    supervisor.reserve_binding("acct", &binding).await.unwrap();
+    supervisor
+        .reserve_binding("acct", &binding, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(&host.control_channel_uri, &binding.session_bind_token, "s1");
     let dropped = Arc::new(HostInstance {
         control_channel_uri: host.control_channel_uri.clone(),
         handle: Arc::new(FakeHost::default()),
     });
-    *supervisor.slot("acct").lock.lock().await = Some(dropped);
+    *supervisor.shared.slot("acct").lock.lock().await = Some(dropped);
 
     let target = supervisor.reattach("acct", &binding).await.unwrap();
     assert_eq!(target.external_session_id, "s1");
@@ -381,7 +398,10 @@ async fn fresh_supervisor_reattaches_a_session_accepted_before_the_daemon_record
     let first = supervisor(&world);
     let host = first.ensure("acct").await.unwrap();
     let binding = binding_on(&host, 2);
-    first.reserve_binding("acct", &binding).await.unwrap();
+    first
+        .reserve_binding("acct", &binding, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(&host.control_channel_uri, &binding.session_bind_token, "s1");
     drop(first);
 
@@ -404,8 +424,14 @@ async fn reattach_refuses_any_binding_mismatch_or_unaccepted_session() {
     let host = first.ensure("acct").await.unwrap();
     let accepted = binding_on(&host, 2);
     let reserved_only = binding_on(&host, 3);
-    first.reserve_binding("acct", &accepted).await.unwrap();
-    first.reserve_binding("acct", &reserved_only).await.unwrap();
+    first
+        .reserve_binding("acct", &accepted, &LaunchTicket::default())
+        .await
+        .unwrap();
+    first
+        .reserve_binding("acct", &reserved_only, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(
         &host.control_channel_uri,
         &accepted.session_bind_token,
@@ -470,7 +496,10 @@ async fn absent_only_after_a_durably_recorded_exact_unbind() {
     let first = supervisor(&world);
     let host = first.ensure("acct").await.unwrap();
     let accepted = binding_on(&host, 2);
-    first.reserve_binding("acct", &accepted).await.unwrap();
+    first
+        .reserve_binding("acct", &accepted, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(
         &host.control_channel_uri,
         &accepted.session_bind_token,
@@ -547,7 +576,10 @@ async fn local_only_binding_records_never_prove_absence() {
     let first = supervisor(&world);
     let host = first.ensure("acct").await.unwrap();
     let accepted = binding_on(&host, 2);
-    first.reserve_binding("acct", &accepted).await.unwrap();
+    first
+        .reserve_binding("acct", &accepted, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(
         &host.control_channel_uri,
         &accepted.session_bind_token,
@@ -583,7 +615,9 @@ async fn reserve_binding_refuses_a_host_that_is_not_current() {
         ..binding_on(&host, 1)
     };
     assert!(matches!(
-        supervisor.reserve_binding("acct", &stale).await,
+        supervisor
+            .reserve_binding("acct", &stale, &LaunchTicket::default())
+            .await,
         Err(PoolError::BindingMismatch(_))
     ));
     assert!(host.handle.bindings.lock().is_empty());
@@ -595,7 +629,10 @@ async fn unbind_requires_the_exact_binding_and_a_host_confirmed_session() {
     let supervisor = supervisor(&world);
     let host = supervisor.ensure("acct").await.unwrap();
     let binding = binding_on(&host, 2);
-    supervisor.reserve_binding("acct", &binding).await.unwrap();
+    supervisor
+        .reserve_binding("acct", &binding, &LaunchTicket::default())
+        .await
+        .unwrap();
     let older = SessionBinding {
         session_gen: 1,
         ..binding.clone()
@@ -629,7 +666,10 @@ async fn removed_host_is_stopped_not_reattachable_and_restarts_fresh() {
     let supervisor = supervisor(&world);
     let host = supervisor.ensure("acct").await.unwrap();
     let binding = binding_on(&host, 1);
-    supervisor.reserve_binding("acct", &binding).await.unwrap();
+    supervisor
+        .reserve_binding("acct", &binding, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(&host.control_channel_uri, &binding.session_bind_token, "s1");
     assert_eq!(supervisor.remove("acct").await, Ok(true));
     assert!(!host.handle.alive.load(Ordering::SeqCst));
@@ -739,7 +779,10 @@ async fn a_connected_host_is_published_only_after_the_binding_verifies() {
     let first = supervisor(&world);
     let host = first.ensure("acct").await.unwrap();
     let accepted = binding_on(&host, 2);
-    first.reserve_binding("acct", &accepted).await.unwrap();
+    first
+        .reserve_binding("acct", &accepted, &LaunchTicket::default())
+        .await
+        .unwrap();
     world.accept_session(
         &host.control_channel_uri,
         &accepted.session_bind_token,
@@ -779,3 +822,6 @@ async fn a_started_host_without_a_uri_is_stopped_not_leaked() {
     assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 1);
     assert!(supervisor.ensure("acct").await.is_ok());
 }
+
+#[path = "shared_host_reservation_tests.rs"]
+mod reservations;

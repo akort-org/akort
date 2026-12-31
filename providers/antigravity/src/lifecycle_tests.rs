@@ -47,6 +47,22 @@ async fn a_shared_host_stops_with_its_last_binding_and_every_step_can_be_repeate
 }
 
 #[tokio::test]
+async fn a_binding_the_runtime_unbound_does_not_keep_the_host() {
+    let world = World::new();
+    let runtime = world.unisolated(world.agent(true));
+    let first = world.start(&runtime, &key("a")).await.unwrap();
+    let second = world.start(&runtime, &key("b")).await.unwrap();
+    let launch = in_process_launch(first.1.clone(), &first.0);
+    let ended = runtime.terminate(&launch).await;
+    assert_eq!(ended, Ok(TerminateOutcome::Unbound));
+    let hosts = old_hosts(&world);
+    let outcome = retire(&hosts, "a", &first).await;
+    assert_eq!(outcome, Ok(TerminateOutcome::Unbound));
+    let outcome = retire(&hosts, "b", &second).await;
+    assert_eq!(outcome, Ok(TerminateOutcome::NotRunning));
+}
+
+#[tokio::test]
 async fn two_sessions_retired_at_once_both_count() {
     let world = World::new();
     let runtime = world.unisolated(world.agent(true));
@@ -204,10 +220,10 @@ async fn a_retirement_cut_off_before_the_stop_is_finished_by_the_next_one() {
     let runtime = world.unisolated(world.agent(true));
     let held = world.start(&runtime, &key("a")).await.unwrap();
     let path = dir_of(&held.0).join(BINDINGS_FILE);
-    let mut bindings: Vec<OldBinding> = read(&path).unwrap().unwrap();
+    let mut bindings: Vec<BindingRecord> = read(&path).unwrap().unwrap();
     bindings
         .iter_mut()
-        .for_each(|binding| binding.retired = true);
+        .for_each(|binding| binding.unbound = true);
     std::fs::write(&path, serde_json::to_vec(&bindings).unwrap()).unwrap();
     assert!(alive(&host_record(&held.0)));
     let outcome = retire(&old_hosts(&world), "a", &held).await.unwrap();

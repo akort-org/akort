@@ -19,9 +19,9 @@ use crate::home_tests::{
 };
 use crate::oauth_lease::{OAuthLeaseTable, OAuthOwnerRecord};
 use crate::{
-    BINDINGS_FILE, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeServe, PASSWORD_FILE,
-    ServeBackend, StoredBinding, binding_matches_launch, create_private_dir, write_durably,
-    write_record,
+    BINDINGS_FILE, HOST_ISOLATION_VERSION, HostPid, HostRecord, HostStart, OpenCodeServe,
+    PASSWORD_FILE, ServeBackend, StoredBinding, binding_matches_launch, create_private_dir,
+    write_durably, write_record,
 };
 
 struct LoginGuard {
@@ -170,11 +170,12 @@ async fn oauth_terminate_retries_after_stop_failure_without_dropping_lease() {
         .await
         .unwrap();
 
-    backend.fail_next_stops(1);
-    assert!(matches!(
-        adapter.terminate(&l1).await,
-        Err(PoolError::Unverified(_))
-    ));
+    backend.fail_next_stops(2);
+    assert_eq!(
+        adapter.terminate(&l1).await.unwrap(),
+        TerminateOutcome::Unbound,
+        "the unbind stands although the host still runs"
+    );
     assert!(backend.is_alive(&host1.pid));
     assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
     assert!(matches!(
@@ -183,17 +184,18 @@ async fn oauth_terminate_retries_after_stop_failure_without_dropping_lease() {
             .await,
         Err(PoolError::LaunchRefused(_))
     ));
+    assert!(backend.is_alive(&host1.pid));
 
+    // The next launch on the account stops the leftover host first.
+    launch_session(&adapter, &session_key("agent-2", "acct-retry"), &spec)
+        .await
+        .unwrap();
+    assert!(!backend.is_alive(&host1.pid));
+    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r2");
     assert_eq!(
         adapter.terminate(&l1).await.unwrap(),
         TerminateOutcome::NotRunning
     );
-    assert!(!backend.is_alive(&host1.pid));
-    assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r2");
-
-    launch_session(&adapter, &session_key("agent-2", "acct-retry"), &spec)
-        .await
-        .unwrap();
     let rt2 = prepare_agent_runtime_home(&env.state, "agent-2", "acct-retry", &[]).unwrap();
     assert_eq!(read_auth(&rt2)["opencode"]["refresh"], "r2");
 }
@@ -229,10 +231,10 @@ async fn oauth_detached_terminate_stops_host_syncs_token_and_retries_stop_failur
     // Fresh adapter instance with empty in-memory sessions and supervisor cache.
     let detached = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
     backend.fail_next_stops(1);
-    assert!(matches!(
-        detached.terminate(&l1).await,
-        Err(PoolError::Unverified(_))
-    ));
+    assert_eq!(
+        detached.terminate(&l1).await.unwrap(),
+        TerminateOutcome::Unbound
+    );
     assert!(backend.is_alive(&host1.pid));
     assert_eq!(read_auth(&oauth_home)["opencode"]["refresh"], "r1");
 
@@ -708,6 +710,7 @@ async fn oauth_detached_exit_proof_rejects_other_instance_lease() {
             isolation_version: HOST_ISOLATION_VERSION,
             runtime_home: rt_home.clone(),
             account_home: Some(oauth_home.clone()),
+            start: HostStart::shared(None, false),
         },
     )
     .unwrap();
@@ -718,6 +721,7 @@ async fn oauth_detached_exit_proof_rejects_other_instance_lease() {
         session_gen: 1,
         external_session_id: Some("ses-old".into()),
         unbound: false,
+        effort: None,
     };
     write_durably(
         &old_dir,
@@ -852,6 +856,7 @@ async fn binding_matches_launch_requires_matching_session_bind_token() {
         session_gen: 1,
         external_session_id: Some("ses-1".into()),
         unbound: false,
+        effort: None,
     };
     let matching = SessionLaunch {
         pid: None,

@@ -50,6 +50,8 @@ mod unix {
                     acked_seq,
                     next_seq,
                     stdin_tags,
+                    stdin_queued,
+                    stdin_failed,
                     exited,
                 }) => Ok((
                     Self { stream },
@@ -63,6 +65,8 @@ mod unix {
                         acked_seq,
                         next_seq,
                         stdin_tags,
+                        stdin_queued,
+                        stdin_failed,
                         exited,
                     },
                 )),
@@ -187,7 +191,9 @@ mod tests {
 
     use super::*;
     use crate::proto::{ClientFrame, ShimFrame, read_client_frame, write_shim_frame};
-    use crate::{ExitStatusInfo, PROTOCOL_VERSION, ShimError, ShimId, StdioMode, StreamKind};
+    use crate::{
+        ExitStatusInfo, PROTOCOL_VERSION, ShimError, ShimId, StdinFailure, StdioMode, StreamKind,
+    };
 
     struct TempDir(PathBuf);
 
@@ -274,6 +280,11 @@ mod tests {
                     acked_seq: 0,
                     next_seq: 1,
                     stdin_tags: vec!["t1".to_string()],
+                    stdin_queued: vec!["t2".to_string()],
+                    stdin_failed: vec![StdinFailure {
+                        tag: "t3".to_string(),
+                        reason: "broken pipe".to_string(),
+                    }],
                     exited: None,
                 },
             )
@@ -326,6 +337,9 @@ mod tests {
         let (client, welcome) = ShimClient::connect(&sock, "tok").await.expect("connect");
         assert_eq!(welcome.label, "demo");
         assert_eq!(welcome.stdin_tags, vec!["t1".to_string()]);
+        assert_eq!(welcome.stdin_queued, vec!["t2".to_string()]);
+        assert_eq!(welcome.stdin_failed[0].tag, "t3");
+        assert_eq!(welcome.stdin_failed[0].reason, "broken pipe");
         let (mut reader, mut writer) = client.split();
         writer
             .send(&ClientFrame::Ack { seq: 1 })

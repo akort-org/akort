@@ -16,6 +16,7 @@ use akort_daemon_kernel::provider_catalog::{
 };
 use akort_daemon_kernel::test_support::TempDir;
 use akort_proto::v1::CapabilitySupport;
+use parking_lot::Mutex;
 
 use crate::routing::provider_port::AccountProviders;
 
@@ -35,9 +36,19 @@ pub struct TestPort {
     pub layout: LoginLayout,
     pub candidates: &'static [CandidateFolder],
     pub side: &'static [SideFile],
+    derived: Mutex<Option<Derived>>,
 }
 
+/// The body of file `first`, empty when signed out, and the mark.
+type Derived = Result<(String, [u8; 32]), &'static str>;
+
 impl TestPort {
+    /// What the provider makes of its folder from now on, instead of its plain files.
+    pub fn derive(&self, login: Result<(&str, u8), &'static str>) {
+        let login = login.map(|(body, mark)| (body.to_owned(), [mark; 32]));
+        *self.derived.lock() = Some(login);
+    }
+
     /// `two` has every login hook, keeps two files in folder `kept` and takes its home as a variable; `held` has only `traces` and takes it as an argument.
     pub fn new(
         candidates: Vec<CandidateFolder>,
@@ -94,6 +105,7 @@ impl TestPort {
             },
             candidates: candidates.leak(),
             side: side.leak(),
+            derived: Mutex::new(None),
         }
     }
 
@@ -136,6 +148,19 @@ impl AccountProviders for TestPort {
             true => Err("the login file has no usable token"),
             false => Ok(()),
         }
+    }
+
+    fn derived_login(
+        &self,
+        _: &str,
+        _: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<(LoginFiles, [u8; 32])>, &'static str> {
+        let Some(login) = self.derived.lock().clone() else {
+            return Ok(None);
+        };
+        let (body, mark) = login?;
+        let file = (!body.is_empty()).then(|| ("first", body.into_bytes().into()));
+        Ok(Some((LoginFiles::new(file.into_iter().collect()), mark)))
     }
 
     fn side_files(&self, _: &str) -> &'static [SideFile] {

@@ -13,26 +13,26 @@ pub type AntigravityAcp = AcpRuntime;
 
 impl AcpRuntime {
     pub fn new(host: Arc<dyn ProcessHost>, config: AcpConfig) -> Self {
-        Self::build(host, config, None, None)
+        Self::build(host, config, None, Wiring::default())
     }
 
     /// Launches every host on its account's verified home; `config.binary` is not used.
     pub fn managed(host: Arc<dyn ProcessHost>, config: AcpConfig, launch: ManagedLaunch) -> Self {
-        Self::build(host, config, Some(launch), None)
+        Self::build(host, config, Some(launch), Wiring::default())
     }
 
     fn build(
         process_host: Arc<dyn ProcessHost>,
         config: AcpConfig,
         managed: Option<ManagedLaunch>,
-        observer: Option<Arc<dyn TurnObserver>>,
+        wiring: Wiring,
     ) -> Self {
         Self {
             supervisor: SharedHostSupervisor::new(AcpLauncher {
                 config,
                 process_host,
-                observer,
-                specs: Mutex::new(BTreeMap::new()),
+                wiring,
+                starts: Mutex::new(BTreeMap::new()),
                 managed: managed.map(ManagedHosts::new),
             }),
             hosts: Mutex::new(HashMap::new()),
@@ -41,18 +41,36 @@ impl AcpRuntime {
     }
 
     pub fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
+        let mut wiring = self.supervisor.launcher().wiring.clone();
+        wiring.observer = Some(observer);
+        self.rewired(wiring)
+    }
+
+    /// Without a broker, every permission ask is rejected.
+    pub fn with_permissions(self, permissions: Arc<dyn PermissionBroker>) -> Self {
+        let mut wiring = self.supervisor.launcher().wiring.clone();
+        wiring.permissions = Some(permissions);
+        self.rewired(wiring)
+    }
+
+    fn rewired(self, wiring: Wiring) -> Self {
         let launcher = self.supervisor.launcher();
         Self::build(
             launcher.process_host.clone(),
             launcher.config.clone(),
             launcher.managed.as_ref().map(ManagedHosts::launch).cloned(),
-            Some(observer),
+            wiring,
         )
     }
 
     /// The sink its event stream reports turn events to.
     pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
-        self.supervisor.launcher().observer.as_ref()
+        self.supervisor.launcher().wiring.observer.as_ref()
+    }
+
+    /// Whom its sessions ask before a tool call runs.
+    pub fn permissions(&self) -> Option<&Arc<dyn PermissionBroker>> {
+        self.supervisor.launcher().wiring.permissions.as_ref()
     }
 
     fn config(&self) -> &AcpConfig {
@@ -104,22 +122,14 @@ impl AcpRuntime {
         host: &AcpHost,
         agent_id: &str,
         external_session_id: &str,
+        session_gen: i64,
         identity: SampleSession,
     ) {
         let mut sessions = host.conn.sessions.lock();
         if sessions.contains_key(external_session_id) {
             return;
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        let session = Arc::new(AcpSession {
-            agent_id: agent_id.to_owned(),
-            external_session_id: external_session_id.to_owned(),
-            book: Mutex::new(Book::default()),
-            progress: Arc::new(tokio::sync::Mutex::new(())),
-            settled: Notify::new(),
-            prompts: tx,
-            identity,
-        });
+        let (session, rx) = AcpSession::new(agent_id, external_session_id, session_gen, identity);
         sessions.insert(external_session_id.to_owned(), session.clone());
         host.tasks
             .lock()
@@ -175,9 +185,38 @@ impl AcpRuntime {
         Ok(json!({ "cwd": spec.cwd, "mcpServers": mcp_servers }))
     }
 
+    /// The slot's host, replaced first if it was started on other folders than `spec` names now.
+    async fn ensure_fitting(
+        &self,
+        slot: &str,
+        spec: &LaunchSpec,
+    ) -> Result<Arc<HostInstance<Arc<AcpHost>>>, PoolError> {
+        let instance = self.supervisor.ensure(slot).await?;
+        let Some(reason) = instance.handle.record.launch.stale_for(spec)? else {
+            return Ok(instance);
+        };
+        let uri = &instance.control_channel_uri;
+        let retired = self.supervisor.retire_if_idle(slot, uri).await?;
+        if retired == Retired::Busy {
+            return Err(PoolError::LaunchRefused(format!(
+                "acp: this agent's host still has an open session and does not fit this launch: {reason}"
+            )));
+        }
+        self.hosts.lock().remove(uri);
+        tracing::info!(slot, uri, reason, ?retired, "acp: replacing an idle host");
+        let instance = self.supervisor.ensure(slot).await?;
+        match instance.handle.record.launch.stale_for(spec)? {
+            None => Ok(instance),
+            Some(reason) => Err(PoolError::Launch(format!(
+                "acp: the agent's folders changed while its host was replaced: {reason}"
+            ))),
+        }
+    }
+
     async fn reserve(
         &self,
         key: &SessionKey,
+        spec: &LaunchSpec,
         binding: &SessionBinding,
     ) -> Result<Arc<AcpHost>, PoolError> {
         let host = self.host(binding.control_channel_uri.as_deref())?;
@@ -195,7 +234,9 @@ impl AcpRuntime {
                 ));
             }
         }
-        self.supervisor.reserve_binding(&slot, binding).await?;
+        self.supervisor
+            .reserve_binding(&slot, binding, &spec.ticket)
+            .await?;
         Ok(host)
     }
 }
@@ -226,15 +267,19 @@ impl RuntimeAdapter for AcpRuntime {
             if let Some(managed) = &self.supervisor.launcher().managed {
                 managed.admit(&slot, self.config(), key, spec)?;
             }
-            if slot != shared_slot(&key.account_key) {
-                self.supervisor
-                    .launcher()
-                    .specs
-                    .lock()
-                    .insert(slot.clone(), spec.clone());
-            }
-            let instance = self.supervisor.ensure(&slot).await?;
+            let next = match slot == shared_slot(&key.account_key) {
+                true => NextStart::Account(spec.account),
+                false => NextStart::Agent {
+                    agent_id: key.agent_id.clone(),
+                    spec: Box::new(spec.clone()),
+                },
+            };
+            let starts = &self.supervisor.launcher().starts;
+            starts.lock().insert(slot.clone(), next);
+            let instance = self.ensure_fitting(&slot, spec).await?;
             let host = instance.handle.clone();
+            host.cancel_earlier_prompts(self.config().cancel_deadline)
+                .await?;
             self.multiplex
                 .lock()
                 .get_or_insert(host.capabilities().multiplex_sessions);
@@ -255,7 +300,7 @@ impl RuntimeAdapter for AcpRuntime {
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             let mut params = self.session_params(key, spec)?;
-            let host = self.reserve(key, binding).await?;
+            let host = self.reserve(key, spec, binding).await?;
             let token = &binding.session_bind_token;
             params["_meta"] = json!({ META_BIND_TOKEN: token });
             let result = host
@@ -279,6 +324,7 @@ impl RuntimeAdapter for AcpRuntime {
                 &host,
                 &key.agent_id,
                 external,
+                binding.session_gen,
                 key.sample_session(binding.session_gen),
             );
             Ok(in_process_launch(external.to_owned(), binding))
@@ -302,7 +348,7 @@ impl RuntimeAdapter for AcpRuntime {
                 )));
             }
             let mut params = self.session_params(key, spec)?;
-            self.reserve(key, binding).await?;
+            self.reserve(key, spec, binding).await?;
             let token = &binding.session_bind_token;
             params["sessionId"] = json!(external_session_id);
             params["_meta"] = json!({ META_BIND_TOKEN: token });
@@ -322,6 +368,7 @@ impl RuntimeAdapter for AcpRuntime {
                 &host,
                 &key.agent_id,
                 external_session_id,
+                binding.session_gen,
                 key.sample_session(binding.session_gen),
             );
             Ok(in_process_launch(external_session_id.to_owned(), binding))
@@ -341,16 +388,23 @@ impl RuntimeAdapter for AcpRuntime {
             let slot = self.slot_of(key, uri).ok_or(ReattachRefused::Mismatch)?;
             let target = self.supervisor.reattach(&slot, binding).await?;
             let host = target.instance.handle.clone();
+            if let Err(error) = host
+                .cancel_earlier_prompts(self.config().cancel_deadline)
+                .await
+            {
+                tracing::error!(code = "acp_reconnect_cancel_failed", uri, %error, "acp: not reattaching to a host whose earlier prompts could not be cancelled");
+                return Err(ReattachRefused::Mismatch);
+            }
             self.multiplex
                 .lock()
                 .get_or_insert(host.capabilities().multiplex_sessions);
             self.hosts.lock().insert(uri.to_owned(), host.clone());
-            self.register(
-                &host,
-                &key.agent_id,
-                &target.external_session_id,
-                key.sample_session(binding.session_gen),
-            );
+            let (agent_id, external) = (&key.agent_id, &target.external_session_id);
+            host.adopt(agent_id, external, binding.session_gen, || {
+                let identity = key.sample_session(binding.session_gen);
+                self.register(&host, agent_id, external, binding.session_gen, identity);
+            })
+            .await;
             Ok(Reattached {
                 launch: in_process_launch(target.external_session_id, binding),
                 session_gen: binding.session_gen,
@@ -398,7 +452,9 @@ impl RuntimeAdapter for AcpRuntime {
                 .conn
                 .read_bindings()?
                 .iter()
-                .find(|record| record.session_bind_token == launch.session_bind_token)
+                .find(|record| {
+                    !record.unbound && record.session_bind_token == launch.session_bind_token
+                })
                 .map(BindingRecord::host_binding);
             let unbound = match held {
                 Some(held) => {
@@ -413,6 +469,22 @@ impl RuntimeAdapter for AcpRuntime {
                 false => Err(unproven()),
             }
         })
+    }
+
+    fn attachments_readable(&self, launch: &SessionLaunch) -> Result<(), String> {
+        let (host, session) = self
+            .session_of(launch)
+            .map_err(|error| format!("restart this agent to open attachments: {error}"))?;
+        let state_dir = self.supervisor.launcher().state_dir();
+        let state_dir = state_dir.map_err(|error| error.to_string())?;
+        let started = &host.record.launch;
+        started.attachments_readable(state_dir, &session.agent_id)
+    }
+
+    /// On a host shared by an account these are the host's own numbers, because the login was read by that process.
+    fn launched_account(&self, launch: &SessionLaunch) -> Option<AccountStamp> {
+        let host = self.host(launch.control_channel_uri.as_deref()).ok()?;
+        host.record.launch.account()
     }
 
     fn deliver_turn<'a>(
@@ -490,7 +562,7 @@ impl RuntimeAdapter for AcpRuntime {
         Box::pin(async move {
             let (host, session) = self.session_of(launch)?;
             let deadline = Instant::now() + self.config().cancel_deadline;
-            request_cancel(&host, &session, attempt, deadline)
+            request_cancel(&host.conn, &session, attempt, deadline)
                 .await
                 .map(|_| ())
         })
@@ -570,7 +642,7 @@ impl RuntimeAdapter for AcpRuntime {
                 Some(Evidence::Unproven) | None => CancelOutcome::Unknown,
             };
             let deadline = Instant::now() + self.config().cancel_deadline;
-            match request_cancel(&host, &session, attempt, deadline).await {
+            match request_cancel(&host.conn, &session, attempt, deadline).await {
                 Ok(CancelStep::Dropped) => CancelOutcome::Cancelled,
                 Ok(CancelStep::Signalled) => {
                     verdict(settled_evidence(&session, &attempt.intent_key, deadline).await)
@@ -588,7 +660,8 @@ impl RuntimeAdapter for AcpRuntime {
 }
 
 /// What a cancel did to its attempt.
-enum CancelStep {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CancelStep {
     /// No longer queued: it already settled.
     Gone,
     /// Still waiting behind the running prompt, so it is settled here and never sent.
@@ -597,9 +670,9 @@ enum CancelStep {
     Signalled,
 }
 
-/// Flags `attempt` cancelled and, if it is the running prompt, writes `session/cancel`. The progression guard travels with the write, so no prompt can start or finish until the notification is on the wire, even if this call gives up at `deadline`.
-async fn request_cancel(
-    host: &AcpHost,
+/// Flags `attempt` cancelled and, if it is the running prompt, writes `session/cancel`. The progression guard travels with the write, so no prompt can start or finish until the notification is on the wire, even if this call gives up at `deadline`. Its open asks end with it: no decision is written after the cancel.
+pub(super) async fn request_cancel(
+    conn: &Arc<Conn>,
     session: &AcpSession,
     attempt: &TurnAttempt,
     deadline: Instant,
@@ -608,7 +681,7 @@ async fn request_cancel(
     let progress = tokio::time::timeout_at(deadline, Arc::clone(&session.progress).lock_owned())
         .await
         .map_err(|_| late("waiting for the session to progress"))?;
-    let step = {
+    let (step, asks) = {
         let mut book = session.book.lock();
         let Some(queued) = book
             .queue
@@ -619,22 +692,21 @@ async fn request_cancel(
         };
         queued.cancel_requested = true;
         match book.running.as_ref() == Some(attempt) {
-            true => CancelStep::Signalled,
-            false => CancelStep::Dropped,
+            true => (CancelStep::Signalled, permissions::take_open(&mut book)),
+            false => (CancelStep::Dropped, Vec::new()),
         }
     };
     match step {
         CancelStep::Signalled => {
             // A write cut off midway would corrupt the stream, so it runs detached and only the wait is bounded.
-            let conn = host.conn.clone();
-            let notification = json!({
-                "jsonrpc": "2.0",
-                "method": "session/cancel",
-                "params": { "sessionId": session.external_session_id },
-            });
+            permissions::close_cards_of(conn, &asks);
+            let conn = conn.clone();
+            let notification = cancel_notification(&session.external_session_id);
             let write = tokio::spawn(async move {
                 let _fence = progress;
-                conn.send(&notification).await
+                conn.send(&notification).await?;
+                permissions::answer_cancelled(&conn, asks);
+                Ok::<(), PoolError>(())
             });
             tokio::time::timeout_at(deadline, write)
                 .await
@@ -642,12 +714,12 @@ async fn request_cancel(
                 .map_err(|error| PoolError::Launch(format!("acp: cancel write: {error}")))??;
         }
         _ => {
-            let settled_now = finish(session, attempt, Evidence::NeverSent);
+            let settled_now = finish(conn, session, attempt, Evidence::NeverSent);
             drop(progress);
             if !settled_now {
                 return Ok(CancelStep::Gone);
             }
-            announce(&host.conn, session, attempt, TurnOutcome::Cancelled).await;
+            announce(conn, session, attempt, TurnOutcome::Cancelled).await;
         }
     }
     Ok(step)
@@ -681,3 +753,7 @@ async fn settled_evidence(
     };
     tokio::time::timeout_at(deadline, settled).await.ok()
 }
+
+#[cfg(all(test, unix))]
+#[path = "host_reuse_tests.rs"]
+mod reuse_tests;

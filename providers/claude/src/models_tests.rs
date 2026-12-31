@@ -179,3 +179,39 @@ async fn a_missing_command_is_named_in_the_degraded_listing() {
     assert_table(&listing, "No executable \"no-such-claude\"");
     assert_table(&listing, "Install Claude Code");
 }
+
+#[test]
+fn a_live_row_offers_the_known_levels_the_command_advertises() {
+    let recorded = include_str!("fixtures/permission/initialize.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|line| line["dir"] == "out")
+        .unwrap();
+    let mut answer = recorded["frame"].clone();
+    answer["response"]["request_id"] = REQUEST_ID.into();
+    let read = |answer: &Value| match read_answer(answer.to_string().as_bytes()) {
+        Step::Done(rows) => rows,
+        _ => panic!("no model list"),
+    };
+    let rows = read(&answer);
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert_eq!(row.efforts, EFFORT_LEVELS, "{}", row.model_key);
+    }
+    let listing = live_or_table("claude", TABLE, Ok(rows));
+    assert_eq!(listing.models[0].efforts, EFFORT_LEVELS);
+
+    answer["response"]["response"]["models"] = json!([
+        {"value": "a", "resolvedModel": "claude-a-1", "supportsEffort": true, "supportedEffortLevels": ["low", "future"]},
+        {"value": "b", "resolvedModel": "claude-b-1", "supportsEffort": false, "supportedEffortLevels": ["low"]},
+        {"value": "c", "resolvedModel": "claude-c-1"},
+    ]);
+    let offered: Vec<_> = read(&answer).into_iter().map(|row| row.efforts).collect();
+    assert_eq!(offered, [vec!["low".to_owned()], Vec::new(), Vec::new()]);
+}
+
+#[test]
+fn the_built_in_table_advertises_no_effort() {
+    let listing = live_or_table("claude", TABLE, Err(ProbeError::Refused("asleep")));
+    assert!(listing.models.iter().all(|model| model.efforts.is_empty()));
+}

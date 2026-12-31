@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use akort_daemon_kernel::Io;
+use akort_daemon_kernel::provider_catalog::DiscoveredModel;
 use akort_providers::cli_login::CliLogin;
 use akort_providers::cli_probe::{CliProbe, DEADLINE, Step, live_or_table};
 use akort_providers::provider::{DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing};
@@ -87,7 +88,7 @@ impl ModelCatalog for CodexModels {
 struct Pages {
     /// List requests sent so far; each one's id follows [`INITIALIZE_ID`].
     asked: usize,
-    rows: Vec<(String, String)>,
+    rows: Vec<DiscoveredModel>,
 }
 
 impl Pages {
@@ -104,7 +105,7 @@ impl Pages {
         json!({ "id": self.awaited_id(), "method": "model/list", "params": params }).to_string()
     }
 
-    fn read(&mut self, line: &[u8]) -> Step<Vec<(String, String)>> {
+    fn read(&mut self, line: &[u8]) -> Step<Vec<DiscoveredModel>> {
         let Ok(message) = serde_json::from_slice::<Value>(line) else {
             return Step::Skip;
         };
@@ -128,7 +129,11 @@ impl Pages {
             models
                 .iter()
                 .filter(|row| row["hidden"] != true)
-                .map(|row| (text(row, "model"), text(row, "displayName"))),
+                .map(|row| DiscoveredModel {
+                    model_key: text(row, "model"),
+                    label: text(row, "displayName"),
+                    efforts: efforts(row),
+                }),
         );
         match page["nextCursor"].as_str() {
             None => Step::Done(std::mem::take(&mut self.rows)),
@@ -138,6 +143,17 @@ impl Pages {
             Some(cursor) => Step::Send(vec![self.ask(Some(cursor))]),
         }
     }
+}
+
+/// The efforts a `model/list` row advertises, in its order.
+fn efforts(row: &Value) -> Vec<String> {
+    let options = row["supportedReasoningEfforts"].as_array();
+    options
+        .into_iter()
+        .flatten()
+        .filter_map(|option| option["reasoningEffort"].as_str())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(all(test, unix))]

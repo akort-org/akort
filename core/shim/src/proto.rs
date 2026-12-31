@@ -1,7 +1,9 @@
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{ExitStatusInfo, MAX_FRAME, ShimError, SignalKind, StdioMode, StreamKind};
+use crate::{
+    ExitStatusInfo, MAX_FRAME, ShimError, SignalKind, StdinFailure, StdioMode, StreamKind,
+};
 
 const TAG_CLIENT_INSPECT: u8 = 0x01;
 const TAG_CLIENT_ADMIN_SHUTDOWN: u8 = 0x02;
@@ -55,6 +57,8 @@ pub enum ShimFrame {
         acked_seq: u64,
         next_seq: u64,
         stdin_tags: Vec<String>,
+        stdin_queued: Vec<String>,
+        stdin_failed: Vec<StdinFailure>,
         exited: Option<ExitStatusInfo>,
     },
     Out {
@@ -179,6 +183,8 @@ pub fn encode_shim_frame(frame: &ShimFrame) -> Result<Vec<u8>, ShimError> {
             acked_seq,
             next_seq,
             stdin_tags,
+            stdin_queued,
+            stdin_failed,
             exited,
         } => {
             enc.put_u8(TAG_SHIM_WELCOME);
@@ -191,6 +197,8 @@ pub fn encode_shim_frame(frame: &ShimFrame) -> Result<Vec<u8>, ShimError> {
             enc.put_u64(*acked_seq);
             enc.put_u64(*next_seq);
             enc.put_strings(stdin_tags)?;
+            enc.put_strings(stdin_queued)?;
+            enc.put_failures(stdin_failed)?;
             enc.put_opt_exit(*exited);
         }
         ShimFrame::Out {
@@ -253,6 +261,8 @@ pub fn decode_shim_frame(payload: &[u8]) -> Result<ShimFrame, ShimError> {
             acked_seq: dec.get_u64()?,
             next_seq: dec.get_u64()?,
             stdin_tags: dec.get_strings()?,
+            stdin_queued: dec.get_strings()?,
+            stdin_failed: dec.get_failures()?,
             exited: dec.get_opt_exit()?,
         },
         TAG_SHIM_OUT => ShimFrame::Out {
@@ -472,11 +482,24 @@ impl Encoder {
         self.put_bytes(value.as_bytes())
     }
 
-    fn put_strings(&mut self, values: &[String]) -> Result<(), ShimError> {
-        let count = u32::try_from(values.len())
-            .map_err(|_| ShimError::FrameTooLarge { len: values.len() })?;
+    fn put_count(&mut self, len: usize) -> Result<(), ShimError> {
+        let count = u32::try_from(len).map_err(|_| ShimError::FrameTooLarge { len })?;
         self.ensure_budget(4)?;
         self.put_u32(count);
+        Ok(())
+    }
+
+    fn put_failures(&mut self, failures: &[StdinFailure]) -> Result<(), ShimError> {
+        self.put_count(failures.len())?;
+        for failure in failures {
+            self.put_str(&failure.tag)?;
+            self.put_str(&failure.reason)?;
+        }
+        Ok(())
+    }
+
+    fn put_strings(&mut self, values: &[String]) -> Result<(), ShimError> {
+        self.put_count(values.len())?;
         for value in values {
             self.put_str(value)?;
         }
@@ -627,14 +650,29 @@ impl<'a> Decoder<'a> {
             .map_err(|err| ShimError::MalformedFrame(format!("invalid utf-8: {err}")))
     }
 
-    fn get_strings(&mut self) -> Result<Vec<String>, ShimError> {
+    /// Refuses a count the rest of the frame cannot hold, before anything is allocated for it.
+    fn get_count(&mut self, min_item_bytes: usize) -> Result<usize, ShimError> {
         let count = self.get_u32()? as usize;
-        // Each length-prefixed string consumes at least 4 bytes; bound allocation before reading.
-        if count > self.input.len() / 4 {
-            return Err(ShimError::MalformedFrame(
-                "truncated string list".to_string(),
-            ));
+        if count > self.input.len() / min_item_bytes {
+            return Err(ShimError::MalformedFrame("truncated list".to_string()));
         }
+        Ok(count)
+    }
+
+    fn get_failures(&mut self) -> Result<Vec<StdinFailure>, ShimError> {
+        let count = self.get_count(8)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(StdinFailure {
+                tag: self.get_string()?,
+                reason: self.get_string()?,
+            });
+        }
+        Ok(out)
+    }
+
+    fn get_strings(&mut self) -> Result<Vec<String>, ShimError> {
+        let count = self.get_count(4)?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             out.push(self.get_string()?);

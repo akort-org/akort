@@ -288,6 +288,14 @@ impl std::io::Write for Log {
     }
 }
 
+fn listed_model(key: &str, label: &str, efforts: &[&str]) -> DiscoveredModel {
+    DiscoveredModel {
+        model_key: key.to_owned(),
+        label: label.to_owned(),
+        efforts: efforts.iter().map(|&effort| effort.to_owned()).collect(),
+    }
+}
+
 fn logged(run: impl FnOnce()) -> String {
     let log = Log::default();
     let writer = log.clone();
@@ -307,7 +315,7 @@ fn logged(run: impl FnOnce()) -> String {
 #[test]
 fn a_listing_drops_repeats_keeps_known_labels_and_warns_once_about_missing_ones() {
     let table = [("a", "Known A"), ("b", "Known B")];
-    let row = |key: &str, label: &str| (key.to_owned(), label.to_owned());
+    let row = |key: &str, label: &str| listed_model(key, label, &[]);
     let labelled = vec![row("a", ""), row("a", "Again"), row("c", "New C")];
     let quiet = logged(|| {
         let listing = live_or_table("tool", &table, Ok(labelled.clone()));
@@ -329,9 +337,29 @@ fn a_listing_drops_repeats_keeps_known_labels_and_warns_once_about_missing_ones(
 }
 
 #[test]
+fn a_listed_model_keeps_its_efforts_and_the_table_has_none() {
+    let table = [("a", "Known A")];
+    let rows = vec![
+        listed_model("a", "", &["low", "high"]),
+        listed_model("a", "Again", &["max"]),
+        listed_model("c", "New C", &[]),
+    ];
+    let listing = live_or_table("tool", &table, Ok(rows));
+    let expected = [
+        listed_model("a", "Known A", &["low", "high"]),
+        listed_model("c", "New C", &[]),
+    ];
+    assert_eq!(listing.models, expected);
+
+    let unusable = vec![listed_model(" ", "", &["high"])];
+    let fallback = live_or_table("tool", &table, Ok(unusable));
+    assert_eq!(fallback.models, [listed_model("a", "Known A", &[])]);
+}
+
+#[test]
 fn a_dropped_row_degrades_the_listing() {
     let table = [("a", "Known A")];
-    let row = |key: &str| (key.to_owned(), "Label".to_owned());
+    let row = |key: &str| listed_model(key, "Label", &[]);
     let mixed = vec![row("c"), row(" "), row("x\ny")];
     let listing = live_or_table("tool", &table, Ok(mixed));
     assert_eq!(

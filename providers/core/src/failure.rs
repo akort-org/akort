@@ -34,15 +34,16 @@ pub fn provider_signal(
         reason_code: format!("{}:{reason}", failure.source),
         ..ProviderSignal::default()
     };
-    if matches!(status, Some(401 | 403))
-        || mentions(&[
-            "unauthenticated",
-            "unauthorized",
-            "invalid api key",
-            "invalid_api_key",
-            "autherror",
-            "permission_denied",
-        ])
+    let forbidden = status == Some(403);
+    if status == Some(401)
+        || !forbidden
+            && mentions(&[
+                "unauthenticated",
+                "unauthorized",
+                "invalid api key",
+                "invalid_api_key",
+                "autherror",
+            ])
     {
         signal.http_status = Some(status.unwrap_or(401));
         signal.credential_rejected = true;
@@ -54,6 +55,13 @@ pub fn provider_signal(
     ]) {
         signal.http_status = status;
         signal.unknown_model = true;
+    } else if forbidden
+        || mentions(&["permission_denied"])
+            && !matches!(status, Some(429))
+            && server_status.is_none()
+    {
+        // Refuses this request, not the login: fatal for the turn, and the account stays usable.
+        signal.http_status = Some(403);
     } else if status == Some(429)
         || mentions(&[
             "resource_exhausted",
@@ -149,3 +157,7 @@ pub fn wait_ms(text: &str) -> Option<u64> {
     }
     total.map(|ms| ms.round() as u64)
 }
+
+#[cfg(test)]
+#[path = "failure_tests.rs"]
+mod tests;

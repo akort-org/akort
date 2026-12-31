@@ -1,3 +1,4 @@
+use super::bindings::BindingRecord;
 #[cfg(target_os = "linux")]
 use super::test_support::{
     StandInHost, accept_ws, server_frame, short_root, write_binding_record, write_host_record,
@@ -102,6 +103,7 @@ async fn a_host_record_missing_any_required_field_is_refused() {
         "agent_id",
         "contained",
         "worktree",
+        "launch",
     ] {
         let mut partial = whole.clone();
         assert!(partial.as_object_mut().unwrap().remove(field).is_some());
@@ -130,13 +132,14 @@ fn a_binding_record_missing_any_key_is_refused() {
         .create(&records)
         .unwrap();
     let path = records.join("tok.json");
-    let read = || read_record(&dir.0.join("host"), "tok");
+    let read = || Bindings(&dir.0.join("host")).read("tok");
     let whole = serde_json::to_value(BindingRecord {
         resume_attempt_id: "resume".into(),
         session_gen: 1,
         session_bind_token: "tok".into(),
         control_channel_uri: None,
         thread_id: None,
+        effort: None,
         unbound: false,
     })
     .unwrap();
@@ -517,12 +520,7 @@ async fn open_bindings_are_read_from_the_records_and_a_lost_or_bad_one_is_an_err
     let (gone, open) = (binding("bind:1"), binding("bind:2"));
     launcher.write_binding(&host, &gone).await.unwrap();
     write_binding_record(&dirs.meta, &open, "thr-2");
-    let record = host.read_record("bind:1").unwrap().unwrap();
-    host.write_record(&BindingRecord {
-        unbound: true,
-        ..record
-    })
-    .unwrap();
+    host.bindings().unbind(&gone, None).unwrap();
     let records = dirs.meta.join(BINDINGS_DIR);
     std::fs::write(records.join(".bind_3.json.tmp.1"), "{").unwrap();
     assert_eq!(launcher.open_bindings(&host).await, Ok(vec![open.clone()]));
@@ -618,7 +616,8 @@ async fn a_detached_terminate_unbinds_the_exact_binding_on_an_unverified_host() 
     });
 
     let stored = || {
-        read_record(&dirs.meta, &binding.session_bind_token)
+        Bindings(&dirs.meta)
+            .read(&binding.session_bind_token)
             .unwrap()
             .expect("binding record")
     };

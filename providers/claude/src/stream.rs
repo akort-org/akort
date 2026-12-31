@@ -52,36 +52,52 @@ async fn write_line(pipe: &mut ChildStdin, line: &[u8]) -> std::io::Result<()> {
 }
 
 pub(super) async fn send_interrupt(session: &Session) -> Result<(), PoolError> {
-    let mut line = json!({
+    let frame = json!({
         "type": "control_request",
         "request_id": uuid::Uuid::now_v7().to_string(),
         "request": { "subtype": "interrupt" },
-    })
-    .to_string()
-    .into_bytes();
+    });
+    let tag = format!("{SHIM_INTERRUPT_TAG_PREFIX}{}", uuid::Uuid::now_v7());
+    send_control(session, tag, &frame, || true)
+        .await
+        .map(|_| ())
+        .map_err(|reason| PoolError::Launch(format!("claude: interrupt: {reason}")))
+}
+
+/// Writes one control line. `wanted` is asked once the stdin lock is held; `Ok(false)` means it said no.
+pub(super) async fn send_control(
+    session: &Session,
+    tag: String,
+    frame: &Value,
+    wanted: impl FnOnce() -> bool,
+) -> Result<bool, String> {
+    #[cfg(not(unix))]
+    let _ = tag;
+    let mut line = frame.to_string().into_bytes();
     line.push(b'\n');
     match &session.transport {
         SessionTransport::Direct { stdin, .. } => {
             let mut stdin = stdin.lock().await;
-            let pipe = stdin
-                .as_mut()
-                .ok_or_else(|| PoolError::Launch("claude: session stdin closed".into()))?;
+            if !wanted() {
+                return Ok(false);
+            }
+            let pipe = stdin.as_mut().ok_or("session stdin closed")?;
             write_line(pipe, &line)
                 .await
-                .map_err(|error| PoolError::Launch(format!("claude: interrupt: {error}")))
+                .map_err(|error| error.to_string())?;
         }
         #[cfg(unix)]
         SessionTransport::Shim(shim) => {
             let _stdin_guard = shim.stdin_lock.lock().await;
-            let tag = format!("{SHIM_INTERRUPT_TAG_PREFIX}{}", uuid::Uuid::now_v7());
+            if !wanted() {
+                return Ok(false);
+            }
             shim.send_stdin(tag, line)
                 .await
-                .map(|_| ())
-                .map_err(|unsent| {
-                    PoolError::Launch(format!("claude: interrupt: {}", unsent.reason))
-                })
+                .map_err(|unsent| unsent.reason)?;
         }
     }
+    Ok(true)
 }
 
 pub(super) async fn drain_stderr(session: Arc<Session>, stderr: tokio::process::ChildStderr) {
@@ -113,7 +129,9 @@ pub(super) async fn read_stream(
             tracing::debug!(session = %session.external_session_id, line = %redact_bearers(&line), "unparsed claude output");
             continue;
         };
-        handle_event(&session, &event, observer.as_deref()).await;
+        if !on_control(&session, &event, None).await {
+            handle_event(&session, &event, observer.as_deref()).await;
+        }
     };
     session
         .last_words
@@ -175,6 +193,7 @@ pub(super) async fn handle_event(
                                 .get("input")
                                 .map_or_else(|| "{}".to_owned(), Value::to_string),
                         };
+                        note_tool_call(session, &attempt, &call.id);
                         observer
                             .on_tool_call(&session.agent_id, &attempt, call)
                             .await;
@@ -183,6 +202,7 @@ pub(super) async fn handle_event(
                 }
             }
         }
+        (Some("user"), _) => report_tool_results(session, event, running.as_ref(), observer).await,
         (Some("rate_limit_event"), _) => {
             let windows = parse_rate_limit_telemetry(event, Utc::now());
             if let (false, Some(observer)) = (windows.is_empty(), observer) {

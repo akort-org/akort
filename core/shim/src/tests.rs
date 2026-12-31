@@ -89,6 +89,17 @@ async fn frame_round_trips_every_tag() {
             acked_seq: 10,
             next_seq: 25,
             stdin_tags: vec!["tag-1".to_string(), "tag-2".to_string()],
+            stdin_queued: vec!["tag-3".to_string()],
+            stdin_failed: vec![
+                StdinFailure {
+                    tag: "tag-4".to_string(),
+                    reason: "broken pipe".to_string(),
+                },
+                StdinFailure {
+                    tag: "tag-5".to_string(),
+                    reason: STDIN_CLOSED.to_string(),
+                },
+            ],
             exited: Some(ExitStatusInfo {
                 code: Some(0),
                 signal: None,

@@ -31,7 +31,8 @@ impl ShimLogger {
         if let Some(file) = self.file.as_mut() {
             let _ = writeln!(file, "akort-shim: {message}");
         } else {
-            eprintln!("akort-shim: {message}");
+            // `eprintln!` panics once the daemon that held the other end is gone.
+            let _ = writeln!(io::stderr(), "akort-shim: {message}");
         }
     }
 }

@@ -22,16 +22,19 @@ pub(super) struct ToolLoop {
 
 impl ToolLoop {
     /// The `tool` message content answering `call`; an unknown name or non-object arguments never reach the gateway.
-    async fn run(&self, call: &ToolCallEvent) -> String {
+    async fn run(&self, call: &ToolCallEvent) -> ToolReply {
         let Some(name) = self.tools.mcp_name(&call.name) else {
-            return error_content(
+            return ToolReply::err(error_content(
                 "UNKNOWN_TOOL",
                 &format!("no tool named {:?} is available", call.name),
-            );
+            ));
         };
         match serde_json::from_str::<Value>(&call.arguments_json) {
             Ok(arguments @ Value::Object(_)) => self.binding.call_tool(name, arguments).await,
-            _ => error_content("INVALID_ARGUMENTS", "tool arguments must be a JSON object"),
+            _ => ToolReply::err(error_content(
+                "INVALID_ARGUMENTS",
+                "tool arguments must be a JSON object",
+            )),
         }
     }
 }
@@ -121,7 +124,22 @@ impl TurnTask {
                         self.cancelled = true;
                         error_content("CANCELLED", "the turn was cancelled while this tool ran; it may or may not have taken effect")
                     }
-                    content = tool_loop.run(event) => content,
+                    reply = tool_loop.run(event) => {
+                        if let Some(observer) = &self.observer {
+                            observer
+                                .on_tool_result(
+                                    &self.session.agent_id,
+                                    &self.attempt,
+                                    ToolResultEvent {
+                                        id: event.id.clone(),
+                                        succeeded: reply.succeeded,
+                                        output: reply.content.clone(),
+                                    },
+                                )
+                                .await;
+                        }
+                        reply.content
+                    }
                 }
             };
             results.push(json!({ "role": "tool", "tool_call_id": event.id, "content": content }));

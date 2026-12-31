@@ -34,8 +34,10 @@ uuid.workspace = true
 [target.'cfg(unix)'.dependencies]
 akort-shim.workspace = true
 rustix.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 akort-daemon-kernel = { workspace = true, features = ["test-support"] }
 akort-proto.workspace = true
+serde_json.workspace = true
 tracing-subscriber.workspace = true

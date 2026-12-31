@@ -145,12 +145,13 @@ async fn reserved_cancel_across_reopen_holds() {
         "{resumed:?}"
     );
 
-    assert!(
-        world.received_method("session/cancel").is_empty(),
-        "nothing may be cancelled on an unproven prompt"
-    );
-
+    // The reply to this launch proves that the agent has read everything the reconnect sent.
     let (_, created) = launch(&fresh, &world, "agent-b").await;
+    assert_eq!(
+        world.received_method("session/cancel").len(),
+        1,
+        "only the reconnect cancels the prompt nobody can follow"
+    );
     assert!(
         matches!(
             fresh.reconcile_turn(&created, "never-sent").await,

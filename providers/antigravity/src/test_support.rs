@@ -299,14 +299,14 @@ pub(crate) fn chmod(path: &Path, mode: u32) {
 
 /// Written by another process: a write handle of our own could leak into a parallel spawn and make this file "busy".
 pub(crate) fn write_executable(path: &Path, body: &str) {
-    let mut install = Command::new("install")
-        .args(["-m", "755", "/dev/stdin"])
+    let mut child = Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
         .arg(path)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdin = install.stdin.take().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(body.as_bytes()).unwrap();
     drop(stdin);
-    assert!(install.wait().unwrap().success());
+    assert!(child.wait().unwrap().success());
 }

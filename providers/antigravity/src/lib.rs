@@ -7,24 +7,31 @@ mod conn;
 mod covers;
 mod fifo;
 mod host_files;
+mod host_start;
 mod identity;
 mod isolation;
 mod launcher;
 mod lifecycle;
 mod login;
 mod models;
+mod permissions;
 pub mod provider;
+mod reconnect;
 mod runtime;
+#[cfg(all(test, unix))]
+mod session_test_support;
 #[cfg(all(test, unix))]
 mod test_support;
 #[cfg(test)]
 mod tests;
+mod tool_results;
 mod turns;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -43,16 +50,17 @@ use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::agent_mcp_endpoint;
 pub(crate) use akort_providers::failure::{Failure, provider_signal, wait_ms};
+use akort_providers::permission::PermissionBroker;
 use akort_providers::pool::{
-    CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    in_process_launch, terminate_verified,
+    AccountStamp, CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, in_process_launch, terminate_verified,
 };
 use akort_providers::replay::render_replay;
 use akort_providers::shared_host::{
-    HostBinding, HostLauncher, HostLookup, HostProof, SharedHostSupervisor, StartedHost,
-    UnbindProof,
+    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof, Retired,
+    SharedHostSupervisor, StartedHost, UnbindProof,
 };
 use akort_providers::shim::McpBridge;
 
@@ -67,9 +75,13 @@ pub use covers::Desktop;
 use host_files::{
     BINDINGS_FILE, FOLDER_LOCKS, HOST_FILE, HostFolder, HostRoot, uri_of, write_durably,
 };
+use host_start::{HostStart, NextStart};
 pub use isolation::KeyringIsolation;
 pub use launcher::AcpLauncher;
+use permissions::OpenAsk;
+use reconnect::{Recovery, cancel_notification};
 pub use runtime::{AcpRuntime, AntigravityAcp};
+use tool_results::ToolBook;
 #[cfg(test)]
 use turns::rpc_signal;
 use turns::{announce, finish, forward_update, prompt_blocks, provider_model, pump, settle_all};
@@ -127,6 +139,7 @@ struct HostRecord {
     pid: u32,
     start_identity: String,
     capabilities: AcpCapabilities,
+    launch: HostStart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +151,8 @@ struct BindingRecord {
     control_channel_uri: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     external_session_id: Option<String>,
+    /// Set once by a proven unbind and never cleared: the only proof that this binding is over.
+    unbound: bool,
 }
 
 impl BindingRecord {
@@ -148,6 +163,7 @@ impl BindingRecord {
             session_bind_token: binding.session_bind_token.clone(),
             control_channel_uri: binding.control_channel_uri.clone(),
             external_session_id: None,
+            unbound: false,
         }
     }
 
@@ -170,6 +186,8 @@ pub struct AcpHost {
     record: HostRecord,
     conn: Arc<Conn>,
     child: Mutex<Option<AgentProcess>>,
+    /// Set only on a host this connection found running.
+    recovery: Option<Recovery>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -258,9 +276,18 @@ struct Conn {
     /// Per session id with a `session/prompt` in flight (ACP allows one), registered before the request is written.
     observations: Mutex<HashMap<String, PromptObservation>>,
     observer: Option<Arc<dyn TurnObserver>>,
+    permissions: Option<Arc<dyn PermissionBroker>>,
+    broker_missing_logged: AtomicBool,
     closed: Mutex<Option<String>>,
     /// Shared by every connection to `dir`, see [`FOLDER_LOCKS`].
     bindings_lock: Arc<Mutex<()>>,
+}
+
+/// Whom an adapter reports to and whom it asks.
+#[derive(Clone, Default)]
+struct Wiring {
+    observer: Option<Arc<dyn TurnObserver>>,
+    permissions: Option<Arc<dyn PermissionBroker>>,
 }
 
 struct Queued {
@@ -293,6 +320,10 @@ struct Book {
     delivered: HashMap<String, Delivered>,
     queue: VecDeque<Queued>,
     running: Option<TurnAttempt>,
+    /// Asks of the running turn by request id, as JSON text.
+    asks: BTreeMap<String, OpenAsk>,
+    /// Calls of the running turn.
+    tools: ToolBook,
 }
 
 struct Prompt {
@@ -303,6 +334,7 @@ struct Prompt {
 
 struct AcpSession {
     agent_id: String,
+    session_gen: i64,
     external_session_id: String,
     book: Mutex<Book>,
     /// Serialises starting and finishing a prompt with writing a cancel, so a cancel only ever reaches the prompt it was decided for.
@@ -312,4 +344,27 @@ struct AcpSession {
     prompts: mpsc::UnboundedSender<Prompt>,
     /// The binding's identity, carried by every usage sample.
     identity: SampleSession,
+}
+
+impl AcpSession {
+    /// The session and the queue its [`pump`] reads.
+    fn new(
+        agent_id: &str,
+        external_session_id: &str,
+        session_gen: i64,
+        identity: SampleSession,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<Prompt>) {
+        let (prompts, queue) = mpsc::unbounded_channel();
+        let session = Self {
+            agent_id: agent_id.to_owned(),
+            session_gen,
+            external_session_id: external_session_id.to_owned(),
+            book: Mutex::default(),
+            progress: Arc::default(),
+            settled: Notify::new(),
+            prompts,
+            identity,
+        };
+        (Arc::new(session), queue)
+    }
 }

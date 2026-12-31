@@ -14,6 +14,7 @@ pub(super) struct Session {
     pub(super) io_tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(super) mode: Option<ContainmentMode>,
     pub(super) last_words: watch::Sender<LastWords>,
+    pub(super) permissions: Permissions,
 }
 
 /// What tells a claude that ran from a launcher that could not start it.
@@ -73,8 +74,98 @@ pub(super) struct PendingStdinAcks {
     pub(super) waiters: HashMap<String, oneshot::Sender<Result<bool, String>>>,
 }
 
+/// Resolves to the shim's answer for one stdin tag: whether it was a duplicate, or why it was not written.
+#[cfg(unix)]
+pub(super) type StdinWaiter = oneshot::Receiver<Result<bool, String>>;
+
+/// Input an earlier daemon process sent, as the shim's `Welcome` reports it.
+#[cfg(unix)]
+#[derive(Default)]
+pub(super) struct EarlierInput {
+    pub(super) delivered: BTreeMap<String, TurnAccepted>,
+    /// Turns whose write is still queued; the shim reports the result to this connection.
+    pub(super) queued: BTreeSet<String>,
+    /// Turns whose write failed after it may have begun.
+    pub(super) failed: BTreeSet<String>,
+    pub(super) replies: EarlierReplies,
+}
+
+#[cfg(unix)]
+enum InputTag<'t> {
+    Interrupt,
+    Reply(&'t str),
+    Turn,
+}
+
+#[cfg(unix)]
+impl<'t> InputTag<'t> {
+    fn of(tag: &'t str) -> Self {
+        if tag.starts_with(SHIM_INTERRUPT_TAG_PREFIX) {
+            return Self::Interrupt;
+        }
+        tag.strip_prefix(REPLY_TAG_PREFIX)
+            .map_or(Self::Turn, Self::Reply)
+    }
+}
+
+#[cfg(unix)]
+impl EarlierInput {
+    pub(super) fn of(welcome: &akort_shim::WelcomeInfo) -> Self {
+        let mut earlier = Self::default();
+        earlier.replies.acked_seq = welcome.acked_seq;
+        for tag in &welcome.stdin_tags {
+            match InputTag::of(tag) {
+                InputTag::Interrupt => {}
+                InputTag::Reply(ask_ref) => {
+                    earlier.replies.written.insert(ask_ref.to_owned());
+                }
+                InputTag::Turn => {
+                    let runtime_ack_id = runtime_ack_id(&welcome.label, tag);
+                    earlier
+                        .delivered
+                        .insert(tag.clone(), TurnAccepted { runtime_ack_id });
+                }
+            }
+        }
+        for tag in &welcome.stdin_queued {
+            match InputTag::of(tag) {
+                InputTag::Interrupt => {}
+                InputTag::Reply(ask_ref) => {
+                    earlier.replies.queued.insert(ask_ref.to_owned());
+                }
+                InputTag::Turn => {
+                    earlier.queued.insert(tag.clone());
+                }
+            }
+        }
+        for failure in &welcome.stdin_failed {
+            match InputTag::of(&failure.tag) {
+                InputTag::Interrupt => {}
+                InputTag::Reply(ask_ref) => {
+                    earlier
+                        .replies
+                        .failed
+                        .insert(ask_ref.to_owned(), failure.reason.clone());
+                }
+                // Nothing of it was written, so it counts as never sent.
+                InputTag::Turn if failure.reason == akort_shim::STDIN_CLOSED => {}
+                InputTag::Turn => {
+                    earlier.failed.insert(failure.tag.clone());
+                }
+            }
+        }
+        earlier
+    }
+}
+
 #[cfg(unix)]
 impl PendingStdinAcks {
+    pub(super) fn wait_for(&mut self, tag: String) -> StdinWaiter {
+        let (tx, rx) = oneshot::channel();
+        self.waiters.insert(tag, tx);
+        rx
+    }
+
     pub(super) fn close(&mut self, reason: &str) {
         self.closed = true;
         if self.close_reason.is_none() {
@@ -167,9 +258,7 @@ impl ShimTransport {
                     reason: format!("shim session closed: {reason}"),
                 });
             }
-            let (tx, rx) = oneshot::channel();
-            pending.waiters.insert(tag.clone(), tx);
-            rx
+            pending.wait_for(tag.clone())
         };
         if let Err(error) = self
             .send_frame(&akort_shim::ClientFrame::Stdin {
@@ -193,7 +282,31 @@ impl ShimTransport {
 }
 
 impl Session {
+    /// The turn claude is working on: it takes them in order, so the first one not yet settled.
+    pub(super) fn running_attempt(&self) -> Option<TurnAttempt> {
+        let book = self.book.lock();
+        book.queue.front().map(|queued| queued.attempt.clone())
+    }
+
+    /// Settles a turn an earlier daemon process left queued by the result of its write.
+    #[cfg(unix)]
+    pub(super) async fn settle_queued(&self, intent_key: String, written: StdinWaiter) {
+        match written.await {
+            Ok(Ok(_)) => {
+                self.delivered(&intent_key);
+            }
+            Ok(Err(reason)) if reason == akort_shim::STDIN_CLOSED => {
+                self.book.lock().unproven.remove(&intent_key);
+            }
+            Ok(Err(reason)) => {
+                tracing::warn!(code = "claude_queued_turn_unproven", session = %self.external_session_id, intent_key, reason, "a queued turn was not acknowledged; claude may have read it");
+            }
+            Err(_) => {}
+        }
+    }
+
     pub(super) fn abort_io_tasks(&self) {
+        self.permissions.retire();
         #[cfg(unix)]
         if let SessionTransport::Shim(shim) = &self.transport {
             let _ = shim.gate.send(ReaderGate::Shutdown);
@@ -227,6 +340,7 @@ impl Session {
             cancel_requested: false,
             evidence: Evidence::default(),
             reported_models: Vec::new(),
+            tools: ToolCalls::default(),
         });
         Enqueued::Queued
     }
@@ -238,14 +352,14 @@ impl Session {
             .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
     }
 
-    pub(super) fn delivered(&self, attempt: &TurnAttempt) -> TurnAccepted {
+    pub(super) fn delivered(&self, intent_key: &str) -> TurnAccepted {
         let accepted = TurnAccepted {
-            runtime_ack_id: runtime_ack_id(&self.external_session_id, &attempt.intent_key),
+            runtime_ack_id: runtime_ack_id(&self.external_session_id, intent_key),
         };
         let mut book = self.book.lock();
-        book.unproven.remove(&attempt.intent_key);
+        book.unproven.remove(intent_key);
         book.delivered
-            .insert(attempt.intent_key.clone(), accepted.clone());
+            .insert(intent_key.to_owned(), accepted.clone());
         accepted
     }
 
@@ -317,6 +431,7 @@ impl Session {
             book.closed = Some(reason);
             book.queue.drain(..).collect()
         };
+        self.permissions.retire();
         let Some(observer) = observer else {
             return;
         };
@@ -369,6 +484,7 @@ pub(super) struct Queued {
     pub(super) evidence: Evidence,
     /// Distinct provider-reported models observed during this attempt.
     pub(super) reported_models: Vec<String>,
+    pub(super) tools: ToolCalls,
 }
 
 /// Structured outage evidence of one attempt; any later healthy event of the attempt clears it.

@@ -140,6 +140,20 @@ impl AccountProviders for AccountPort {
             .check(files)
     }
 
+    #[cfg(unix)]
+    fn derived_login(
+        &self,
+        provider: &str,
+        folder: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<(LoginFiles, [u8; 32])>, &'static str> {
+        match self.import(provider) {
+            Some(import) => Ok(import
+                .derived(folder)?
+                .map(|login| (login.files, login.mark))),
+            None => Ok(None),
+        }
+    }
+
     fn side_files(&self, provider: &str) -> &'static [SideFile] {
         self.provider(provider)
             .and_then(Provider::identity)

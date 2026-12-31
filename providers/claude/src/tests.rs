@@ -83,6 +83,8 @@ async fn deliver_turn_fails_fast_when_shim_reader_exited_while_parked() {
                 acked_seq: 0,
                 next_seq: 1,
                 stdin_tags: Vec::new(),
+                stdin_queued: Vec::new(),
+                stdin_failed: Vec::new(),
                 exited: Some(akort_shim::ExitStatusInfo {
                     code: Some(0),
                     signal: None,
@@ -119,8 +121,8 @@ async fn deliver_turn_fails_fast_when_shim_reader_exited_while_parked() {
         None,
         None,
         ReaderGate::Parked,
-        BTreeMap::new(),
-        None,
+        EarlierInput::default(),
+        Wiring::default(),
     );
     let SessionTransport::Shim(shim) = &session.transport else {
         panic!("expected shim transport");
@@ -203,6 +205,8 @@ async fn in_flight_send_stdin_wakes_when_shim_reader_aborts() {
                 acked_seq: 0,
                 next_seq: 1,
                 stdin_tags: Vec::new(),
+                stdin_queued: Vec::new(),
+                stdin_failed: Vec::new(),
                 exited: None,
             },
         )
@@ -225,8 +229,8 @@ async fn in_flight_send_stdin_wakes_when_shim_reader_aborts() {
         None,
         None,
         ReaderGate::Armed,
-        BTreeMap::new(),
-        None,
+        EarlierInput::default(),
+        Wiring::default(),
     );
     let SessionTransport::Shim(shim) = &session.transport else {
         panic!("expected shim transport");
@@ -624,9 +628,9 @@ fn launch_args_suppress_competing_tools_and_writes_on_read_only_roles() {
         command: "/opt/akort-mcp-bridge".into(),
         args: vec!["stdio".into()],
     };
-    let sock = Path::new("/tmp/mcp.sock");
+    let sock_dir = Path::new("/tmp");
     let disallowed = |spec: &LaunchSpec| -> Vec<String> {
-        let args = launch_args(&config, &bridge, sock, spec, None, "sess-1");
+        let args = launch_args(&config, &bridge, sock_dir, spec, None, None, "sess-1");
         let pos = args
             .iter()
             .position(|arg| arg == "--disallowedTools")
@@ -644,7 +648,14 @@ fn launch_args_suppress_competing_tools_and_writes_on_read_only_roles() {
         LaunchSpec::default().with_role(CanonicalRole::Lead),
     ] {
         let list = disallowed(&spec);
-        for blocked in ["Agent", "Task", "TodoWrite", "EnterPlanMode", "TeamCreate"] {
+        for blocked in [
+            "Agent",
+            "Task",
+            "TodoWrite",
+            "EnterPlanMode",
+            "TeamCreate",
+            "AskUserQuestion",
+        ] {
             assert!(list.iter().any(|t| t == blocked), "missing {blocked}");
         }
         for kept in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "Read"] {

@@ -12,6 +12,10 @@ use crate::pool::{
 use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 
+mod reservation;
+
+pub use reservation::Retired;
+
 /// A freshly started host process and the reconnectable endpoint that names it.
 pub struct StartedHost<H> {
     pub handle: H,
@@ -27,7 +31,7 @@ pub struct HostBinding {
 }
 
 /// Protocol half of a shared host; hosts are detached UDS/TCP endpoints that outlive akortd, never die-with-parent stdio.
-pub trait HostLauncher: Send + Sync {
+pub trait HostLauncher: Send + Sync + 'static {
     type Handle: Send + Sync + 'static;
 
     /// Starts a host for `account_key`; the returned URI must be unique to `instance_id` and reachable by `connect`.
@@ -43,12 +47,17 @@ pub trait HostLauncher: Send + Sync {
         control_channel_uri: &'a str,
     ) -> Io<'a, Result<Self::Handle, PoolError>>;
 
+    /// Whether the process recorded for `control_channel_uri` is proven gone, for a host `connect` cannot reach; false when that cannot be told.
+    fn proven_gone<'a>(&'a self, _control_channel_uri: &'a str) -> Io<'a, Result<bool, PoolError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn is_alive(&self, handle: &Self::Handle) -> bool;
 
     /// `Ok(())` only once the host process is proven exited; an error leaves it possibly running.
     fn stop<'a>(&'a self, handle: &'a Self::Handle) -> Io<'a, Result<(), PoolError>>;
 
-    /// Durably records `binding` host-side; called before the session RPC, which must tag the session with its token.
+    /// Durably records `binding` host-side; called before the session RPC, which must tag the session with its token. Writing the same binding again keeps the session recorded for it.
     fn write_binding<'a>(
         &'a self,
         handle: &'a Self::Handle,
@@ -132,24 +141,19 @@ impl<H> Default for Slot<H> {
 
 /// Lazily starts or reconnects one host per account and replaces it when the launcher reports it dead.
 pub struct SharedHostSupervisor<L: HostLauncher> {
+    shared: Arc<Shared<L>>,
+}
+
+/// The supervisor's state; grace timers hold it weakly, so they never keep a dropped supervisor alive.
+struct Shared<L: HostLauncher> {
     launcher: L,
     slots: Mutex<BTreeMap<String, Arc<Slot<L::Handle>>>>,
     restarts: Mutex<BTreeMap<String, u32>>,
+    reservations: Mutex<reservation::Reservations>,
+    release_grace: Mutex<Duration>,
 }
 
-impl<L: HostLauncher> SharedHostSupervisor<L> {
-    pub fn new(launcher: L) -> Self {
-        Self {
-            launcher,
-            slots: Mutex::new(BTreeMap::new()),
-            restarts: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub fn launcher(&self) -> &L {
-        &self.launcher
-    }
-
+impl<L: HostLauncher> Shared<L> {
     /// True only on the host's durable record that this exact binding was unbound.
     async fn durably_unbound(
         &self,
@@ -171,13 +175,12 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             .clone()
     }
 
-    /// The account's live host, starting one (or replacing a crashed one) if needed.
-    pub async fn ensure(
+    /// The live host in `current`, starting or replacing it if needed; the caller holds the slot lock.
+    async fn ensure_current(
         &self,
         account_key: &str,
+        current: &mut Option<Arc<HostInstance<L::Handle>>>,
     ) -> Result<Arc<HostInstance<L::Handle>>, PoolError> {
-        let slot = self.slot(account_key);
-        let mut current = slot.lock.lock().await;
         if let Some(instance) = current.as_ref() {
             if self.launcher.is_alive(&instance.handle) {
                 return Ok(instance.clone());
@@ -211,25 +214,33 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         *current = Some(instance.clone());
         Ok(instance)
     }
+}
 
-    /// Records `binding` on the account's current host before the session RPC; refuses a binding for another host.
-    pub async fn reserve_binding(
+impl<L: HostLauncher> SharedHostSupervisor<L> {
+    pub fn new(launcher: L) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                launcher,
+                slots: Mutex::new(BTreeMap::new()),
+                restarts: Mutex::new(BTreeMap::new()),
+                reservations: Mutex::default(),
+                release_grace: Mutex::new(reservation::RELEASE_GRACE),
+            }),
+        }
+    }
+
+    pub fn launcher(&self) -> &L {
+        &self.shared.launcher
+    }
+
+    /// The account's live host, starting one (or replacing a crashed one) if needed.
+    pub async fn ensure(
         &self,
         account_key: &str,
-        binding: &SessionBinding,
-    ) -> Result<(), PoolError> {
-        let slot = self.slot(account_key);
-        let current = slot.lock.lock().await;
-        let instance = current
-            .as_ref()
-            .filter(|instance| self.launcher.is_alive(&instance.handle))
-            .filter(|instance| {
-                binding.control_channel_uri.as_deref() == Some(&instance.control_channel_uri)
-            })
-            .ok_or_else(|| {
-                PoolError::BindingMismatch("binding names a host that is not current".into())
-            })?;
-        self.launcher.write_binding(&instance.handle, binding).await
+    ) -> Result<Arc<HostInstance<L::Handle>>, PoolError> {
+        let slot = self.shared.slot(account_key);
+        let mut current = slot.lock.lock().await;
+        self.shared.ensure_current(account_key, &mut current).await
     }
 
     /// Attempt-bound reattach verified against the live host; a fresh supervisor connects to `binding`'s URI and publishes it only once the binding verifies.
@@ -242,17 +253,18 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             .control_channel_uri
             .as_deref()
             .ok_or(ReattachRefused::NotReconnectable)?;
-        let slot = self.slot(account_key);
+        let slot = self.shared.slot(account_key);
         let mut current = slot.lock.lock().await;
         let live = current
             .as_ref()
-            .filter(|instance| self.launcher.is_alive(&instance.handle))
+            .filter(|instance| self.shared.launcher.is_alive(&instance.handle))
             .cloned();
         let (instance, connected) = match live {
             Some(instance) if instance.control_channel_uri == uri => (instance, false),
             Some(_) => return Err(ReattachRefused::Mismatch),
             None => {
                 let handle = self
+                    .shared
                     .launcher
                     .connect(uri)
                     .await
@@ -265,6 +277,7 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             }
         };
         if self
+            .shared
             .durably_unbound(&instance.handle, binding)
             .await
             .map_err(|_| ReattachRefused::Mismatch)?
@@ -272,6 +285,7 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             return Err(ReattachRefused::Absent);
         }
         let answer = self
+            .shared
             .launcher
             .lookup(&instance.handle, binding)
             .await
@@ -286,7 +300,7 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
             // A dead host leaves the slot only once its stop proves exit; a dropped link to the same live host is just replaced.
             if let Some(old) = current.as_ref()
                 && old.control_channel_uri != instance.control_channel_uri
-                && let Err(error) = self.launcher.stop(&old.handle).await
+                && let Err(error) = self.shared.launcher.stop(&old.handle).await
             {
                 tracing::warn!(account_key, %error, "reattach waits for the slot's old host to exit");
                 return Err(ReattachRefused::Mismatch);
@@ -306,15 +320,16 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         binding: &SessionBinding,
         external_session_id: &str,
     ) -> Result<bool, PoolError> {
-        if self.durably_unbound(handle, binding).await? {
+        if self.shared.durably_unbound(handle, binding).await? {
             return Ok(true);
         }
-        match self.launcher.lookup(handle, binding).await? {
+        match self.shared.launcher.lookup(handle, binding).await? {
             HostLookup::Held(held)
                 if held.binding == *binding
                     && held.external_session_id.as_deref() == Some(external_session_id) =>
             {
-                self.launcher
+                self.shared
+                    .launcher
                     .remove_binding(handle, binding, &UnbindProof(()))
                     .await?;
                 Ok(true)
@@ -330,7 +345,7 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         binding: &SessionBinding,
         external_session_id: &str,
     ) -> Result<bool, PoolError> {
-        let slot = self.slot(account_key);
+        let slot = self.shared.slot(account_key);
         let current = slot.lock.lock().await;
         let Some(instance) = current.as_ref().filter(|instance| {
             binding.control_channel_uri.as_deref() == Some(&instance.control_channel_uri)
@@ -348,8 +363,9 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         session_bind_token: &str,
         external_session_id: &str,
     ) -> Result<bool, PoolError> {
-        let handle = self.launcher.connect(uri).await?;
+        let handle = self.shared.launcher.connect(uri).await?;
         let Some(stored) = self
+            .shared
             .launcher
             .stored_binding(&handle, session_bind_token)
             .await?
@@ -369,7 +385,7 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         account_key: &str,
         control_channel_uri: Option<&str>,
     ) -> Result<bool, PoolError> {
-        let Some(slot) = self.slots.lock().get(account_key).cloned() else {
+        let Some(slot) = self.shared.slots.lock().get(account_key).cloned() else {
             return Ok(false);
         };
         let mut current = slot.lock.lock().await;
@@ -378,7 +394,7 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         }) else {
             return Ok(false);
         };
-        self.launcher.stop(&instance.handle).await?;
+        self.shared.launcher.stop(&instance.handle).await?;
         *current = None;
         Ok(true)
     }
@@ -399,7 +415,12 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
     }
 
     pub fn restarts(&self, account_key: &str) -> u32 {
-        self.restarts.lock().get(account_key).copied().unwrap_or(0)
+        self.shared
+            .restarts
+            .lock()
+            .get(account_key)
+            .copied()
+            .unwrap_or(0)
     }
 }
 

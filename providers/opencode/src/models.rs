@@ -10,12 +10,13 @@ use akort_daemon_kernel::Io;
 use akort_daemon_kernel::provider_catalog::{AccountModels, DiscoveredModel};
 use akort_providers::cli_probe::{ended, warn_unlabelled};
 use akort_providers::listing::{Question, Served, ask_accounts};
+use akort_providers::pool::{LaunchSpec, PoolError};
 use akort_providers::probe::usable_model_text;
 use akort_providers::provider::{
     DiscoveryAccount, DiscoveryError, DiscoveryRequest, ModelCatalog, ModelListing,
 };
 use http::Method;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::home::{XDG_HOME_DIRS, ensure_xdg_home_dirs};
 use crate::{
@@ -195,7 +196,7 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
         models.push(DiscoveredModel {
             label: label.unwrap_or(&model_key).to_owned(),
             model_key,
-            efforts: Vec::new(),
+            efforts: efforts(row),
         });
     }
     if models.is_empty() && unusable > 0 {
@@ -213,6 +214,58 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
         )
     });
     Ok(Some(Served { models, problem }))
+}
+
+/// The `variants[].id` of a model row, in its order; one that could not be sent back is left out.
+fn efforts(row: &Value) -> Vec<String> {
+    let variants = row["variants"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut efforts: Vec<String> = Vec::new();
+    let mut unusable = 0_usize;
+    for variant in variants {
+        match variant["id"].as_str().filter(|id| usable_model_text(id)) {
+            Some(id) if efforts.iter().any(|known| known == id) => {}
+            Some(id) => efforts.push(id.to_owned()),
+            None => unusable += 1,
+        }
+    }
+    if unusable > 0 {
+        tracing::warn!(
+            code = "opencode_variant_without_id",
+            model = row["id"].as_str(),
+            unusable,
+            "opencode lists model variants without a usable id; they are not offered"
+        );
+    }
+    efforts
+}
+
+/// The model reference a session is to run with, the effort as its `variant`; `current` is what a resumed session has.
+pub(crate) fn session_model(
+    spec: &LaunchSpec,
+    current: &Value,
+) -> Result<Option<Value>, PoolError> {
+    let (provider, id) = match spec.model.as_deref() {
+        Some(model) => model
+            .split_once('/')
+            .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
+            .ok_or_else(|| {
+                PoolError::LaunchRefused(format!("opencode model {model:?} must be provider/model"))
+            })?,
+        None => match (current["providerID"].as_str(), current["id"].as_str()) {
+            (Some(provider), Some(id)) => (provider, id),
+            _ if spec.effort.is_some() => {
+                return Err(PoolError::LaunchRefused(
+                    "opencode takes a reasoning effort only together with a model".into(),
+                ));
+            }
+            _ => return Ok(None),
+        },
+    };
+    let mut model = json!({ "providerID": provider, "id": id });
+    if let Some(effort) = &spec.effort {
+        model["variant"] = json!(effort);
+    }
+    Ok(Some(model))
 }
 
 async fn ask(binary: PathBuf, home: PathBuf, timeout: Duration) -> Result<Served, String> {

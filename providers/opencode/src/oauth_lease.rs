@@ -1,19 +1,21 @@
 //! Single-owner durable OAuth refresh lease and atomic validated credential write-back for OpenCode.
 
+#[cfg(unix)]
+mod unix;
+
 use std::path::{Path, PathBuf};
 
 use akort_daemon_containment::process::Liveness;
-#[cfg(unix)]
-use akort_daemon_routing::routing::accounts::{LocalLoginOutcome, local_logins};
 use akort_providers::pool::PoolError;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::auth::LOGIN_FILE;
 use crate::host::read_own_file;
 use crate::{HostPid, ServeBackend, create_private_dir, digest_hex, write_durably};
+#[cfg(unix)]
+use unix::sync_rotated_oauth_to_account_home;
 
 const OAUTH_OWNERS_SUBDIR: &str = "oauth-owners";
 
@@ -21,8 +23,8 @@ static OAUTH_LEASE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteBackOutcome {
-    Applied,
-    SkippedChangedOrUnchanged,
+    /// The account has every token it could be given; a skipped one is logged where it was skipped.
+    Settled,
     DeferredReloginActive,
 }
 
@@ -116,7 +118,7 @@ impl OAuthLeaseTable {
         let current = self.read_record(key)?;
         if current.as_ref().map(|r| r.lease_id.as_str()) != Some(lease.lease_id.as_str()) {
             tracing::warn!(code = "opencode_oauth_writeback_lease_lost", slot = %lease.slot, lease_id = %lease.lease_id, "skipping OAuth write-back because lease ownership was lost");
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
+            return Ok(WriteBackOutcome::Settled);
         }
         let outcome = sync_rotated_oauth_to_account_home(
             &lease.runtime_home,
@@ -320,199 +322,13 @@ pub(crate) fn auth_has_oauth(bytes: &[u8]) -> bool {
     })
 }
 
-struct OAuthFields<'a> {
-    expires: f64,
-    account_id: Option<&'a str>,
-    enterprise_url: Option<&'a str>,
-}
-
-fn parse_valid_oauth<'a>(value: &'a Value) -> Option<OAuthFields<'a>> {
-    let obj = value.as_object()?;
-    if obj.get("type").and_then(Value::as_str)? != "oauth" {
-        return None;
-    }
-    let access = obj.get("access").and_then(Value::as_str)?;
-    let refresh = obj.get("refresh").and_then(Value::as_str)?;
-    let expires = obj
-        .get("expires")
-        .and_then(Value::as_f64)
-        .filter(|e| e.is_finite())?;
-    if access.trim().is_empty() || refresh.trim().is_empty() {
-        return None;
-    }
-    let opt_str = |key: &str| -> Option<Option<&'a str>> {
-        match obj.get(key) {
-            None | Some(Value::Null) => Some(None),
-            Some(Value::String(s)) => Some(Some(s.as_str())),
-            Some(_) => None,
-        }
-    };
-    Some(OAuthFields {
-        expires,
-        account_id: opt_str("accountId")?,
-        enterprise_url: opt_str("enterpriseUrl")?,
-    })
-}
-
-fn identity_matches(existing: &OAuthFields<'_>, candidate: &OAuthFields<'_>) -> bool {
-    existing.account_id == candidate.account_id
-        && existing.enterprise_url == candidate.enterprise_url
-}
-
-fn pick_best_candidate<'a>(
-    existing: &OAuthFields<'_>,
-    db_cand: Option<&'a Value>,
-    json_cand: Option<&'a Value>,
-) -> Option<&'a Value> {
-    let qualify = |val: &'a Value| {
-        let f = parse_valid_oauth(val)?;
-        (f.expires > existing.expires && identity_matches(existing, &f)).then_some((val, f.expires))
-    };
-    match (db_cand.and_then(qualify), json_cand.and_then(qualify)) {
-        (Some((db_val, db_exp)), Some((json_val, json_exp))) => {
-            Some(if db_exp >= json_exp { db_val } else { json_val })
-        }
-        (Some((val, _)), None) | (None, Some((val, _))) => Some(val),
-        (None, None) => None,
-    }
-}
-
-/// Revision-pinned write-back of strictly fresher OAuth entries from `owner_runtime_home` to `account_home`.
+#[cfg(not(unix))]
 fn sync_rotated_oauth_to_account_home(
-    owner_runtime_home: &Path,
-    account_home: &Path,
-    expected_account_auth_sha256: &[u8; 32],
+    _: &Path,
+    _: &Path,
+    _: &[u8; 32],
 ) -> Result<WriteBackOutcome, PoolError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (
-            owner_runtime_home,
-            account_home,
-            expected_account_auth_sha256,
-        );
-        return Err(PoolError::LaunchRefused(
-            "opencode: OAuth write-back requires Unix pinned directory enforcement".into(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use crate::home::{
-            MAX_AUTH_FILE_BYTES, OPENCODE_DATA_COMPONENTS, open_account_opencode_dir,
-            read_account_auth_at, read_db_credentials_at,
-        };
-        use akort_providers::private_dir::{
-            open_pinned_private_dir, read_private_file_at, stage_private_file_at,
-        };
-        use rustix::fs::{Mode, fchmod};
-        use std::os::fd::AsFd;
-
-        let Some(acct_fd) = open_account_opencode_dir(account_home)? else {
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-        };
-        let Some(current_bytes) = read_account_auth_at(acct_fd.as_fd())? else {
-            tracing::warn!(
-                code = "opencode_oauth_writeback_skipped_changed",
-                "skipping OAuth write-back because account auth credentials disappeared"
-            );
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-        };
-        if sha256_bytes(&current_bytes) != *expected_account_auth_sha256 {
-            tracing::warn!(
-                code = "opencode_oauth_writeback_skipped_changed",
-                "skipping OAuth write-back because account auth.json changed since lease acquisition"
-            );
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-        }
-        let Ok(mut acct_map) = serde_json::from_slice::<Map<String, Value>>(&current_bytes) else {
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-        };
-        let rt_fd = match open_pinned_private_dir(
-            owner_runtime_home,
-            &OPENCODE_DATA_COMPONENTS,
-            false,
-        ) {
-            Ok(Some(fd)) => fd,
-            Ok(None) => return Ok(WriteBackOutcome::SkippedChangedOrUnchanged),
-            Err(err) => {
-                tracing::warn!(code = "opencode_oauth_sync_back_skipped", reason = %err, "skipping OAuth sync-back from unverified runtime home");
-                return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-            }
-        };
-        let db_creds = read_db_credentials_at(rt_fd.as_fd())
-            .inspect_err(|err| tracing::warn!(code = "opencode_oauth_sync_back_db_skipped", reason = %err, "skipping runtime opencode.db during OAuth sync-back"))
-            .ok()
-            .flatten();
-        let json_creds = read_private_file_at(rt_fd.as_fd(), LOGIN_FILE, MAX_AUTH_FILE_BYTES)
-            .inspect_err(|err| tracing::warn!(code = "opencode_oauth_sync_back_json_skipped", reason = %err, "skipping runtime auth.json during OAuth sync-back"))
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok());
-        let mut updated = false;
-        for (pid, existing_val) in acct_map.iter_mut() {
-            let Some(existing) = parse_valid_oauth(existing_val) else {
-                continue;
-            };
-            if let Some(winner) = pick_best_candidate(
-                &existing,
-                db_creds.as_ref().and_then(|m| m.get(pid)),
-                json_creds.as_ref().and_then(|m| m.get(pid)),
-            ) {
-                *existing_val = winner.clone();
-                updated = true;
-            }
-        }
-        if !updated {
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-        }
-        let bytes = serde_json::to_vec(&Value::Object(acct_map))
-            .map_err(|e| PoolError::Launch(format!("opencode: encoding synced auth: {e}")))?;
-        let staged = stage_private_file_at(acct_fd.as_fd(), LOGIN_FILE, &bytes)?;
-        let canon_acct = std::fs::canonicalize(account_home).ok();
-
-        // Publish critical section: serialized against relogin start/end in `local_logins()`.
-        let logins = local_logins().0.lock();
-        let relogin_active = logins.statuses.values().any(|status| {
-            status.outcome == LocalLoginOutcome::Running
-                && same_account_home(account_home, canon_acct.as_deref(), &status.isolated_home)
-        });
-        if relogin_active {
-            drop(logins);
-            drop(staged);
-            tracing::warn!(
-                code = "opencode_oauth_writeback_skipped_relogin_active",
-                "deferring OAuth write-back because a local relogin is active for this account"
-            );
-            return Ok(WriteBackOutcome::DeferredReloginActive);
-        }
-        let latest = read_account_auth_at(acct_fd.as_fd())?;
-        if latest.as_deref().map(sha256_bytes) != Some(*expected_account_auth_sha256) {
-            drop(logins);
-            drop(staged);
-            tracing::warn!(
-                code = "opencode_oauth_writeback_skipped_changed",
-                "skipping OAuth write-back because account auth.json changed before publish"
-            );
-            return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
-        }
-        fchmod(acct_fd.as_fd(), Mode::RWXU).map_err(|e| {
-            PoolError::Launch(format!("opencode: chmod account opencode dir 0700: {e}"))
-        })?;
-        staged.publish()?;
-        drop(logins);
-        Ok(WriteBackOutcome::Applied)
-    }
-}
-
-#[cfg(unix)]
-fn same_account_home(acct: &Path, canon_acct: Option<&Path>, candidate: &Path) -> bool {
-    if candidate.as_os_str().is_empty() {
-        return false;
-    }
-    if acct == candidate {
-        return true;
-    }
-    match (canon_acct, std::fs::canonicalize(candidate).ok()) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    Err(PoolError::LaunchRefused(
+        "opencode: OAuth write-back requires Unix pinned directory enforcement".into(),
+    ))
 }

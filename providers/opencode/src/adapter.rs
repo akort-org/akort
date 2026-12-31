@@ -1,3 +1,4 @@
+use super::models::session_model;
 use super::*;
 
 pub(super) async fn pump_events(
@@ -29,19 +30,6 @@ pub(super) fn launch_directory(spec: &LaunchSpec) -> Result<String, PoolError> {
         .to_str()
         .map(str::to_owned)
         .ok_or_else(|| PoolError::LaunchRefused("session directory is not UTF-8".into()))
-}
-
-fn model_ref(spec: &LaunchSpec) -> Result<Option<Value>, PoolError> {
-    let Some(model) = spec.model.as_deref() else {
-        return Ok(None);
-    };
-    let (provider, id) = model
-        .split_once('/')
-        .filter(|(provider, id)| !provider.is_empty() && !id.is_empty())
-        .ok_or_else(|| {
-            PoolError::LaunchRefused(format!("opencode model {model:?} must be provider/model"))
-        })?;
-    Ok(Some(json!({ "providerID": provider, "id": id })))
 }
 
 /// The committed transcript a replacement session never saw, as a preamble to the turn text.
@@ -82,9 +70,10 @@ impl RuntimeAdapter for OpenCodeServe {
         spec: &'a LaunchSpec,
     ) -> Io<'a, Result<Prepared, PoolError>> {
         Box::pin(async move {
+            self.retire_leftovers(&key.account_key).await;
             let slot_lock = self.slot_lock(&self.host_slot(key));
             let _guard = slot_lock.lock().await;
-            let instance = self.ensure_host(key, spec).await?;
+            let instance = self.host_for_launch(key, spec).await?;
             Ok(Prepared {
                 control_channel_uri: Some(instance.control_channel_uri.clone()),
             })
@@ -98,41 +87,53 @@ impl RuntimeAdapter for OpenCodeServe {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
-            let directory = launch_directory(spec)?;
-            let model = model_ref(spec)?;
-            let mcp = self.mcp_server(key, spec)?;
-            let instance = self.bound_host(key, spec, binding).await?;
-            instance.handle.admits(&directory)?;
-            self.ensure_stream(&instance).await?;
-            if let Some(server) = &mcp {
-                instance.handle.register_mcp(&directory, server).await?;
-            }
-            let mut body = json!({
-                "id": session_id_for(binding),
-                "title": session_title(&key.agent_id, binding),
-                "metadata": { "akort": akort_tag(&key.agent_id, binding) },
-                "location": { "directory": directory },
-            });
-            if let Some(model) = model {
-                body["model"] = model;
-            }
-            let created = instance
-                .handle
-                .call(Method::POST, "/api/session", Some(&body))
-                .await?
-                .launch_ok("create session")?;
-            let session = &created["data"];
-            if !tag_matches(session, binding) {
-                return Err(PoolError::BindingMismatch(
-                    "host returned a session not tagged with this binding".into(),
-                ));
-            }
-            let external_session_id = session["id"]
-                .as_str()
-                .ok_or_else(|| PoolError::Launch("created session has no id".into()))?;
-            let launch = self.register(key, binding, instance, external_session_id);
-            binding.check(RuntimeClass::Multiplexed, &launch)?;
-            Ok(launch)
+            let launched = async {
+                let directory = launch_directory(spec)?;
+                let model = session_model(spec, &Value::Null)?;
+                let mcp = self.mcp_server(key, spec)?;
+                let instance = self.bound_host(key, spec, binding).await?;
+                instance.handle.admits(&directory)?;
+                self.launcher()
+                    .record_effort(&instance.handle, binding, spec.effort.as_deref())?;
+                self.ensure_stream(&instance).await?;
+                if let Some(server) = &mcp {
+                    instance.handle.register_mcp(&directory, server).await?;
+                }
+                let mut body = json!({
+                    "id": session_id_for(binding),
+                    "title": session_title(&key.agent_id, binding),
+                    "metadata": { "akort": akort_tag(&key.agent_id, binding) },
+                    "location": { "directory": directory },
+                });
+                if let Some(model) = model {
+                    body["model"] = model;
+                }
+                let created = instance
+                    .handle
+                    .call(Method::POST, "/api/session", Some(&body))
+                    .await?
+                    .launch_ok("create session")?;
+                let session = &created["data"];
+                if !tag_matches(session, binding) {
+                    return Err(PoolError::BindingMismatch(
+                        "host returned a session not tagged with this binding".into(),
+                    ));
+                }
+                let external_session_id = session["id"]
+                    .as_str()
+                    .ok_or_else(|| PoolError::Launch("created session has no id".into()))?;
+                let launch = self.register(
+                    key,
+                    binding,
+                    instance,
+                    external_session_id,
+                    Permissions::opened(),
+                );
+                binding.check(RuntimeClass::Multiplexed, &launch)?;
+                Ok(launch)
+            };
+            let launched = launched.await;
+            self.settle_launch(key, binding, launched).await
         })
     }
 
@@ -144,43 +145,67 @@ impl RuntimeAdapter for OpenCodeServe {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
-            let directory = launch_directory(spec)?;
-            let mcp = self.mcp_server(key, spec)?;
-            let instance = self.bound_host(key, spec, binding).await?;
-            instance.handle.admits(&directory)?;
-            self.ensure_stream(&instance).await?;
-            let host = &instance.handle;
-            if let Some(server) = &mcp {
-                host.register_mcp(&directory, server).await?;
-            }
-            let mut session = host.session(external_session_id).await?.ok_or_else(|| {
-                PoolError::LaunchRefused(format!("host has no session {external_session_id}"))
-            })?;
-            if session["location"]["directory"] != directory.as_str() {
-                return Err(PoolError::LaunchRefused(format!(
-                    "session {external_session_id} lives in {} not {directory}",
-                    session["location"]["directory"]
-                )));
-            }
-            let mut metadata = match session["metadata"].take() {
-                Value::Object(map) => map,
-                _ => serde_json::Map::new(),
+            let launched = async {
+                let directory = launch_directory(spec)?;
+                let mcp = self.mcp_server(key, spec)?;
+                let instance = self.bound_host(key, spec, binding).await?;
+                instance.handle.admits(&directory)?;
+                self.ensure_stream(&instance).await?;
+                let host = &instance.handle;
+                if let Some(server) = &mcp {
+                    host.register_mcp(&directory, server).await?;
+                }
+                let mut session = host.session(external_session_id).await?.ok_or_else(|| {
+                    PoolError::LaunchRefused(format!("host has no session {external_session_id}"))
+                })?;
+                if session["location"]["directory"] != directory.as_str() {
+                    return Err(PoolError::LaunchRefused(format!(
+                        "session {external_session_id} lives in {} not {directory}",
+                        session["location"]["directory"]
+                    )));
+                }
+                let model = session_model(spec, &session["model"])?;
+                self.launcher()
+                    .record_effort(host, binding, spec.effort.as_deref())?;
+                if let Some(model) = model.filter(|model| *model != session["model"]) {
+                    host.call(
+                        Method::POST,
+                        &format!("/api/session/{external_session_id}/model"),
+                        Some(&json!({ "model": model })),
+                    )
+                    .await?
+                    .launch_ok("set session model")?;
+                }
+                let mut metadata = match session["metadata"].take() {
+                    Value::Object(map) => map,
+                    _ => serde_json::Map::new(),
+                };
+                metadata.insert("akort".into(), akort_tag(&key.agent_id, binding));
+                let patch = json!({
+                    "title": session_title(&key.agent_id, binding),
+                    "metadata": metadata,
+                });
+                host.call(
+                    Method::PATCH,
+                    &format!("/api/session/{external_session_id}"),
+                    Some(&patch),
+                )
+                .await?
+                .launch_ok("tag session")?;
+                let launch = self.register(
+                    key,
+                    binding,
+                    instance,
+                    external_session_id,
+                    Permissions::opened(),
+                );
+                let slot = self.slot(external_session_id)?;
+                self.shared.reconcile(external_session_id, &slot);
+                binding.check(RuntimeClass::Multiplexed, &launch)?;
+                Ok(launch)
             };
-            metadata.insert("akort".into(), akort_tag(&key.agent_id, binding));
-            let patch = json!({
-                "title": session_title(&key.agent_id, binding),
-                "metadata": metadata,
-            });
-            host.call(
-                Method::PATCH,
-                &format!("/api/session/{external_session_id}"),
-                Some(&patch),
-            )
-            .await?
-            .launch_ok("tag session")?;
-            let launch = self.register(key, binding, instance, external_session_id);
-            binding.check(RuntimeClass::Multiplexed, &launch)?;
-            Ok(launch)
+            let launched = launched.await;
+            self.settle_launch(key, binding, launched).await
         })
     }
 
@@ -202,13 +227,34 @@ impl RuntimeAdapter for OpenCodeServe {
                 if !launcher.owned_by(uri, &key.account_key, agent_id) {
                     return Err(ReattachRefused::Mismatch);
                 }
+                // A host that was stopped since no longer answers, but its records still do.
+                if launcher.recorded_host(uri).is_ok_and(|(dir, _)| {
+                    launcher.recorded_unbind(&dir, |held| {
+                        SessionBinding::from(held.clone()) == *binding
+                    })
+                }) {
+                    return Err(ReattachRefused::Absent);
+                }
                 launcher.verify_reattach_homes(uri, key)?;
             }
             let target = self.supervisor.reattach(&slot, binding).await?;
+            let session_id = &target.external_session_id;
+            self.verify_effort(&target.instance.handle, binding, session_id)
+                .await?;
             self.ensure_stream(&target.instance)
                 .await
                 .map_err(|_| ReattachRefused::Mismatch)?;
-            let launch = self.register(key, binding, target.instance, &target.external_session_id);
+            let launch = self.register(
+                key,
+                binding,
+                target.instance,
+                session_id,
+                Permissions::reattached(),
+            );
+            let slot = self
+                .slot(session_id)
+                .map_err(|_| ReattachRefused::Mismatch)?;
+            self.shared.reconcile(session_id, &slot);
             Ok(Reattached {
                 launch,
                 session_gen: binding.session_gen,
@@ -216,7 +262,7 @@ impl RuntimeAdapter for OpenCodeServe {
         })
     }
 
-    /// Unbinds the session and interrupts its turn; stops and releases an OAuth-leased host when its last session ends.
+    /// Unbinds the session and interrupts its turn; a host that served only this agent, or holds an OAuth lease, stops with its last session.
     fn terminate<'a>(
         &'a self,
         launch: &'a SessionLaunch,
@@ -229,45 +275,7 @@ impl RuntimeAdapter for OpenCodeServe {
                 .get(&launch.external_session_id)
                 .cloned();
             let Some(slot) = maybe_slot else {
-                let meta = launch
-                    .control_channel_uri
-                    .as_deref()
-                    .and_then(|uri| {
-                        parse_host_uri(uri)
-                            .map(|(endpoint, instance_id)| (uri, endpoint, instance_id))
-                    })
-                    .and_then(|(uri, endpoint, instance_id)| {
-                        let dir = self.launcher().config.state_dir.join(&instance_id);
-                        read_record(&dir)
-                            .ok()
-                            .filter(|record| record.control_channel_uri == uri)
-                            .map(|record| {
-                                let host_slot = self.host_slot_for_record(&record);
-                                DetachedHost {
-                                    uri,
-                                    endpoint,
-                                    instance_id,
-                                    dir,
-                                    record,
-                                    host_slot,
-                                }
-                            })
-                    });
-                let slot_lock = meta.as_ref().map(|host| self.slot_lock(&host.host_slot));
-                let _guard = match &slot_lock {
-                    Some(lock) => Some(lock.lock().await),
-                    None => None,
-                };
-                if let Some(host) = &meta
-                    && let Some(outcome) = self.try_terminate_exited_detached(host, launch).await?
-                {
-                    return Ok(outcome);
-                }
-                let outcome = terminate_detached(&self.supervisor, launch, "opencode").await?;
-                if let Some(host) = meta {
-                    self.release_detached_oauth_host(&host).await?;
-                }
-                return Ok(outcome);
+                return self.terminate_unattached(launch).await;
             };
             let slot_lock = self.slot_lock(&slot.host_slot);
             let _guard = slot_lock.lock().await;
@@ -288,28 +296,25 @@ impl RuntimeAdapter for OpenCodeServe {
                     slot.binding.session_bind_token
                 )));
             }
-            let has_other_sessions = self.shared.sessions.lock().iter().any(|(id, other)| {
-                id != &launch.external_session_id && Arc::ptr_eq(&other.host, &slot.host)
-            });
-            let release_oauth_host = slot.host.handle.oauth_lease.is_some()
-                && !has_other_sessions
-                && !self.launcher().has_active_bindings(&slot.host.handle.dir)?;
-            if release_oauth_host {
-                if !self
-                    .supervisor
-                    .remove_if_uri(&slot.host_slot, &slot.host.control_channel_uri)
-                    .await?
-                {
-                    self.launcher().stop(&slot.host.handle).await?;
-                }
-                self.drop_stream(&slot.host.control_channel_uri);
-            }
             self.shared
                 .sessions
                 .lock()
                 .remove(&launch.external_session_id);
-            Ok(TerminateOutcome::NotRunning)
+            slot.permissions.retire();
+            let (uri, oauth) = (
+                &slot.host.control_channel_uri,
+                slot.host.handle.oauth_lease.is_some(),
+            );
+            Ok(self.after_unbind(&slot.host_slot, uri, oauth).await)
         })
+    }
+
+    fn attachments_readable(&self, launch: &SessionLaunch) -> Result<(), String> {
+        self.launcher().attachments_visible_to(launch)
+    }
+
+    fn launched_account(&self, launch: &SessionLaunch) -> Option<AccountStamp> {
+        self.launcher().account_of(launch)
     }
 
     fn deliver_turn<'a>(
@@ -351,6 +356,9 @@ impl RuntimeAdapter for OpenCodeServe {
             }
             let delivered = async {
                 self.ensure_stream(&slot.host).await?;
+                if slot.permissions.decide() {
+                    self.shared.reconcile(session_id, &slot);
+                }
                 let text = match &turn.replay {
                     Some(replay) => format!("{}{}", replay_preamble(replay), turn.text),
                     None => turn.text.clone(),
@@ -593,6 +601,7 @@ impl RuntimeAdapter for OpenCodeServe {
                     {
                         self.shared.report(&slot.agent_id, effect).await;
                     }
+                    self.shared.reconcile(session_id, &slot);
                     Ok(())
                 }
                 Err(error) => {

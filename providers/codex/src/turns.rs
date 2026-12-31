@@ -76,11 +76,14 @@ pub(super) async fn deliver(
             )));
         }
     }
-    let params = json!({
+    let mut params = json!({
         "threadId": session.core.thread_id,
         "input": turn_input(&turn),
         "clientUserMessageId": intent_key,
     });
+    if let Some(effort) = &session.effort {
+        params["effort"] = json!(effort);
+    }
     let started = session
         .instance
         .handle
@@ -146,24 +149,31 @@ pub(super) async fn deliver(
             },
         );
         // A session that closed meanwhile cannot claim the turn; it stays open until its outcome is proven.
-        session
-            .events
-            .control(Inbound::Claim(turn_id, turn.attempt.clone()));
+        session.events.control(Inbound::Claim(
+            turn_id,
+            turn.attempt.clone(),
+            ClaimOrigin::Delivered,
+        ));
     }
     Ok(accepted)
 }
 
 pub(super) struct LiveTurn {
     pub(super) attempt: TurnAttempt,
+    pub(super) origin: ClaimOrigin,
+    /// Tool calls seen this turn by item id, and whether their result was reported.
+    pub(super) tools: HashMap<String, bool>,
     pub(super) usage: Option<Value>,
     /// Sum of every model call's `last` breakdown this turn.
     pub(super) calls: CallUsage,
 }
 
 impl LiveTurn {
-    fn new(attempt: TurnAttempt) -> Self {
+    fn new(attempt: TurnAttempt, origin: ClaimOrigin) -> Self {
         Self {
             attempt,
+            origin,
+            tools: HashMap::new(),
             usage: None,
             calls: CallUsage::default(),
         }
@@ -202,8 +212,8 @@ pub(super) async fn pump(
     let mut orphan_bytes = 0usize;
     while let Some(message) = inbound.recv().await {
         match message {
-            Inbound::Claim(turn_id, attempt) => {
-                turns.insert(turn_id.clone(), LiveTurn::new(attempt));
+            Inbound::Claim(turn_id, attempt, origin) => {
+                turns.insert(turn_id.clone(), LiveTurn::new(attempt, origin));
                 let (held, kept): (VecDeque<_>, VecDeque<_>) =
                     orphans.drain(..).partition(|(id, ..)| *id == turn_id);
                 orphans = kept;
@@ -237,8 +247,8 @@ pub(super) async fn pump(
                 core.book.lock().closed = Some(reason.clone());
                 inbound.close();
                 while let Some(late) = inbound.try_recv() {
-                    if let Inbound::Claim(turn_id, attempt) = late {
-                        turns.insert(turn_id, LiveTurn::new(attempt));
+                    if let Inbound::Claim(turn_id, attempt, origin) = late {
+                        turns.insert(turn_id, LiveTurn::new(attempt, origin));
                     }
                 }
                 // A closed stream says nothing about the turn: only a host seen exiting ends it.

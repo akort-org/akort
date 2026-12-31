@@ -11,19 +11,9 @@ use akort_providers::pool::{
 };
 use akort_providers::provider::Lifecycle;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::host_files::{self, BINDINGS_FILE, HOST_FILE, HostFolder, HostRoot, write_durably};
 use crate::{BindingRecord, HostRecord, session_slot, shared_slot};
-
-/// A retired record is marked, not deleted, so a retirement cut off by a crash can be repeated.
-#[derive(Serialize, Deserialize)]
-struct OldBinding {
-    #[serde(flatten)]
-    record: BindingRecord,
-    #[serde(default)]
-    retired: bool,
-}
 
 pub(crate) struct AbandonedHosts {
     /// Only a root whose hosts no runtime uses: both sides would rewrite the same binding file.
@@ -52,6 +42,7 @@ impl AbandonedHosts {
             .filter(|folder| own.contains(&folder.slot))
     }
 
+    /// Marks the binding `unbound`, as the runtime does, so a retirement cut off by a crash can be repeated.
     async fn retire(
         &self,
         host: &dyn ProcessHost,
@@ -73,12 +64,12 @@ impl AbandonedHosts {
         let process: HostRecord = read(&dir.join(HOST_FILE))?
             .ok_or_else(|| PoolError::Unverified("antigravity: the host has no record".into()))?;
         let bindings_path = dir.join(BINDINGS_FILE);
-        let mut bindings: Vec<OldBinding> = read(&bindings_path)?.unwrap_or_default();
+        let mut bindings: Vec<BindingRecord> = read(&bindings_path)?.unwrap_or_default();
         let held = bindings
             .iter_mut()
-            .find(|held| held.record.session_bind_token == binding.session_bind_token);
+            .find(|held| held.session_bind_token == binding.session_bind_token);
         if let Some(held) = &held {
-            let stored = held.record.host_binding();
+            let stored = held.host_binding();
             if stored.binding != *binding {
                 return Err(mismatch("the stored binding differs"));
             }
@@ -102,13 +93,13 @@ impl AbandonedHosts {
         let held = held.ok_or_else(|| {
             PoolError::Unverified("antigravity: the live host has no record of the binding".into())
         })?;
-        if !std::mem::replace(&mut held.retired, true) {
+        if !std::mem::replace(&mut held.unbound, true) {
             let bytes = serde_json::to_vec(&bindings)
                 .map_err(|error| PoolError::Launch(format!("antigravity: bindings: {error}")))?;
             write_durably(&bindings_path, &bytes)
                 .map_err(|error| PoolError::Launch(format!("antigravity: bindings: {error}")))?;
         }
-        if bindings.iter().any(|held| !held.retired) {
+        if bindings.iter().any(|held| !held.unbound) {
             return Ok(TerminateOutcome::Unbound);
         }
         stop(host, process, binding, self.grace).await

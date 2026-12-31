@@ -43,19 +43,7 @@ pub(super) async fn run_supervisor(
     let shim_pid = std::process::id();
     let mut state = RingState::new(args.ring_bytes);
 
-    let (mut stdin_tx, mut stdin_res_rx, mut stdin_closed) = if args.stdio == StdioMode::Pipe {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<StdinCommand>();
-        let (res_tx, res_rx) = mpsc::unbounded_channel::<StdinResult>();
-        if let Some(child_stdin) = child.stdin.take() {
-            spawn_stdin_worker(child_stdin, cmd_rx, res_tx);
-            (Some(cmd_tx), res_rx, false)
-        } else {
-            (None, res_rx, true)
-        }
-    } else {
-        let (_res_tx, res_rx) = mpsc::unbounded_channel::<StdinResult>();
-        (None, res_rx, true)
-    };
+    let (mut stdin, mut stdin_res_rx) = StdinPort::open(child.stdin.take(), args.stdio);
 
     let mut stdout_reader = child.stdout.take().map(LineReader::new);
     let mut stderr_reader = child.stderr.take().map(LineReader::new);
@@ -210,6 +198,7 @@ pub(super) async fn run_supervisor(
                                 stream,
                                 client_event_tx.clone(),
                             );
+                            // No await from here to `attached`: a write result is in this Welcome or sent after it.
                             client.send(ShimFrame::Welcome {
                                 version: PROTOCOL_VERSION,
                                 mode: args.stdio,
@@ -219,7 +208,9 @@ pub(super) async fn run_supervisor(
                                 label: args.label.clone(),
                                 acked_seq: state.acked_seq,
                                 next_seq: state.next_seq,
-                                stdin_tags: state.stdin_tags.iter().cloned().collect(),
+                                stdin_tags: stdin.written(),
+                                stdin_queued: stdin.queued(),
+                                stdin_failed: stdin.failed(),
                                 exited: state.exited,
                             });
                             for frame in &state.ring {
@@ -277,50 +268,14 @@ pub(super) async fn run_supervisor(
                                 }
                             }
                             ClientFrame::Stdin { tag, bytes } => {
-                                if state.has_stdin_tag(&tag) {
-                                    if let Some(client) = attached.as_ref() {
-                                        client.send(ShimFrame::StdinAck {
-                                            tag,
-                                            duplicate: true,
-                                        });
-                                    }
-                                } else if stdin_closed || stdin_tx.is_none() {
-                                    let reason = if args.stdio == StdioMode::Inherit {
-                                        "stdin not piped in inherit mode"
-                                    } else {
-                                        STDIN_CLOSED
-                                    };
-                                    if let Some(client) = attached.as_ref() {
-                                        client.send(ShimFrame::StdinError {
-                                            tag,
-                                            reason: reason.to_string(),
-                                        });
-                                    }
-                                } else if let Some(tx) = stdin_tx.as_ref() {
-                                    state.record_stdin_tag(tag.clone());
-                                    if tx
-                                        .send(StdinCommand::Write {
-                                            client_id,
-                                            tag: tag.clone(),
-                                            bytes,
-                                        })
-                                        .is_err()
-                                    {
-                                        stdin_closed = true;
-                                        stdin_tx = None;
-                                        state.remove_stdin_tag(&tag);
-                                        if let Some(client) = attached.as_ref() {
-                                            client.send(ShimFrame::StdinError {
-                                                tag,
-                                                reason: STDIN_CLOSED.to_string(),
-                                            });
-                                        }
-                                    }
+                                if let Some(answer) = stdin.accept(tag, bytes)
+                                    && let Some(client) = attached.as_ref()
+                                {
+                                    client.send(answer);
                                 }
                             }
                             ClientFrame::CloseStdin => {
-                                stdin_closed = true;
-                                stdin_tx = None;
+                                stdin.close();
                             }
                             ClientFrame::Signal { kind } => {
                                 if child_exit_status.is_none()
@@ -364,30 +319,15 @@ pub(super) async fn run_supervisor(
             }
 
             Some(res) = stdin_res_rx.recv() => {
-                match res {
-                    StdinResult::Written { client_id, tag } => {
-                        if let Some(client) = attached.as_ref()
-                            && client.id == client_id
-                        {
-                            client.send(ShimFrame::StdinAck {
-                                tag,
-                                duplicate: false,
-                            });
-                        }
-                    }
-                    StdinResult::Failed {
-                        client_id,
-                        tag,
-                        reason,
-                    } => {
-                        stdin_closed = true;
-                        stdin_tx = None;
-                        state.remove_stdin_tag(&tag);
-                        if let Some(client) = attached.as_ref()
-                            && client.id == client_id
-                        {
-                            client.send(ShimFrame::StdinError { tag, reason });
-                        }
+                if let Err(reason) = &res.outcome {
+                    logger.log(&format!(
+                        "code=stdin_write_failed tag={:?} reason={reason:?}: input is closed",
+                        res.tag
+                    ));
+                }
+                for answer in stdin.finish(res) {
+                    if let Some(client) = attached.as_ref() {
+                        client.send(answer);
                     }
                 }
             }
@@ -443,8 +383,7 @@ pub(super) async fn run_supervisor(
                     },
                 };
                 child_exit_status = Some(exit);
-                stdin_closed = true;
-                stdin_tx = None;
+                stdin.close();
 
                 if args.stdio == StdioMode::Inherit {
                     socket_guard.unlink_now();

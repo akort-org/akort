@@ -499,7 +499,8 @@ async fn a_contained_host_serves_sessions_and_the_agents_mcp_over_its_control_so
     assert_working_exchange(result);
 
     let slot = format!("acct\u{0}{AGENT}");
-    assert_eq!(inner.supervisor().remove(&slot).await, Ok(true));
+    // Terminating its only session already stopped the host.
+    assert_eq!(inner.supervisor().remove(&slot).await, Ok(false));
     rig.finish().await;
 }
 
