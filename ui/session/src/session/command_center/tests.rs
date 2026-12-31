@@ -19,6 +19,7 @@ use crate::session::{
 use crate::test_support::{test_runtime, test_session};
 use crate::v1;
 
+mod gone;
 mod jumps;
 
 #[derive(Default)]

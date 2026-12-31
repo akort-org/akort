@@ -97,7 +97,7 @@ impl AkortStore {
         let store = self.clone();
         let recovery_id = recovery_id.to_owned();
         Box::pin(async move {
-            let batches = store.list_recovery_batches().await?;
+            let batches = store.list_recovery_batches(Some(&recovery_id)).await?;
             if !batches.rows.iter().any(|b| b.recovery_id == recovery_id) {
                 return Err(if batches.complete {
                     ClientError::NotFound(format!("recovery {recovery_id}"))
@@ -137,8 +137,11 @@ impl AkortStore {
         })
     }
 
-    /// Every page, because the host has no call for one batch.
-    async fn list_recovery_batches(&self) -> Result<PagedList<v1::RecoveryBatch>, ClientError> {
+    /// Every page, or those up to the batch `wanted`, because the host has no call for one batch.
+    async fn list_recovery_batches(
+        &self,
+        wanted: Option<&str>,
+    ) -> Result<PagedList<v1::RecoveryBatch>, ClientError> {
         let client = &self.inner.client;
         collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
             let window = v1::Window {
@@ -148,7 +151,11 @@ impl AkortStore {
             let call = client.list_recovery_batches(v1::ListRecoveryBatchesRequest {
                 window: with_page(Some(window), token, size),
             });
-            async move { call.await.map(|r| (r.rows, r.page)) }
+            async move {
+                let page = call.await?;
+                let is_found = page.rows.iter().any(|b| Some(&*b.recovery_id) == wanted);
+                Ok((page.rows, page.page.filter(|_| !is_found)))
+            }
         })
         .await
     }
@@ -157,7 +164,7 @@ impl AkortStore {
     pub fn refresh_recovery(&self) -> Rpc<()> {
         let store = self.clone();
         Box::pin(async move {
-            let batches = store.list_recovery_batches().await?;
+            let batches = store.list_recovery_batches(None).await?;
             if !batches.complete {
                 let rows = batches.rows.len();
                 tracing::warn!(rows, "the list of recovery batches never ended");

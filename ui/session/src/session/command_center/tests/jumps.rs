@@ -12,16 +12,16 @@ use crate::command_center::Jump;
 use crate::session::{DesktopSession, PanelTab};
 use crate::test_support::test_session;
 
-const WANTED: &str = "agent-wanted";
+pub(super) const WANTED: &str = "agent-wanted";
 
-fn jump_to(mission_id: &str) -> Jump {
+pub(super) fn jump_to(mission_id: &str) -> Jump {
     Jump::Agent {
         mission_id: mission_id.to_owned(),
         agent_id: WANTED.to_owned(),
     }
 }
 
-fn set_tree(next: &mut StoreSnapshot, generation: u64, phase: InterestPhase) {
+pub(super) fn set_tree(next: &mut StoreSnapshot, generation: u64, phase: InterestPhase) {
     let interests = Arc::make_mut(&mut next.interests);
     interests.retain(|i| i.interest_id != "tree");
     let applied_cursor = (phase == InterestPhase::Live).then_some(1);
@@ -35,7 +35,7 @@ fn set_tree(next: &mut StoreSnapshot, generation: u64, phase: InterestPhase) {
 }
 
 /// Adds the root of the destination and, if `has_wanted`, the agent of the jump below it.
-fn add_agents(next: &mut StoreSnapshot, has_wanted: bool) {
+pub(super) fn add_agents(next: &mut StoreSnapshot, has_wanted: bool) {
     let root_id = next.missions[MISSION_SEARCH].root_id.clone();
     let agents = Arc::make_mut(&mut next.agents);
     let root = make_agent(&root_id, "thread-search-root");
@@ -48,7 +48,7 @@ fn add_agents(next: &mut StoreSnapshot, has_wanted: bool) {
 }
 
 /// A session whose jump into another thread waits for that thread's tree, and the tree's generation.
-fn waiting(cx: &mut TestAppContext) -> (Entity<DesktopSession>, u64) {
+pub(super) fn waiting(cx: &mut TestAppContext) -> (Entity<DesktopSession>, u64) {
     let session = test_session(cx, false);
     let tree_gen = session.update(cx, |s, cx| {
         s.detach_store_feed();
@@ -61,7 +61,7 @@ fn waiting(cx: &mut TestAppContext) -> (Entity<DesktopSession>, u64) {
     (session, tree_gen)
 }
 
-fn publish(
+pub(super) fn publish(
     cx: &mut TestAppContext,
     session: &Entity<DesktopSession>,
     edit: impl FnOnce(&mut StoreSnapshot),
@@ -84,7 +84,7 @@ fn assert_failed_once(s: &DesktopSession, reason: &str) {
 }
 
 /// Lets the deadline of every jump so far pass.
-fn pass_deadline(cx: &mut TestAppContext) {
+pub(super) fn pass_deadline(cx: &mut TestAppContext) {
     cx.background_executor.advance_clock(AGENT_JUMP_DEADLINE);
     cx.run_until_parked();
 }
@@ -179,6 +179,22 @@ fn a_newer_navigation_cancels_a_jump_without_a_word(cx: &mut TestAppContext) {
         assert_eq!(s.center.pending_agent_jump, None);
         assert_eq!(s.inline_agent, None);
         assert_eq!(s.active_tab, PanelTab::Plan);
+        assert_eq!(total_failures(s), 0);
+    });
+}
+
+#[gpui::test]
+fn opening_the_import_dialog_cancels_a_jump(cx: &mut TestAppContext) {
+    let (session, tree_gen) = waiting(cx);
+    session.update(cx, |s, cx| s.open_import_modal(cx));
+    publish(cx, &session, |next| {
+        set_tree(next, tree_gen, InterestPhase::Live);
+        add_agents(next, true);
+    });
+    pass_deadline(cx);
+    session.read_with(cx, |s, _| {
+        assert!(s.import_modal_open);
+        assert_eq!(s.inline_agent, None);
         assert_eq!(total_failures(s), 0);
     });
 }

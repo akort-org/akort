@@ -1,6 +1,6 @@
 //! Session-owned Command Center state: drawer, page view, project filter, device log, marks and exposure.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,9 +12,9 @@ use super::exposure::ExposureState;
 use super::updates::UpdateRefreshState;
 use super::{
     DesktopSession, Failure, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
-    interest_live_at_least,
+    interest_live_at_least, settled,
 };
-use crate::command_center::{Action, EventKey, InboxFilter, Jump};
+use crate::command_center::{Action, EventKey, InboxFilter, Jump, recent};
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +62,13 @@ pub struct PendingAgentJump {
     seq: u64,
 }
 
+/// Targets of journal rows that a jump found to be gone; they hold for one load of the journal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GoneTargets {
+    loads: u64,
+    targets: HashSet<Jump>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandCenter {
     pub drawer_open: bool,
@@ -71,6 +78,8 @@ pub struct CommandCenter {
     pub reveal_request: Option<String>,
     pub pending_agent_jump: Option<PendingAgentJump>,
     agent_jump_seq: u64,
+    /// Changes only together with `log` or the journal, which caches of Recent compare.
+    gone: GoneTargets,
     pub recovery_drawer_batch: Option<String>,
     /// Replaced only when an entry changes, so that caches can compare the pointer; `marks` too.
     pub log: Arc<Vec<DeviceLogEntry>>,
@@ -154,7 +163,8 @@ impl DesktopSession {
         match target {
             Jump::Thread(mission_id) => {
                 if !self.snapshot.missions.contains_key(&mission_id) {
-                    self.report_failure(Failure::action("Thread is no longer available", None), cx);
+                    let title = "Thread is no longer available";
+                    self.report_gone(Jump::Thread(mission_id), "missions", title, cx);
                     return;
                 }
                 self.select_mission(mission_id, cx);
@@ -164,7 +174,7 @@ impl DesktopSession {
                 agent_id,
             } => {
                 if !self.snapshot.missions.contains_key(&mission_id) {
-                    self.report_failure(Failure::action("Agent is no longer available", None), cx);
+                    self.report_gone_agent(mission_id, agent_id, "missions", cx);
                     return;
                 }
                 if self.active_mission_id != mission_id {
@@ -176,10 +186,9 @@ impl DesktopSession {
                 let mission_ok =
                     mission_id.is_empty() || self.snapshot.missions.contains_key(&mission_id);
                 if !mission_ok || !self.snapshot.prs.contains_key(&pr_id) {
-                    self.report_failure(
-                        Failure::action("Pull request is no longer available", None),
-                        cx,
-                    );
+                    let list = if mission_ok { "prs" } else { "missions" };
+                    let title = "Pull request is no longer available";
+                    self.report_gone(Jump::Pr { mission_id, pr_id }, list, title, cx);
                     return;
                 }
                 if !mission_id.is_empty() && self.active_mission_id != mission_id {
@@ -190,10 +199,8 @@ impl DesktopSession {
             }
             Jump::Schedule(task_id) => {
                 if !self.snapshot.scheduled_tasks.contains_key(&task_id) {
-                    self.report_failure(
-                        Failure::action("Schedule is no longer available", None),
-                        cx,
-                    );
+                    let title = "Schedule is no longer available";
+                    self.report_gone(Jump::Schedule(task_id), "scheduled_tasks", title, cx);
                     return;
                 }
                 self.select_schedule(task_id, cx);
@@ -286,10 +293,10 @@ impl DesktopSession {
             .filter(|target| target.mission_id == pending.mission_id);
         if let Some(target) = target {
             self.open_agent_inline(target, cx);
-        } else if !self.snapshot.missions.contains_key(&pending.mission_id)
-            || self.mission_tree_loaded(&pending.mission_id, pending.tree_gen)
-        {
-            self.report_failure(Failure::action("Agent is no longer available", None), cx);
+        } else if !self.snapshot.missions.contains_key(&pending.mission_id) {
+            self.report_gone_agent(pending.mission_id, pending.agent_id, "missions", cx);
+        } else if self.mission_tree_loaded(&pending.mission_id, pending.tree_gen) {
+            self.report_gone_agent(pending.mission_id, pending.agent_id, "agents", cx);
         } else if let Some(reason) = self.tree_failure(pending.tree_gen) {
             self.report_unopened_agent(reason, cx);
         } else if self.snapshot.connection == ConnectionState::Closed {
@@ -322,6 +329,41 @@ impl DesktopSession {
             "the connection is lost"
         };
         self.report_unopened_agent(reason.to_owned(), cx);
+    }
+
+    fn report_gone_agent(
+        &mut self,
+        mission_id: String,
+        agent_id: String,
+        list: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let target = Jump::Agent {
+            mission_id,
+            agent_id,
+        };
+        self.report_gone(target, list, "Agent is no longer available", cx);
+    }
+
+    /// Reports `target`, which the snapshot's `list` lacks; its rows lose their link if that list is whole and current.
+    fn report_gone(&mut self, target: Jump, list: &str, title: &str, cx: &mut Context<Self>) {
+        if settled(&self.snapshot) && !self.snapshot.truncated_lists.contains_key(list) {
+            let named = recent::row_targets(self);
+            let loads = self.snapshot.activity.loads;
+            let gone = &mut self.center.gone;
+            if gone.loads != loads {
+                gone.loads = loads;
+                gone.targets.clear();
+            }
+            gone.targets.insert(target);
+            gone.targets.retain(|known| named.contains(known));
+        }
+        self.report_failure(Failure::action(title, None), cx);
+    }
+
+    pub(crate) fn is_known_gone(&self, target: &Jump) -> bool {
+        let gone = &self.center.gone;
+        gone.loads == self.snapshot.activity.loads && gone.targets.contains(target)
     }
 
     fn report_unopened_agent(&mut self, reason: String, cx: &mut Context<Self>) {

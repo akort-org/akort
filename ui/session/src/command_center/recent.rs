@@ -63,7 +63,10 @@ pub fn view(session: &DesktopSession, query: &RecentQuery) -> RecentView {
         Some(limit) if limit < folded.len() => folded.drain(limit..).map(|g| g.unread_count).sum(),
         _ => 0,
     };
-    let items = folded.into_iter().map(|g| g.item).collect();
+    let mut items: Vec<_> = folded.into_iter().map(|g| g.item).collect();
+    for item in &mut items {
+        item.jump.take_if(|target| session.is_known_gone(target));
+    }
     let feed = &session.snapshot.activity;
     RecentView {
         items,
@@ -74,6 +77,16 @@ pub fn view(session: &DesktopSession, query: &RecentQuery) -> RecentView {
         load_failed_label: feed.load_failed.then_some("Events could not be loaded"),
         refused_note: refused_note(feed.refused),
     }
+}
+
+/// Every target a journal row can link to, alone or folded with its neighbours.
+pub(crate) fn row_targets(session: &DesktopSession) -> HashSet<Jump> {
+    let rows = session.snapshot.activity.rows.values();
+    let kinds = rows.filter_map(|row| Some((v1::ActivityKind::try_from(row.kind?).ok()?, row)));
+    kinds
+        .flat_map(|(kind, row)| [host_jump(kind, row, false), host_jump(kind, row, true)])
+        .flatten()
+        .collect()
 }
 
 /// Unread failure count across the host journal and this device's log, without allocating.

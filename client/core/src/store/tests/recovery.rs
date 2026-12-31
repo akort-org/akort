@@ -12,6 +12,11 @@ use crate::{ClientError, v1};
 
 /// A host whose page `n` holds the batch `batch-n` and names page `n + 1`, up to `last`.
 fn host(last: usize) -> (AkortStore, Arc<Mutex<Vec<String>>>) {
+    host_with(last, usize::MAX)
+}
+
+/// The same host, but page `broken` answers with an error.
+fn host_with(last: usize, broken: usize) -> (AkortStore, Arc<Mutex<Vec<String>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let tokens = asked.clone();
     let client = ScriptedClient(move |method: &str, request: Vec<u8>| {
@@ -22,6 +27,9 @@ fn host(last: usize) -> (AkortStore, Arc<Mutex<Vec<String>>>) {
         let token = request.window.unwrap().page.unwrap().page_token;
         let at = token.parse().unwrap_or(0);
         tokens.lock().push(token);
+        if at == broken {
+            return Err(ClientError::InvalidPageCut("expired".into()));
+        }
         let page = v1::ListRecoveryBatchesResponse {
             rows: vec![v1::RecoveryBatch {
                 recovery_id: format!("batch-{at}"),
@@ -49,6 +57,13 @@ async fn retry_finds_a_batch_on_the_last_page() {
     let (store, asked) = host(2);
     assert_eq!(store.retry_unresolved("batch-2").await, Ok(Vec::new()));
     assert_eq!(*asked.lock(), ["", "1", "2"]);
+}
+
+#[tokio::test]
+async fn retry_reads_no_page_after_the_one_with_its_batch() {
+    let (store, asked) = host_with(3, 2);
+    assert_eq!(store.retry_unresolved("batch-1").await, Ok(Vec::new()));
+    assert_eq!(*asked.lock(), ["", "1"]);
 }
 
 #[tokio::test]
