@@ -1,5 +1,7 @@
 //! What each signal costs, and store changes that reach past the snapshot.
 
+use std::time::Duration;
+
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
@@ -8,7 +10,7 @@ use crate::views::shell::root::AGE_TICK;
 use crate::window_tests::scale::once;
 use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
 use akort_ui_kit::scale_counters::{REGIONS, Region};
-use akort_ui_session::session::{DesktopSession, StagedHandoff, WindowKey};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, StagedHandoff, WindowKey};
 use akort_ui_session::test_support::scale::{coordinator_id, mission_id, put_row};
 use akort_ui_work::tree::hover::TreeWindowRegistry;
 
@@ -125,6 +127,52 @@ fn ages_are_drawn_again_on_every_tick(cx: &mut TestAppContext) {
     assert_eq!(app.take_counts().renders, [0; REGIONS]);
 }
 
+/// Only the header's loader may turn, on whichever surface the job is listed as well.
+#[gpui::test]
+fn a_running_download_repaints_only_the_header(cx: &mut TestAppContext) {
+    type Show = fn(&mut DesktopSession, &mut gpui::Context<DesktopSession>);
+    let surfaces: [(&str, bool, Show); 4] = [
+        ("thread", false, |_, _| {}),
+        ("overview", true, |s, cx| {
+            s.open_command_center(CommandCenterView::Overview, cx);
+        }),
+        ("ongoing", true, |s, cx| {
+            s.open_command_center(CommandCenterView::Ongoing, cx);
+        }),
+        ("drawer", true, |s, cx| s.toggle_command_center(cx)),
+    ];
+    for (name, lists_job, show) in surfaces {
+        for reduce_motion in [true, false] {
+            let at = format!("{name}, reduce motion: {reduce_motion}");
+            let mut app = open(cx);
+            app.vcx.update(|_, cx| cx.set_reduce_motion(reduce_motion));
+            app.publish(|snapshot| {
+                snapshot.update_status = Some(Arc::new(v1::UpdateStatus {
+                    phase: Some(v1::UpdatePhase::Staging as i32),
+                    progress: Some(v1::UpdateProgress {
+                        downloaded_bytes: 40,
+                        total_bytes: 100,
+                    }),
+                    ..Default::default()
+                }));
+            });
+            app.act(show);
+            let job = app.vcx.debug_bounds("cc-job-update");
+            assert_eq!(job.is_some(), lists_job, "{at}");
+            app.take_counts();
+            for _ in 0..20 {
+                app.vcx.executor().advance_clock(Duration::from_millis(500));
+            }
+            let mut renders = app.take_counts().renders;
+            let header = std::mem::take(&mut renders[Region::Header as usize]);
+            assert_eq!(renders, [0; REGIONS], "{at}");
+            assert_eq!(header == 0, reduce_motion, "{at}: {header}");
+            // An open window would add its age tick to the counts of the next one.
+            app.vcx.update(|window, _| window.remove_window());
+        }
+    }
+}
+
 /// The lightbox learns a new window size only while it is drawn, so it needs a second frame.
 #[gpui::test]
 fn a_resized_lightbox_fills_the_window_without_another_event(cx: &mut TestAppContext) {
@@ -188,7 +236,7 @@ fn a_gliding_reveal_ends_on_a_fresh_picture(cx: &mut TestAppContext) {
             .default_global::<TreeWindowRegistry>()
             .slot_mut(window_id);
         let tween = slot.camera_tween.as_mut().expect("the camera glides");
-        tween.started_at -= std::time::Duration::from_secs(1);
+        tween.started_at -= Duration::from_secs(1);
         assert!(window.simulate_next_frame(cx) > 0);
     });
     assert_ne!(before, text_of(&picture(&mut app)));

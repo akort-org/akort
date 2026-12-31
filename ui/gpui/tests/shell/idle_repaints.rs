@@ -1,11 +1,9 @@
 //! A window with nothing to do draws no frame.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use akort_gpui::components;
 use akort_gpui::theme;
-use akort_gpui::v1;
 use gpui::{
     Animation, AnimationExt as _, Context, IntoElement, ParentElement, Render, TestAppContext,
     Window, div,
@@ -48,15 +46,6 @@ fn idle_shell_has_zero_continuous_repaints_over_ten_seconds(cx: &mut TestAppCont
     let (session, root, mut vcx) = open_fresh_empty_root(cx);
     session.update(&mut vcx, |s, cx| {
         s.open_management(None, cx);
-        Arc::make_mut(&mut s.snapshot).update_status = Some(Arc::new(v1::UpdateStatus {
-            current_version: "1.0.0".to_owned(),
-            phase: Some(v1::UpdatePhase::Staging as i32),
-            progress: Some(v1::UpdateProgress {
-                downloaded_bytes: 40,
-                total_bytes: 100,
-            }),
-            ..Default::default()
-        }));
         cx.notify();
     });
     vcx.run_until_parked();
