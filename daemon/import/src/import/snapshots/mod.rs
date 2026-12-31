@@ -34,9 +34,11 @@ pub(super) use plan::{canonical_or_trimmed_cwd, project_key_from_cwd};
 pub(super) use session::{non_empty_str, scrubbed_turn};
 pub(super) use title::{clip_clean, scrub_title};
 pub use types::{
-    LoadedThreadTurns, MigrationItemMeta, MigrationMcpServer, MigrationMcpTransport, MigrationPlan,
-    MigrationPreferences, MigrationProject, MigrationThread, MigrationTurn, SessionHeader,
+    LoadedThreadTurns, MigrationMcpServer, MigrationMcpTransport, MigrationPlan, MigrationProject,
+    MigrationThread, MigrationTurn,
 };
+#[cfg(test)]
+pub(super) use types::{MigrationItemMeta, SessionHeader};
 
 pub(crate) const MAX_IMPORT_ITEMS: usize = 500;
 pub(crate) const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;

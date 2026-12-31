@@ -102,7 +102,7 @@ pub(super) fn read_bounded_line<R: BufRead>(
 }
 
 #[cfg(unix)]
-mod dir {
+mod platform {
     use std::fs;
     use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
@@ -261,7 +261,7 @@ mod dir {
 }
 
 #[cfg(not(unix))]
-mod dir {
+mod platform {
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -440,7 +440,7 @@ mod dir {
     }
 }
 
-pub(in crate::import) use dir::{Dir, same_file};
+pub(in crate::import) use platform::{Dir, same_file};
 
 pub(in crate::import) fn split(path: &Path) -> Result<(&Path, &str), Rejection> {
     match (
