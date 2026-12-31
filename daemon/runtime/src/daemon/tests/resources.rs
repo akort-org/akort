@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use akort_daemon_containment::resources::probe::Tools;
 use akort_daemon_containment::resources::slices::{Names, SliceFs, SliceUsage};
-use akort_daemon_containment::resources::{ProjectLimit, ResourceHost, Resources, Support, Unavailable};
+use akort_daemon_containment::resources::{
+    ProjectLimit, ResourceHost, Resources, Support, Unavailable,
+};
 use akort_proto::v1;
 use tokio::sync::{broadcast, watch};
 
@@ -97,7 +99,14 @@ async fn get_resource_usage_without_resources_and_access_checks() {
     let daemon = open_seeded(&dir);
     let owner = Actor::owner();
     let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
-    let agent = Actor::agent("token", ids::AGENT_COORDINATOR, "coordinator", ids::MISSION_LIVE, 1, 1);
+    let agent = Actor::agent(
+        "token",
+        ids::AGENT_COORDINATOR,
+        "coordinator",
+        ids::MISSION_LIVE,
+        1,
+        1,
+    );
 
     for actor in [&owner, &phone] {
         let usage = daemon
@@ -141,9 +150,9 @@ async fn get_resource_usage_without_resources_and_access_checks() {
 #[tokio::test]
 async fn wish_check_serializes_concurrent_updates_inside_the_writer_transaction() {
     let dir = TempDir::new("resources-pool-tx");
-    let resources = fake_resources(dir.path(), 12);
+    let resources = fake_resources(&dir.0, 12);
     let daemon = AkortDaemon::open(
-        DaemonConfig::new(dir.path())
+        DaemonConfig::new(&dir.0)
             .with_atlas_seed()
             .with_resources(resources),
     )
@@ -202,7 +211,7 @@ async fn clearing_limit_is_allowed_when_resources_are_unavailable() {
         detail: "no systemd".into(),
     }));
     let daemon = AkortDaemon::open(
-        DaemonConfig::new(dir.path())
+        DaemonConfig::new(&dir.0)
             .with_atlas_seed()
             .with_resources(resources),
     )
