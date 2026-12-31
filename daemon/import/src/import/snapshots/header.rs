@@ -225,6 +225,22 @@ impl Opening {
         }
     }
 
+    /// The blocks of a message with several: Umcode may send its note as a block of its own, and joined
+    /// to the text before it, it could be a part of what the user quotes.
+    pub(super) fn blocks(&mut self, content: Option<&Value>) {
+        let Some(blocks) = content
+            .and_then(Value::as_array)
+            .filter(|all| all.len() > 1)
+        else {
+            return;
+        };
+        let mut texts = blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str));
+        self.managed |=
+            !self.answered && texts.any(|text| managed_signal(text, false) == Signal::Strong);
+    }
+
     /// An assistant message: later messages no longer tell who started the session.
     pub(super) fn assistant(&mut self) {
         self.answered = true;

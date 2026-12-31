@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Linear Markdown code and boundary analysis shared by envelope stripping and ownership checks.
 
-use std::collections::HashMap;
-
-use super::{Quotes, is_tag_name_byte, known_tag, parse_close_tag, parse_open_tag};
+use super::{Quotes, is_tag_name_byte};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Boundary {
@@ -39,48 +37,6 @@ impl LineState {
     }
 }
 
-/// The injected wrappers that are open at a line, by name; one starts a line, outside code and quotes.
-#[derive(Default)]
-struct OpenWrappers<'a>(HashMap<&'a str, usize>);
-
-impl<'a> OpenWrappers<'a> {
-    /// True for a line that holds only the close tag of an open wrapper. Only such a close ends a quote
-    /// without a blank line; any other one is a part of the quoted text.
-    fn is_closed_by(&self, line: &str) -> bool {
-        parse_close_tag(line, 0).is_some_and(|(name, end)| {
-            line[end..].trim().is_empty() && self.0.get(name).is_some_and(|open| *open > 0)
-        })
-    }
-
-    /// Follows the tags of one line; a tag behind other text only mentions a wrapper and opens none.
-    fn read_line(&mut self, line: &'a str) {
-        let mut quotes = Quotes::default();
-        let mut leading = 0;
-        for (at, _) in line.match_indices('<') {
-            if at < leading {
-                continue;
-            }
-            if let Some((name, end)) = parse_close_tag(line, at) {
-                if let Some(open) = self.0.get_mut(name)
-                    && !quotes.hold(line.as_bytes(), at, end)
-                {
-                    *open = open.saturating_sub(1);
-                }
-                if line[leading..at].trim().is_empty() {
-                    leading = end;
-                }
-            } else if line[leading..at].trim().is_empty()
-                && let Some(tag) = parse_open_tag(line, at)
-                && let Some(end) = tag.end
-                && known_tag(tag.name).is_some()
-            {
-                *self.0.entry(tag.name).or_default() += usize::from(!tag.self_closing);
-                leading = end;
-            }
-        }
-    }
-}
-
 /// Per-line Markdown block state over the original message, built in one linear pass.
 pub(super) struct LineMap<'a> {
     text: &'a str,
@@ -92,7 +48,6 @@ impl<'a> LineMap<'a> {
         let mut lines = Vec::new();
         let mut fence: Option<(u8, usize)> = None;
         let mut in_quote_paragraph = false;
-        let mut wrappers = OpenWrappers::default();
         let mut line_start = 0usize;
         for part in text.split('\n') {
             let line = part.strip_suffix('\r').unwrap_or(part);
@@ -110,8 +65,9 @@ impl<'a> LineMap<'a> {
             } else if indent < 4 && rest.starts_with('>') {
                 let inner = strip_quote_markers(rest);
                 let (inner_indent, inner_rest) = leading_indent(inner);
+                // Indented text goes on with a paragraph, but starts none.
                 in_quote_paragraph = !inner_rest.is_empty()
-                    && inner_indent < 4
+                    && (inner_indent < 4 || in_quote_paragraph)
                     && opening_fence(inner_rest).is_none()
                     && !is_atx_heading(inner_rest)
                     && !is_thematic_break(inner_rest);
@@ -141,10 +97,7 @@ impl<'a> LineMap<'a> {
                     explicit_quote: false,
                     lazy_quote: false,
                 }
-            } else if is_atx_heading(rest)
-                || is_thematic_break(rest)
-                || (in_quote_paragraph && wrappers.is_closed_by(rest))
-            {
+            } else if is_atx_heading(rest) || is_thematic_break(rest) {
                 in_quote_paragraph = false;
                 LineState {
                     in_code: false,
@@ -164,13 +117,31 @@ impl<'a> LineMap<'a> {
                     lazy_quote: false,
                 }
             };
-            if !state.in_code_or_quote() {
-                wrappers.read_line(rest);
-            }
             lines.push((line_start, state));
             line_start += part.len() + 1;
         }
         Self { text, lines }
+    }
+
+    /// Ends the lazily continued quote at `offset`, where the structure of the message closes a wrapper.
+    pub(super) fn end_quote_at(&mut self, offset: usize) {
+        let after = self.lines.partition_point(|&(start, _)| start <= offset);
+        let from = after.saturating_sub(1);
+        for (_, state) in &mut self.lines[from..] {
+            if !state.lazy_quote {
+                break;
+            }
+            state.lazy_quote = false;
+        }
+    }
+
+    /// True at the start of the message and after a blank line.
+    pub(super) fn follows_blank_line(&self, offset: usize) -> bool {
+        let (line_start, _) = self.line_at(offset);
+        let before = &self.text[..line_start];
+        let line = before.strip_suffix('\n').unwrap_or(before);
+        let previous = line.rfind('\n').map_or(line, |at| &line[at + 1..]);
+        previous.trim().is_empty() && self.text[line_start..offset].is_empty()
     }
 
     fn line_at(&self, offset: usize) -> (usize, LineState) {

@@ -791,7 +791,7 @@ fn runtime_info_leading_trailing_and_negatives() {
         ),
         (
             "trailing runtime_info after closed fence is strong",
-            format!("Look:\n```xml\nexample\n```\n{t3_runtime}"),
+            format!("Look:\n```xml\nexample\n```\n\n{t3_runtime}"),
             false,
             Signal::Strong,
         ),

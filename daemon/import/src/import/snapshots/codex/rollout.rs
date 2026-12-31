@@ -313,6 +313,10 @@ impl Head {
             return Some(());
         }
         if let Some(message) = Message::parse(record) {
+            if !matches!(message.speaker, Speaker::Assistant) {
+                let content = payload.get("content").or_else(|| record.get("content"));
+                self.opening.blocks(content);
+            }
             self.hear(&message, counted);
         }
         Some(())

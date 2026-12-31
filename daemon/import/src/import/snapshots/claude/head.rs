@@ -196,6 +196,7 @@ impl Head {
             self.opening.assistant();
         } else if !is_blank {
             let can_title = !is_set(record, "isMeta") && !is_set(record, "isCompactSummary");
+            self.opening.blocks(message.get("content"));
             self.opening.user(&text, can_title);
         }
     }

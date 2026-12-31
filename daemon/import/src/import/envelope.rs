@@ -2,16 +2,17 @@
 //! Pure stripping and ownership-signal classification for injected prompt envelopes.
 
 mod markdown;
+mod quotes;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use markdown::{
     Boundary, LineMap, skip_after_leading_block_offset, skip_leading_blank_lines_offset,
     trim_end_offset, trim_non_code_start_offset,
 };
+use quotes::Quotes;
 
 use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 
@@ -95,7 +96,7 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
     if raw.len() > MAX_SCANNED_BYTES {
         return Err("title_scan_limit");
     }
-    let map = LineMap::new(raw);
+    let (map, _) = read_structure(raw);
     let mut range = trim_range_for_title(raw, 0..raw.len());
     let mut removed = Removed::None;
     // The names of the blocks removed at the start. The real close of one may still follow.
@@ -207,7 +208,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
         );
         return Signal::None;
     }
-    let map = LineMap::new(raw);
+    let (map, wrapper_ends) = read_structure(raw);
     let mut pos = skip_leading_blank_lines_offset(raw, 0, raw.len());
     let mut end = raw.len();
     let mut best = Signal::None;
@@ -292,7 +293,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
         }
     }
     if !hit_limit {
-        match trailing_runtime_signal(raw, &map, &mut blocks, &mut scanned) {
+        match trailing_runtime_signal(raw, &map, &wrapper_ends, &mut blocks, &mut scanned) {
             TrailingSignal::Found(Signal::Strong) => return Signal::Strong,
             TrailingSignal::Found(Signal::Weak) => best = Signal::Weak,
             TrailingSignal::Found(Signal::None) => {}
@@ -308,6 +309,46 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
     best
 }
 
+/// The Markdown context, and where each wrapper of the leading chain ends; there a quote ends with it.
+fn read_structure(raw: &str) -> (LineMap<'_>, Vec<usize>) {
+    let mut map = LineMap::new(raw);
+    let mut ends = Vec::new();
+    let mut end = raw.len();
+    let mut pos = skip_leading_blank_lines_offset(raw, 0, end);
+    let mut scanned = 0usize;
+    for _ in 0..MAX_BLOCKS {
+        scanned += end - pos;
+        if scanned > MAX_SCANNED_BYTES {
+            break;
+        }
+        if let Some(rest) = strip_leading_line(&raw[pos..end]) {
+            pos = skip_leading_blank_lines_offset(raw, end - rest.len(), end);
+            continue;
+        }
+        if map.in_code_or_quote(pos) {
+            break;
+        }
+        let Some(open) = parse_open_tag(&raw[..end], pos) else {
+            break;
+        };
+        let Some(kind) = known_tag(open.name) else {
+            break;
+        };
+        let Some(span) = find_close(raw, &open, end, &map) else {
+            break;
+        };
+        map.end_quote_at(span.end);
+        ends.push(span.end);
+        let inner = skip_after_leading_block_offset(raw, span.body_start, span.body_end);
+        if matches!(kind, TagKind::Unwrap) && inner < span.body_end {
+            (pos, end) = (inner, span.body_end);
+        } else {
+            pos = skip_after_leading_block_offset(raw, span.end, end);
+        }
+    }
+    (map, ends)
+}
+
 enum TrailingSignal {
     Found(Signal),
     HitLimit,
@@ -316,6 +357,7 @@ enum TrailingSignal {
 fn trailing_runtime_signal(
     raw: &str,
     map: &LineMap<'_>,
+    wrapper_ends: &[usize],
     blocks: &mut usize,
     scanned: &mut usize,
 ) -> TrailingSignal {
@@ -347,7 +389,11 @@ fn trailing_runtime_signal(
         if block.name == "runtime_info" {
             let body = &raw[block.body_start..block.body_end];
             if !body.trim().is_empty() {
-                if is_emitted_runtime_info(body, true) {
+                // Umcode puts it behind a blank line or a wrapper; anywhere else a user quotes it.
+                let before = trim_end_offset(raw, 0, block.open_start);
+                let is_placed =
+                    map.follows_blank_line(block.open_start) || wrapper_ends.contains(&before);
+                if is_placed && is_emitted_runtime_info(body, true) {
                     return TrailingSignal::Found(Signal::Strong);
                 }
                 best = Signal::Weak;
@@ -661,78 +707,6 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
     } else {
         None
     }
-}
-
-/// The quotations of the line last asked about. A scan in either direction asks line by line, so each
-/// line is read once.
-#[derive(Default)]
-struct Quotes {
-    line: Range<usize>,
-    first_mark: Option<usize>,
-    /// In order and apart, from the opening mark to the closing one; read for the first tag behind a mark.
-    spans: Option<Vec<(usize, usize)>>,
-}
-
-impl Quotes {
-    /// True for a tag inside a quotation or code span: the text mentions it, and it is no markup.
-    fn hold(&mut self, bytes: &[u8], start: usize, end: usize) -> bool {
-        if !self.line.contains(&start) {
-            let is_break = |byte: &u8| *byte == b'\n';
-            let from = bytes[..start].iter().rposition(is_break);
-            let to = bytes[start..].iter().position(is_break);
-            self.line = from.map_or(0, |at| at + 1)..to.map_or(bytes.len(), |at| start + at);
-            let is_mark = |byte: &u8| matches!(byte, b'`' | b'"');
-            let first = bytes[self.line.clone()].iter().position(is_mark);
-            self.first_mark = first.map(|at| self.line.start + at);
-            self.spans = None;
-        }
-        if self.first_mark.is_none_or(|mark| mark > start) {
-            return false;
-        }
-        let line = self.line.clone();
-        let spans = self.spans.get_or_insert_with(|| quotations(bytes, line));
-        let after = spans.partition_point(|span| span.0 < start);
-        after > 0 && spans[after - 1].1 >= end
-    }
-}
-
-/// Pairs each mark with the next equal one, as Markdown does with runs of backticks; a mark without a
-/// partner is plain text.
-fn quotations(bytes: &[u8], line: Range<usize>) -> Vec<(usize, usize)> {
-    let mut marks: Vec<(usize, usize)> = Vec::new();
-    let mut at = line.start;
-    while at < line.end {
-        let length = match bytes[at] {
-            b'`' => bytes[at..line.end]
-                .iter()
-                .take_while(|byte| **byte == b'`')
-                .count(),
-            b'"' => 1,
-            _ => {
-                at += 1;
-                continue;
-            }
-        };
-        marks.push((at, length));
-        at += length;
-    }
-    let mut partners = vec![None; marks.len()];
-    let mut later = HashMap::new();
-    for (index, &(at, length)) in marks.iter().enumerate().rev() {
-        partners[index] = later.insert((bytes[at], length), index);
-    }
-    let mut spans = Vec::new();
-    let mut index = 0;
-    while index < marks.len() {
-        index = match partners[index] {
-            Some(partner) => {
-                spans.push((marks[index].0, marks[partner].0));
-                partner + 1
-            }
-            None => index + 1,
-        };
-    }
-    spans
 }
 
 struct Tag<'a> {

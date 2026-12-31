@@ -215,3 +215,26 @@ fn umcode_folders_require_a_child_inside_worktrees_or_scratch() {
     assert!(is_managed_cwd(Some(&canonical_inside)));
     assert!(!is_managed_cwd(Some(&both_outside)));
 }
+
+#[test]
+fn a_runtime_note_in_a_block_of_its_own_marks_the_session() {
+    let note = "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness. No need to mention this otherwise.</runtime_info>";
+    let quote = "> what I read:";
+    let opened = |content: serde_json::Value, is_answered: bool| {
+        let mut opening = Opening::default();
+        if is_answered {
+            opening.assistant();
+        }
+        opening.blocks(Some(&content));
+        opening.is_managed()
+    };
+    let text = |text: &str| serde_json::json!({"type": "text", "text": text});
+    assert!(opened(serde_json::json!([text(quote), text(note)]), false));
+    assert!(!opened(serde_json::json!([text(quote), text(note)]), true));
+    let joined = format!("{quote}\n{note}");
+    assert!(!opened(
+        serde_json::json!([text(&joined), text("more")]),
+        false
+    ));
+    assert!(!opened(serde_json::json!(joined), false));
+}

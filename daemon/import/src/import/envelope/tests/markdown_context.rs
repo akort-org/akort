@@ -114,7 +114,7 @@ fn leading_wrapper_before_indented_or_quoted_example_keeps_title() {
 }
 
 #[test]
-fn a_close_tag_ends_a_quote_only_for_an_open_wrapper() {
+fn a_close_tag_ends_a_quote_only_for_a_wrapper_of_the_leading_chain() {
     let quote = "> Please explain this example:";
     let closed = "<system-reminder>note</system-reminder>";
     for before in [
@@ -127,6 +127,8 @@ fn a_close_tag_ends_a_quote_only_for_an_open_wrapper() {
         "```\n<system-reminder>\n```\n".to_owned(),
         "<system-reminder/>\n".to_owned(),
         "<environment_context>\nenv\n</environment_context>\n".to_owned(),
+        "A span `over\n<system-reminder>\nlines` here\n".to_owned(),
+        "Hello\n<system-reminder>\nnot leading\n".to_owned(),
     ] {
         let text = format!("{before}{quote}\n</system-reminder>\n{EMITTED_RUNTIME}");
         assert_ne!(managed_signal(&text, false), Signal::Strong, "{text}");
@@ -146,4 +148,32 @@ fn a_close_tag_ends_a_quote_only_for_an_open_wrapper() {
         let text = format!("{wrapper}\n{EMITTED_RUNTIME}");
         assert_eq!(managed_signal(&text, false), Signal::Strong, "{text}");
     }
+}
+
+#[test]
+fn a_trailing_note_counts_only_where_umcode_puts_it() {
+    for quoted in [
+        "> The log ended with these lines:\n>     warning from the wrapper\n</system-reminder>",
+        "- > a quote in a list",
+        "1. > a quote in a list",
+        "> a quote\n>\tindented\nand on",
+        "The harness adds this:",
+        "Hello\n</user_request>",
+    ] {
+        let text = format!("{quoted}\n{EMITTED_RUNTIME}");
+        assert_ne!(managed_signal(&text, false), Signal::Strong, "{text}");
+    }
+    for genuine in [
+        "Fix the bug\n\n",
+        "Fix the bug\r\n\r\n",
+        "> a quote\n>     indented\n\n",
+        "<user_request>\nFix\n> a quote\n</user_request>\n",
+        "<user_request>Fix</user_request>",
+        "",
+    ] {
+        let text = format!("{genuine}{EMITTED_RUNTIME}");
+        assert_eq!(managed_signal(&text, false), Signal::Strong, "{text}");
+    }
+    let quoted_last = format!("<user_request>\nFix\n> a quote\n</user_request>\n{EMITTED_RUNTIME}");
+    assert_eq!(title_text(&quoted_last), Some("Fix\n> a quote"));
 }
