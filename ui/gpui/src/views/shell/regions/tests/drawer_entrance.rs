@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use gpui::TestAppContext;
+use gpui::{TestAppContext, px};
 
 use super::drawer_repaints::{put_event, row_id};
 use super::*;
@@ -159,8 +159,15 @@ fn an_entrance_that_ends_in_an_inactive_window_counts_when_it_is_active_again(
 ) {
     let mut app = open_drawer(cx);
     pass(&mut app, DRAWER_ANIM_MS / 2);
+    let place = |app: &mut ScaleApp| {
+        let drawer = app.vcx.debug_bounds("cc-drawer").expect("the drawer");
+        let window = app.vcx.update(|window, _| window.viewport_size());
+        drawer.right() - window.width
+    };
+    assert!(place(&mut app) > px(0.0), "it is still sliding in");
     app.vcx.deactivate_window();
     pass(&mut app, DRAWER_ANIM_MS);
+    assert_eq!(place(&mut app), px(0.0), "the last frame was drawn");
     pass(&mut app, DRAWER_ANIM_MS);
     let asked = app.vcx.update(|window, cx| window.simulate_next_frame(cx));
     assert_eq!(asked, 0, "the entrance is over");
@@ -188,8 +195,7 @@ fn a_failure_during_an_entrance_that_reduced_motion_ends_is_settled_by_the_next_
     // Long before the toast would come by itself after 250 ms.
     pass(&mut app, 1);
     let told = |app: &ScaleApp| (is_unread(app), toasts(app));
-    let settled = told(&app);
-    assert!(matches!(settled, (false, 0) | (true, 1)), "{settled:?}");
+    assert_eq!(told(&app), (false, 0), "its row is read, so no toast");
     pass(&mut app, 1_000);
-    assert_eq!(told(&app), settled, "decided once");
+    assert_eq!(told(&app), (false, 0), "decided once");
 }

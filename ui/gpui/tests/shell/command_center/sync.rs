@@ -1,5 +1,8 @@
 //! One source of truth: every surface agrees after an answer, a filter or a jump.
 
+mod answers;
+pub(super) mod drawn;
+
 use std::sync::Arc;
 
 use akort_client::shadow::atlas::{MISSION_LIVE, PROJECT_ATLAS, PROJECT_BEACON};
@@ -7,11 +10,11 @@ use akort_client::{StoreSnapshot, v1};
 use akort_gpui::session::{CommandCenterView, DesktopSession, ManagementView, PanelTab};
 use akort_gpui::views::needs_you::focused_request_id;
 use akort_ui_session::command_center::{
-    InboxFilter, page_needs_count, sidebar_needs_count, tab_needs_count, trigger_needs_count,
+    InboxFilter, page_needs_count, tab_needs_count, trigger_needs_count,
 };
 use gpui::{Context, TestAppContext, point, px};
 
-use super::{Center, question, row_ref};
+use super::{Center, put_questions, question, row_ref};
 
 /// A question of thread `mission`.
 pub(super) fn question_of(id: &str, mission: &str) -> v1::OwnerRequest {
@@ -49,18 +52,6 @@ pub(super) fn put_two_projects(next: &mut StoreSnapshot) {
     }
 }
 
-/// What trigger, sidebar, page and thread tab count.
-fn counts(app: &Center) -> [usize; 4] {
-    app.read(|s| {
-        [
-            trigger_needs_count(s),
-            sidebar_needs_count(s),
-            page_needs_count(s),
-            tab_needs_count(s),
-        ]
-    })
-}
-
 impl Center {
     fn selected(&mut self) -> Option<String> {
         self.vcx.update(|window, cx| focused_request_id(window, cx))
@@ -93,89 +84,35 @@ impl Center {
 }
 
 #[gpui::test]
-fn an_answer_in_the_drawer_lowers_every_count_in_the_same_frame(cx: &mut TestAppContext) {
-    let mut app = Center::open(cx);
-    app.seed_prompt("mine", v1::PromptSurface::Banner);
-    app.set_active();
-    app.open_drawer();
-    let before = counts(&app);
-    assert!(before.iter().all(|count| *count > 0), "{before:?}");
-    app.click("cc-req-mine-primary");
-    let session = app.session.clone();
-    // Looks after each step of the host, so a surface that is late would be caught.
-    let rt = app.read(|s| s.rt.clone());
-    let mut steps = 0;
-    while app.shows("cc-req-mine") {
-        steps += 1;
-        assert!(steps < 5_000, "the answer never arrived");
-        let now = counts(&app);
-        assert_eq!(now, before, "nothing falls while the row is still drawn");
-        rt.block_on(tokio::task::yield_now());
-        app.vcx.run_until_parked();
-    }
-    let lower = before.map(|count| count - 1);
-    assert_eq!(counts(&app), lower);
-    session.read_with(&app.vcx, |s, _| assert!(s.center.drawer_open));
-
-    app.open_tab_from_drawer();
-    assert!(!app.shows("inbox-card-mine"));
-    app.open_inbox_page();
-    assert!(!app.shows("inbox-card-mine"));
-}
-
-impl Center {
-    fn open_tab_from_drawer(&mut self) {
-        self.press("escape");
-        self.open_tab();
-    }
-}
-
-#[gpui::test]
-fn the_last_answer_empties_trigger_and_drawer_in_one_frame(cx: &mut TestAppContext) {
-    let mut app = Center::open_active(cx);
-    app.edit(|next| put_request(next, question_of("one", MISSION_LIVE)));
-    app.open_drawer();
-    assert!(app.shows("cc-trigger-needs") && app.shows("cc-req-one"));
-    assert_eq!(counts(&app), [1; 4]);
-    app.edit(|next| Arc::make_mut(&mut next.requests).clear());
-    assert!(!app.shows("cc-trigger-needs") && !app.shows("cc-req-one"));
-    assert_eq!(counts(&app), [0; 4]);
-}
-
-#[gpui::test]
-fn review_without_a_thread_opens_the_page_with_the_request_highlighted(cx: &mut TestAppContext) {
+fn review_in_the_drawer_opens_the_page_although_a_project_filter_hides_the_request(
+    cx: &mut TestAppContext,
+) {
     let mut app = Center::open_active(cx);
     app.edit(|next| {
         put_two_projects(next);
-        put_request(next, question("alone"));
+        put_request(next, question("0-alone"));
     });
     app.open_page();
     app.click(&format!("home-filter-{PROJECT_ATLAS}"));
-    assert!(!app.shows("home-review-alone"), "the filter hides it");
+    app.click("cc-seg-needs-you");
+    assert_eq!(app.painted_cards(), ["a1", "a2"], "the filter hides it");
     app.press("escape");
     assert!(
         app.read(|s| s.visible_management().is_none()),
         "a thread is open"
     );
 
-    app.act(|s, cx| s.open_request("alone", cx));
+    app.open_drawer();
+    let filter = app.read(|s| s.center.project.clone());
+    assert_eq!(filter.as_deref(), Some(PROJECT_ATLAS), "still filtered");
+    app.click("cc-req-0-alone-review");
     app.read(|s| {
+        assert!(!s.center.drawer_open);
         assert_eq!(s.visible_management(), Some(ManagementView::Home));
         assert_eq!(s.center.project, None);
     });
-    assert!(app.shows("inbox-card-alone"));
-    assert_eq!(app.selected().as_deref(), Some("alone"));
-}
-
-#[gpui::test]
-fn review_in_the_drawer_opens_the_page_for_a_request_without_a_thread(cx: &mut TestAppContext) {
-    let mut app = Center::open_active(cx);
-    app.edit(|next| put_request(next, question("alone")));
-    app.open_drawer();
-    app.click("cc-req-alone-review");
-    assert!(!app.drawer_open());
-    assert!(app.shows("inbox-card-alone"));
-    assert_eq!(app.selected().as_deref(), Some("alone"));
+    assert!(app.shows("inbox-card-0-alone"));
+    assert_eq!(app.selected().as_deref(), Some("0-alone"));
 }
 
 #[gpui::test]
@@ -203,7 +140,6 @@ fn the_keys_reach_only_the_requests_of_the_filtered_project(cx: &mut TestAppCont
     let (a1, a2) = (Some("a1"), Some("a2"));
     assert_eq!(visited, [a1, a2, a2, a2, a1, a1, a1]);
 
-    app.press("1");
     app.press("ctrl-enter");
     let answering = |app: &Center, id: &str| app.read(|s| s.is_answering(id));
     assert!(answering(&app, "a1"));
@@ -225,15 +161,31 @@ fn the_tab_lists_one_thread_and_the_page_lists_both(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_reveal_happens_once_over_two_frames(cx: &mut TestAppContext) {
     let mut app = Center::open_active(cx);
-    app.edit(put_two_projects);
-    app.act(|s, cx| s.open_request("b1", cx));
-    assert_eq!(app.selected().as_deref(), Some("b1"));
-    assert_eq!(app.read(|s| s.center.reveal_request.clone()), None);
-    app.press("j");
-    assert_eq!(app.selected().as_deref(), Some("b2"));
+    app.edit(|next| put_questions(next, 20));
+    app.open_inbox_page();
+    let last = "inbox-card-question-19";
+    let is_in_view = |app: &mut Center| {
+        let view = app.session.update(&mut app.vcx, |_, cx| {
+            akort_gpui::views::needs_you::inbox_scroll(cx).bounds()
+        });
+        let card = app.bounds(last);
+        card.top() >= view.top() && card.bottom() <= view.bottom()
+    };
+    assert!(!is_in_view(&mut app), "it is far below");
+    assert_ne!(app.selected().as_deref(), Some("question-19"));
+
+    app.act(|s, cx| s.open_request("question-19", cx));
+    assert!(is_in_view(&mut app), "it was scrolled there");
+    assert_eq!(app.selected().as_deref(), Some("question-19"));
+    let pending = app.read(|s| s.center.reveal_request.clone());
+    assert_eq!(pending, None, "the first frame used it up");
+
+    app.press("k");
+    assert_eq!(app.selected().as_deref(), Some("question-18"));
     app.act(|_, cx| cx.notify());
     app.act(|_, cx| cx.notify());
-    assert_eq!(app.selected().as_deref(), Some("b2"), "not pulled back");
+    let chosen = app.selected();
+    assert_eq!(chosen.as_deref(), Some("question-18"), "not pulled back");
 }
 
 #[gpui::test]
@@ -375,33 +327,46 @@ fn of_two_jumps_in_one_frame_the_last_one_wins(cx: &mut TestAppContext) {
     }
 }
 
+/// `method` as often as the host got it.
+fn sent(app: &Center, method: &str) -> u64 {
+    app.shadow().dispatch_count(method)
+}
+
 #[gpui::test]
-fn stop_needs_two_clicks_and_no_shortcut_sends_it(cx: &mut TestAppContext) {
+fn stop_needs_two_clicks(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
-    app.set_active();
     app.open_drawer();
+    app.scroll("cc-drawer-body", -200.0);
     let row = format!("cc-thread-{MISSION_LIVE}");
     let stop = format!("{row}-stop");
-    let stops = |app: &Center| {
-        app.read(|s| {
-            let sent = s.store.snapshot();
-            let methods = sent.pending.values().map(|command| command.method);
-            methods
-                .filter(|m| m.contains("stop_all") || m.contains("StopAll"))
-                .count()
-        })
-    };
-    app.scroll("cc-drawer-body", -200.0);
-    for _ in 0..12 {
-        app.press("j");
-        assert_eq!(stops(&app), 0);
-    }
+    let at_rest = app.pending();
     app.click_in_row(&row, &stop);
-    assert_eq!(stops(&app), 0, "the first click only asks");
+    assert_eq!(app.pending(), at_rest, "the first click only asks");
     app.press("ctrl-enter");
-    assert_eq!(stops(&app), 0);
     app.click_in_row(&row, &stop);
-    assert_eq!(stops(&app), 0, "the key took the question back");
+    assert_eq!(app.pending(), at_rest, "the key took the question back");
     app.click_in_row(&row, &stop);
-    assert_eq!(stops(&app), 1);
+    app.wait(|s| {
+        let shadow = s.shadow.as_ref().expect("shadow controls");
+        shadow.dispatch_count("stop_all") > 0
+    });
+    assert_eq!(sent(&app, "stop_all"), 1);
+}
+
+#[gpui::test]
+fn the_shortcut_on_a_thread_pauses_it_and_never_stops_it(cx: &mut TestAppContext) {
+    let mut app = Center::open(cx);
+    app.open_drawer();
+    let at_rest = app.pending();
+    // Through every row of the drawer, so also those of the threads.
+    for _ in 0..15 {
+        app.press("j");
+        app.press("ctrl-enter");
+    }
+    app.wait(move |s| {
+        let shadow = s.shadow.as_ref().expect("shadow controls");
+        let is_done = s.rt.metrics().num_alive_tasks() <= at_rest;
+        shadow.dispatch_count("pause_tree") > 0 && is_done
+    });
+    assert_eq!(sent(&app, "stop_all"), 0);
 }

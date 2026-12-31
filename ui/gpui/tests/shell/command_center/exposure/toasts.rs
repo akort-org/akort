@@ -137,14 +137,16 @@ fn an_error_shows_its_toast_when_no_frame_is_painted_within_250_ms(cx: &mut Test
     assert!(!exposed_events(&app).is_empty(), "a frame showed the list");
     // A closed window paints no more, and its last frame showed the list.
     app.vcx.update(|window, _| window.remove_window());
+    // Nothing is drawn any more, so the session alone can tell.
+    let toasts = |app: &Center| app.read(|s| s.toasts.len());
     app.fail("Send failed");
     let executor = app.vcx.executor();
     executor.advance_clock(std::time::Duration::from_millis(249));
     app.vcx.run_until_parked();
-    assert_eq!(app.toast_titles(), [""; 0]);
+    assert_eq!(toasts(&app), 0);
     executor.advance_clock(std::time::Duration::from_millis(1));
     app.vcx.run_until_parked();
-    assert_eq!(app.toast_titles(), ["Send failed"]);
+    assert_eq!(toasts(&app), 1);
 }
 
 /// The drawer over the full width, where toasts lie over its rows.

@@ -11,7 +11,9 @@ use crate::window_tests::scale::ScaleApp;
 use akort_ui_kit::layout::compute_layout;
 use akort_ui_kit::scale_counters::{REGIONS, Region};
 use akort_ui_session::session::ToastUndoAction;
-use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
+use akort_ui_session::test_support::scale::{
+    Scale, coordinator_id, mission_id, put_row, row_id as transcript_row_id,
+};
 
 const HEADER: usize = Region::Header as usize;
 const CHAT: usize = Region::Chat as usize;
@@ -101,10 +103,20 @@ fn publish_event(app: &mut ScaleApp, cursor: u64, kind: v1::ActivityKind) {
     app.publish(|next| put_event(Arc::make_mut(&mut next.activity), cursor, kind));
 }
 
+fn shows(app: &mut ScaleApp, selector: String) -> bool {
+    app.vcx
+        .debug_bounds(Box::leak(selector.into_boxed_str()))
+        .is_some()
+}
+
 fn stream_elsewhere(app: &mut ScaleApp) -> [usize; REGIONS] {
     for n in 0..100 {
         app.publish(|next| put_row(next, 1, 1_000 + n, format!("Message {n}")));
     }
+    app.session.read_with(&app.vcx, |s, _| {
+        let last = s.snapshot.transcript.get(&transcript_row_id(1, 1_099));
+        assert!(last.is_some(), "the messages arrived");
+    });
     renders(app)
 }
 
@@ -153,12 +165,18 @@ fn messages_of_another_thread_repaint_neither_drawer_nor_overlays(cx: &mut TestA
 #[gpui::test]
 fn messages_of_another_thread_repaint_nothing_beside_an_undo_toast(cx: &mut TestAppContext) {
     let mut app = open(true, cx);
-    push_undo(&mut app);
+    let toast = push_undo(&mut app);
+    let card = format!("toast-card-{toast}");
     settle(&mut app);
-    let counts = stream_elsewhere(&mut app);
+    for n in 0..100 {
+        app.publish(|next| put_row(next, 1, 1_000 + n, format!("Message {n}")));
+        assert!(shows(&mut app, card.clone()), "gone at message {n}");
+    }
+    let counts = renders(&mut app);
     assert_eq!((counts[CENTER], counts[OVERLAYS]), (0, 0), "{counts:?}");
-    app.session
-        .read_with(&app.vcx, |s, _| assert_eq!(s.toasts.len(), 1));
+    assert!(shows(&mut app, card.clone()));
+    app.act(|s, cx| s.dismiss_toast(toast, cx));
+    assert!(!shows(&mut app, card));
 }
 
 #[gpui::test]
@@ -167,6 +185,7 @@ fn messages_of_another_thread_repaint_nothing_under_a_dialog(cx: &mut TestAppCon
     show_dialog(&mut app);
     let counts = stream_elsewhere(&mut app);
     assert_eq!((counts[CENTER], counts[OVERLAYS]), (0, 0), "{counts:?}");
+    assert!(shows(&mut app, "action-prompt-modal".to_owned()));
 }
 
 #[gpui::test]
@@ -179,6 +198,7 @@ fn the_open_chat_streams_under_a_dialog_without_repainting_the_drawer(cx: &mut T
     let counts = renders(&mut app);
     assert!(counts[CHAT] > 0, "the chat itself follows: {counts:?}");
     assert_eq!((counts[CENTER], counts[OVERLAYS]), (0, 0), "{counts:?}");
+    assert!(shows(&mut app, "action-prompt-modal".to_owned()));
 }
 
 #[gpui::test]
@@ -202,11 +222,13 @@ fn one_tick_of_the_ages_draws_the_open_drawer_once_and_no_chat(cx: &mut TestAppC
 fn a_toast_that_comes_and_goes_does_not_repaint_the_drawer(cx: &mut TestAppContext) {
     let mut app = open(true, cx);
     let toast = push_undo(&mut app);
+    let card = format!("toast-card-{toast}");
     let shown = renders(&mut app);
-    assert!(shown[OVERLAYS] > 0, "the toast was drawn");
-    app.act(|s, cx| s.dismiss_toast(toast, cx));
+    assert!(shows(&mut app, card.clone()) && shown[OVERLAYS] > 0);
+    // It leaves by itself, as every Undo does after 5 s.
+    app.vcx.executor().advance_clock(Duration::from_secs(6));
     let gone = renders(&mut app);
-    assert!(gone[OVERLAYS] > 0, "the toast was removed");
+    assert!(!shows(&mut app, card) && gone[OVERLAYS] > 0);
     assert_eq!((shown[CENTER], gone[CENTER]), (0, 0));
 }
 
@@ -221,6 +243,7 @@ fn an_event_that_is_no_failure_repaints_header_and_drawer_at_most_once(cx: &mut 
 
 #[gpui::test]
 fn a_visible_failure_repaints_header_and_drawer_at_most_twice(cx: &mut TestAppContext) {
+    // Once for the new row, and once because its read mark lowers the count again.
     let mut app = open(true, cx);
     publish_event(&mut app, 2, v1::ActivityKind::AgentFailed);
     let counts = renders(&mut app);
@@ -242,7 +265,9 @@ fn no_event_repaints_a_chat_or_its_panel_while_the_drawer_is_closed(cx: &mut Tes
     ] {
         publish_event(&mut app, cursor, kind);
         let counts = renders(&mut app);
-        assert!(counts[HEADER] <= 1, "{counts:?}");
+        // Only a failure changes what the header shows.
+        let is_failure = kind == v1::ActivityKind::AgentFailed;
+        assert_eq!(counts[HEADER], usize::from(is_failure), "{counts:?}");
         let others = (counts[CENTER], counts[CHAT], counts[PANEL]);
         assert_eq!(others, (0, 0, 0), "{counts:?}");
     }
@@ -275,7 +300,8 @@ fn the_open_drawer_follows_a_resize_and_comes_to_rest(cx: &mut TestAppContext) {
             counts[HEADER] >= 1 && counts[CHAT] >= 1,
             "{width}: {counts:?}"
         );
-        settle(&mut app);
-        assert_eq!(renders(&mut app), [0; REGIONS], "{width}: it comes to rest");
+        // Whatever the resize still has under way would be drawn, and counted, in this second.
+        app.vcx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(renders(&mut app), [0; REGIONS], "{width}: it is at rest");
     }
 }

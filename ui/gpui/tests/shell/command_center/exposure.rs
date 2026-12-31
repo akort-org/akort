@@ -1,6 +1,7 @@
 //! What counts as seen, in the drawer and on the page.
 
 mod banners;
+mod cards;
 mod toasts;
 
 use std::sync::Arc;
@@ -8,9 +9,11 @@ use std::time::Duration;
 
 use akort_client::{StoreSnapshot, v1};
 use akort_gpui::session::{Failure, ManagementView};
+use akort_gpui::theme;
 use akort_ui_session::command_center::{EventKey, pulse};
 use gpui::{Bounds, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
+use super::sync::drawn::{Readable, text_width};
 use super::{Center, row_ref};
 
 /// 12 May 2026, long before any failure of this device.
@@ -123,8 +126,16 @@ impl Center {
         self.act(|s, cx| s.report_failure(Failure::action(title, None), cx));
     }
 
-    pub(super) fn toast_titles(&self) -> Vec<String> {
-        self.read(|s| s.toasts.iter().map(|t| t.title.to_string()).collect())
+    /// The toasts there are, each of which the last frame has to show.
+    pub(super) fn toast_titles(&mut self) -> Vec<String> {
+        let toasts: Vec<_> = self.read(|s| {
+            let toasts = s.toasts.iter();
+            toasts.map(|t| (t.id, t.title.to_string())).collect()
+        });
+        for (id, title) in &toasts {
+            assert!(self.shows(&format!("toast-card-{id}")), "{title}");
+        }
+        toasts.into_iter().map(|(_, title)| title).collect()
     }
 
     /// The newest failure of this device: its row's selector and whether it is unread.
@@ -231,6 +242,7 @@ fn clear_empties_recent_at_once_when_every_failure_was_seen(cx: &mut TestAppCont
     app.edit(|next| put_events(next, 1..4, v1::ActivityKind::AgentFailed));
     app.open_drawer();
     assert_eq!(app.unread_failures(), 0);
+    assert!((1..4).all(|cursor| app.shows(&event_row(cursor))));
     app.click("cc-recent-clear");
     assert!((1..4).all(|cursor| !app.shows(&event_row(cursor))));
 }
@@ -253,6 +265,32 @@ fn clear_asks_once_more_while_a_failure_was_never_seen(cx: &mut TestAppContext) 
         ids.filter(|id| !s.center.marks.is_dismissed(id)).count()
     });
     assert_eq!(left, 0, "also those beyond the list");
+}
+
+#[test]
+fn the_drawer_names_the_rest_and_clear_asks_with_the_right_numbers() {
+    let mut window = Readable::open("numbers of the drawer");
+    window.app.edit(super::quiet);
+    window
+        .app
+        .edit(|next| put_events(next, 1..26, v1::ActivityKind::AgentFailed));
+    let texts = window.texts_of(Center::open_drawer);
+    assert!(window.app.shows("cc-more-failures"));
+    let rest = |text: &&String| text.ends_with("more unread failures");
+    let rest: Vec<_> = texts.iter().filter(rest).collect();
+    assert_eq!(rest, ["5 more unread failures"], "25 less the 20 listed");
+
+    let button = |app: &mut Center| f32::from(app.bounds("cc-recent-clear").size.width);
+    let padding = button(&mut window.app) - text_width("Clear", theme::size::CHROME_SMALL);
+    let unseen = window.app.unread_failures();
+    assert!(unseen > 5, "some of the 20 were below the fold");
+    let question = format!("Clear 25, {unseen} unread failures?");
+    let texts = window.texts_of(|app| app.click("cc-recent-clear"));
+    assert!(texts.contains(&question), "{question}: {texts:?}");
+    let asked = button(&mut window.app) - text_width(&question, theme::size::CHROME_SMALL);
+    // The question has a border of one pixel on each side.
+    assert!((asked - padding).abs() < 2.6, "{asked} and {padding}");
+    window.close();
 }
 
 /// The keys the last painted frame reported.

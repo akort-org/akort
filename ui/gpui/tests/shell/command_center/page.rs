@@ -25,10 +25,9 @@ fn listed(app: &Center) -> Vec<String> {
     })
 }
 
-fn assert_agrees(app: &mut Center, count: usize) {
-    let listed = listed(app);
-    assert_eq!(app.painted_cards(), listed);
-    assert_eq!(listed.len(), count);
+fn assert_agrees(app: &mut Center, expected: &[&str]) {
+    assert_eq!(app.painted_cards(), expected);
+    assert_eq!(listed(app), expected);
 }
 
 #[gpui::test]
@@ -36,7 +35,7 @@ fn the_cards_are_the_listed_requests_on_every_surface(cx: &mut TestAppContext) {
     let mut app = Center::open_active(cx);
     app.edit(|next| {
         put_two_projects(next);
-        // Older and blocking requests come first, whatever their id.
+        // Blocking requests come first, whatever their id.
         for (id, blocking, mission) in [
             ("z-blocks", true, MISSION_LIVE),
             ("m-blocks", true, "beacon-thread"),
@@ -49,20 +48,20 @@ fn the_cards_are_the_listed_requests_on_every_surface(cx: &mut TestAppContext) {
         }
     });
     app.open_inbox_page();
-    assert_agrees(&mut app, 6);
+    assert_agrees(&mut app, &["m-blocks", "z-blocks", "a1", "a2", "b1", "b2"]);
     app.click("inbox-filter-Blocking");
     assert_eq!(app.read(|s| s.center.inbox_filter), InboxFilter::Blocking);
-    assert_agrees(&mut app, 2);
+    assert_agrees(&mut app, &["m-blocks", "z-blocks"]);
     app.click(&format!("home-filter-{PROJECT_ATLAS}"));
-    assert_agrees(&mut app, 1);
+    assert_agrees(&mut app, &["z-blocks"]);
     app.click("inbox-filter-All");
-    assert_agrees(&mut app, 3);
+    assert_agrees(&mut app, &["z-blocks", "a1", "a2"]);
 
     app.act(|s, cx| {
         s.open_management(None, cx);
         s.set_tab(akort_gpui::session::PanelTab::NeedsYou, cx);
     });
-    assert_agrees(&mut app, 3);
+    assert_agrees(&mut app, &["z-blocks", "a1", "a2"]);
 }
 
 #[gpui::test]
