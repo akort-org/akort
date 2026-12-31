@@ -85,6 +85,7 @@ impl Placements {
                 Ok(PlacementGrant {
                     placements: self.clone(),
                     agent_id: agent_id.to_owned(),
+                    live: true,
                 })
             }
         }
@@ -120,11 +121,33 @@ impl Placements {
 pub struct PlacementGrant {
     placements: Placements,
     agent_id: String,
+    live: bool,
+}
+
+impl PlacementGrant {
+    /// How many prefixes were taken so far; a scope may still appear late for each. More can follow.
+    pub fn taken(&self) -> u32 {
+        let grants = self.placements.0.grants.lock();
+        grants.get(&self.agent_id).map_or(0, |grant| grant.launches)
+    }
+
+    /// Ends the grant and returns the final count: no prefix can be taken after it was read.
+    pub fn withdraw(mut self) -> u32 {
+        self.end()
+    }
+
+    fn end(&mut self) -> u32 {
+        if !std::mem::take(&mut self.live) {
+            return 0;
+        }
+        let ended = self.placements.0.grants.lock().remove(&self.agent_id);
+        ended.map_or(0, |grant| grant.launches)
+    }
 }
 
 impl Drop for PlacementGrant {
     fn drop(&mut self) {
-        self.placements.0.grants.lock().remove(&self.agent_id);
+        self.end();
     }
 }
 

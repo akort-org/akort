@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
-mod systemd;
+pub(super) mod systemd;
 #[cfg(target_os = "linux")]
 pub use systemd::SystemdSlices;
 #[cfg(test)]
@@ -39,6 +39,11 @@ impl Names {
         Self {
             base: format!("{}probe{}", self.base, run.simple()),
         }
+    }
+
+    /// Every scope of this state folder starts with it.
+    pub fn prefix(&self) -> String {
+        format!("{}-", self.base)
     }
 
     /// The slice above all others; it has no limit.
@@ -85,16 +90,15 @@ impl Names {
     }
 
     /// A unit name of this state folder: one path component below our own root slice, or that slice itself.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn check(&self, unit: &str) -> io::Result<()> {
         let ours = unit == self.root()
             || unit
                 .strip_prefix(&self.base)
                 .and_then(|rest| rest.strip_prefix('-'))
                 .is_some_and(|rest| {
-                    !rest.is_empty()
-                        && rest
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                    rest.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
                 });
         if ours {
             Ok(())
@@ -107,6 +111,7 @@ impl Names {
     }
 
     /// The slice's folder relative to the user manager's group.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn slice_path(&self, slice: &str) -> io::Result<PathBuf> {
         self.check(slice)?;
         let invalid = || {
@@ -149,7 +154,7 @@ pub trait SliceFs: Send + Sync + 'static {
     /// `None`: the slice does not exist.
     fn read(&self, slice: &str) -> io::Result<Option<SliceUsage>>;
     /// Starts the slice if needed, sets both values (`None`: no limit) and reads both back; a difference beyond
-    /// rounding down to whole pages is an error.
+    /// rounding down to whole pages is an error. A limit below one page is refused.
     fn set(&self, slice: &str, max: Option<u64>, high: Option<u64>) -> io::Result<()>;
     /// Whether any process runs in or below the slice; `false` if it does not exist.
     fn populated(&self, slice: &str) -> io::Result<bool>;
