@@ -207,3 +207,25 @@ fn of_four_prompts_only_the_one_the_drawer_does_not_list_keeps_a_banner(cx: &mut
     let left = left.expect("the banner's request").id;
     assert!(!app.shows(&format!("cc-req-{left}")), "{left}");
 }
+
+#[gpui::test]
+fn after_a_click_in_the_drawer_and_a_dialog_over_it_closing_returns_to_the_composer(
+    cx: &mut TestAppContext,
+) {
+    let mut app = Center::open(cx);
+    app.type_text(DRAFT);
+    app.record([failure("Address import")]);
+    app.open_drawer();
+    let drawer = app.focused();
+    app.click("cc-recent-clear");
+    app.seed_prompt("dialog", v1::PromptSurface::Modal);
+    assert!(app.shows("action-prompt-modal"));
+    assert_ne!(app.focused(), drawer, "the dialog has the focus");
+    app.press("escape");
+    assert!(!app.shows("action-prompt-modal") && app.drawer_open());
+    assert_eq!(app.focused(), drawer);
+    app.press("escape");
+    assert!(!app.drawer_open() && app.composer_has_focus());
+    app.type_text("!");
+    assert_eq!(app.draft(), format!("{DRAFT}!"));
+}
