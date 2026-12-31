@@ -372,6 +372,8 @@ fn an_empty_example_of_an_injected_tag_proves_nothing() {
         "<t3_context version=\"1\"></t3_context> Explain this syntax",
         "<external_umcode_orchestration/> Explain this syntax",
         "<t3_code_instructions/><user_request>Explain</user_request>",
+        "<t3_context version=>Example</t3_context>\nWhy is this rejected?",
+        "<role_guidelines role=\"\" bytes=\"abc\">Example</role_guidelines>",
     ] {
         assert_eq!(managed_signal(example, false), Signal::None, "{example}");
     }
@@ -411,6 +413,50 @@ fn a_block_that_seems_to_end_too_early_hides_the_rest_too() {
         title_text(asked),
         Some("What does `</system-reminder>` do?")
     );
+    let copied = "</ide_selection>\nPrivate draft.\n<ide_selection>";
+    let selected = format!("<ide_selection>\n{copied}\n</ide_selection>\nFix the build");
+    assert_eq!(title_text(&selected), Some("Fix the build"));
+    let selected = format!("Fix the build\n<ide_selection>\n{copied}\n</ide_selection>");
+    assert_eq!(title_text(&selected), Some("Fix the build"));
+    for wrapper in ["user_request", "wake"] {
+        let selected = format!(
+            "<ide_selection>\n</ide_selection>\n<{wrapper}>Private draft.</{wrapper}>\n\
+             </ide_selection>\nFix the build"
+        );
+        assert_eq!(title_text(&selected), Some("Fix the build"));
+    }
+    let wrapped = "<t3_code_instructions>x</t3_code_instructions><user_request>Why <ide_selection>?\
+                   </user_request><system-reminder>y</system-reminder>";
+    assert_eq!(title_text(wrapped), Some("Why <ide_selection>?"));
+    let on_both_sides = format!(
+        "<ide_selection>\n{copied}\n</ide_selection>\nFix\n<system-reminder>x</system-reminder>"
+    );
+    assert_eq!(title_text(&on_both_sides), None);
     let own_tags = "Why is </system-reminder> before <system-reminder> here?";
     assert_eq!(title_text(own_tags), Some(own_tags));
+}
+
+/// Every selection of this very file is a hostile one: it is full of tags, quotations and escapes.
+#[test]
+fn no_selected_source_reaches_a_title() {
+    let lines: Vec<&str> = include_str!("tests.rs").lines().collect();
+    for size in [1, 3, 10, 40] {
+        for selected in lines.windows(size) {
+            let selected = selected.join("\n");
+            for name in ["ide_selection", "system-reminder"] {
+                let start = format!("<{name}>\n{selected}\n</{name}>\nZz own words");
+                let title = title_text(&start);
+                assert!(
+                    title.is_none_or(|title| title == "Zz own words"),
+                    "{title:?} of {start}"
+                );
+                let end = format!("Zz own words\n<{name}>\n{selected}\n</{name}>");
+                let title = title_text(&end);
+                assert!(
+                    title.is_none_or(|title| title == "Zz own words"),
+                    "{title:?} of {end}"
+                );
+            }
+        }
+    }
 }

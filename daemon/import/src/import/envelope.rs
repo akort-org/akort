@@ -34,6 +34,31 @@ struct OpenTag<'a> {
     self_closing: bool,
 }
 
+/// Where whole blocks were removed from a text.
+#[derive(Clone, Copy)]
+enum Removed {
+    None,
+    Start,
+    End,
+    Both,
+}
+
+impl Removed {
+    fn at_start(self) -> Self {
+        match self {
+            Self::None | Self::Start => Self::Start,
+            Self::End | Self::Both => Self::Both,
+        }
+    }
+
+    fn at_end(self) -> Self {
+        match self {
+            Self::None | Self::End => Self::End,
+            Self::Start | Self::Both => Self::Both,
+        }
+    }
+}
+
 struct BlockSpan {
     body_start: usize,
     body_end: usize,
@@ -43,7 +68,7 @@ struct BlockSpan {
 /// Returns the user's own text without leading/trailing injected envelopes, or `None`.
 pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
     let mut s = raw.trim();
-    let mut has_dropped = false;
+    let mut removed = Removed::None;
     let mut unwraps = 0usize;
     for _ in 0..MAX_BLOCKS {
         if s.is_empty() {
@@ -57,11 +82,16 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
         let Some((kind, open)) = known else {
             if let Some(rest) = strip_trailing_block(s) {
                 s = rest;
-                has_dropped = true;
+                removed = removed.at_end();
                 continue;
             }
-            // Without a block, tags in the text are the user's own.
-            let own = if has_dropped { without_remains(s) } else { s };
+            let Some(own) = undisputed(s, removed) else {
+                tracing::info!(
+                    reason = "title_ambiguous",
+                    "a title was left out beside injected text"
+                );
+                return None;
+            };
             if own.len() == s.len() {
                 return Some(s);
             }
@@ -72,15 +102,26 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
         match kind {
             TagKind::Drop => {
                 s = s[span.end..].trim();
-                has_dropped = true;
+                removed = removed.at_start();
             }
             TagKind::Unwrap => {
                 unwraps += 1;
                 if unwraps > MAX_UNWRAP_DEPTH {
                     return None;
                 }
+                if let Some(rest) = strip_trailing_block(s) {
+                    s = rest;
+                    removed = removed.at_end();
+                    continue;
+                }
                 let inner = s[span.body_start..span.body_end].trim();
                 let after = s[span.end..].trim();
+                // The wrapper itself may be a part of a block that was cut too early.
+                if !matches!(removed, Removed::None) && has_known_tag(after) {
+                    s = after;
+                    continue;
+                }
+                removed = Removed::None;
                 s = if !inner.is_empty() || after.is_empty() {
                     inner
                 } else {
@@ -231,9 +272,12 @@ fn is_strong_block(open: &OpenTag<'_>) -> bool {
         | "external_umcode_orchestration_status"
         | "external_umcode_orchestration_promotion" => true,
         "role_guidelines" => {
-            open.end.is_some() && has_attr(open.attrs, "role") && has_attr(open.attrs, "bytes")
+            let is_role = |role: &str| !role.is_empty() && role.bytes().all(is_tag_name_byte);
+            open.end.is_some()
+                && attr(open.attrs, "role").is_some_and(is_role)
+                && attr(open.attrs, "bytes").is_some_and(is_number)
         }
-        "t3_context" => open.end.is_some() && has_attr(open.attrs, "version"),
+        "t3_context" => open.end.is_some() && attr(open.attrs, "version").is_some_and(is_number),
         _ => false,
     }
 }
@@ -242,7 +286,12 @@ fn is_weak_block(name: &str) -> bool {
     name == "runtime_info" || is_external_tag(name)
 }
 
-fn has_attr(attrs: &str, key: &str) -> bool {
+fn is_number(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The value of an attribute; one without a value counts as empty.
+fn attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -268,24 +317,29 @@ fn has_attr(attrs: &str, key: &str) -> bool {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
+        let value;
         if let Some(&q @ (b'"' | b'\'')) = bytes.get(i) {
             i += 1;
+            let from = i;
             while i < bytes.len() && bytes[i] != q {
                 i += 1;
             }
+            value = &attrs[from..i];
             if i < bytes.len() {
                 i += 1;
             }
         } else {
+            let from = i;
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
+            value = &attrs[from..i];
         }
         if attr_name == key {
-            return true;
+            return Some(value);
         }
     }
-    false
+    None
 }
 
 fn strip_leading_line(s: &str) -> Option<&str> {
@@ -397,8 +451,9 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
 #[derive(Default)]
 struct Quotes {
     line: Range<usize>,
-    /// In order and apart, from the opening mark to the closing one.
-    spans: Vec<(usize, usize)>,
+    first_mark: Option<usize>,
+    /// In order and apart, from the opening mark to the closing one; read for the first tag behind a mark.
+    spans: Option<Vec<(usize, usize)>>,
 }
 
 impl Quotes {
@@ -409,10 +464,18 @@ impl Quotes {
             let from = bytes[..start].iter().rposition(is_break);
             let to = bytes[start..].iter().position(is_break);
             self.line = from.map_or(0, |at| at + 1)..to.map_or(bytes.len(), |at| start + at);
-            self.spans = quotations(bytes, self.line.clone());
+            let is_mark = |byte: &u8| matches!(byte, b'`' | b'"');
+            let first = bytes[self.line.clone()].iter().position(is_mark);
+            self.first_mark = first.map(|at| self.line.start + at);
+            self.spans = None;
         }
-        let after = self.spans.partition_point(|span| span.0 < start);
-        after > 0 && self.spans[after - 1].1 >= end
+        if self.first_mark.is_none_or(|mark| mark > start) {
+            return false;
+        }
+        let line = self.line.clone();
+        let spans = self.spans.get_or_insert_with(|| quotations(bytes, line));
+        let after = spans.partition_point(|span| span.0 < start);
+        after > 0 && spans[after - 1].1 >= end
     }
 }
 
@@ -455,35 +518,56 @@ fn quotations(bytes: &[u8], line: Range<usize>) -> Vec<(usize, usize)> {
     spans
 }
 
-/// What is left of a text when every whole block is gone. No reading of quotations is perfect, but a known
-/// tag without its partner tells that a block was cut at the wrong place: the text before such a close, or
-/// after such an opening, is still injected.
-fn without_remains(s: &str) -> &str {
+fn has_known_tag(s: &str) -> bool {
+    undisputed(s, Removed::Both).is_none()
+}
+
+/// The part of `s` that is surely outside the blocks removed before it (`Removed::Start`) or after it.
+///
+/// A known tag that is left may belong to such a block, paired or not, for a block can hold any text and
+/// its own tags too. So only what lies beyond the last close, or before the first opening, is the user's.
+/// With blocks removed on both sides nothing tells which it is.
+fn undisputed(s: &str, removed: Removed) -> Option<&str> {
     let bytes = s.as_bytes();
     let mut quotes = Quotes::default();
-    let mut from = 0;
-    let mut opened: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut openings = Vec::new();
+    let mut closes = Vec::new();
     for at in (0..bytes.len()).filter(|at| bytes[*at] == b'<') {
         let (name, end, is_open) = match (parse_close_tag(s, at), parse_open_tag(s, at)) {
             (Some((name, end)), _) => (name, end, false),
-            (None, Some(open)) if !open.self_closing => match open.end {
+            (None, Some(open)) => match open.end {
                 Some(end) => (open.name, end, true),
                 None => continue,
             },
-            _ => continue,
+            (None, None) => continue,
         };
         if !matches!(known_tag(name), Some(TagKind::Drop)) || quotes.hold(bytes, at, end) {
             continue;
         }
         if is_open {
-            opened.entry(name).or_default().push(at);
-        } else if opened.get_mut(name).and_then(Vec::pop).is_none() {
-            from = end;
-            opened.clear();
+            openings.push(at);
+        } else {
+            closes.push(end);
         }
     }
-    let to = opened.values().flatten().min();
-    s[from..to.copied().unwrap_or(s.len())].trim()
+    if openings.is_empty() && closes.is_empty() {
+        return Some(s);
+    }
+    let (from, to) = match removed {
+        Removed::None => (0, s.len()),
+        Removed::Start => {
+            let from = closes.last().copied().unwrap_or(0);
+            let to = openings.into_iter().find(|at| *at >= from);
+            (from, to.unwrap_or(s.len()))
+        }
+        Removed::End => {
+            let to = openings.first().copied().unwrap_or(s.len());
+            let from = closes.into_iter().rfind(|end| *end <= to);
+            (from.unwrap_or(0), to)
+        }
+        Removed::Both => return None,
+    };
+    Some(s[from..to].trim())
 }
 
 /// The balanced end of a block. A first close alone may belong to a block inside a cut one.
@@ -559,6 +643,7 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
     let close_start = i - 2;
     let mut depth: usize = 1;
     let mut quotes = Quotes::default();
+    let mut earliest = None;
     let mut pos = close_start;
     while pos > 0 {
         pos -= 1;
@@ -579,11 +664,13 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
                 .end
                 .is_some_and(|end| end <= close_start && !quotes.hold(bytes, pos, end))
         {
+            earliest = Some(pos);
             depth -= 1;
             if depth == 0 {
                 return Some(s[..pos].trim_end());
             }
         }
     }
-    None
+    // Its text holds more closes than openings, so all from the first opening on may be its own.
+    earliest.map(|pos| s[..pos].trim_end())
 }
