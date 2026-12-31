@@ -28,6 +28,7 @@ mod event_usage;
 mod grants;
 mod guardrail_rows;
 mod interlock;
+mod internal_rows;
 mod model_approval;
 mod readers;
 mod receipts;

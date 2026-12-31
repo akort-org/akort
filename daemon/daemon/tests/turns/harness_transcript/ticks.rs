@@ -345,14 +345,18 @@ async fn wal_reopen_and_sync_events_frames() {
 
 #[tokio::test]
 async fn failed_tick_rolls_back_and_replays_buffers() {
-    let rig = text_snapshot_rig("tr-rollback").await;
+    let rig = rig("tr-rollback");
     let attempt = rig.started("intent-rollback").await;
     let frames = rig.transcript_frames();
     rig.text.on_text(AGENT, &attempt, "replayed").await;
     let mut ticket = rig.finish(&attempt).await;
 
-    // Only the final flush rewrites an unchanged snapshot, so this fails the tick after every savepoint succeeded.
-    rig.exec_on_snapshot("CREATE TRIGGER fail_commit BEFORE UPDATE ON state_snapshots WHEN OLD.body = NEW.body BEGIN SELECT RAISE(ABORT, 'io'); END");
+    // A deferred foreign key fails COMMIT after every savepoint succeeds.
+    rig.exec(
+        "CREATE TRIGGER fail_commit AFTER INSERT ON event_log BEGIN \
+         INSERT OR IGNORE INTO effect_observations (effect_key, observation_id, outcome, archived, conflicting, observed_cursor) \
+         VALUES ('__fail_commit__', 'obs', 'fail', 0, 0, 0); END",
+    );
     for _ in 0..2 * POISON_AFTER + 1 {
         let failed = rig.ledger.tick().await;
         assert_eq!((failed.transactions, failed.failed), (1, true));
@@ -368,7 +372,7 @@ async fn failed_tick_rolls_back_and_replays_buffers() {
     assert_eq!(rig.transcript_frames(), frames);
     assert_eq!(rig.state(), (Some(v1::AgentState::Running), false));
 
-    rig.exec_on_snapshot("DROP TRIGGER fail_commit");
+    rig.exec("DROP TRIGGER fail_commit");
     let replay = rig.ledger.tick().await;
     assert_eq!(
         ticket.try_settled(),

@@ -6,11 +6,11 @@ use super::super::codec::tests::logged;
 use super::super::codec::{self, MAX_RAW_BYTES, MIN_ROW_BYTES, MIN_SNAPSHOT_BYTES};
 use super::super::event_usage::LOGGED_BYTES;
 use super::super::events::{EventPage, LoggedEvent, PAGE_BYTES, read_events};
-use super::super::flush::persist_snapshot;
 use super::super::open::load_state;
+use super::internal_rows::save;
 use super::savepoints::savepoint_store;
 use super::*;
-use crate::state::{AgentMeta, InternalState, NodeSpecMeta};
+use crate::state::{InternalState, NodeSpecMeta};
 use crate::transcript::test_support::row;
 
 const ENV: &str = "env-a";
@@ -75,49 +75,41 @@ fn pieces(text: &str, size: usize) -> Vec<String> {
     pieces
 }
 
-/// An id of 32 hex digits, the same on every run.
-fn id(kind: &str, n: usize) -> String {
-    let half = |salt: &str| {
-        crate::clock::digest_hex(&[kind.as_bytes(), &n.to_le_bytes(), salt.as_bytes()])
-    };
-    half("a") + &half("b")
-}
+/// The row of the one entry of [`specified`].
+const SPEC_ROW: &str = "node_specs/n";
 
-/// The internal state of a daemon that runs `agents` agents.
-fn internal(agents: usize) -> InternalState {
-    let mut state = InternalState {
-        sequence: agents as u64,
+/// A state with one node, whose spec is the first `count` pieces of the prose.
+fn specified(count: usize) -> InternalState {
+    let pieces = pieces(PROSE, 200);
+    let spec = NodeSpecMeta {
+        spec: Some(pieces[..count].concat()),
         ..Default::default()
     };
-    let specs = pieces(PROSE, 200);
-    for n in 0..agents {
-        let agent = AgentMeta {
-            mission_id: id("mission", n / 8),
-            turn_id: id("turn", n),
-            turn_generation: n as u64 % 5,
-            ordinal: n as u64,
-            last_context_tokens: 1_000 + 7_919 * n as u64 % 180_000,
-            owned_files: vec![format!("daemon/kernel/src/part_{n}.rs")],
-            ..Default::default()
-        };
-        state.agents.insert(id("agent", n), agent);
-        let device = (id("device", n), id("credential", n) + &id("digest", n));
-        state.device_credentials.extend([device]);
-        let spec = NodeSpecMeta {
-            spec: Some(specs[n % specs.len()].clone()),
-            repo_id: id("repo", n % 3),
-            ..Default::default()
-        };
-        state.node_specs.insert(id("node", n), spec);
+    InternalState {
+        sequence: count as u64,
+        node_specs: [("n".to_owned(), spec)].into(),
+        ..Default::default()
     }
-    state
 }
 
-/// `(typeof(body), codec, body)` of the one snapshot.
+/// The JSON of [`SPEC_ROW`].
+fn spec_json(state: &InternalState) -> String {
+    serde_json::to_string(&state.node_specs["n"]).expect("json")
+}
+
+/// `(typeof(body), codec, body)` of [`SPEC_ROW`].
 fn snapshot(sql: &Connection) -> (String, i64, Vec<u8>) {
-    let read = "SELECT typeof(body), codec, CAST(body AS BLOB) FROM state_snapshots";
-    sql.query_row(read, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .expect("one snapshot")
+    let read = "SELECT typeof(body), codec, CAST(body AS BLOB) FROM state_snapshots WHERE key = ?1";
+    sql.query_row(read, [SPEC_ROW], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .expect("the spec row")
+}
+
+fn overwrite(sql: &Connection, body: &dyn rusqlite::ToSql, codec: i64) {
+    let update = "UPDATE state_snapshots SET body = ?1, codec = ?2 WHERE key = ?3";
+    let changed = sql.execute(update, params![body, codec, SPEC_ROW]);
+    assert_eq!(changed.expect("overwrite"), 1);
 }
 
 fn corrupt<T>(read: Result<T, DaemonError>) -> String {
@@ -241,18 +233,18 @@ fn a_snapshot_turns_from_text_to_a_frame_and_back_across_reopens() {
         migrate_schema(&mut sql).expect("migrate");
         sql
     };
-    for (cursor, (agents, kind, codec)) in
-        (1..).zip([(2, "text", RAW), (200, "blob", ZSTD), (1, "text", RAW)])
-    {
-        let state = internal(agents);
-        persist_snapshot(&open(), cursor, &state).expect("persist");
+    let mut before = InternalState::default();
+    for (pieces, kind, codec) in [(2, "text", RAW), (120, "blob", ZSTD), (1, "text", RAW)] {
+        let state = specified(pieces);
+        save(&open(), &before, &state);
         let sql = open();
         let (stored_kind, stored_codec, body) = snapshot(&sql);
         assert_eq!((stored_kind.as_str(), stored_codec), (kind, codec));
-        let json = serde_json::to_string(&state).expect("json");
+        let json = spec_json(&state);
         assert_eq!(json.len() >= MIN_SNAPSHOT_BYTES, codec == ZSTD);
-        assert_eq!(body == json.as_bytes(), codec == RAW, "{agents} agents");
+        assert_eq!(body == json.as_bytes(), codec == RAW, "{pieces} pieces");
         assert!(load_state(&sql).expect("load").internal == state);
+        before = state;
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -273,17 +265,21 @@ fn a_corrupt_event_fails_the_read_by_name() {
 #[test]
 fn a_corrupt_snapshot_fails_the_load_by_name() {
     let sql = ledger();
-    let state = internal(200);
-    let raw = serde_json::to_vec(&state).expect("json");
-    for (body, codec) in [(broken_frame(&raw), ZSTD), (raw.clone(), 2), (raw, ZSTD)] {
-        persist_snapshot(&sql, 1, &state).expect("persist");
-        sql.execute(
-            "UPDATE state_snapshots SET body = ?1, codec = ?2",
-            params![body, codec],
-        )
-        .expect("corrupt");
+    let state = specified(120);
+    save(&sql, &InternalState::default(), &state);
+    let raw = spec_json(&state).into_bytes();
+    let mut trailing = codec::encode(&raw, 0).expect("encode").body.into_owned();
+    trailing.extend_from_slice(b"xx");
+    for (body, codec) in [
+        (broken_frame(&raw), ZSTD),
+        (trailing, ZSTD),
+        (raw.clone(), 2),
+        (raw.clone(), RAW),
+        (raw, ZSTD),
+    ] {
+        overwrite(&sql, &body, codec);
         let reason = corrupt(load_state(&sql));
-        let named = format!("state snapshot internal: codec {codec}: ");
+        let named = format!("state snapshot {SPEC_ROW}: codec {codec}: ");
         assert!(reason.starts_with(&named), "{reason}");
     }
 }
@@ -291,37 +287,33 @@ fn a_corrupt_snapshot_fails_the_load_by_name() {
 #[test]
 fn a_mistyped_snapshot_is_refused_without_quoting_it() {
     const SENTINEL: &str = "hunter2-sentinel";
-    let json = serde_json::to_string(&internal(200)).expect("json");
-    let mistyped = json.replacen(
-        "\"sequence\":200",
-        &format!("\"sequence\":\"{SENTINEL}\""),
+    let state = specified(120);
+    let mistyped = spec_json(&state).replacen(
+        "\"planned_owned_files\":[]",
+        &format!("\"planned_owned_files\":\"{SENTINEL}\""),
         1,
     );
-    let quoted = serde_json::from_str::<InternalState>(&mistyped).expect_err("mistyped");
+    let quoted = serde_json::from_str::<NodeSpecMeta>(&mistyped).expect_err("mistyped");
     assert!(quoted.to_string().contains(SENTINEL), "{quoted}");
 
     let sql = ledger();
-    persist_snapshot(&sql, 1, &internal(1)).expect("persist");
+    save(&sql, &InternalState::default(), &state);
     let frame = codec::encode(mistyped.as_bytes(), 0).expect("encode");
     assert_eq!(frame.codec, ZSTD);
-    let store = |body: &dyn rusqlite::ToSql, codec: i64| {
-        let update = "UPDATE state_snapshots SET body = ?1, codec = ?2";
-        sql.execute(update, params![body, codec]).expect("store");
-    };
     for (kind, codec) in [("blob", ZSTD), ("text", RAW)] {
         match codec {
-            ZSTD => store(&frame.body, codec),
-            _ => store(&mistyped, codec),
+            ZSTD => overwrite(&sql, &frame.body, codec),
+            _ => overwrite(&sql, &mistyped, codec),
         }
         assert_eq!(snapshot(&sql).0, kind);
         let mut reason = String::new();
         let log = logged(|| reason = corrupt(load_state(&sql)));
-        let named = "state snapshot internal: malformed JSON (Data) at line 1 column ";
-        assert!(reason.starts_with(named), "{reason}");
+        let named = format!("state snapshot {SPEC_ROW}: malformed JSON (Data) at line 1 column ");
+        assert!(reason.starts_with(&named), "{reason}");
         assert_eq!(log.lines().count(), 1, "{log}");
         for part in [
             "WARN",
-            "row=state snapshot internal",
+            "row=state snapshot node_specs/n",
             "category=Data",
             "column=",
         ] {
@@ -421,14 +413,10 @@ async fn realistic_events_shrink() {
 }
 
 #[test]
-fn a_realistic_snapshot_shrinks() {
+fn a_long_realistic_snapshot_row_shrinks() {
     let sql = ledger();
-    for agents in [30, 120] {
-        let state = internal(agents);
-        assert!(agents <= pieces(PROSE, 200).len(), "a spec repeats");
-        persist_snapshot(&sql, 1, &state).expect("persist");
-        let raw = serde_json::to_vec(&state).expect("json").len();
-        let kind = format!("state_snapshots {agents} agents");
-        assert_saves(&kind, 50, raw, snapshot(&sql).2.len());
-    }
+    let state = specified(120);
+    save(&sql, &InternalState::default(), &state);
+    let raw = spec_json(&state).len();
+    assert_saves("state_snapshots spec", 40, raw, snapshot(&sql).2.len());
 }

@@ -213,6 +213,31 @@ async fn compaction_waits_for_dependents() {
     });
 }
 
+#[tokio::test]
+async fn compaction_removes_node_specs() {
+    let mut world = World::new("pipe-compact-node-specs").await;
+    world
+        .dag(&[seam(P, &[P_FILE]), seam(N, &[N_FILE])], &[])
+        .await;
+    world.daemon.read(|s| {
+        assert!(s.internal.node_specs.contains_key(P));
+        assert!(s.internal.node_specs.contains_key(N));
+    });
+
+    assert_done(&world.mark_done(P).await);
+    let folded = world.compact("m1", P).await;
+    assert_ne!(phase(&folded), "rejected", "{folded}");
+    world.daemon.read(|s| {
+        assert!(!s.internal.node_specs.contains_key(P));
+        assert!(s.internal.node_specs.contains_key(N));
+    });
+    world.restart();
+    world.daemon.read(|s| {
+        assert!(!s.internal.node_specs.contains_key(P));
+        assert!(s.internal.node_specs.contains_key(N));
+    });
+}
+
 /// The lane is verified before `run_ready` recorded what it owes, without naming a baseline.
 #[tokio::test]
 async fn a_late_verification_never_measures_a_lane_against_its_own_head() {

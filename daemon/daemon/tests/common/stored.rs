@@ -65,18 +65,26 @@ pub fn compressed_rows_holding(conn: &Connection, needle: &str) -> Result<i64, D
 
 /// A trigger that matches the snapshot's text would silently never fire on a compressed one.
 pub fn assert_snapshot_is_text(conn: &Connection) {
-    let (kind, codec, len): (String, i64, i64) = conn
-        .query_row(
-            "SELECT typeof(body), codec, octet_length(body) FROM state_snapshots",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .expect("read snapshot");
-    assert_eq!((kind.as_str(), codec), ("text", 0), "{len} bytes");
-    assert!(
-        len + SNAPSHOT_SLACK < MIN_SNAPSHOT_BYTES as i64,
-        "{len} bytes: the next write may compress it"
-    );
+    let mut stmt = conn
+        .prepare("SELECT key, typeof(body), codec, octet_length(body) FROM state_snapshots")
+        .expect("prepare snapshot check");
+    let mut rows = stmt.query([]).expect("query snapshots");
+    let mut count = 0usize;
+    while let Some(row) = rows.next().expect("read snapshot") {
+        let (key, kind, codec, len): (String, String, i64, i64) = (
+            row.get(0).expect("key"),
+            row.get(1).expect("typeof"),
+            row.get(2).expect("codec"),
+            row.get(3).expect("len"),
+        );
+        assert_eq!((kind.as_str(), codec), ("text", 0), "{key}: {len} bytes");
+        assert!(
+            len + SNAPSHOT_SLACK < MIN_SNAPSHOT_BYTES as i64,
+            "{key}: {len} bytes: the next write may compress it"
+        );
+        count += 1;
+    }
+    assert!(count > 0, "expected at least one state_snapshots row");
 }
 
 /// Every logged event, over as many pages as they take.
