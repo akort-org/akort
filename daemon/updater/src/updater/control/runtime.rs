@@ -47,7 +47,7 @@ pub struct CompletedBackgroundStage {
 #[doc(hidden)]
 pub struct RuntimeInner {
     next_stage_id: u64,
-    /// How many downloads of each version have begun.
+    /// How many downloads into each folder have begun, by [`folder_key`].
     stages_begun: HashMap<String, u64>,
     next_dispatch_id: u64,
     #[doc(hidden)]
@@ -270,7 +270,7 @@ pub fn try_begin_stage(
     }
     guard.next_stage_id += 1;
     let id = guard.next_stage_id;
-    let begun = guard.stages_begun.entry(identity.version.clone());
+    let begun = guard.stages_begun.entry(folder_key(&identity.version));
     *begun.or_default() += 1;
     let (progress_tx, progress_rx) = watch::channel(StageProgress {
         downloaded_bytes: 0,
@@ -298,8 +298,14 @@ pub fn try_begin_stage(
     ))
 }
 
-/// How many downloads of `version` have begun, or `None` while one runs or is about to.
+/// Names the folder of `version`; spellings that differ only in case share one on some file systems.
+fn folder_key(version: &str) -> String {
+    version.to_ascii_lowercase()
+}
+
+/// How many downloads into the folder of `version` have begun, or `None` while one runs or is about to.
 pub(super) fn idle_stage_mark(state_dir: &Path, version: &str) -> Option<u64> {
+    let folder = folder_key(version);
     let rt = runtime_for(state_dir);
     let guard = rt.inner.lock();
     let active = guard.active_stage.as_ref().map(|stage| &stage.identity);
@@ -307,8 +313,8 @@ pub(super) fn idle_stage_mark(state_dir: &Path, version: &str) -> Option<u64> {
     let is_idle = starting
         .filter_map(|(stage, _)| stage.as_ref())
         .chain(active)
-        .all(|identity| identity.version != version);
-    is_idle.then(|| guard.stages_begun.get(version).copied().unwrap_or_default())
+        .all(|identity| folder_key(&identity.version) != folder);
+    is_idle.then(|| guard.stages_begun.get(&folder).copied().unwrap_or_default())
 }
 
 #[doc(hidden)]
@@ -435,7 +441,7 @@ pub enum AdmittedUpdateOpKind {
         state_dir: PathBuf,
         candidate: PersistedCandidate,
         artifact_path: PathBuf,
-        /// How many downloads of this version had begun before the files were verified.
+        /// How many downloads into this folder had begun before the files were verified.
         stage_mark: u64,
         post_commit: PostCommitArm,
     },
@@ -444,7 +450,7 @@ pub enum AdmittedUpdateOpKind {
         candidate: PersistedCandidate,
         drain_mode: i32,
         grace_secs: u32,
-        /// How many downloads of this version had begun before the files were verified.
+        /// How many downloads into this folder had begun before the files were verified.
         stage_mark: u64,
     },
     CancelReady {

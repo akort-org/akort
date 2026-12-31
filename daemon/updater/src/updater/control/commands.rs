@@ -148,10 +148,12 @@ pub fn stage_update(
     if !matches!(admitted.0, AdmittedUpdateOpKind::Replay) {
         refuse_download_during_install(tx.sql, &state)?;
     }
+    if let AdmittedUpdateOpKind::Rejected(rej) = admitted.0 {
+        return Err(rej);
+    }
     check_expected_revision(request.meta.as_ref(), state.revision)?;
 
     match admitted.0 {
-        AdmittedUpdateOpKind::Rejected(rej) => Err(rej),
         AdmittedUpdateOpKind::Replay => Err(revision_conflict(state.revision)),
         AdmittedUpdateOpKind::StageCompleted {
             state_dir,

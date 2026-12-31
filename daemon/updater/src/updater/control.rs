@@ -342,7 +342,7 @@ pub fn refuse_download_during_install(
     Ok(())
 }
 
-/// Refuses an Install while a download of `version` runs, or if one began since `verified_at`; returns the current mark.
+/// Refuses an Install while a download into the folder of `version` runs, or if one began since `verified_at`; returns the current mark.
 #[doc(hidden)]
 pub fn refuse_install_during_download(
     state_dir: &Path,

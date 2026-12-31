@@ -5,8 +5,8 @@ use akort_daemon_kernel::storage;
 use akort_daemon_runtime::bound::update_status::settle_desktop_handoff_failed;
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DaemonActivationOutcome, PersistedUpdateState,
-    PostCommitArm, apply_update, claim_desktop_handoff, refuse_install_during_download,
-    stage_update,
+    PostCommitArm, apply_update, claim_desktop_handoff, refuse_download_during_install,
+    refuse_install_during_download, stage_update,
 };
 use akort_proto::v1::{Issue, IssueCode, UpdateApplyTarget, UpdateDrainMode, UpdatePhase};
 use tokio::sync::{oneshot, watch};
@@ -98,7 +98,7 @@ fn verified_install(
         }
     } else {
         AdmittedUpdateOpKind::ApplyDesktopReady {
-            artifact_path: host.version_dir(VERSION).join("artifact.bin"),
+            artifact_path: host.version_dir(&candidate.version).join("artifact.bin"),
             post_commit: PostCommitArm {
                 state_dir: state_dir.clone(),
                 tx: oneshot::channel().0,
@@ -298,5 +298,76 @@ async fn a_download_that_ended_before_an_install_does_not_commit_after_it() {
         let refusal = refusal.expect("decided").expect("refused");
         assert_reason(refusal.into_issue(), "being installed");
         assert_eq!(saved(&host).await, before);
+    }
+}
+
+#[tokio::test]
+async fn two_spellings_of_a_version_count_as_one_folder() {
+    let upper = Release::new("upper", "2.0.0-RC1");
+    let lower = Release::new("lower", "2.0.0-rc1");
+    let directions = [(&upper, &lower), (&lower, &upper)];
+    for ((a, other), target) in directions
+        .into_iter()
+        .flat_map(|pair| TARGETS.map(|t| (pair, t)))
+    {
+        let host = staged("spelling-download", a).await;
+        let (open, held) = watch::channel(false);
+        offer(&host, other, Serve::HalfUntil(held)).await;
+        let verified = host.state().await;
+        let mark = refuse_install_during_download(&host.dir.0, a.version, None);
+        let install = verified_install(&host, &verified, target, mark.expect("no download"));
+        let download = host.spawn_stage(other.version);
+        host.server.downloads_reach(other.name, 1).await;
+        let running = host.apply_request(a.version, target);
+        let issue = refused(host.daemon.submit(&Actor::owner(), running)).await;
+        assert_reason(issue, "download");
+
+        // The download breaks off, so only its count can stop the Install that was verified before it.
+        drop(open);
+        refused(async { download.await.expect("no panic") }).await;
+        let request = host.apply_request(a.version, target);
+        let decided = host
+            .daemon
+            .host(move |tx| Ok(apply_update(tx, &request, install).err()));
+        let refusal = within("the install", decided).await.expect("host");
+        let refusal = refusal.expect("decided").expect("refused");
+        assert_reason(refusal.into_issue(), "download");
+        assert_no_install(&host).await;
+
+        let host = staged("spelling-install", a).await;
+        offer(&host, other, Serve::Full).await;
+        host.apply(a.version, target).await;
+        let download = host.stage_request(other.version);
+        let issue = refused(host.daemon.submit(&Actor::owner(), download)).await;
+        assert_reason(issue, "being installed");
+        assert_eq!(host.server.downloads(other.name), 0);
+        host.assert_files_of(a).await;
+    }
+}
+
+#[tokio::test]
+async fn a_download_refused_for_an_install_keeps_its_reason_after_the_install_has_ended() {
+    let [a, _, newer] = releases();
+    for target in TARGETS {
+        let host = staged("refused-then-ended", &a).await;
+        offer(&host, &newer, Serve::Full).await;
+        let mut request = host.stage_request(newer.version);
+        request.meta.as_mut().expect("meta").expected_revision = host.state().await.revision;
+        let update_id = install(&host, target).await;
+        let state = host.state().await;
+        let refusal = host
+            .daemon
+            .host(move |tx| Ok(refuse_download_during_install(tx.sql, &state)));
+        let refusal = within("the admission", refusal).await.expect("host");
+        let refusal = refusal.expect("decided").expect_err("refused");
+        end_install(&host, target, &update_id).await;
+
+        let admitted = AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(refusal));
+        let decided = host
+            .daemon
+            .host(move |tx| Ok(stage_update(tx, &request, admitted).err()));
+        let refusal = within("the download", decided).await.expect("host");
+        let refusal = refusal.expect("decided").expect("refused");
+        assert_reason(refusal.into_issue(), "being installed");
     }
 }
