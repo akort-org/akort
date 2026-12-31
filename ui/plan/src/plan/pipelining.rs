@@ -13,8 +13,8 @@ mod panel;
 pub(super) use marks::{card_marks, list_badges};
 pub(super) use panel::{beside_list, over_canvas};
 
-use crate::details::live::slot::{Due, Load, Slot};
 use crate::v1;
+use akort_ui_session::live_slot::{Due, Load, Slot};
 use akort_ui_session::session::{
     DesktopSession, ErrorOwner, Failure, ReceiptOutcome, WindowKey, classify_receipt,
 };

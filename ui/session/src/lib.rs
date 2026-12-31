@@ -7,6 +7,8 @@ pub mod command_center;
 pub mod composer;
 pub mod favicon_cache;
 #[doc(hidden)]
+pub mod live_slot;
+#[doc(hidden)]
 pub mod mcp_servers;
 #[doc(hidden)]
 pub mod mission_lookup;

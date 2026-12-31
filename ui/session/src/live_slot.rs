@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 
 /// Shortest wait between a settled fetch and the next one a snapshot change may start.
-pub(super) const REFETCH_GAP: Duration = Duration::from_secs(2);
+const REFETCH_GAP: Duration = Duration::from_secs(2);
 
 /// The last known outcome. A background refetch leaves it alone, so an error stays up until a fetch succeeds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Load {
+pub enum Load {
     #[default]
     NotLoaded,
     Loading,
@@ -19,25 +19,25 @@ pub(crate) enum Load {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Due {
+pub enum Due {
     Fetch,
     /// A change is waiting for the gap to pass.
     After(Duration),
     Nothing,
 }
 
-pub(crate) struct Slot<T> {
-    pub(crate) mission_id: String,
-    pub(crate) load: Load,
+pub struct Slot<T> {
+    pub mission_id: String,
+    pub load: Load,
     /// Rows of the last successful fetch for `mission_id`.
-    pub(crate) rows: Option<Arc<T>>,
+    pub rows: Option<Arc<T>>,
     /// The action in flight, by its caller-chosen key.
-    pub(crate) busy: Option<String>,
-    pub(crate) action_error: Option<String>,
+    pub busy: Option<String>,
+    pub action_error: Option<String>,
     /// One wake-up timer at a time.
-    pub(crate) waking: bool,
+    pub waking: bool,
     /// Refetch every gap even without a change, while the host works on something it emits no event for.
-    pub(crate) polling: bool,
+    pub polling: bool,
     revision: u64,
     seq: u64,
     in_flight: bool,
@@ -68,7 +68,7 @@ impl<T> Default for Slot<T> {
 
 impl<T> Slot<T> {
     /// Moves to `mission_id`, dropping the previous mission's rows and its fetch.
-    pub(crate) fn show(&mut self, mission_id: &str) {
+    pub fn show(&mut self, mission_id: &str) {
         if self.mission_id == mission_id {
             return;
         }
@@ -84,7 +84,7 @@ impl<T> Slot<T> {
         self.seq += 1;
     }
 
-    pub(crate) fn due(&self, revision: u64, now: Instant) -> Due {
+    pub fn due(&self, revision: u64, now: Instant) -> Due {
         if self.in_flight {
             return Due::Nothing;
         }
@@ -104,7 +104,7 @@ impl<T> Slot<T> {
     }
 
     /// Marks a fetch started and returns the ticket its result must carry.
-    pub(crate) fn begin(&mut self, revision: u64) -> u64 {
+    pub fn begin(&mut self, revision: u64) -> u64 {
         self.seq += 1;
         self.revision = revision;
         self.forced = false;
@@ -115,12 +115,12 @@ impl<T> Slot<T> {
         self.seq
     }
 
-    pub(crate) fn running(&mut self, abort: AbortHandle) {
+    pub fn running(&mut self, abort: AbortHandle) {
         self.abort = Some(abort);
     }
 
     /// Records a result; false when its ticket is from a mission no longer shown.
-    pub(crate) fn settle(&mut self, ticket: u64, result: Result<T, String>, now: Instant) -> bool {
+    pub fn settle(&mut self, ticket: u64, result: Result<T, String>, now: Instant) -> bool {
         if ticket != self.seq {
             return false;
         }
@@ -138,7 +138,7 @@ impl<T> Slot<T> {
     }
 
     /// Makes the next look fetch at once, or right after the fetch in flight, which may predate the change.
-    pub(crate) fn force(&mut self) {
+    pub fn force(&mut self) {
         self.forced = true;
     }
 }

@@ -10,14 +10,13 @@ use gpui::{
 };
 
 mod feeds;
-pub(crate) mod slot;
 
+pub(super) use akort_ui_session::live_slot::Load;
 pub(super) use feeds::{Contracts, Leases, Ownership, Source, Stages, Watchers};
-pub(super) use slot::Load;
-use slot::{Due, Slot};
 
 use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::form::notice;
+use akort_ui_session::live_slot::{Due, Slot};
 use akort_ui_session::session::{
     DesktopSession, ErrorOwner, Failure, ReceiptOutcome, classify_receipt,
 };
