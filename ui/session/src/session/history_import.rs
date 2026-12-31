@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_client::ActivityFeed;
 use gpui::{Context, SharedString};
 
 use super::history_reconcile::{everything_previewed, refresh_imported, run_history_op};
 use super::import_ops::ImportProgress;
-use super::{DesktopSession, Failure, WorkspaceImportOp};
-use crate::command_center::Action;
+use super::import_outcome::is_commit_recorded;
+use super::{DesktopSession, DeviceLogEntry, Failure, WorkspaceImportOp};
+use crate::command_center::{Action, ImportKey};
 use crate::v1;
 
 const PROJECTS_UNREAD: &str = "Couldn't refresh the project list";
@@ -42,10 +44,17 @@ pub struct HistoryImportSource {
     /// The manifest whose commit was sent, which the host's journal names; set even if the answer was lost.
     pub sent_manifest: Option<String>,
     title: SharedString,
+    /// Tells it from another import of the same manifest, with another selection.
+    instance: u64,
     op: WorkspaceImportOp,
     progress: ImportProgress,
     /// The load of the journal that last made it go on by itself.
     resumed_at_load: Option<u64>,
+}
+
+fn next_instance() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// What a running op is called.
@@ -70,6 +79,7 @@ impl HistoryImportSource {
             committed_manifest: None,
             sent_manifest: None,
             title: running_title(&op),
+            instance: next_instance(),
             op,
             progress: ImportProgress::default(),
             resumed_at_load: None,
@@ -79,6 +89,18 @@ impl HistoryImportSource {
     /// What it does while it runs, for example "Importing Codex".
     pub fn title(&self) -> SharedString {
         self.title.clone()
+    }
+
+    pub fn key(&self) -> ImportKey {
+        ImportKey {
+            manifest_id: self.id.clone(),
+            instance: self.instance,
+        }
+    }
+
+    /// Whether a button made for `key` still means this import, and may run it again.
+    pub fn can_retry_as(&self, key: &ImportKey) -> bool {
+        self.id == key.manifest_id && self.instance == key.instance && self.can_retry()
     }
 
     fn set_op(&mut self, op: WorkspaceImportOp) {
@@ -124,15 +146,6 @@ impl HistoryImportSource {
             HistoryImportPhase::Queued | HistoryImportPhase::Running
         )
     }
-}
-
-/// Whether the host's journal tells that it committed this manifest.
-pub(super) fn is_commit_recorded(journal: &ActivityFeed, manifest_id: &str) -> bool {
-    let committed = Some(v1::ActivityKind::ImportCommitted as i32);
-    journal.rows.values().any(|row| {
-        let subject = row.subject.as_ref();
-        row.kind == committed && subject.is_some_and(|subject| subject.id == manifest_id)
-    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -328,6 +341,7 @@ struct HistoryWork {
     id: String,
     op: WorkspaceImportOp,
     progress: ImportProgress,
+    instance: u64,
     /// Not a listed source: a cancel that only shows up when it fails.
     is_cleanup: bool,
 }
@@ -474,6 +488,7 @@ impl DesktopSession {
                 if let Some(source) = self.history_import.source_mut(id) {
                     source.set_op(accepted.op);
                     if !is_same {
+                        source.instance = next_instance();
                         source.set_progress(ImportProgress {
                             everything: accepted.everything,
                             ..Default::default()
@@ -527,8 +542,10 @@ impl DesktopSession {
                     .chain(earlier.sources.iter());
                 // Asking again for the same goes on from where that import stopped, like a retry.
                 if let Some(known) = ended.find(|known| known.id == source.id)
+                    && !known.progress.is_removed
                     && asks_same(&known.op, &source.op, &self.import_items(&source.id))
                 {
+                    source.instance = known.instance;
                     source.set_progress(known.progress.clone());
                     source.resumed_at_load = known.resumed_at_load;
                 }
@@ -539,6 +556,13 @@ impl DesktopSession {
         }
         self.start_history_runner(cx);
         cx.notify();
+    }
+
+    /// Retries the import a logged failure is about; false if that one can no longer be retried, even if another of its manifest can.
+    pub(super) fn retry_logged_import(&mut self, key: &ImportKey, cx: &mut Context<Self>) -> bool {
+        let source = self.history_import.source(&key.manifest_id);
+        source.is_some_and(|source| source.can_retry_as(key))
+            && self.retry_history_import(&key.manifest_id, cx)
     }
 
     /// Queues a failed or cancelled source again; false if there is none with this id.
@@ -567,6 +591,7 @@ impl DesktopSession {
             id: source.id.clone(),
             op: source.op.clone(),
             progress: source.progress.clone(),
+            instance: source.instance,
             is_cleanup: false,
         };
         self.end_history_import(&work, HistoryImportEnd::Cancelled, cx);
@@ -597,7 +622,8 @@ impl DesktopSession {
             }
         }
         if phase == HistoryImportPhase::Succeeded {
-            self.remove_manifest_failures(&work.id, cx);
+            let is_own = |entry: &DeviceLogEntry| entry.manifest_id.as_ref() == Some(&work.id);
+            self.retract_failures(is_own, None, cx);
         }
         if let Some(reason) = error {
             self.toast_history_failure(work, reason, cx);
@@ -607,7 +633,6 @@ impl DesktopSession {
 
     /// Goes on with every import that lost an answer after a commit the host is known to have made, at most once per source and load of the journal.
     pub(super) fn finish_open_imports(&mut self, cx: &mut Context<Self>) {
-        self.drop_recorded_commit_failures(cx);
         let journal = &self.snapshot.activity;
         let load = Some(journal.loads);
         let open = self.history_import.sources.iter().filter(|source| {
@@ -620,6 +645,8 @@ impl DesktopSession {
             tracing::info!(manifest_id = %id, "finishing an import whose last answer was lost");
             if let Some(source) = self.history_import.source_mut(&id) {
                 source.resumed_at_load = load;
+                source.progress.committed = source.sent_manifest.clone();
+                source.committed_manifest = source.sent_manifest.clone();
             }
             self.retry_history_import(&id, cx);
         }
@@ -640,7 +667,10 @@ impl DesktopSession {
         };
         let failure = Failure::action(title, Some(reason))
             .with_manifest(work.id.as_str())
-            .with_action(Action::RetryImport(work.id.clone()));
+            .with_action(Action::RetryImport(ImportKey {
+                manifest_id: work.id.clone(),
+                instance: work.instance,
+            }));
         self.remove_log_entries(
             |entry| {
                 entry.action == failure.action
@@ -659,17 +689,17 @@ impl DesktopSession {
         self.history_runner.seq = self.history_runner.seq.wrapping_add(1);
         let run = self.history_runner.seq;
         self.history_runner.live = Some(run);
-        let store = self.store.clone();
+        let host = self.import_host(cx);
         let rt = self.rt.clone();
         let env_id = self.snapshot.environment_id.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(Some(mut work)) =
                 this.update(cx, |session, cx| session.next_history_work(run, cx))
             {
-                let (op_store, op_env) = (store.clone(), env_id.clone());
+                let (op_host, op_env) = (host.clone(), env_id.clone());
                 let (op, progress) = (work.op.clone(), work.progress.clone());
                 let ended =
-                    rt.spawn(async move { run_history_op(&op_store, &op_env, op, progress).await });
+                    rt.spawn(async move { run_history_op(&op_host, &op_env, op, progress).await });
                 let result = match ended.await {
                     Ok((result, progress)) => {
                         work.progress = progress;
@@ -678,7 +708,7 @@ impl DesktopSession {
                     Err(join) => Err(format!("the import task failed: {join}")),
                 };
                 let touched = std::mem::take(&mut work.progress.touched);
-                let refreshed = rt.spawn(refresh_imported(store.clone(), touched));
+                let refreshed = rt.spawn(refresh_imported(host.clone(), touched));
                 let projects = match refreshed.await {
                     Ok(projects) => projects,
                     Err(join) => Err(join.to_string()),
@@ -712,6 +742,7 @@ impl DesktopSession {
                 id: source.id.clone(),
                 op: source.op.clone(),
                 progress: source.progress.clone(),
+                instance: source.instance,
                 is_cleanup: false,
             };
             cx.notify();
@@ -730,6 +761,7 @@ impl DesktopSession {
                 id,
                 op,
                 progress: ImportProgress::default(),
+                instance: next_instance(),
                 is_cleanup: true,
             });
         }
@@ -781,7 +813,8 @@ impl DesktopSession {
                 }
                 return;
             }
-            let source = HistoryImportSource::new(work.id.clone(), work.op.clone());
+            let mut source = HistoryImportSource::new(work.id.clone(), work.op.clone());
+            source.instance = work.instance;
             self.history_import.put(source);
         }
         self.end_history_import(&work, end, cx);

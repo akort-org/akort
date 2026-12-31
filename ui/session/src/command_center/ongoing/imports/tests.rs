@@ -82,27 +82,30 @@ fn the_trigger_names_and_counts_only_the_running_import(cx: &mut TestAppContext)
 fn a_failure_offers_retry_only_while_its_import_can_be_retried(cx: &mut TestAppContext) {
     let session = test_session(cx, false);
     session.update(cx, |s, cx| {
-        let retry = Action::RetryImport("m".into());
-        let failure = Failure::action("Couldn't import", None)
-            .with_manifest("m")
-            .with_action(retry.clone());
-        s.report_failure(failure, cx);
-        for (phase, expected) in [
-            (Failed, Some(&retry)),
-            (Queued, None),
-            (Running, None),
-            (Cancelled, Some(&retry)),
+        for (phase, is_offered) in [
+            (Failed, true),
+            (Queued, false),
+            (Running, false),
+            (Cancelled, true),
         ] {
             let before = recent::inputs(s);
             assert!(before == recent::inputs(s));
-            s.history_import.put_staged("m", "Codex", phase);
+            let source = s.history_import.put_staged("m", "Codex", phase);
+            let retry = Action::RetryImport(source.key());
             assert!(before != recent::inputs(s), "caches notice {phase:?}");
+            let failure = Failure::action(format!("{phase:?}"), None)
+                .with_manifest("m")
+                .with_action(retry.clone());
+            s.report_failure(failure, cx);
             let shown = recent::items(s, &RecentQuery::default());
+            let expected = is_offered.then_some(&retry);
             assert_eq!(shown[0].action.as_ref(), expected, "{phase:?}");
+            let others = shown.iter().skip(1);
+            assert!(others.filter(|item| item.action.is_some()).count() == 0);
         }
         s.history_import = Default::default();
         let shown = recent::items(s, &RecentQuery::default());
-        assert_eq!(shown.len(), 1, "the failure itself stays");
+        assert_eq!(shown.len(), 4, "the failures themselves stay");
         assert_eq!(shown[0].action, None, "a newer run replaced its source");
     });
 }

@@ -23,6 +23,13 @@ fn wait(cx: &mut TestAppContext, by: Duration) {
     cx.run_until_parked();
 }
 
+fn key(id: &str) -> crate::command_center::ImportKey {
+    crate::command_center::ImportKey {
+        manifest_id: id.to_owned(),
+        instance: 1,
+    }
+}
+
 #[gpui::test]
 fn each_constructor_has_exactly_its_effects(cx: &mut TestAppContext) {
     let detail = || Some("offline".to_owned());
@@ -143,7 +150,7 @@ fn an_import_that_succeeds_takes_only_its_own_failure_and_toast_away(cx: &mut Te
     session.update(cx, |s, cx| {
         for id in ["one", "two"] {
             let failure = Failure::action("Import failed", Some("offline".to_owned()));
-            let retry = Action::RetryImport(id.to_owned());
+            let retry = Action::RetryImport(key(id));
             s.report_failure(failure.with_manifest(id).with_action(retry), cx);
         }
         assert_eq!((s.center.log.len(), s.toasts.len()), (2, 2));
@@ -153,7 +160,7 @@ fn an_import_that_succeeds_takes_only_its_own_failure_and_toast_away(cx: &mut Te
         assert_eq!((s.center.log.len(), s.toasts.len()), (1, 1));
         let left = &s.center.log[0];
         assert_eq!(left.manifest_id.as_deref(), Some("two"));
-        assert_eq!(left.action, Some(Action::RetryImport("two".to_owned())));
+        assert_eq!(left.action, Some(Action::RetryImport(key("two"))));
     });
 }
 

@@ -405,7 +405,13 @@ fn noop_import_actions_and_missing_recovery_retry_report_failures(cx: &mut TestA
         let before = total_failures(s);
         s.run_action(Action::CancelImport("missing-import".to_owned()), cx);
         assert_eq!(total_failures(s), before + 1);
-        s.run_action(Action::RetryImport("missing-import".to_owned()), cx);
+        s.run_action(
+            Action::RetryImport(crate::command_center::ImportKey {
+                manifest_id: "missing-import".to_owned(),
+                instance: 1,
+            }),
+            cx,
+        );
         assert_eq!(total_failures(s), before + 2);
     });
 

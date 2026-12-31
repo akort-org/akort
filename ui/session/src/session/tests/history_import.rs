@@ -4,6 +4,7 @@ mod committed;
 mod host;
 mod imported_items;
 mod overlap;
+mod proof;
 mod sent;
 
 use akort_client::shadow::atlas::{

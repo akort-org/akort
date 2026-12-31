@@ -102,10 +102,15 @@ impl Failure {
     }
 
     pub fn inline_text(&self) -> String {
-        match self.detail.as_deref() {
-            Some(detail) if !detail.is_empty() => format!("{}: {detail}", self.title),
-            _ => self.title.clone(),
-        }
+        inline_text(&self.title, self.detail.as_deref())
+    }
+}
+
+/// How the inline error words a failure.
+pub(super) fn inline_text(title: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) if !detail.is_empty() => format!("{title}: {detail}"),
+        _ => title.to_owned(),
     }
 }
 

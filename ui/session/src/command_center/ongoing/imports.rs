@@ -71,9 +71,9 @@ pub(in crate::command_center) fn log_action(
     entry: &DeviceLogEntry,
 ) -> Option<Action> {
     let action = entry.action.as_ref()?;
-    if let Action::RetryImport(id) = action {
-        let source = session.history_import.source(id);
-        source.filter(|source| source.can_retry())?;
+    if let Action::RetryImport(key) = action {
+        let source = session.history_import.source(&key.manifest_id);
+        source.filter(|source| source.can_retry_as(key))?;
     }
     Some(action.clone())
 }

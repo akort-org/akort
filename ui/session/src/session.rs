@@ -28,6 +28,7 @@ mod history_import;
 mod history_reconcile;
 mod home;
 mod import_ops;
+mod import_outcome;
 mod import_plan;
 #[cfg(test)]
 mod import_settle_tests;
@@ -164,6 +165,7 @@ pub struct DesktopSession {
     /// Their history, imported in the background; it outlives setup.
     pub history_import: HistoryImportState,
     history_runner: history_import::HistoryRunner,
+    commit_proofs: import_outcome::CommitProofs,
     /// Previews sent and not answered yet, by request id.
     open_previews: HashMap<String, v1::Ref>,
     onboarding_accounts_batch_seq: u64,

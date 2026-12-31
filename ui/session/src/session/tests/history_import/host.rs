@@ -3,6 +3,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
@@ -40,6 +41,10 @@ struct Script {
     is_offline: Mutex<bool>,
     /// The host answers no call about imports, but its event stream goes on.
     is_silent: Mutex<bool>,
+    /// Calls about imports reach the host and are never answered, while its event stream goes on.
+    is_hanging: Mutex<bool>,
+    /// Lists of manifests end early, without these.
+    omitted: Mutex<HashSet<String>>,
     /// How often the manifests were listed.
     listings: Mutex<usize>,
 }
@@ -62,6 +67,8 @@ struct Verdict {
     is_down: bool,
     is_cut_short: bool,
     is_skipped: bool,
+    is_hanging: bool,
+    omitted: HashSet<String>,
     loss: Option<Loss>,
 }
 
@@ -82,6 +89,10 @@ impl Script {
             || request.is::<v1::ListImportItemsRequest>()
             || request.is::<v1::CommitImportRequest>()
             || request.is::<v1::CancelImportRequest>();
+        verdict.is_hanging = is_import && *self.is_hanging.lock();
+        if is_listing {
+            verdict.omitted = self.omitted.lock().clone();
+        }
         verdict.is_down |= *self.is_offline.lock() || (is_import && *self.is_silent.lock());
         verdict
     }
@@ -194,7 +205,19 @@ impl ScriptedClient {
                 }
                 return Err(ClientError::Transport("answer lost".into()));
             }
+            if verdict.is_hanging {
+                std::future::pending::<()>().await;
+            }
             let mut answer = ask(inner.as_ref(), request).await?;
+            if !verdict.omitted.is_empty()
+                && let Some(list) =
+                    (&mut answer as &mut dyn Any).downcast_mut::<v1::ListImportsResponse>()
+            {
+                let id = |row: &v1::ImportManifest| row.r#ref.as_ref().map(|r| r.id.clone());
+                list.rows
+                    .retain(|row| id(row).is_none_or(|id| !verdict.omitted.contains(&id)));
+                list.page.get_or_insert_default().has_more = true;
+            }
             if verdict.is_skipped
                 && let Some(list) =
                     (&mut answer as &mut dyn Any).downcast_mut::<v1::ListImportItemsResponse>()
@@ -347,6 +370,39 @@ impl Setup {
 
     pub(super) fn fall_silent(&self) {
         *self.script.is_silent.lock() = true;
+    }
+
+    /// From now on calls about imports stay pending, or are answered again; those already sent stay as they are.
+    pub(super) fn hang(&self, is_hanging: bool) {
+        *self.script.is_hanging.lock() = is_hanging;
+    }
+
+    /// Lists of manifests end early without `ids`; with none they are whole again.
+    pub(super) fn omit(&self, ids: &[&str]) {
+        *self.script.omitted.lock() = ids.iter().map(|id| (*id).to_owned()).collect();
+    }
+
+    /// Lets the time of limits pass.
+    pub(super) fn wait(&self, cx: &mut TestAppContext, by: Duration) {
+        self.settle(cx);
+        cx.executor().advance_clock(by);
+        self.settle(cx);
+    }
+
+    /// Removes a committed import as another device does.
+    pub(super) fn remove_on_host(&self, id: &str) {
+        let current = self.manifest_ref(id);
+        let copy = v1::Ref {
+            kind: "imports".to_owned(),
+            ..current.clone()
+        };
+        let remove = self.store.remove_import(copy, current.revision);
+        let receipt = self.rt.block_on(remove).expect("the host answers");
+        assert_eq!(
+            receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32),
+            "{receipt:?}"
+        );
     }
 
     pub(super) fn listings(&self) -> usize {

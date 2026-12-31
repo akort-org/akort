@@ -13,7 +13,7 @@ use super::{
 use crate::v1;
 
 /// Longest one background read may take; a large T3 Code import is legitimately slow.
-const BACKGROUND_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const BACKGROUND_RPC_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One background RPC: its action label, what it reads, and how long it may take.
 pub(super) struct BackgroundCall {

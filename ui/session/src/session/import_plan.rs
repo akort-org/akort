@@ -5,6 +5,7 @@ use gpui::Context;
 use super::history_import::AcceptedHistory;
 use super::history_reconcile::refresh_imported;
 use super::import_ops::ImportProgress;
+use super::import_outcome::ImportHost;
 use super::{
     DesktopSession, ManagementView, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
     WorkspaceImportOp, WorkspaceImportPlan, execute_workspace_import_op,
@@ -18,7 +19,7 @@ enum Opened {
 }
 
 async fn open_workspace(
-    store: &akort_client::AkortStore,
+    host: &ImportHost,
     env_id: &str,
     op: WorkspaceImportOp,
     progress: &mut ImportProgress,
@@ -32,7 +33,7 @@ async fn open_workspace(
         _ => None,
     };
     match (
-        execute_workspace_import_op(store, env_id, op, progress).await,
+        execute_workspace_import_op(host, env_id, op, progress).await,
         covered,
     ) {
         (Ok(()), _) => Ok(Opened::Done),
@@ -86,16 +87,16 @@ impl DesktopSession {
         }
         cx.notify();
 
-        let store = self.store.clone();
+        let host = self.import_host(cx);
         let rt = self.rt.clone();
         let env_id = self.snapshot.environment_id.clone();
         cx.spawn(async move |this, cx| {
             let mut touched = Vec::new();
             for op in open {
-                let (op_store, op_env) = (store.clone(), env_id.clone());
+                let (op_host, op_env) = (host.clone(), env_id.clone());
                 let ended = rt.spawn(async move {
                     let mut progress = ImportProgress::default();
-                    let opened = open_workspace(&op_store, &op_env, op, &mut progress).await;
+                    let opened = open_workspace(&op_host, &op_env, op, &mut progress).await;
                     (opened, progress.touched)
                 });
                 let opened = match ended.await {
@@ -117,7 +118,7 @@ impl DesktopSession {
                 }
             }
 
-            let refreshed = rt.spawn(refresh_imported(store, touched));
+            let refreshed = rt.spawn(refresh_imported(host, touched));
             let projects = match refreshed.await {
                 Ok(projects) => projects,
                 Err(join) => Err(join.to_string()),

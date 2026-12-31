@@ -121,10 +121,17 @@ pub struct RecentItem {
     pub unread: bool,
 }
 
+/// One import of a manifest; a later one with another selection has another `instance`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImportKey {
+    pub manifest_id: String,
+    pub instance: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
     CancelImport(String),
-    RetryImport(String),
+    RetryImport(ImportKey),
     StageUpdate(String),
     CancelUpdate,
     OpenUpdates,

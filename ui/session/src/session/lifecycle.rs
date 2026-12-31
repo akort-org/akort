@@ -101,6 +101,7 @@ impl DesktopSession {
             onboarding_workspaces_batch: OnboardingBatchState::default(),
             history_import: HistoryImportState::default(),
             history_runner: HistoryRunner::default(),
+            commit_proofs: Default::default(),
             open_previews: HashMap::new(),
             onboarding_accounts_batch_seq: 0,
             named_sign_ins: Vec::new(),
@@ -288,7 +289,7 @@ impl DesktopSession {
         self.reconcile_backend_queued_handoffs(cx);
         self.sync_update_status_on_snapshot(seen_connections, cx);
         self.follow_activity(cx);
-        self.finish_open_imports(cx);
+        self.follow_import_journal(cx);
         self.restore_arrived_targets();
         self.settle_pending_agent_jump(cx);
         true

@@ -189,8 +189,8 @@ impl DesktopSession {
                     );
                 }
             }
-            Action::RetryImport(id) => {
-                if !self.retry_history_import(&id, cx) {
+            Action::RetryImport(key) => {
+                if !self.retry_logged_import(&key, cx) {
                     self.report_failure(
                         Failure::action("Import can no longer be retried", None),
                         cx,

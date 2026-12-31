@@ -7,13 +7,13 @@ use tokio::sync::oneshot;
 use super::host::{Loss, Setup};
 use super::overlap::restage;
 use super::{error_of, import, listed, run};
-use crate::command_center::{Action, RecentItem, RecentQuery, recent};
+use crate::command_center::{Action, RecentItem, RecentQuery, pulse, recent};
 use crate::session::HistoryImportPhase::{Failed, Running, Succeeded};
 use crate::session::{ToastKind, WorkspaceImportOp};
 use crate::v1;
 
 /// The host did what was asked, but its answer never comes.
-fn lost_after() -> Loss {
+pub(super) fn lost_after() -> Loss {
     Loss {
         is_done: true,
         ..Default::default()
@@ -21,7 +21,7 @@ fn lost_after() -> Loss {
 }
 
 /// Starts a restage of the staged Codex import to one of its items.
-fn start_restage(setup: &Setup, cx: &mut TestAppContext) {
+pub(super) fn start_restage(setup: &Setup, cx: &mut TestAppContext) {
     let path = setup.read_import(CODEX)[0].source_path.clone();
     setup.stage_on_host(CODEX, Vec::new());
     let history = vec![restage(setup, CODEX, &path)];
@@ -29,7 +29,7 @@ fn start_restage(setup: &Setup, cx: &mut TestAppContext) {
 }
 
 /// The manifest whose commit the host got.
-fn sent_manifest(setup: &Setup) -> String {
+pub(super) fn sent_manifest(setup: &Setup) -> String {
     let calls = setup.calls();
     let mut commits = calls.iter().filter_map(|call| call.strip_prefix("commit "));
     let id = commits.next().expect("a commit was sent").to_owned();
@@ -48,13 +48,37 @@ fn failures(setup: &Setup, cx: &TestAppContext) -> Vec<RecentItem> {
     })
 }
 
-fn retry_codex() -> Option<Action> {
-    Some(Action::RetryImport(CODEX.to_owned()))
+fn retry_codex(setup: &Setup, cx: &TestAppContext) -> Option<Action> {
+    setup.session.read_with(cx, |s, _| {
+        let source = s.history_import.source(CODEX).expect("a source");
+        Some(Action::RetryImport(source.key()))
+    })
 }
 
-fn assert_finished(setup: &Setup, cx: &TestAppContext, new: &str) {
+/// The log, Recent and the trigger tell the same number of failures.
+pub(super) fn assert_told(setup: &Setup, cx: &TestAppContext, expected: usize) {
+    assert_eq!(failures(setup, cx).len(), expected);
+    setup.session.read_with(cx, |s, _| {
+        let log = &s.center.log;
+        let imports = log.iter().filter(|entry| entry.manifest_id.is_some());
+        assert_eq!(imports.count(), expected);
+        // The project list can fail to load beside them.
+        assert_eq!(pulse(s).unread_failures, log.len());
+    });
+}
+
+pub(super) fn assert_finished(setup: &Setup, cx: &TestAppContext, new: &str) {
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Succeeded)]));
-    assert_eq!(failures(setup, cx), []);
+    assert_told(setup, cx, 0);
+    let is_about_import = |text: &String| text.contains("Couldn't import");
+    assert!(
+        !setup
+            .toasts(cx, ToastKind::Error)
+            .iter()
+            .any(is_about_import)
+    );
+    let error = setup.session.read_with(cx, |s, _| s.last_error.clone());
+    assert!(!error.iter().any(is_about_import), "{error:?}");
     assert_eq!(setup.status(new), v1::ImportStatus::Committed);
     assert_eq!(setup.status(CODEX), v1::ImportStatus::Cancelled);
     assert_eq!(sent_manifest(setup), new);
@@ -63,52 +87,58 @@ fn assert_finished(setup: &Setup, cx: &TestAppContext, new: &str) {
 }
 
 #[gpui::test]
-fn a_lost_commit_answer_is_made_up_for_in_both_orders(cx: &mut TestAppContext) {
-    for is_row_first in [true, false] {
-        let setup = Setup::open(cx);
-        let (lose, held) = oneshot::channel();
-        let loss = Loss {
-            held: Some(held),
-            ..lost_after()
-        };
-        setup.lose("commit *", loss);
-        let release_cancel = setup.hold(&format!("cancel {CODEX}"));
-        start_restage(&setup, cx);
-        setup.settle(cx);
-        let new = sent_manifest(&setup);
-        assert_ne!(new, CODEX);
-        if is_row_first {
-            setup.record_commit(cx, &new);
-            assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
-            assert_eq!(failures(&setup, cx), []);
-            lose.send(()).expect("the answer waits");
-        } else {
-            lose.send(()).expect("the answer waits");
-            setup.finish(cx);
-            assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-            setup.session.read_with(cx, |s, _| {
-                let source = s.history_import.source(CODEX).expect("a source");
-                assert_eq!(source.sent_manifest.as_deref(), Some(new.as_str()));
-                assert_eq!(source.committed_manifest, None);
-            });
-            assert_eq!(failures(&setup, cx)[0].action, retry_codex());
-            setup.record_commit(cx, &new);
-        }
+fn a_lost_commit_answer_is_made_up_for_when_the_row_comes_later(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx);
+    setup.lose("commit *", lost_after());
+    let release_cancel = setup.hold(&format!("cancel {CODEX}"));
+    start_restage(&setup, cx);
+    setup.finish(cx);
+    let new = sent_manifest(&setup);
+    assert_ne!(new, CODEX);
+    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
+    setup.session.read_with(cx, |s, _| {
+        let source = s.history_import.source(CODEX).expect("a source");
+        assert_eq!(source.sent_manifest.as_deref(), Some(new.as_str()));
+        assert_eq!(source.committed_manifest, None);
+    });
+    assert_eq!(failures(&setup, cx)[0].action, retry_codex(&setup, cx));
 
-        setup.until(cx, |s| s.center.log.len() == 1);
-        setup.settle(cx);
-        assert_eq!(setup.count(&format!("cancel {CODEX}")), 1);
-        assert_eq!(setup.status(CODEX), v1::ImportStatus::Staged);
-        assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
-        let shown = failures(&setup, cx);
-        assert_eq!(shown.len(), 1, "it stays until both steps are done");
-        assert_eq!(shown[0].action, None, "no Retry while it runs");
+    setup.record_commit(cx, &new);
+    setup.settle(cx);
+    assert_eq!(setup.count(&format!("cancel {CODEX}")), 1);
+    assert_eq!(setup.status(CODEX), v1::ImportStatus::Staged);
+    assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
+    let shown = failures(&setup, cx);
+    assert_eq!(shown.len(), 1, "it stays until both steps are done");
+    assert_eq!(shown[0].action, None, "no Retry while it runs");
+    assert_told(&setup, cx, 1);
 
-        release_cancel.send(()).expect("the cancel waits");
-        setup.finish(cx);
-        assert_finished(&setup, cx, &new);
-        assert!(setup.toasts(cx, ToastKind::Error).is_empty());
-    }
+    release_cancel.send(()).expect("the cancel waits");
+    setup.finish(cx);
+    assert_finished(&setup, cx, &new);
+}
+
+#[gpui::test]
+fn a_row_that_comes_first_takes_the_place_of_the_answer(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx);
+    let (_never, held) = oneshot::channel();
+    let loss = Loss {
+        held: Some(held),
+        ..lost_after()
+    };
+    setup.lose("commit *", loss);
+    let release_cancel = setup.hold(&format!("cancel {CODEX}"));
+    start_restage(&setup, cx);
+    setup.settle(cx);
+    assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
+    let new = sent_manifest(&setup);
+    setup.record_commit(cx, &new);
+    setup.settle(cx);
+    assert_eq!(setup.count(&format!("cancel {CODEX}")), 1, "it went on");
+    assert_told(&setup, cx, 0);
+    release_cancel.send(()).expect("the cancel waits");
+    setup.finish(cx);
+    assert_finished(&setup, cx, &new);
 }
 
 #[gpui::test]
@@ -135,7 +165,7 @@ fn a_step_cut_off_by_a_disconnect_runs_again_after_the_reconnect(cx: &mut TestAp
         });
         let shown = failures(&setup, cx);
         assert_eq!(shown.len(), 1, "one entry for the import: {shown:?}");
-        assert_eq!(shown[0].action, retry_codex());
+        assert_eq!(shown[0].action, retry_codex(&setup, cx));
 
         setup.reconnect(cx);
         setup.finish(cx);
@@ -164,7 +194,7 @@ fn a_host_that_never_answers_gets_one_automatic_retry_per_load(cx: &mut TestAppC
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
     let shown = failures(&setup, cx);
     assert_eq!(shown.len(), 1);
-    assert_eq!(shown[0].action, retry_codex());
+    assert_eq!(shown[0].action, retry_codex(&setup, cx));
 
     setup.reconnect(cx);
     setup.finish(cx);
@@ -189,7 +219,7 @@ fn a_replacement_that_lacks_an_item_waits_for_the_user(cx: &mut TestAppContext) 
         let shown = failures(setup, cx);
         assert_eq!(shown.len(), 1, "the new reason replaces the old one");
         assert_eq!(shown[0].detail.as_deref(), Some(reason.as_str()));
-        assert_eq!(shown[0].action, retry_codex());
+        assert_eq!(shown[0].action, retry_codex(setup, cx));
     };
     check(&setup, cx);
 
@@ -203,42 +233,6 @@ fn a_replacement_that_lacks_an_item_waits_for_the_user(cx: &mut TestAppContext) 
     );
     assert_eq!(setup.status(CODEX), v1::ImportStatus::Staged);
     assert_eq!(setup.count(&format!("cancel {CODEX}")), 0);
-}
-
-#[gpui::test]
-fn the_row_of_a_single_commit_replaces_its_failure_in_both_orders(cx: &mut TestAppContext) {
-    for is_row_first in [true, false] {
-        let setup = Setup::open(cx);
-        setup.stage_on_host(CODEX, Vec::new());
-        setup.settle(cx);
-        let (lose, held) = oneshot::channel();
-        let loss = Loss {
-            held: Some(held),
-            ..lost_after()
-        };
-        setup.lose("commit *", loss);
-        let manifest_ref = setup.manifest_ref(CODEX);
-        setup
-            .session
-            .update(cx, |s, cx| s.commit_import(manifest_ref, cx));
-        setup.settle(cx);
-        if is_row_first {
-            setup.record_commit(cx, CODEX);
-        }
-        lose.send(()).expect("the answer waits");
-        setup.until(cx, |s| s.last_error.is_some());
-        if !is_row_first {
-            // The row of another import changes nothing.
-            setup.record_commit(cx, CLAUDE);
-            let shown = failures(&setup, cx);
-            assert_eq!((shown.len(), &shown[0].action), (1, &None));
-            assert_eq!(setup.toasts(cx, ToastKind::Error).len(), 1);
-            setup.record_commit(cx, CODEX);
-        }
-        assert_eq!(failures(&setup, cx), []);
-        assert!(setup.toasts(cx, ToastKind::Error).is_empty());
-        assert_eq!(setup.commits_made(), 1);
-    }
 }
 
 #[gpui::test]
@@ -275,11 +269,12 @@ fn two_imports_that_fail_with_the_same_words_stay_two_entries(cx: &mut TestAppCo
     assert_eq!(failures(&setup, cx).len(), 2);
 
     setup.session.update(cx, |s, cx| {
-        s.run_action(Action::RetryImport(CLAUDE.into()), cx);
+        let key = s.history_import.source(CLAUDE).expect("a source").key();
+        s.run_action(Action::RetryImport(key), cx);
     });
     setup.finish(cx);
     let left = failures(&setup, cx);
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0].action, retry_codex());
+    assert_eq!(left[0].action, retry_codex(&setup, cx));
     assert_eq!(setup.toasts(cx, ToastKind::Error).len(), 1);
 }
