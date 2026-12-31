@@ -1,8 +1,9 @@
 //! Command Center buttons that ask for a second click, and what takes the first one back.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use akort_ui_session::session::UnseenFailures;
+use akort_client::StoreSnapshot;
+use akort_ui_session::session::{DesktopSession, UnseenFailures};
 use gpui::App;
 
 /// How long the first click on Stop waits for the second; the work it was meant for may end and new work start.
@@ -33,17 +34,44 @@ pub(crate) enum Armed {
     Clear(UnseenFailures),
 }
 
+/// What a click on Stop does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum StopClick {
+    /// The first click; hand it to `when_stop_expires`.
+    Armed(FirstClick),
+    /// The second click, on the work of the first: stop it now.
+    Confirmed,
+    /// The second click came too late or the thread has changed; Stop is back at its first step.
+    Outdated,
+}
+
+/// The work that the first click on Stop was meant for.
+#[derive(Debug, Clone, Copy)]
+struct StopTarget {
+    /// The thread's revision, which rises with every change of its agents' counts.
+    revision: Option<u64>,
+    clicked_at: Instant,
+}
+
+fn revision_of(thread: &str, snapshot: &StoreSnapshot) -> Option<u64> {
+    let mission = snapshot.missions.get(thread)?;
+    mission.r#ref.as_ref().map(|r| r.revision)
+}
+
 /// Any press or key, also a modifier alone, takes the armed button back; only a click that began with that press can still use it.
 #[derive(Debug, Default)]
 pub(crate) struct Arming {
     armed: Option<Armed>,
     pressed: Option<Armed>,
     clicks: u64,
+    target: Option<StopTarget>,
 }
 
 impl Arming {
     pub(crate) fn arm(&mut self, button: Armed) -> FirstClick {
         self.armed = Some(button);
+        self.target = None;
         self.clicks += 1;
         FirstClick(self.clicks)
     }
@@ -81,6 +109,44 @@ impl Arming {
         is_second && self.release()
     }
 
+    /// Handles a click on Stop of `thread`; `now` is the executor's time.
+    pub(crate) fn click_stop(
+        &mut self,
+        thread: &str,
+        session: &DesktopSession,
+        now: Instant,
+    ) -> StopClick {
+        // The store can be ahead of what the session shows.
+        self.click_stop_at(thread, &session.snapshot, &session.store.snapshot(), now)
+    }
+
+    fn click_stop_at(
+        &mut self,
+        thread: &str,
+        shown: &StoreSnapshot,
+        current: &StoreSnapshot,
+        now: Instant,
+    ) -> StopClick {
+        if !self.confirms_stop(thread) {
+            let click = self.arm(Armed::Stop(thread.to_owned()));
+            self.target = Some(StopTarget {
+                revision: revision_of(thread, shown),
+                clicked_at: now,
+            });
+            return StopClick::Armed(click);
+        }
+        let is_same_work = self.target.take().is_some_and(|target| {
+            target.revision.is_some()
+                && target.revision == revision_of(thread, current)
+                && now.saturating_duration_since(target.clicked_at) < STOP_WAITS
+        });
+        if is_same_work {
+            StopClick::Confirmed
+        } else {
+            StopClick::Outdated
+        }
+    }
+
     /// The failures that the click being handled was asked about.
     pub(crate) fn confirmed_clear(&mut self) -> Option<UnseenFailures> {
         match self.pressed.take() {
@@ -92,7 +158,10 @@ impl Arming {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::v1;
 
     fn click_stop(arming: &mut Arming, thread: &str) -> bool {
         arming.press();
@@ -141,5 +210,49 @@ mod tests {
         assert!(arming.is_stop_shown("a"));
         assert!(arming.expire(second));
         assert!(!arming.expire(second));
+    }
+
+    fn snapshot(revision: u64) -> StoreSnapshot {
+        let mission = v1::Mission {
+            r#ref: Some(v1::Ref {
+                revision,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        StoreSnapshot {
+            missions: Arc::new([("a".to_owned(), mission)].into_iter().collect()),
+            ..Default::default()
+        }
+    }
+
+    /// Clicks Stop twice, the second time `after` the first with the store at `current`.
+    fn second_click(after: Duration, current: &StoreSnapshot) -> StopClick {
+        let (mut arming, start, shown) = (Arming::default(), Instant::now(), snapshot(7));
+        arming.press();
+        let first = arming.click_stop_at("a", &shown, &shown, start);
+        assert!(matches!(first, StopClick::Armed(_)));
+        arming.release();
+        arming.press();
+        let second = arming.click_stop_at("a", &shown, current, start + after);
+        assert_eq!(arming.shown(), None, "one more click only arms");
+        second
+    }
+
+    #[test]
+    fn the_second_click_stops_only_the_work_of_the_first() {
+        let soon = Duration::from_secs(1);
+        assert_eq!(second_click(soon, &snapshot(7)), StopClick::Confirmed);
+        assert_eq!(second_click(soon, &snapshot(8)), StopClick::Outdated);
+        let gone = StoreSnapshot::default();
+        assert_eq!(second_click(soon, &gone), StopClick::Outdated);
+    }
+
+    #[test]
+    fn a_late_second_click_stops_nothing_even_if_the_timer_is_later() {
+        let same = snapshot(7);
+        let in_time = STOP_WAITS - Duration::from_millis(1);
+        assert_eq!(second_click(in_time, &same), StopClick::Confirmed);
+        assert_eq!(second_click(STOP_WAITS, &same), StopClick::Outdated);
     }
 }

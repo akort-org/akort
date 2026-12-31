@@ -38,9 +38,11 @@ impl DesktopSession {
             }
             CommandCenterView::Ongoing | CommandCenterView::Recent => BTreeSet::new(),
         };
-        // The page's list is virtual, so a card can be listed and still not be built.
-        if let Some(drawn) = self.drawn_requests() {
-            listed.retain(|id| drawn.contains(id));
+        // A card can be listed and not built; only a page that has just opened gets the benefit of the doubt.
+        match self.drawn_requests() {
+            Some(drawn) => listed.retain(|id| drawn.contains(id)),
+            None if self.has_drawn_report() => listed.clear(),
+            None => {}
         }
         listed
     }

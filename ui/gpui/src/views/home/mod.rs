@@ -364,7 +364,7 @@ pub fn render_home(
             )
             .into_any_element(),
     };
-    exposure::finish_render(cx);
+    exposure::finish_render(session, cx);
     div()
         .id("home-page")
         .relative()

@@ -34,7 +34,7 @@ pub fn parse_action_prompt_route(route: &str) -> Option<ActionPromptRouteTarget>
     ))
 }
 
-fn request_id(request: &v1::OwnerRequest) -> &str {
+pub(super) fn request_id(request: &v1::OwnerRequest) -> &str {
     request.r#ref.as_ref().map_or("", |r| r.id.as_str())
 }
 

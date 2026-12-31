@@ -8,6 +8,7 @@ pub use akort_client::ActivityMarks;
 use akort_client::{ConnectionState, InterestPhase};
 use gpui::Context;
 
+use super::action_prompt::request_id;
 use super::exposure::ExposureState;
 use super::updates::UpdateRefreshState;
 use super::{
@@ -141,10 +142,28 @@ impl DesktopSession {
     pub fn set_drawn_requests(&mut self, drawn: Option<BTreeSet<String>>, cx: &mut Context<Self>) {
         let page = PageList::of(&self.center);
         if self.center.drawn != drawn || self.center.drawn_page != page {
+            let before = self.shown_banners();
             self.center.drawn = drawn;
             self.center.drawn_page = page;
-            cx.notify();
+            // Only the banners follow from it, and the page reports in the frame after it opens.
+            if self.shown_banners() != before {
+                cx.notify();
+            }
         }
+    }
+
+    fn shown_banners(&self) -> (Option<String>, Option<String>) {
+        let prompt = self.shown_prompt_banner();
+        let recovery = self.shown_recovery_banner();
+        (
+            prompt.map(|request| request_id(request).to_owned()),
+            recovery.map(|batch| batch.recovery_id),
+        )
+    }
+
+    /// Whether the page has reported a frame since it was opened, with whatever view and filters.
+    pub fn has_drawn_report(&self) -> bool {
+        self.center.drawn.is_some()
     }
 
     /// What the page last reported, or `None` while no frame with its present view and filters was.

@@ -62,7 +62,7 @@ fn a_report_counts_only_for_the_view_and_filters_it_was_made_with(cx: &mut TestA
 
         s.center.view = CommandCenterView::NeedsYou;
         assert_eq!(s.drawn_requests(), None);
-        assert_eq!(banners(s), (false, false));
+        assert_eq!(banners(s), (true, true), "nobody knows yet what is built");
 
         s.set_drawn_requests(ids(&[]), cx);
         s.set_inbox_filter(InboxFilter::Blocking, cx);
@@ -84,17 +84,20 @@ fn the_drawer_lists_its_rows_whatever_the_page_built(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_same_report_again_wakes_nobody(cx: &mut TestAppContext) {
+fn a_report_wakes_the_window_only_if_a_banner_changes(cx: &mut TestAppContext) {
     let session = banner_session(cx);
-    session.update(cx, |s, cx| s.set_drawn_requests(ids(&["r1"]), cx));
     cx.run_until_parked();
     let woken = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = woken.clone();
     let _observer = cx.update(|cx| cx.observe(&session, move |_, _| count.set(count.get() + 1)));
-    session.update(cx, |s, cx| s.set_drawn_requests(ids(&["r1"]), cx));
-    cx.run_until_parked();
-    assert_eq!(woken.get(), 0);
-    session.update(cx, |s, cx| s.set_drawn_requests(ids(&[]), cx));
-    cx.run_until_parked();
-    assert_eq!(woken.get(), 1);
+    let mut report = |built: &[&str]| {
+        session.update(cx, |s, cx| s.set_drawn_requests(ids(built), cx));
+        cx.run_until_parked();
+        woken.get()
+    };
+    assert_eq!(report(&["r-banner", "r1", "rec-1"]), 0, "as the page opens");
+    assert_eq!(report(&["r-banner", "rec-1"]), 0);
+    assert_eq!(report(&["rec-1"]), 1);
+    assert_eq!(report(&["rec-1", "r1"]), 1);
+    assert_eq!(report(&[]), 2);
 }

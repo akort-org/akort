@@ -72,15 +72,22 @@ impl PageExposure {
         }
     }
 
-    /// The requests the page has built; `None` until each area with requests has reported a frame.
-    fn drawn_requests(&self) -> Option<BTreeSet<String>> {
+    fn request_areas(&self) -> impl Iterator<Item = &Area> {
         let areas = REQUEST_PARTS.map(|part| &self.areas[part as usize]);
-        let mut shown = areas.into_iter().filter(|area| area.is_drawn).peekable();
-        shown.peek()?;
-        shown.try_fold(BTreeSet::new(), |mut all, area| {
-            all.extend(area.requests.as_ref()?.iter().cloned());
-            Some(all)
-        })
+        areas.into_iter().filter(|area| area.is_drawn)
+    }
+
+    fn shows_requests(&self) -> bool {
+        self.request_areas().next().is_some()
+    }
+
+    /// The requests the page has built; `None` until each shown area with requests has reported a frame.
+    fn drawn_requests(&self) -> Option<BTreeSet<String>> {
+        self.request_areas()
+            .try_fold(BTreeSet::new(), |mut all, area| {
+                all.extend(area.requests.as_ref()?.iter().cloned());
+                Some(all)
+            })
     }
 
     /// Forgets the areas this render left out and names them.
@@ -117,9 +124,12 @@ pub(super) fn start_render(session: &DesktopSession, cx: &mut Context<DesktopSes
 }
 
 /// Tells the session about areas that another view of the page has replaced.
-pub(super) fn finish_render(cx: &mut Context<DesktopSession>) {
-    let closed = state(cx).exposure.close_undrawn();
-    if closed.is_empty() {
+pub(super) fn finish_render(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let exposure = &mut state(cx).exposure;
+    let closed = exposure.close_undrawn();
+    // A view without requests has none to report later, so it says so here.
+    let is_first_report = !session.has_drawn_report() && !exposure.shows_requests();
+    if closed.is_empty() && !is_first_report {
         return;
     }
     let session = cx.weak_entity();
@@ -131,8 +141,12 @@ pub(super) fn finish_render(cx: &mut Context<DesktopSession>) {
                 }
                 let exposure = &state(cx).exposure;
                 let (rows, drawn) = (exposure.rows(), exposure.drawn_requests());
-                session.note_exposed(rows, cx);
-                session.set_drawn_requests(drawn, cx);
+                if !closed.is_empty() {
+                    session.note_exposed(rows, cx);
+                }
+                if drawn.is_some() {
+                    session.set_drawn_requests(drawn, cx);
+                }
             })
             .ok();
     });
@@ -154,7 +168,10 @@ fn take_report(
     area.requests = Some(report.drawn_requests);
     let (rows, drawn) = (exposure.rows(), exposure.drawn_requests());
     session.note_exposed(rows, cx);
-    session.set_drawn_requests(drawn, cx);
+    // An area that has not reported yet leaves the earlier report in place.
+    if drawn.is_some() {
+        session.set_drawn_requests(drawn, cx);
+    }
 }
 
 /// Reports the page's rows. Place it in the uncached root, after the page and only while the page is shown.
@@ -286,11 +303,7 @@ mod tests {
         page.start_render();
         page.begin(Part::Recent, ScrollHandle::new(), 0.0);
         page.area(Part::Recent).requests = ids(&[]);
-        assert_eq!(
-            page.drawn_requests(),
-            None,
-            "no area with requests is shown"
-        );
+        assert_eq!(page.drawn_requests(), ids(&[]), "no area with requests");
 
         page.begin(Part::Pinned, ScrollHandle::new(), 0.0);
         page.begin(Part::Requests, ScrollHandle::new(), 0.0);

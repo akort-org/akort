@@ -8,7 +8,7 @@ use gpui::{
     uniform_list,
 };
 
-use crate::views::command_center::arming::{Armed, when_stop_expires};
+use crate::views::command_center::arming::{Armed, FirstClick, StopClick, when_stop_expires};
 use crate::views::command_center::rows::{
     self, ActionCallback, RequestCallbacks, RequestCardContent, RowFlags, THREAD_ROW_H,
 };
@@ -45,6 +45,18 @@ pub(super) fn background_jobs(
     ongoing::jobs(session)
 }
 
+fn expire_stop(click: FirstClick, window: &Window, cx: &mut Context<DesktopSession>) {
+    let (id, window) = (cx.entity_id(), window.window_handle());
+    when_stop_expires(click, cx, move |click, cx| {
+        if page_state(id, cx).arming.expire(click) {
+            // A window that has closed has nothing to repaint.
+            window
+                .update(cx, |_, window, cx| repaint::panel(window, cx))
+                .ok();
+        }
+    });
+}
+
 /// Runs a row's action. Stop only arms on its first click.
 pub(super) fn action_callback(cx: &mut Context<DesktopSession>) -> ActionCallback {
     let session = cx.weak_entity();
@@ -52,21 +64,16 @@ pub(super) fn action_callback(cx: &mut Context<DesktopSession>) -> ActionCallbac
         move |action: Action, _: &ClickEvent, window: &mut Window, cx: &mut App| {
             session
                 .update(cx, |session, cx| {
-                    if let Action::Stop(thread) = &action
-                        && !state(cx).arming.confirms_stop(thread)
-                    {
-                        let click = state(cx).arming.arm(Armed::Stop(thread.clone()));
-                        let (id, window) = (cx.entity_id(), window.window_handle());
-                        when_stop_expires(click, cx, move |click, cx| {
-                            if page_state(id, cx).arming.expire(click) {
-                                // A window that has closed has nothing to repaint.
-                                window
-                                    .update(cx, |_, window, cx| repaint::panel(window, cx))
-                                    .ok();
+                    if let Action::Stop(thread) = &action {
+                        let now = cx.background_executor().now();
+                        match state(cx).arming.click_stop(thread, session, now) {
+                            StopClick::Confirmed => {}
+                            StopClick::Outdated => return cx.notify(),
+                            StopClick::Armed(click) => {
+                                expire_stop(click, window, cx);
+                                return cx.notify();
                             }
-                        });
-                        cx.notify();
-                        return;
+                        }
                     }
                     session.run_action(action, cx);
                 })
