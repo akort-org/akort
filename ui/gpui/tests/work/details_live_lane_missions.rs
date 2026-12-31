@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::details_support::Harness;
-use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
+use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE, NODE_MAP_VIEW};
 use akort_client::v1;
 
 const LANE: &str = "lane-of-the-owner";
@@ -188,32 +188,12 @@ fn details_action_retry_clears_last_error_after_visiting_another_mission() {
 
 #[test]
 fn grant_and_release_with_matching_id_do_not_clear_each_others_error() {
-    const SHARED_ID: &str = "grant-fresh";
-    const CONFIRM: &str = "details-files-confirm-grant-fresh";
-    const ADD: &str = "details-files-add-grant-fresh";
+    const SHARED_ID: &str = NODE_MAP_VIEW;
+    const RELEASE_SHARED: &str = "details-files-release-node-map-view";
+    const CONFIRM_SHARED: &str = "details-files-confirm-node-map-view";
+    const ADD_SHARED: &str = "details-files-add-node-map-view";
     const SEND_GRANT: &str = "details-files-grant";
     let mut h = Harness::open(false);
-    let node = v1::PlanNode {
-        id: SHARED_ID.to_owned(),
-        title: Some("Colliding lane".to_owned()),
-        owner: "owner-test".to_owned(),
-        worktree_ref: reference("worktree", "wt-fresh"),
-        ownership_version: 1,
-        ..Default::default()
-    };
-    let mut rows = h.session.read_with(&h.vcx, |s, _| {
-        s.snapshot.plan_nodes.values().cloned().collect::<Vec<_>>()
-    });
-    rows.push(node.clone());
-    h.change(|s| {
-        let mut snapshot = (*s.snapshot).clone();
-        Arc::make_mut(&mut snapshot.plan_nodes).insert(SHARED_ID.to_owned(), node);
-        s.snapshot = Arc::new(snapshot);
-    });
-    h.scripts.list_nodes.reply(v1::ListNodesResponse {
-        rows,
-        ..Default::default()
-    });
     h.scripts.list_file_locks.reply(v1::ListFileLocksResponse {
         rows: vec![v1::FileLock {
             r#ref: reference("file_locks", FILE),
@@ -236,8 +216,8 @@ fn grant_and_release_with_matching_id_do_not_clear_each_others_error() {
         }),
         ..Default::default()
     });
-    h.click(RELEASE);
-    h.click(CONFIRM);
+    h.click(RELEASE_SHARED);
+    h.click(CONFIRM_SHARED);
     h.redraw();
     h.session.read_with(&h.vcx, |s, _| {
         assert_eq!(
@@ -250,7 +230,7 @@ fn grant_and_release_with_matching_id_do_not_clear_each_others_error() {
         phase: Some(v1::ReceiptPhase::Completed as i32),
         ..Default::default()
     });
-    h.click(ADD);
+    h.click(ADD_SHARED);
     h.vcx.simulate_input("src/live/other.rs");
     h.click(SEND_GRANT);
     h.redraw();
