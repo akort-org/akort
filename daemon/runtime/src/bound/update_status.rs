@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use akort_daemon_authz::authz::ReadScope;
+use akort_daemon_authz::authz::{ReadScope, UnknownBridge};
 use akort_daemon_updater::updater::activate::{
     self, ActivationPlan, hook_registry, registry_key, run_activation,
 };
@@ -23,7 +23,9 @@ use akort_daemon_updater::updater::manifest::{
 use akort_daemon_updater::updater::outcome::{
     OutcomeKind, UpdateOutcome, refuse_unsaved, store_update_state,
 };
-use akort_daemon_updater::updater::stage::{StagedUpdate, UPDATES_DIR_NAME, verify_staged_update};
+use akort_daemon_updater::updater::stage::{
+    StageProgress, StagedUpdate, UPDATES_DIR_NAME, verify_staged_update,
+};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use tokio::sync::oneshot;
@@ -103,8 +105,8 @@ async fn settle_desktop_apply(
                 None => OutcomeKind::Installed,
             };
             let handoff = state.pending_desktop_handoff.take();
-            let version = handoff.map(|handoff| handoff.version).unwrap_or_default();
-            UpdateOutcome::of_update(&update_id, kind, &version, tx.now.timestamp_millis())
+            let version = handoff.as_ref().map(|handoff| handoff.version.as_str());
+            UpdateOutcome::of_update(&update_id, kind, version, tx.now.timestamp_millis())
                 .save(tx.sql)
                 .map_err(|error| refuse_unsaved("save the outcome of a desktop update", error))?;
             state.active_update_id = None;
@@ -419,16 +421,69 @@ async fn reconcile_handoff_for_status(
     .flatten()
 }
 
+/// The saved state and what the updater's runtime shows of it at the same moment.
+struct Observed {
+    persisted: PersistedUpdateState,
+    /// The download that has the slot, if it is the one this state is about.
+    live: Option<StageProgress>,
+    /// An error only the runtime knows, if it belongs to this revision.
+    error: Option<String>,
+}
+
+/// Reads both under the projection's lock, so no commit can fall between them and pair an old state with a newer slot.
+async fn observe(daemon: &AkortDaemon, actor: &Actor) -> Result<Observed, Status> {
+    let runtime = runtime_for(daemon.state_dir());
+    let read = move |sql: &rusqlite::Connection| {
+        let persisted = read_persisted_state(sql)?;
+        let attempt = read_stage_attempt(sql)?;
+        let inner = runtime.inner.lock();
+        let available = persisted
+            .available
+            .as_ref()
+            .map(PersistedCandidate::identity);
+        let holder = inner.active_stage.as_ref();
+        let live = holder.filter(|holder| match holder.attempt_id.as_deref() {
+            Some(id) => attempt.as_ref().is_some_and(|a| a.attempt_id == id),
+            None => {
+                available.as_ref().is_none_or(|id| *id == holder.identity)
+                    && holder.cancel_epoch == persisted.cancel_epoch
+            }
+        });
+        let live = live.map(|holder| *holder.progress_rx.borrow());
+        let command = inner.last_error_overlay.as_ref();
+        let command = command.filter(|(revision, _)| *revision == persisted.revision);
+        let publish = inner.handoff_publish_error.as_ref();
+        let publish = publish.filter(|(revision, update_id, _)| {
+            *revision == persisted.revision
+                && persisted.active_update_id.as_deref() == Some(update_id.as_str())
+        });
+        let error = command
+            .map(|(_, message)| message.clone())
+            .or_else(|| publish.map(|(_, _, message)| message.clone()));
+        drop(inner);
+        Ok::<_, DaemonError>(Observed {
+            persisted,
+            live,
+            error,
+        })
+    };
+    daemon
+        .read_pinned(
+            actor,
+            ReadScope::OwnerOnly,
+            UnknownBridge::Unauthenticated,
+            move |_, _, sql| read(sql).map_err(Status::from),
+            |observed, _| Ok(observed),
+        )
+        .await
+}
+
 pub async fn get_update_status(
     daemon: &AkortDaemon,
     actor: &Actor,
     request: &v1::GetUpdateStatusRequest,
 ) -> Result<v1::UpdateStatus, Status> {
-    let read =
-        |sql: &rusqlite::Connection| Ok((read_persisted_state(sql)?, read_stage_attempt(sql)?));
-    let (mut persisted, mut attempt) = daemon
-        .read_sql_authorized(actor, ReadScope::OwnerOnly, read)
-        .await?;
+    let mut observed = observe(daemon, actor).await?;
     if let Some(target) = request.target.as_ref()
         && !target.environment_id.is_empty()
         && target.environment_id != daemon.environment_id()
@@ -442,64 +497,33 @@ pub async fn get_update_status(
     }
 
     // Status never queues behind post-commit work or a held handoff lock; the overlay and cancel_epoch reconcile it.
-    let state_dir = daemon.state_dir().to_path_buf();
-    // Best effort: a transient reconciliation error never fails status.
-    let settled = match reconcile_handoff_for_status(daemon, &persisted).await {
+    let reconciled = reconcile_handoff_for_status(daemon, &observed.persisted).await;
+    let is_reconciled = reconciled.is_some();
+    match reconciled {
         Some(ReconciledHandoff::AlreadyConsumed(update_id)) => {
-            settle_desktop_handoff(daemon, &update_id).await.is_ok()
+            if let Err(error) = settle_desktop_handoff(daemon, &update_id).await {
+                tracing::warn!(%update_id, %error, "a finished desktop update is not settled yet");
+            }
         }
         Some(ReconciledHandoff::Failed { update_id, error }) => {
-            settle_desktop_handoff_failed(daemon, &update_id, &error)
-                .await
-                .is_ok()
+            if let Err(error) = settle_desktop_handoff_failed(daemon, &update_id, &error).await {
+                tracing::warn!(%update_id, %error, "a failed desktop update is not settled yet");
+            }
         }
-        _ => false,
-    };
-    if settled {
-        (persisted, attempt) = daemon
-            .read_sql_authorized(actor, ReadScope::OwnerOnly, read)
-            .await?;
+        _ => {}
     }
-    let overrides = effective_overrides(&state_dir);
-
-    let avail_identity = persisted
-        .available
-        .as_ref()
-        .map(PersistedCandidate::identity);
-
-    let (active_progress, error_overlay) = {
-        let rt = runtime_for(&state_dir);
-        let guard = rt.inner.lock();
-        let progress = guard.active_stage.as_ref().and_then(|s| {
-            let matches = match s.attempt_id.as_deref() {
-                Some(id) => attempt.as_ref().is_some_and(|a| a.attempt_id == id),
-                None => {
-                    avail_identity.as_ref().is_none_or(|id| *id == s.identity)
-                        && s.cancel_epoch == persisted.cancel_epoch
-                }
-            };
-            matches.then(|| *s.progress_rx.borrow())
-        });
-        let overlay = guard
-            .last_error_overlay
-            .as_ref()
-            .filter(|(rev, _)| *rev == persisted.revision)
-            .map(|(_, msg)| msg.clone())
-            .or_else(|| {
-                guard
-                    .handoff_publish_error
-                    .as_ref()
-                    .filter(|(rev, uid, _)| {
-                        *rev == persisted.revision
-                            && persisted.active_update_id.as_deref() == Some(uid.as_str())
-                    })
-                    .map(|(_, _, msg)| msg.clone())
-            });
-        (progress, overlay)
-    };
-
-    let last_error = persisted.last_error.or(error_overlay);
-    let (phase, progress) = if let Some(live) = active_progress {
+    // The reconciliation may have repaired an error of the runtime or settled the state.
+    if is_reconciled {
+        observed = observe(daemon, actor).await?;
+    }
+    let Observed {
+        persisted,
+        live,
+        error,
+    } = observed;
+    let overrides = effective_overrides(daemon.state_dir());
+    let last_error = persisted.last_error.or(error);
+    let (phase, progress) = if let Some(live) = live {
         (
             v1::UpdatePhase::Staging as i32,
             Some(v1::UpdateProgress {

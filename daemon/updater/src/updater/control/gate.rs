@@ -1,10 +1,14 @@
 //! A point in the updater's work where a test can hold it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::watch;
 
-/// Holds whoever passes it while closed, and tells the test who arrived. Only tests install one.
+/// Longer than any wait of a test, so only a test that gave up reaches it.
+const HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// Holds whoever passes it while closed, at most [`HOLD_LIMIT`], and tells the test who arrived. Only tests install one.
 #[doc(hidden)]
 pub struct UpdaterGate {
     is_open: watch::Sender<bool>,
@@ -40,6 +44,9 @@ impl UpdaterGate {
         };
         let mut is_open = gate.is_open.subscribe();
         gate.arrivals.send_modify(|arrived| *arrived += 1);
-        let _ = is_open.wait_for(|is_open| *is_open).await;
+        let opened = is_open.wait_for(|is_open| *is_open);
+        if tokio::time::timeout(HOLD_LIMIT, opened).await.is_err() {
+            tracing::error!("a test left an updater gate closed; the work it held goes on");
+        }
     }
 }

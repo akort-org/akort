@@ -3,9 +3,10 @@ use akort_daemon_updater::updater::control::{
 };
 use akort_daemon_updater::updater::outcome::announce_update_state;
 use akort_proto::v1;
+use akort_proto::v1::IssueCode;
 
 use super::AkortDaemon;
-use crate::error::DaemonError;
+use crate::error::{DaemonError, issue};
 use crate::storage::{self, Tx};
 
 /// A session a multiplexed host keeps alive across a daemon restart, reattached through its channel and bind token.
@@ -113,19 +114,23 @@ impl AkortDaemon {
         })
     }
 
-    /// One host transaction around an update storage call that reports `DaemonError`.
+    /// One host transaction around an update storage call that reports `DaemonError`; an error rolls it back.
     async fn host_update<R: Send + 'static>(
         &self,
         op: impl FnOnce(&mut Tx) -> Result<R, DaemonError> + Send + 'static,
     ) -> Result<R, DaemonError> {
-        match self
-            .store
-            .run(move |writer| writer.internal(move |tx| Ok(op(tx))))
-            .await??
-        {
-            Ok(result) => result,
-            Err(rejection) => Err(DaemonError::Rejected(rejection)),
-        }
+        self.store
+            .run(move |writer| {
+                let mut failure = None;
+                let decided = writer.internal(|tx| {
+                    op(tx).map_err(|error| {
+                        failure = Some(error);
+                        issue(IssueCode::GateBlocked)
+                    })
+                })?;
+                decided.map_err(|rejection| failure.unwrap_or(DaemonError::Rejected(rejection)))
+            })
+            .await?
     }
 
     /// Records the resume list and one resume intent per agent before the predecessor fences its writes.

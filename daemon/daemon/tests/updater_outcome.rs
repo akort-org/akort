@@ -6,7 +6,9 @@ mod updater_host;
 
 use std::path::Path;
 
-use akort_daemon_kernel::storage::{DATABASE_FILE, read_meta, set_meta};
+use akort_daemon_kernel::storage::{
+    DATABASE_FILE, checkpoint_and_snapshot_db, read_meta, set_meta,
+};
 use akort_daemon_runtime::bound::update_status::{
     settle_desktop_handoff, settle_desktop_handoff_failed,
 };
@@ -251,4 +253,81 @@ async fn every_write_of_updater_state_is_one_signal_for_the_owner() {
         host.rows(),
         [(UpdateInstalled, VERSION.to_owned()), failed(VERSION)]
     );
+}
+
+/// The saved outcome and the key of the one the journal has.
+fn saved_outcome(state_dir: &Path) -> (Option<String>, Option<String>) {
+    let conn = Connection::open(state_dir.join(DATABASE_FILE)).expect("open db");
+    let read = |key| read_meta(&conn, key).expect("meta");
+    (read("updater.outcome"), read("updater.journaled_outcome"))
+}
+
+#[tokio::test]
+async fn a_restored_backup_takes_outcome_key_and_row_back_together() {
+    let dir = TempDir::new("backup");
+    let (db, backup) = (dir.0.join(DATABASE_FILE), dir.0.join("backup.sqlite3"));
+    let failed_end = End::Daemon(DaemonActivationOutcome::Failed);
+    let daemon = open_daemon(&dir.0);
+    seed(&daemon, draining("upd-1")).await;
+    assert!(failed_end.run(&daemon, "upd-1").await);
+    seed(&daemon, draining("upd-2")).await;
+    daemon.shutdown();
+    let at_backup = saved_outcome(&dir.0);
+    assert_eq!(at_backup.1.as_deref(), Some("upd-1:failed"));
+    checkpoint_and_snapshot_db(&db, &backup).expect("back up");
+
+    let daemon = open_daemon(&dir.0);
+    let installed = End::Daemon(DaemonActivationOutcome::Completed);
+    assert!(installed.run(&daemon, "upd-2").await);
+    let both = [failed(VERSION), (UpdateInstalled, VERSION.to_owned())];
+    assert_eq!(rows_of(&daemon), both);
+    daemon.shutdown();
+    assert_eq!(saved_outcome(&dir.0).1.as_deref(), Some("upd-2:installed"));
+
+    for sidecar in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(dir.0.join(format!("{DATABASE_FILE}{sidecar}")));
+    }
+    std::fs::copy(&backup, &db).expect("restore");
+    assert_eq!(saved_outcome(&dir.0), at_backup);
+    let daemon = open_daemon(&dir.0);
+    assert_eq!(rows_of(&daemon), [failed(VERSION)]);
+    let rolled_back = End::Daemon(DaemonActivationOutcome::RolledBack);
+    assert!(rolled_back.run(&daemon, "upd-2").await);
+    let after = [failed(VERSION), (UpdateRolledBack, VERSION.to_owned())];
+    assert_eq!(rows_of(&daemon), after);
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn an_end_that_cannot_be_journaled_for_a_storage_error_changes_nothing() {
+    const REFUSE: &str = "CREATE TRIGGER refuse BEFORE INSERT ON meta WHEN NEW.key = 'updater.journaled_outcome' BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+    let dir = TempDir::new("rolled-back-end");
+    let daemon = open_daemon(&dir.0);
+    seed(&daemon, draining("upd-1")).await;
+    let sql = |batch: &'static str| {
+        daemon.host(move |tx| {
+            tx.sql.execute_batch(batch).expect("sql");
+            Ok(())
+        })
+    };
+    sql(REFUSE).await.expect("host").expect("trigger");
+    let outcome = DaemonActivationOutcome::Failed;
+    let ended = daemon.record_daemon_activation_outcome("upd-1", outcome, None);
+    within("a refused end", ended).await.expect_err("refused");
+    let read = internal::read_sql(&daemon, |sql| {
+        let state = akort_daemon_updater::updater::control::read_persisted_state(sql)?;
+        Ok((state, read_meta(sql, "updater.outcome")?))
+    });
+    let (state, saved) = within("the state", read).await.expect("state");
+    assert_eq!(phase_of(&state), v1::UpdatePhase::Draining);
+    assert_eq!(state.active_update_id.as_deref(), Some("upd-1"));
+    assert_eq!((saved, rows_of(&daemon)), (None, vec![]));
+
+    sql("DROP TRIGGER refuse;")
+        .await
+        .expect("host")
+        .expect("dropped");
+    assert!(End::Daemon(outcome).run(&daemon, "upd-1").await);
+    assert_eq!(rows_of(&daemon), [failed(VERSION)]);
+    daemon.shutdown();
 }

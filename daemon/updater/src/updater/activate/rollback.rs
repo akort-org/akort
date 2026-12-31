@@ -162,10 +162,9 @@ pub(super) fn record_rolled_back(
             "rolled back, but the saved updater state does not decode and was left unchanged"
         );
         let lock = read_update_lock_state(state_dir)?.filter(|lock| lock.update_id == update_id);
-        let version = lock.map(|lock| lock.to_version).unwrap_or_default();
+        let version = lock.as_ref().map(|lock| lock.to_version.as_str());
         let now_ms = chrono::Utc::now().timestamp_millis();
-        UpdateOutcome::of_update(update_id, OutcomeKind::RolledBack, &version, now_ms)
-            .save(&sql)?;
+        UpdateOutcome::of_update(update_id, OutcomeKind::RolledBack, version, now_ms).save(&sql)?;
     } else {
         control::record_daemon_activation_outcome(
             &sql,

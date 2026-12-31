@@ -262,8 +262,7 @@ pub fn record_daemon_activation_outcome(
     let pending = state.pending_daemon_activation.as_ref();
     let version = pending
         .map(|pending| pending.version.as_str())
-        .or(state.staged.as_ref().map(|staged| staged.version.as_str()))
-        .unwrap_or_default();
+        .or(state.staged.as_ref().map(|staged| staged.version.as_str()));
     let now_ms = chrono::Utc::now().timestamp_millis();
     UpdateOutcome::of_update(update_id, kind, version, now_ms).save(sql)?;
     state.phase = phase as i32;

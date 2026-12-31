@@ -139,20 +139,29 @@ async fn end(host: &Host, attempt: &StageAttempt, end: StageEnd) -> bool {
 async fn only_the_saved_attempt_ends_and_only_once() {
     let host = Host::open("late-ends").await;
     let (open, held) = watch::channel(false);
-    host.server
-        .publish(&Release::new("a", VERSION), Serve::HalfUntil(held.clone()));
+    let (fail, failing) = watch::channel(false);
+    let a = Release::new("a", VERSION);
+    host.server.publish(&a, Serve::HalfThenHangUp(failing));
     host.check("a").await;
     host.server.downloads_reach("a", 1).await;
     let first = host.attempt().await.expect("a first attempt");
-    host.cancel(None).await;
-    let error = || StageEnd::Failed("late".into());
-    assert!(!end(&host, &first, error()).await, "after a cancel");
-    assert_eq!(host.phase().await, UpdatePhase::Idle);
+    fail.send_replace(true);
     host.settled().await;
+    assert_eq!(host.rows(), [failed(VERSION)]);
+    let error = || StageEnd::Failed("late".into());
+    assert!(!end(&host, &first, error()).await, "it has ended");
+    assert_eq!(host.phase().await, UpdatePhase::Failed);
 
+    host.server.publish(&a, Serve::HalfUntil(held));
     host.check("a").await;
     host.server.downloads_reach("a", 2).await;
     let second = host.attempt().await.expect("a second attempt");
+    let only_the_id_differs = StageAttempt {
+        attempt_id: second.attempt_id.clone(),
+        ..first.clone()
+    };
+    assert_ne!(first, second);
+    assert_eq!(only_the_id_differs, second);
     let before = host.state().await.revision;
     assert!(!end(&host, &first, error()).await, "the first attempt");
     assert!(!end(&host, &first, StageEnd::Staged).await);
@@ -166,12 +175,23 @@ async fn only_the_saved_attempt_ends_and_only_once() {
         (UpdatePhase::Staging, before)
     );
     assert_eq!(host.attempt().await, Some(second.clone()));
-    assert_eq!(host.rows(), []);
+    assert_eq!(host.rows(), [failed(VERSION)]);
 
     open.send_replace(true);
     host.settled().await;
     assert_eq!(host.phase().await, UpdatePhase::Staged);
     assert!(!end(&host, &second, error()).await, "a second time");
     assert_eq!(host.phase().await, UpdatePhase::Staged);
-    assert_eq!(host.rows(), []);
+    assert_eq!(host.rows(), [failed(VERSION)]);
+
+    let (_open, held) = watch::channel(false);
+    let b = Release::new("b", "2.1.0");
+    host.server.publish(&b, Serve::HalfUntil(held));
+    host.check("b").await;
+    host.server.downloads_reach("b", 1).await;
+    let third = host.attempt().await.expect("a third attempt");
+    host.cancel(None).await;
+    assert!(!end(&host, &third, error()).await, "after a cancel");
+    assert_eq!(host.phase().await, UpdatePhase::Idle);
+    assert_eq!(host.rows(), [failed(VERSION)]);
 }

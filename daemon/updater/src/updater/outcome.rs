@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{DaemonError, Rejection, issue};
 use crate::storage::{self, Tx};
-use crate::updater::control::{PersistedUpdateState, update_ref, write_persisted_state};
+use crate::updater::control::{
+    PersistedUpdateState, ms_to_timestamp, update_ref, write_persisted_state,
+};
 use akort_daemon_kernel::activity::{ActivityDraft, DraftAudience};
 use akort_daemon_kernel::event_scope::UPDATE_STATUS_KIND;
 
@@ -44,7 +46,19 @@ pub struct UpdateOutcome {
 
 impl UpdateOutcome {
     /// The end of the activation or desktop swap `update_id`; repeating it gives the same key.
-    pub fn of_update(update_id: &str, kind: OutcomeKind, version: &str, at_ms: i64) -> Self {
+    pub fn of_update(
+        update_id: &str,
+        kind: OutcomeKind,
+        version: Option<&str>,
+        at_ms: i64,
+    ) -> Self {
+        let version = version.unwrap_or_else(|| {
+            tracing::warn!(
+                update_id,
+                "the version of an ended update is unknown; its outcome names none"
+            );
+            ""
+        });
         Self {
             key: format!("{update_id}:{}", kind.as_str()),
             kind,
@@ -124,7 +138,10 @@ fn record_unjournaled_outcome(tx: &mut Tx) -> Result<bool, DaemonError> {
     if storage::read_meta(tx.sql, JOURNALED_META_KEY)?.as_deref() == Some(outcome.key.as_str()) {
         return Ok(false);
     }
-    tx.record_activity(outcome.draft(tx.env));
+    // A journal that cannot take the row must not block the update; the key stays, so the next write or boot tries again.
+    if !tx.record_saved_activity(outcome.draft(tx.env), ms_to_timestamp(outcome.at_ms)) {
+        return Ok(false);
+    }
     storage::set_meta(tx.sql, JOURNALED_META_KEY, &outcome.key)?;
     Ok(true)
 }

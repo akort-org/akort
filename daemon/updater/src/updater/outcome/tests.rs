@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use akort_daemon_kernel::clock::SystemClock;
+use akort_daemon_kernel::event_scope::ACTIVITY_FLOOR_KEY;
 use akort_daemon_kernel::storage::{OpenOptions, Store};
 use akort_proto::v1;
 use tokio::sync::Notify;
@@ -51,7 +52,7 @@ async fn a_saved_outcome_is_journaled_once_however_often_it_is_reconciled() {
     let dir = TempDir::new("outcome-once");
     let store = open_store(&dir);
     let save = |id: &'static str, kind| {
-        move |tx: &mut Tx| UpdateOutcome::of_update(id, kind, "9.0.0", 1).save(tx.sql)
+        move |tx: &mut Tx| UpdateOutcome::of_update(id, kind, Some("9.0.0"), 1).save(tx.sql)
     };
     write(&store, save("upd-1", OutcomeKind::RolledBack)).await;
     assert_eq!(rows(&store), [], "a raw save alone writes no event");
@@ -60,7 +61,7 @@ async fn a_saved_outcome_is_journaled_once_however_often_it_is_reconciled() {
     write(&store, save("upd-1", OutcomeKind::RolledBack)).await;
     write(&store, journal_update_outcome).await;
     let first = (ActivityKind::UpdateRolledBack, "9.0.0".to_owned());
-    assert_eq!(rows(&store), [first.clone()]);
+    assert_eq!(rows(&store), std::slice::from_ref(&first));
     write(&store, save("upd-2", OutcomeKind::Failed)).await;
     write(&store, journal_update_outcome).await;
     let second = (ActivityKind::UpdateFailed, "9.0.0".to_owned());
@@ -78,7 +79,7 @@ async fn an_unreadable_outcome_is_skipped_and_the_next_one_is_journaled() {
     write(&store, journal_update_outcome).await;
     assert_eq!(rows(&store), []);
     write(&store, |tx| {
-        UpdateOutcome::of_update("upd-1", OutcomeKind::Installed, "9.0.0", 1).save(tx.sql)
+        UpdateOutcome::of_update("upd-1", OutcomeKind::Installed, Some("9.0.0"), 1).save(tx.sql)
     })
     .await;
     write(&store, journal_update_outcome).await;
@@ -130,4 +131,49 @@ async fn an_activation_outcome_is_saved_with_the_state_it_ends() {
         texts.all(|text| !text.contains("secret")),
         "error text stays out of the journal"
     );
+}
+
+#[tokio::test]
+async fn a_damaged_journal_blocks_no_update_and_gets_the_outcome_once_it_is_repaired() {
+    let dir = TempDir::new("outcome-floor");
+    let store = open_store(&dir);
+    write(&store, |tx| {
+        storage::set_meta(tx.sql, ACTIVITY_FLOOR_KEY, "forty")?;
+        write_persisted_state(tx.sql, &draining_state("upd-1"))?;
+        let failed = DaemonActivationOutcome::Failed;
+        assert!(record_daemon_activation_outcome(
+            tx.sql, "upd-1", failed, None
+        )?);
+        announce_update_state(tx)
+    })
+    .await;
+    assert_eq!(rows(&store), []);
+    write(&store, |tx| {
+        let state = crate::updater::control::read_persisted_state(tx.sql)?;
+        assert_eq!(state.phase, v1::UpdatePhase::Failed as i32, "it commits");
+        assert_eq!(storage::read_meta(tx.sql, JOURNALED_META_KEY)?, None);
+        journal_update_outcome(tx)?;
+        assert_eq!(storage::read_meta(tx.sql, JOURNALED_META_KEY)?, None);
+        storage::set_meta(tx.sql, ACTIVITY_FLOOR_KEY, "0")
+    })
+    .await;
+    write(&store, journal_update_outcome).await;
+    write(&store, journal_update_outcome).await;
+    let failed = (ActivityKind::UpdateFailed, "9.0.0".to_owned());
+    assert_eq!(rows(&store), [failed]);
+}
+
+#[tokio::test]
+async fn an_outcome_that_is_journaled_later_keeps_its_own_time() {
+    let dir = TempDir::new("outcome-time");
+    let store = open_store(&dir);
+    write(&store, |tx| {
+        let kind = OutcomeKind::RolledBack;
+        UpdateOutcome::of_update("upd-1", kind, Some("9.0.0"), 86_400_250).save(tx.sql)
+    })
+    .await;
+    write(&store, journal_update_outcome).await;
+    let state = store.state.read();
+    let row = state.tables.activity.values().next().expect("a row");
+    assert_eq!(row.occurred_at, Some(ms_to_timestamp(86_400_250)));
 }
