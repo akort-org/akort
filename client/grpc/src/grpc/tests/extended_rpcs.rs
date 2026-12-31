@@ -293,10 +293,10 @@ async fn every_extended_rpc_reaches_its_path_with_auth_headers() {
     let auth = GrpcAuth::owner("desktop-local", "secret-token");
     let transport = harness.transport(Some(auth)).await;
     let sent = call_all(&transport).await;
-    assert_eq!(sent.len(), 31);
+    assert_eq!(sent.len(), 32);
 
     let calls = harness.calls();
-    assert_eq!(calls.len(), 31);
+    assert_eq!(calls.len(), 32);
     for (call, (path, body)) in calls.iter().zip(&sent) {
         assert_eq!(&call.path, path);
         assert_eq!(&call.body, body, "{path}");
@@ -345,7 +345,7 @@ async fn every_extended_rpc_reaches_its_path_with_auth_headers() {
 async fn pairing_only_transport_refuses_every_extended_rpc() {
     let mut transport = GrpcTransport::lazy("grpc://127.0.0.1:1").unwrap();
     transport.pairing_only = true;
-    assert_eq!(refuse_all(&transport).await, 31);
+    assert_eq!(refuse_all(&transport).await, 32);
 }
 
 #[tokio::test]

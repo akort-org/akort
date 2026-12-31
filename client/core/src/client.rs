@@ -392,6 +392,10 @@ pub fn get_update_status_request(target: v1::Target) -> v1::GetUpdateStatusReque
     }
 }
 
+pub fn get_resource_usage_request() -> v1::GetResourceUsageRequest {
+    v1::GetResourceUsageRequest {}
+}
+
 pub fn get_model_approval_policy_request(
     target: v1::Target,
     role_key: impl Into<String>,

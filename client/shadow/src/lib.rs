@@ -12,6 +12,7 @@ mod pipelining;
 mod projects;
 mod providers;
 mod recovery;
+mod resource_usage;
 mod routing;
 mod schedule;
 mod search;

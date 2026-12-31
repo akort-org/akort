@@ -1,8 +1,10 @@
 pub mod favicon;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use akort_daemon_containment::resources::{ProjectLimit, Resources};
 use akort_daemon_kernel::fsutil::{Uncontained, contained_path, contained_repo};
 use akort_daemon_kernel::ledger::{bump, expect_revision, required, revision, target};
 use akort_proto::{
@@ -23,8 +25,20 @@ use crate::storage::{Accepted, Decision, Tx};
 pub const MAX_PROJECT_NAME_BYTES: usize = 256;
 pub const MAX_PROJECT_ID_BYTES: usize = 256;
 pub const WORKSPACE_REF_KIND: &str = "workspaces";
+pub const MIB: u64 = 1024 * 1024;
+pub const RESOURCES_NOT_CONFIGURED_REASON: &str = "memory limits are not set up on this host";
 
-pub struct AdmittedProjectFolders(pub Result<Option<Vec<v1::TrackedFolder>>, Rejection>);
+pub fn project_limit_from_mib(max_mib: u32, high_mib: u32) -> ProjectLimit {
+    ProjectLimit {
+        max_bytes: (max_mib > 0).then(|| u64::from(max_mib) * MIB),
+        high_bytes: (high_mib > 0).then(|| u64::from(high_mib) * MIB),
+    }
+}
+
+pub struct AdmittedProjectFolders {
+    pub folders: Result<Option<Vec<v1::TrackedFolder>>, Rejection>,
+    pub resources: Option<Arc<Resources>>,
+}
 
 pub fn next_project_id(tx: &mut Tx) -> String {
     let limit = tx.rows::<v1::Project>().len().saturating_add(1);
@@ -306,12 +320,39 @@ pub fn admit_tracked_folders(
     Ok(admitted)
 }
 
+fn check_memory_wish(
+    tx: &Tx,
+    project_id: &str,
+    settings: &v1::ProjectSettings,
+    resources: Option<&Resources>,
+) -> Result<(), Rejection> {
+    if settings.memory_max_mib == 0 && settings.memory_high_mib == 0 {
+        return Ok(());
+    }
+    if settings.memory_max_mib == 0 {
+        return Err(invalid().with_reason("memory_high_mib requires memory_max_mib to be set"));
+    }
+    let Some(resources) = resources else {
+        return Err(invalid().with_reason(RESOURCES_NOT_CONFIGURED_REASON));
+    };
+    let mut others = BTreeMap::new();
+    for (id, max_mib, high_mib) in memory_wishes(tx.sql()).map_err(sql_failed)? {
+        if id != project_id {
+            others.insert(id, project_limit_from_mib(max_mib, high_mib));
+        }
+    }
+    let wish = project_limit_from_mib(settings.memory_max_mib, settings.memory_high_mib);
+    resources
+        .check_wish(project_id, wish, &others)
+        .map_err(|reason| invalid().with_reason(&reason))
+}
+
 pub fn upsert_project_admitted(
     tx: &mut Tx,
     req: &v1::UpsertProjectRequest,
     admitted: AdmittedProjectFolders,
 ) -> Decision {
-    upsert_project(tx, req, admitted.0?)
+    upsert_project_inner(tx, req, admitted.folders?, Some(admitted.resources.as_deref()))
 }
 
 pub fn update_project_admitted(
@@ -319,7 +360,7 @@ pub fn update_project_admitted(
     req: &v1::UpdateProjectRequest,
     admitted: AdmittedProjectFolders,
 ) -> Decision {
-    update_project(tx, req, admitted.0?)
+    update_project_inner(tx, req, admitted.folders?, Some(admitted.resources.as_deref()))
 }
 
 fn persist_project(
@@ -341,6 +382,15 @@ pub fn upsert_project(
     tx: &mut Tx,
     req: &v1::UpsertProjectRequest,
     admitted_folders: Option<Vec<v1::TrackedFolder>>,
+) -> Decision {
+    upsert_project_inner(tx, req, admitted_folders, None)
+}
+
+fn upsert_project_inner(
+    tx: &mut Tx,
+    req: &v1::UpsertProjectRequest,
+    admitted_folders: Option<Vec<v1::TrackedFolder>>,
+    check_resources: Option<Option<&Resources>>,
 ) -> Decision {
     let name = validate_bounded_text(&req.name, MAX_PROJECT_NAME_BYTES, true)?;
     let requested_id = match target(&req.meta)?.project_id.as_deref() {
@@ -366,6 +416,11 @@ pub fn upsert_project(
         if let Some(folders) = admitted_folders {
             settings.tracked_folders = folders;
         }
+        if let Some(resources) = check_resources
+            && req.settings.is_some()
+        {
+            check_memory_wish(tx, project_id, &settings, resources)?;
+        }
         let rev = bump(&mut project.r#ref);
         return persist_project(tx, project_id, project, settings, rev);
     }
@@ -382,6 +437,11 @@ pub fn upsert_project(
     if let Some(folders) = admitted_folders {
         settings.tracked_folders = folders;
     }
+    if let Some(resources) = check_resources
+        && req.settings.is_some()
+    {
+        check_memory_wish(tx, &project_id, &settings, resources)?;
+    }
     let project = v1::Project {
         r#ref: Some(tx.make_ref("projects", &project_id, 1)),
         name,
@@ -396,6 +456,15 @@ pub fn update_project(
     tx: &mut Tx,
     req: &v1::UpdateProjectRequest,
     admitted_folders: Option<Vec<v1::TrackedFolder>>,
+) -> Decision {
+    update_project_inner(tx, req, admitted_folders, None)
+}
+
+fn update_project_inner(
+    tx: &mut Tx,
+    req: &v1::UpdateProjectRequest,
+    admitted_folders: Option<Vec<v1::TrackedFolder>>,
+    check_resources: Option<Option<&Resources>>,
 ) -> Decision {
     let project_id = required(target(&req.meta)?.project_id.as_ref())?;
     let mut project = tx
@@ -431,7 +500,13 @@ pub fn update_project(
     if req.set_tracked_folders {
         settings.tracked_folders = admitted_folders.unwrap_or_else(|| req.tracked_folders.clone());
     }
+    let changing_memory = req.memory_max_mib.is_some() || req.memory_high_mib.is_some();
     akort_proto::apply_memory_limit_update(&mut settings, req.memory_max_mib, req.memory_high_mib);
+    if let Some(resources) = check_resources
+        && changing_memory
+    {
+        check_memory_wish(tx, &project_id, &settings, resources)?;
+    }
     let rev = bump(&mut project.r#ref);
     persist_project(tx, &project_id, project, settings, rev)
 }

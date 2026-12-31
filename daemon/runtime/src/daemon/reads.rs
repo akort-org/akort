@@ -325,4 +325,29 @@ impl AkortDaemon {
             at: Some(cut.cursor()),
         })
     }
+
+    pub async fn get_resource_usage(
+        &self,
+        actor: &Actor,
+        _request: v1::GetResourceUsageRequest,
+    ) -> Result<v1::GetResourceUsageResponse, Status> {
+        let project_ids = self
+            .read_authorized(actor, ReadScope::HostAdmin, |state| {
+                state
+                    .rows::<v1::Project>()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .await?;
+        let Some(resources) = self.resources() else {
+            return Ok(v1::GetResourceUsageResponse {
+                unavailable_reason: Some(crate::resources::NOT_CONFIGURED_REASON.to_owned()),
+                ..Default::default()
+            });
+        };
+        akort_daemon_containment::resources::usage::read(resources, project_ids)
+            .await
+            .map_err(Status::internal)
+    }
 }

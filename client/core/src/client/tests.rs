@@ -101,6 +101,10 @@ fn extended_grpc_paths_name_their_services() {
             "/akort.v1.EnvironmentService/ContinueAccountLogin",
         ),
         (
+            "get_resource_usage",
+            "/akort.v1.EnvironmentService/GetResourceUsage",
+        ),
+        (
             "list_node_pipelining",
             "/akort.v1.PlanService/ListNodePipelining",
         ),

@@ -27,6 +27,7 @@ mod owner_only;
 mod plan_writes;
 mod read_filters;
 mod receipts;
+mod resources;
 mod revoked_reads;
 mod state_dir;
 mod target_resolution;

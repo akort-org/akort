@@ -623,7 +623,7 @@ pub fn agent_workspace_id(state: &DaemonState, agent_id: &str) -> Option<String>
 }
 
 /// The mission and project whose folder a session of `agent_id` starts in.
-pub(crate) fn agent_mission_project<'s>(
+pub fn agent_mission_project<'s>(
     state: &'s DaemonState,
     agent_id: &str,
 ) -> Option<(&'s str, &'s str)> {

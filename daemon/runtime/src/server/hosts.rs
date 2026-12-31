@@ -440,6 +440,11 @@ service! {
         async fn continue_account_login(&self, request: Request<v1::ContinueAccountLoginRequest>) -> Result<Response<v1::ContinueAccountLoginResponse>, Status> {
             self.finish_account_login(request).await
         }
+        async fn get_resource_usage(&self, request: Request<v1::GetResourceUsageRequest>) -> Result<Response<v1::GetResourceUsageResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
+            self.daemon.get_resource_usage(&actor, request.into_inner()).await.map(Response::new)
+        }
         async fn deliver_peer_message(&self, request: Request<v1::DeliverPeerMessageRequest>) -> Result<Response<v1::Receipt>, Status> {
             self.daemon.refuse_while_updating()?;
             let (actor, _) = self.authorize(&request, Rpc::DeliverPeerMessage).await?;

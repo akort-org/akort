@@ -2,17 +2,17 @@ use akort_daemon_workspace::projects::{AdmittedProjectFolders, admit_tracked_fol
 use akort_proto::v1;
 
 use crate::daemon::{Actor, AkortDaemon};
-use crate::error::{invalid, unsupported};
+use crate::error::{Rejection, invalid, unsupported};
 
 async fn admit_folders_off_writer(
     daemon: &AkortDaemon,
     folders: Vec<v1::TrackedFolder>,
-) -> AdmittedProjectFolders {
+) -> Result<Option<Vec<v1::TrackedFolder>>, Rejection> {
     let state_dir = daemon.state_dir().to_path_buf();
     match tokio::task::spawn_blocking(move || admit_tracked_folders(&state_dir, &folders)).await {
-        Ok(Ok(admitted)) => AdmittedProjectFolders(Ok(Some(admitted))),
-        Ok(Err(_)) => AdmittedProjectFolders(Err(invalid())),
-        Err(_) => AdmittedProjectFolders(Err(unsupported())),
+        Ok(Ok(admitted)) => Ok(Some(admitted)),
+        Ok(Err(_)) => Err(invalid()),
+        Err(_) => Err(unsupported()),
     }
 }
 
@@ -21,9 +21,13 @@ pub async fn admit_upsert_project(
     _actor: &Actor,
     req: &v1::UpsertProjectRequest,
 ) -> AdmittedProjectFolders {
-    match req.settings.as_ref() {
+    let folders = match req.settings.as_ref() {
         Some(settings) => admit_folders_off_writer(daemon, settings.tracked_folders.clone()).await,
-        None => AdmittedProjectFolders(Ok(None)),
+        None => Ok(None),
+    };
+    AdmittedProjectFolders {
+        folders,
+        resources: daemon.resources().cloned(),
     }
 }
 
@@ -32,8 +36,13 @@ pub async fn admit_update_project(
     _actor: &Actor,
     req: &v1::UpdateProjectRequest,
 ) -> AdmittedProjectFolders {
-    if !req.set_tracked_folders {
-        return AdmittedProjectFolders(Ok(None));
+    let folders = if req.set_tracked_folders {
+        admit_folders_off_writer(daemon, req.tracked_folders.clone()).await
+    } else {
+        Ok(None)
+    };
+    AdmittedProjectFolders {
+        folders,
+        resources: daemon.resources().cloned(),
     }
-    admit_folders_off_writer(daemon, req.tracked_folders.clone()).await
 }

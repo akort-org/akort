@@ -12,6 +12,7 @@ pub mod limits;
 pub mod probe;
 pub mod scopes;
 pub mod slices;
+pub mod usage;
 
 pub use keeper::{LimitState, Permit, ProjectState};
 pub use launch::{LaunchPrefix, Placement, Placements};

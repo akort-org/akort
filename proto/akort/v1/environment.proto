@@ -38,6 +38,7 @@ service EnvironmentService {
   rpc LaunchLocalAccountLogin(LaunchLocalAccountLoginRequest) returns (Receipt);
   // Owner only and never a command: no receipt, no idempotency digest, and the code is not stored.
   rpc ContinueAccountLogin(ContinueAccountLoginRequest) returns (ContinueAccountLoginResponse);
+  rpc GetResourceUsage(GetResourceUsageRequest) returns (GetResourceUsageResponse);
 }
 
 enum ConnectionRouteKind {
@@ -525,4 +526,31 @@ message ContinueAccountLoginResponse {
   optional AccountLoginState state = 1;
   // Empty until the login has printed its link.
   string sign_in_url = 2;
+}
+
+enum LimitState {
+  LIMIT_STATE_NONE = 0;
+  LIMIT_STATE_APPLIED = 1;
+  LIMIT_STATE_CAPPED = 2;
+  LIMIT_STATE_WAITING_FOR_AGENTS = 3;
+  LIMIT_STATE_WAITING_FOR_MEMORY = 4;
+  LIMIT_STATE_FAILED = 5;
+}
+
+message GetResourceUsageRequest {}
+
+message ProjectMemory {
+  string project_id = 1;
+  uint64 used_bytes = 2;
+  optional uint64 max_bytes = 3;
+  optional uint64 high_bytes = 4;
+  optional LimitState state = 5;
+  string detail = 6;
+}
+
+message GetResourceUsageResponse {
+  optional string unavailable_reason = 1;
+  uint64 pool_bytes = 2;
+  uint64 shared_max_bytes = 3;
+  repeated ProjectMemory rows = 4;
 }

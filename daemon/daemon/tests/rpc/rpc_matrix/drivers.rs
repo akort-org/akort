@@ -341,6 +341,7 @@ async fn drive_environment(live: &Live, m: &mut Matrix) {
         get_host_pins(v1::GetHostPinsRequest::default()),
         issue_read_challenge(v1::IssueReadChallengeRequest::default()),
         continue_account_login(continue_login(Some("4/code"))),
+        get_resource_usage(v1::GetResourceUsageRequest::default()),
     });
 }
 
@@ -545,7 +546,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 16, "public services: {services:?}");
-    assert_eq!(declared.len(), 208, "public RPC count drifted");
+    assert_eq!(declared.len(), 209, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

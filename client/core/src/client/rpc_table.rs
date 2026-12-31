@@ -230,6 +230,7 @@ macro_rules! for_each_extended_unary_rpc {
                 register_push_token => register_push_token(RegisterPushTokenRequest) -> Receipt;
                 launch_local_account_login => launch_local_account_login(LaunchLocalAccountLoginRequest) -> Receipt;
                 continue_account_login => continue_account_login(ContinueAccountLoginRequest) -> ContinueAccountLoginResponse;
+                get_resource_usage => get_resource_usage(GetResourceUsageRequest) -> GetResourceUsageResponse;
             }
             plan_service_client::PlanServiceClient {
                 list_node_pipelining => list_node_pipelining(ListNodePipeliningRequest) -> ListNodePipeliningResponse;

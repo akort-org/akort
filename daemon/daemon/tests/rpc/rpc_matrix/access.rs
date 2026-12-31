@@ -755,3 +755,33 @@ async fn update_and_bridge_rpcs_are_owner_only() {
     }
     live.shutdown().await;
 }
+
+#[tokio::test]
+async fn get_resource_usage_is_host_admin_only() {
+    let dir = TestDir::new("rpc-matrix-resource-usage");
+    let live = Live::start(open_seeded(&dir, clock())).await;
+    for (who, caller) in [("owner", live.owner()), ("device", Caller::phone())] {
+        let mut environment =
+            EnvironmentServiceClient::with_interceptor(live.channel.clone(), caller);
+        let usage = environment
+            .get_resource_usage(v1::GetResourceUsageRequest::default())
+            .await
+            .unwrap_or_else(|status| panic!("{who} must read GetResourceUsage: {status:?}"))
+            .into_inner();
+        assert!(
+            usage.unavailable_reason.is_some(),
+            "{who} sees unavailable_reason when resources are not configured: {usage:?}"
+        );
+    }
+    let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+    let mut environment =
+        EnvironmentServiceClient::with_interceptor(live.channel.clone(), agent.caller);
+    assert_code(
+        environment
+            .get_resource_usage(v1::GetResourceUsageRequest::default())
+            .await,
+        Code::PermissionDenied,
+        "agent GetResourceUsage",
+    );
+    live.shutdown().await;
+}
