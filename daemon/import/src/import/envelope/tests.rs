@@ -477,6 +477,9 @@ fn no_selected_source_reaches_a_title() {
 fn many_blocks_before_a_long_line_stay_cheap() {
     let blocks = "<system-reminder label=\"x\">x</system-reminder>".repeat(240);
     let text = format!("{blocks}{}", "\"".repeat(512 * 1024 - blocks.len()));
+    let (signal, log) = crate::import::t3::tests::logs::logged(|| managed_signal(&text, false));
+    assert_eq!(signal, Signal::None);
+    assert!(log.contains("reason=\"ownership_scan_limit\""), "{log}");
     // The limit on scanned text ends this; without it the marks would be the title.
     assert_eq!(title_text(&text), None);
 }

@@ -234,7 +234,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             TagKind::Unwrap => {
                 unwraps += 1;
                 if unwraps > MAX_UNWRAP_DEPTH {
-                    return best;
+                    break;
                 }
                 let inner = s[span.body_start..span.body_end].trim_start();
                 let after = s[span.end..].trim_start();
@@ -246,6 +246,10 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             }
         }
     }
+    tracing::warn!(
+        reason = "ownership_scan_limit",
+        "the start of a message was not read to its end"
+    );
     best
 }
 
