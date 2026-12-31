@@ -836,11 +836,6 @@ impl Shared {
             if let Some(folders) = admitted_folders {
                 settings.tracked_folders = folders;
             }
-            akort_proto::apply_memory_limit_update(
-                &mut settings,
-                req.memory_max_mib,
-                req.memory_high_mib,
-            );
             akort_proto::validate_project_settings(&settings)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let project_ref = w.r(PROJECTS_KIND, &project_id, next_rev);

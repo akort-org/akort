@@ -50,7 +50,10 @@ fn memory_limits_round_trip_clear_refusals_and_owner_only() {
         .project
         .expect("project");
     let settings = fetched.settings.expect("settings");
-    assert_eq!((settings.memory_max_mib, settings.memory_high_mib), (4096, 3072));
+    assert_eq!(
+        (settings.memory_max_mib, settings.memory_high_mib),
+        (4096, 3072)
+    );
 
     for bad in [
         v1::UpdateProjectRequest {
@@ -86,9 +89,8 @@ fn memory_limits_round_trip_clear_refusals_and_owner_only() {
             ..Default::default()
         },
     ] {
-        let err = crate::with_caller_device("device-phone", || {
-            backend.shared.update_project(owner_only)
-        });
+        let err =
+            crate::with_caller_device("device-phone", || backend.shared.update_project(owner_only));
         assert!(matches!(err, Err(ClientError::Unauthorized(_))));
     }
 

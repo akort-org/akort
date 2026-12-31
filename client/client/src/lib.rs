@@ -41,11 +41,11 @@ pub use akort_client_core::{
     estimate_project_row_bytes, estimate_tab_binding_row_bytes,
     estimate_thread_read_grant_row_bytes, estimate_update_status_row_bytes, fetch_artifact_request,
     get_model_approval_policy_request, get_project_favicon_request, get_project_request,
-    get_resource_usage_request, get_update_status_request, list_account_sources_request, list_import_items_request,
-    list_project_records_request, list_review_guide_request, list_tab_bindings_request,
-    list_thread_read_grants_request, list_transcript_bounded_request, mint_bridge_token_request,
-    named_login_outcome, next_draft_seq, parse_query, subscribe_request_digest,
-    subscribe_scope_digest, validate_transcript_attachments,
+    get_resource_usage_request, get_update_status_request, list_account_sources_request,
+    list_import_items_request, list_project_records_request, list_review_guide_request,
+    list_tab_bindings_request, list_thread_read_grants_request, list_transcript_bounded_request,
+    mint_bridge_token_request, named_login_outcome, next_draft_seq, parse_query,
+    subscribe_request_digest, subscribe_scope_digest, validate_transcript_attachments,
 };
 pub use akort_client_grpc::{
     BackendMode, ConnectedClient, GrpcAuth, GrpcTransport, RelayTls, attach_desktop, connect,

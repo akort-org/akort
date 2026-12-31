@@ -49,7 +49,10 @@ mod tests {
         else {
             panic!("expected UpdateProject");
         };
-        assert_eq!((req.memory_max_mib, req.memory_high_mib), (Some(4096), Some(3072)));
+        assert_eq!(
+            (req.memory_max_mib, req.memory_high_mib),
+            (Some(4096), Some(3072))
+        );
 
         let Command::UpdateProject(cleared) = update_cmd()
             .with_memory_limits(Some(0), None)
@@ -57,7 +60,10 @@ mod tests {
         else {
             panic!("expected UpdateProject");
         };
-        assert_eq!((cleared.memory_max_mib, cleared.memory_high_mib), (Some(0), None));
+        assert_eq!(
+            (cleared.memory_max_mib, cleared.memory_high_mib),
+            (Some(0), None)
+        );
 
         assert!(update_cmd().with_memory_limits(None, Some(2048)).is_ok());
         assert!(update_cmd().with_memory_limits(None, Some(0)).is_ok());
