@@ -10,7 +10,7 @@ use akort_host_fs::worktree::{
 };
 
 use super::import_outcome::{
-    CommandEnd, CommandError, Earlier, ImportHost, Origin, Settled, is_open,
+    CommandEnd, CommandError, Earlier, ImportHost, Origin, Outcome, is_open,
 };
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
 use crate::v1;
@@ -32,12 +32,6 @@ pub(super) struct ImportProgress {
     pub(super) unanswered: bool,
     /// The manifest is gone for good, so a retry could only say the same again.
     pub(super) is_over: bool,
-    /// Where the manifest was read from.
-    pub(super) source: Option<v1::Ref>,
-    /// What is left to import when an earlier commit from the source turned out to have succeeded.
-    pub(super) instead: Option<WorkspaceImportOp>,
-    /// The original is cancelled because of this import, so that it need not be there any more.
-    pub(super) has_cancelled_original: bool,
     /// For an import of everything: the source paths that were not skipped at preview, which no later listing tells.
     pub(super) everything: Option<BTreeSet<String>>,
 }
@@ -110,11 +104,11 @@ fn require_done(
     sent: &v1::Ref,
 ) -> Result<v1::Ref, String> {
     match end.map_err(|error| format!("{label}: {error}"))? {
-        Settled::Answered(receipt) => {
+        Outcome::Answered(receipt) => {
             require_completed_receipt(label, &receipt)?;
             manifest_ref_from_receipt(label, step, &receipt, Some(sent))
         }
-        Settled::Proven => Ok(v1::Ref {
+        Outcome::Proven => Ok(v1::Ref {
             revision: sent.revision.saturating_add(1),
             ..sent.clone()
         }),
@@ -342,10 +336,8 @@ async fn commit_staged(
     progress: &mut ImportProgress,
 ) -> Result<(), String> {
     progress.sent = Some(staged_ref.id.clone());
-    let origin = Origin {
-        source: progress.source.clone(),
-        replaces,
-    };
+    let source = host.source_of(replaces.as_ref().unwrap_or(&staged_ref.id));
+    let origin = Origin { source, replaces };
     let end = host.commit_import(staged_ref.clone(), origin).await;
     progress.note_end(&end);
     let committed_ref = require_done(label, "commit", end, &staged_ref)?;
@@ -371,21 +363,8 @@ pub(super) async fn finish_restage(
             "{label}: nothing was staged in place of the import"
         ));
     };
-    if progress.committed.as_ref() != Some(&staged.id)
-        && let Err(reason) = commit_staged(
-            host,
-            label,
-            staged.clone(),
-            Some(original.clone()),
-            progress,
-        )
-        .await
-    {
-        // Without an answer the commit may still happen, so the replacement stays for the next run.
-        if !progress.unanswered && progress.committed.as_ref() != Some(&staged.id) {
-            cancel_temp_import(host, label, staged, &mut progress.touched).await;
-        }
-        return Err(reason);
+    if progress.committed.as_ref() != Some(&staged.id) {
+        commit_staged(host, label, staged.clone(), Some(original), progress).await?;
     }
     let items = committed_items(host, staged, progress)
         .await
@@ -400,7 +379,6 @@ pub(super) async fn finish_restage(
         ));
     }
     let Some(old) = old else {
-        host.sent().original_gone(&original);
         return Ok(());
     };
     let end = host.cancel_import(old.clone()).await;
@@ -524,10 +502,10 @@ pub(super) async fn execute_workspace_import_op(
                 ));
             }
             let origin = Origin {
-                source: progress.source.clone(),
+                source: host.source_of(&manifest_ref.id),
                 replaces: Some(manifest_ref.id.clone()),
             };
-            host.sent().note_replacement(&new_manifest_ref, &origin);
+            host.sent().note_replacement(&new_manifest_ref, origin);
             let staged = match host
                 .stage_import(new_manifest_ref.clone(), policy, matched_ids)
                 .await
@@ -693,7 +671,7 @@ mod tests {
     #[test]
     fn only_a_missing_or_unfinished_answer_leaves_a_call_unanswered() {
         let receipt = |phase| {
-            Ok(Settled::Answered(Box::new(v1::Receipt {
+            Ok(Outcome::Answered(Box::new(v1::Receipt {
                 phase: Some(phase as i32),
                 ..Default::default()
             })))
@@ -712,7 +690,7 @@ mod tests {
             (receipt(v1::ReceiptPhase::Accepted), true),
             (receipt(v1::ReceiptPhase::Completed), false),
             (Err(CommandError::Call(ClientError::Closed)), true),
-            (Ok(Settled::Proven), false),
+            (Ok(Outcome::Proven), false),
             (receipt(v1::ReceiptPhase::Rejected), false),
             (Err(CommandError::Call(lost())), true),
             (receipt(v1::ReceiptPhase::Failed), false),
@@ -720,6 +698,7 @@ mod tests {
             (Err(CommandError::Call(refused())), false),
             (Err(CommandError::Earlier(Earlier::Open)), true),
             (Err(CommandError::Earlier(Earlier::Committed)), false),
+            (Err(CommandError::CalledOff), false),
         ] {
             progress.note_end(&answer);
             assert_eq!(progress.unanswered, expected, "{answer:?}");

@@ -16,6 +16,7 @@ mod proofs;
 mod sent;
 
 pub(super) use proofs::CommitProofs;
+use sent::CalledOff;
 pub(super) use sent::{Earlier, Origin, SentCommits};
 
 /// A commit copies at most 250 threads of 8 MB, which takes this long only below about 1 MB/s.
@@ -80,21 +81,22 @@ pub(super) fn commit_state(manifest: Option<&v1::ImportManifest>, is_proven: boo
         Some(v1::ImportStatus::Committed) => CommitState::Committed,
         Some(v1::ImportStatus::Removed) => CommitState::Removed,
         Some(v1::ImportStatus::Staged) => CommitState::Open,
-        _ if is_proven => CommitState::Removed,
+        // The list can leave it out; what is there is then for a read of its items to say.
+        _ if is_proven => CommitState::Committed,
         _ => CommitState::Never,
     }
 }
 
 /// How a command ended, as far as anybody can tell.
 #[derive(Debug, Clone)]
-pub(super) enum Settled {
+pub(super) enum Outcome {
     /// The host's own receipt, whatever it says.
     Answered(Box<v1::Receipt>),
     /// No receipt says so, but the journal or the manifest itself shows that it is done.
     Proven,
 }
 
-impl Settled {
+impl Outcome {
     pub(super) fn is_done(&self) -> bool {
         match self {
             Self::Answered(receipt) => receipt.phase == Some(v1::ReceiptPhase::Completed as i32),
@@ -112,6 +114,8 @@ pub(super) enum CommandError {
     Call(ClientError),
     /// Nothing was sent, because of an earlier commit from the same source.
     Earlier(Earlier),
+    /// There was no answer, and the manifest is cancelled since, so that nothing can come of it any more.
+    CalledOff,
 }
 
 impl std::fmt::Display for CommandError {
@@ -119,11 +123,14 @@ impl std::fmt::Display for CommandError {
         match self {
             Self::Call(error) => error.fmt(f),
             Self::Earlier(earlier) => earlier.fmt(f),
+            Self::CalledOff => {
+                f.write_str("the host did not answer, so the import was called off; try again")
+            }
         }
     }
 }
 
-pub(super) type CommandEnd = Result<Settled, CommandError>;
+pub(super) type CommandEnd = Result<Outcome, CommandError>;
 pub(super) type Command = Pin<Box<dyn Future<Output = CommandEnd> + Send>>;
 
 /// True when the outcome of a command is still unknown.
@@ -132,6 +139,7 @@ pub(super) fn is_open(end: &CommandEnd) -> bool {
         Ok(settled) => settled.is_accepted(),
         Err(CommandError::Call(error)) => error.is_transport(),
         Err(CommandError::Earlier(earlier)) => *earlier == Earlier::Open,
+        Err(CommandError::CalledOff) => false,
     }
 }
 
@@ -282,46 +290,68 @@ impl ImportHost {
         Box::pin(async move {
             let answer = host.command(limit, rpc).await;
             let end = host.judge(Goal::Cancel, &manifest_ref, answer).await;
-            if end.as_ref().is_ok_and(Settled::is_done) {
+            if end.as_ref().is_ok_and(Outcome::is_done) {
                 host.sent.note_cancelled(&manifest_ref.id);
             }
             end
         })
     }
 
-    /// Commits a staged manifest, once every earlier commit from its source has an outcome. The receipt proves it, and so do the journal's row and the manifest itself, whichever comes first. The request is shown as pending when this returns.
+    /// The source a listed manifest was read from.
+    pub(super) fn source_of(&self, manifest_id: &str) -> Option<v1::Ref> {
+        let snapshot = self.snapshot();
+        let manifest = snapshot.import_manifests.get(manifest_id)?;
+        manifest.source_ref.clone()
+    }
+
+    /// Records for good that a manifest is committed.
+    pub(super) fn note_made(&self, id: &str) {
+        self.sent.note_made(id, &self.snapshot());
+    }
+
+    /// Commits a staged manifest, once every earlier commit from its source has an outcome. The receipt proves it, and so do the journal's row and the manifest itself, whichever comes first; a replacement that is not proven is called off at once. The request is shown as pending when this returns.
     pub(super) fn commit_import(&self, staged: v1::Ref, origin: Origin) -> Command {
         let (host, rpc) = (self.clone(), self.store.commit_import(staged.clone()));
         Box::pin(async move {
-            let id = staged.id.clone();
-            let turn = host
-                .sent
-                .begin(&staged, &origin)
-                .map_err(CommandError::Earlier)?;
-            let source = origin.source.as_ref();
-            let earlier = host.settle_earlier(source, Some(&id), &[&id]).await;
-            let held_back = match earlier {
-                Ok(earlier) if earlier.committed.is_empty() => None,
-                Ok(earlier) => {
-                    for known in &earlier.committed {
-                        host.sent.acknowledge(known);
-                    }
-                    Some(Earlier::Committed)
+            let is_replacement = origin.replaces.is_some();
+            let end = host.commit_in_turn(&staged, origin, rpc).await;
+            if !is_replacement || end.as_ref().is_ok_and(Outcome::is_done) {
+                return end;
+            }
+            match host.call_off(staged).await {
+                CalledOff::Committed => Ok(Outcome::Proven),
+                CalledOff::Gone
+                    if is_open(&end) && !matches!(end, Err(CommandError::Earlier(_))) =>
+                {
+                    Err(CommandError::CalledOff)
                 }
-                Err(earlier) => Some(earlier),
-            };
-            if let Some(earlier) = held_back {
-                turn.withdraw();
-                return Err(CommandError::Earlier(earlier));
+                CalledOff::Gone | CalledOff::Unknown => end,
             }
-            let end = host.send_commit(&staged, rpc).await;
-            if end.as_ref().is_ok_and(Settled::is_done) {
-                host.sent.note_committed(&id);
-            } else if !is_open(&end) {
-                turn.withdraw();
-            }
-            end
         })
+    }
+
+    async fn commit_in_turn(
+        &self,
+        staged: &v1::Ref,
+        origin: Origin,
+        rpc: Rpc<v1::Receipt>,
+    ) -> CommandEnd {
+        let source = origin.source.clone();
+        let turn = self.sent.begin(staged, origin);
+        let turn = turn.map_err(CommandError::Earlier)?;
+        if let Err(earlier) = self.end_earlier(source.as_ref(), &staged.id).await {
+            turn.withdraw();
+            return Err(CommandError::Earlier(earlier));
+        }
+        let end = self.send_commit(staged, rpc).await;
+        if end.as_ref().is_ok_and(Outcome::is_done) {
+            self.note_made(&staged.id);
+        } else if is_open(&end) {
+            turn.lose();
+        } else {
+            turn.withdraw();
+        }
+        end
     }
 
     async fn send_commit(&self, staged: &v1::Ref, rpc: Rpc<v1::Receipt>) -> CommandEnd {
@@ -335,13 +365,13 @@ impl ImportHost {
             answer = self.command(COMMAND_LIMIT, rpc) => answer,
             Ok(_) = recorded => {
                 tracing::info!(manifest_id = %staged.id, "the journal proves a commit without an answer");
-                return Ok(Settled::Proven);
+                return Ok(Outcome::Proven);
             }
         };
         let end = self.judge(Goal::Commit, staged, answer).await;
-        let is_done = end.as_ref().is_ok_and(Settled::is_done);
+        let is_done = end.as_ref().is_ok_and(Outcome::is_done);
         if !is_done && is_commit_recorded(&self.snapshot().activity, &staged.id) {
-            return Ok(Settled::Proven);
+            return Ok(Outcome::Proven);
         }
         end
     }
@@ -355,13 +385,13 @@ impl ImportHost {
     ) -> CommandEnd {
         let receipt = answer.map_err(CommandError::Call)?;
         if !is_conflict(&receipt) {
-            return Ok(Settled::Answered(Box::new(receipt)));
+            return Ok(Outcome::Answered(Box::new(receipt)));
         }
         let listed = self.manifests().await.map_err(CommandError::Call)?;
         let found = listed.get(&sent.id).map_err(CommandError::Call)?;
         Ok(match goal.is_reached(sent, found) {
-            true => Settled::Proven,
-            false => Settled::Answered(Box::new(receipt)),
+            true => Outcome::Proven,
+            false => Outcome::Answered(Box::new(receipt)),
         })
     }
 }
@@ -385,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn a_proven_commit_that_is_no_longer_listed_was_removed() {
+    fn a_proven_commit_needs_no_list() {
         let manifest = |status: v1::ImportStatus| v1::ImportManifest {
             status: Some(status as i32),
             ..Default::default()
@@ -394,7 +424,8 @@ mod tests {
         let staged = manifest(v1::ImportStatus::Staged);
         for (found, is_proven, expected) in [
             (Some(&removed), false, CommitState::Removed),
-            (None, true, CommitState::Removed),
+            (Some(&removed), true, CommitState::Removed),
+            (None, true, CommitState::Committed),
             (None, false, CommitState::Never),
             (Some(&staged), false, CommitState::Open),
         ] {

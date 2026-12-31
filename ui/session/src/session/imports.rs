@@ -4,7 +4,7 @@ use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
 use super::import_outcome::{
-    COMMIT_LABEL, Command as ImportCommand, CommandError, Origin, Settled,
+    COMMIT_LABEL, Command as ImportCommand, CommandError, Origin, Outcome,
 };
 use super::receipts::BackgroundCall;
 use super::{DesktopSession, Failure, ReceiptOutcome, classify_receipt, sorted_import_manifests};
@@ -342,7 +342,7 @@ impl DesktopSession {
             make_failure,
             cx,
             move |s, end, cx| match end {
-                Ok(settled) if settled.is_done() => s.finish_commit(manifest_ref, cx),
+                Ok(outcome) if outcome.is_done() => s.finish_commit(manifest_ref, cx),
                 Ok(_) => {
                     s.read_back_import(COMMIT_LABEL, Some(manifest_ref.clone()), cx);
                     s.note_open_commit(manifest_ref, None, cx);
@@ -373,33 +373,32 @@ impl DesktopSession {
         command: ImportCommand,
         make_failure: impl FnOnce(String) -> Failure + 'static,
         cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, Result<Settled, String>, &mut Context<Self>) + 'static,
+        on_done: impl FnOnce(&mut Self, Result<Outcome, String>, &mut Context<Self>) + 'static,
     ) {
         let handle = self.rt.spawn(command);
         cx.spawn(async move |this, cx| {
             let ended = handle.await;
             this.update(cx, |s, cx| {
-                let answer = match ended {
-                    Ok(Ok(Settled::Proven)) => {
-                        on_done(s, Ok(Settled::Proven), cx);
-                        return;
-                    }
-                    Ok(Err(CommandError::Earlier(earlier))) => {
-                        let message = format!("{label}: {earlier}");
+                let end = match ended {
+                    Ok(Ok(Outcome::Proven)) => Ok(Outcome::Proven),
+                    Ok(Err(error @ (CommandError::Earlier(_) | CommandError::CalledOff))) => {
+                        let message = format!("{label}: {error}");
                         s.report_failure(make_failure(message.clone()), cx);
-                        on_done(s, Err(message), cx);
-                        return;
+                        Err(message)
                     }
-                    Ok(Ok(Settled::Answered(receipt))) => Ok(Ok(*receipt)),
-                    Ok(Err(CommandError::Call(error))) => Ok(Err(error)),
-                    Err(join) => Err(join),
+                    Ok(Ok(Outcome::Answered(receipt))) => s
+                        .settle_receipt_outcome(label, Ok(Ok(*receipt)), make_failure, cx)
+                        .map(|receipt| Outcome::Answered(Box::new(receipt))),
+                    Ok(Err(CommandError::Call(error))) => s
+                        .settle_receipt_outcome(label, Ok(Err(error)), make_failure, cx)
+                        .map(|receipt| Outcome::Answered(Box::new(receipt))),
+                    Err(join) => s
+                        .settle_receipt_outcome(label, Err(join), make_failure, cx)
+                        .map(|receipt| Outcome::Answered(Box::new(receipt))),
                 };
-                let end = s.settle_receipt_outcome(label, answer, make_failure, cx);
-                on_done(
-                    s,
-                    end.map(|receipt| Settled::Answered(Box::new(receipt))),
-                    cx,
-                );
+                on_done(s, end, cx);
+                // It can have found out that an earlier import was made.
+                s.finish_open_imports(cx);
                 cx.notify();
             })
             .ok();

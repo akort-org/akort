@@ -8,11 +8,14 @@ use tokio::sync::oneshot;
 
 use super::host::{Loss, Setup};
 use super::overlap::{commit, restage};
-use super::sent::{assert_told, lost_after, sent_manifest, start_restage};
+use super::sent::{
+    assert_told, end_without_outcome, lose_outcome, lost_after, sent_manifest, start_restage,
+};
 use super::{error_of, import, listed, run};
+use crate::command_center::{RecentQuery, recent};
 use crate::session::HistoryImportPhase::{Failed, Running, Succeeded};
+use crate::session::ToastKind;
 use crate::session::import_outcome::COMMAND_LIMIT;
-use crate::session::{ToastKind, WorkspaceImportOp};
 use crate::v1;
 
 const PAST_LIMIT: Duration = COMMAND_LIMIT.saturating_add(Duration::from_secs(1));
@@ -63,7 +66,7 @@ fn a_commit_that_arrives_after_the_next_selection_is_refused(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn a_commit_that_was_made_after_all_is_built_upon(cx: &mut TestAppContext) {
+fn a_commit_that_was_made_after_all_just_goes_on(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
     let (_never, held) = oneshot::channel();
     let loss = Loss {
@@ -74,41 +77,58 @@ fn a_commit_that_was_made_after_all_is_built_upon(cx: &mut TestAppContext) {
     let replacement = restage_of_one(&setup, cx);
     setup.wait(cx, PAST_LIMIT);
     setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-
-    import_all(&setup, cx);
+    // Calling it off meets a conflict, and the list shows why.
+    assert_eq!(setup.count(&format!("cancel {replacement}")), 1);
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Succeeded)]));
     assert_eq!(setup.status(&replacement), v1::ImportStatus::Committed);
     assert_eq!(setup.status(CODEX), v1::ImportStatus::Cancelled);
-    assert_each_copied_once(&setup);
+    assert_told(&setup, cx, 0);
 }
 
 #[gpui::test]
-fn a_known_commit_whose_original_still_stands_counts_too(cx: &mut TestAppContext) {
-    let setup = Setup::open(cx);
-    setup.refuse_next(&format!("cancel {CODEX}"));
-    restage_of_one(&setup, cx);
-    setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-    // The rest fails once as well, and its retry still knows what is imported already.
-    setup.refuse_next("commit *");
-    import_all(&setup, cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-    setup.session.update(cx, |s, cx| {
-        assert!(s.retry_history_import(CODEX, cx));
-    });
-    setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Succeeded)]));
-    assert_eq!(setup.status(CODEX), v1::ImportStatus::Cancelled);
-    assert_each_copied_once(&setup);
+fn an_earlier_import_that_was_made_is_finished_and_not_built_upon(cx: &mut TestAppContext) {
+    for (is_known, is_restage) in [(true, false), (true, true), (false, false), (false, true)] {
+        let setup = Setup::open(cx);
+        if is_known {
+            setup.refuse_next(&format!("cancel {CODEX}"));
+            restage_of_one(&setup, cx);
+            setup.finish(cx);
+        } else {
+            lose_outcome(&setup, true);
+            restage_of_one(&setup, cx);
+            end_without_outcome(&setup, cx);
+        }
+        assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
+        let second = setup.read_import(CODEX)[1].source_path.clone();
+        let next = match is_restage {
+            true => restage(&setup, CODEX, &second),
+            false => commit(&setup, CODEX),
+        };
+        run(&setup, cx, Vec::new(), vec![next]);
+        setup.finish(cx);
+        assert_eq!(
+            setup.phases(cx),
+            listed(&[(CODEX, Succeeded)]),
+            "the earlier one"
+        );
+        assert_eq!(setup.status(CODEX), v1::ImportStatus::Cancelled);
+        assert_eq!(setup.commits_made(), 1);
+        assert_eq!(setup.copies().len(), 1);
+        setup.session.read_with(cx, |s, _| {
+            let told = recent::items(s, &RecentQuery::default());
+            let detail = told[0].detail.as_deref().unwrap_or_default();
+            assert!(detail.contains("completed after all"), "{told:?}");
+            assert_eq!(told[0].action, None);
+        });
+    }
 }
 
 #[gpui::test]
 fn without_any_outcome_nothing_more_is_imported(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    setup.lose("commit *", Loss::default());
+    lose_outcome(&setup, false);
     let replacement = restage_of_one(&setup, cx);
-    setup.finish(cx);
+    end_without_outcome(&setup, cx);
     setup.lose(&format!("cancel {replacement}"), Loss::default());
     import_all(&setup, cx);
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
@@ -154,41 +174,56 @@ fn a_replacement_whose_stage_got_no_answer_is_not_left_behind(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn a_selection_that_is_imported_already_only_ends_the_original(cx: &mut TestAppContext) {
+fn old_previews_stay_refused_and_a_new_one_keeps_its_policy(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    let items = setup.read_import(CODEX);
-    let paths: Vec<String> = items.iter().map(|i| i.source_path.clone()).collect();
-    setup.stage_with(CODEX, v1::DuplicatePolicy::KeepBoth, Vec::new());
+    let preview = || setup.preview_threads("/history/twice", &["thread:a", "thread:b"]);
+    let keep_both = |id: &str| setup.stage_with(id, v1::DuplicatePolicy::KeepBoth, Vec::new());
+    let (first, second) = (preview(), preview());
+    assert_ne!(first, second);
+    keep_both(&first);
+    keep_both(&second);
     setup.settle(cx);
-    let mut both = restage(&setup, CODEX, &paths[0]);
-    if let WorkspaceImportOp::RestageAndCommit {
-        selected_source_paths,
-        ..
-    } = &mut both
-    {
-        *selected_source_paths = paths[..2].to_vec();
+    let commit_now = |cx: &mut TestAppContext, id: &str| {
+        let manifest_ref = setup.manifest_ref(id);
+        setup
+            .session
+            .update(cx, |s, cx| s.commit_import(manifest_ref, cx));
+        setup.settle(cx);
+    };
+    setup.lose("commit *", lost_after());
+    commit_now(cx, &first);
+    for _ in 0..2 {
+        commit_now(cx, &second);
+        let shown = setup.session.read_with(cx, |s, _| s.last_error.clone());
+        assert!(shown.is_some_and(|text| text.contains("completed after all")));
     }
-    setup.refuse_next(&format!("cancel {CODEX}"));
-    run(&setup, cx, Vec::new(), vec![both]);
+    let history = vec![commit(&setup, &second)];
+    run(&setup, cx, Vec::new(), history);
     setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-
-    let fewer = vec![restage(&setup, CODEX, &paths[0])];
-    run(&setup, cx, Vec::new(), fewer);
-    setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Succeeded)]));
-    assert_eq!(setup.status(CODEX), v1::ImportStatus::Cancelled);
+    assert_eq!(setup.phases(cx), listed(&[(&second, Failed)]));
     assert_eq!(setup.commits_made(), 1);
-    let copies = setup.copies();
-    assert!(copies.len() == 2 && copies.values().all(|times| *times == 1));
+    assert!(setup.copies().values().all(|times| *times == 1));
+
+    let third = preview();
+    keep_both(&third);
+    setup.settle(cx);
+    commit_now(cx, &third);
+    assert_eq!(setup.status(&third), v1::ImportStatus::Committed);
+    assert!(
+        setup.copies().values().all(|times| *times == 2),
+        "as chosen"
+    );
 }
 
 #[gpui::test]
 fn a_plan_that_names_the_replacement_too_imports_nothing_twice(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    setup.lose("commit *", Loss::default());
+    lose_outcome(&setup, false);
     let replacement = restage_of_one(&setup, cx);
-    setup.finish(cx);
+    end_without_outcome(&setup, cx);
+    // The list shows the replacement by now.
+    setup.read_import(CODEX);
+    setup.settle(cx);
     let history = vec![commit(&setup, CODEX), commit(&setup, &replacement)];
     run(&setup, cx, Vec::new(), history);
     setup.finish(cx);
@@ -200,13 +235,9 @@ fn a_plan_that_names_the_replacement_too_imports_nothing_twice(cx: &mut TestAppC
 fn the_wizard_commits_an_original_only_after_its_replacement_is_settled(cx: &mut TestAppContext) {
     for is_made in [false, true] {
         let setup = Setup::open(cx);
-        let loss = Loss {
-            is_done: is_made,
-            ..Default::default()
-        };
-        setup.lose("commit *", loss);
+        lose_outcome(&setup, is_made);
         restage_of_one(&setup, cx);
-        setup.finish(cx);
+        end_without_outcome(&setup, cx);
         for _ in 0..2 {
             let original = setup.manifest_ref(CODEX);
             setup
@@ -220,6 +251,8 @@ fn the_wizard_commits_an_original_only_after_its_replacement_is_settled(cx: &mut
             assert_eq!(commits, 0);
             assert!(shown.is_some_and(|text| text.contains("completed after all")));
             assert_eq!(setup.copies().len(), 1);
+            // What the wizard found out lets the earlier import finish.
+            assert_eq!(setup.phases(cx), listed(&[(CODEX, Succeeded)]));
         } else {
             assert!(commits >= 1);
             assert_each_copied_once(&setup);

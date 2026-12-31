@@ -1,7 +1,6 @@
 //! What this device keeps in mind about commits, and what follows once one is proven.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use gpui::Context;
 
@@ -25,10 +24,6 @@ pub(in crate::session) struct CommitProofs {
     journal: JournalWatch,
     open: Vec<OpenCommit>,
     pub(in crate::session) sent: SentCommits,
-    /// Manifests known to be committed, whatever the last list still shows.
-    committed: HashSet<String>,
-    /// The load of the journal `committed` belongs to; a restored host starts over.
-    load: u64,
 }
 
 /// The manifest of a single commit that failed; a history import has Retry and stays until its source succeeds.
@@ -50,22 +45,13 @@ impl DesktopSession {
             .journal
             .has_changed(&self.snapshot.activity)
         {
-            self.note_recorded_commits();
+            let sent = &self.commit_proofs.sent;
+            for id in recorded_commits(&self.snapshot.activity) {
+                sent.note_made(id, &self.snapshot);
+            }
             self.settle_recorded_commits(cx);
             self.finish_open_imports(cx);
         }
-    }
-
-    fn note_recorded_commits(&mut self) {
-        let journal = &self.snapshot.activity;
-        let proofs = &mut self.commit_proofs;
-        if proofs.load != journal.loads {
-            proofs.load = journal.loads;
-            proofs.committed.clear();
-        }
-        proofs
-            .committed
-            .extend(recorded_commits(journal).map(str::to_owned));
     }
 
     /// A manifest as far as its state is proven; the last list can have left out its commit.
@@ -75,7 +61,7 @@ impl DesktopSession {
     ) -> Cow<'a, v1::ImportManifest> {
         let id = manifest.r#ref.as_ref().map_or("", |r| r.id.as_str());
         let is_outdated = status_of(manifest) == Some(v1::ImportStatus::Staged)
-            && self.commit_proofs.committed.contains(id);
+            && self.commit_proofs.sent.is_made(id);
         if !is_outdated {
             return Cow::Borrowed(manifest);
         }
@@ -121,7 +107,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let id = manifest_ref.id.as_str();
-        self.commit_proofs.committed.insert(id.to_owned());
+        self.commit_proofs.sent.note_made(id, &self.snapshot);
         let open = &mut self.commit_proofs.open;
         let known = open.iter().position(|known| known.manifest_ref.id == id);
         let told = known.and_then(|at| open.remove(at).inline_error);

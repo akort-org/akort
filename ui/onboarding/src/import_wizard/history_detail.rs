@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
@@ -299,11 +300,13 @@ pub(super) fn render_manifest_detail(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let manifest = &*session.proven_manifest(manifest);
+    let manifest = &session.proven_manifest(manifest);
     let manifest_ref = manifest.r#ref.clone().unwrap_or_default();
     let manifest_id = manifest_ref.id.clone();
     let items = session.import_items(&manifest_id);
-    let actions = available_import_actions(manifest, &items);
+    let mut actions = available_import_actions(manifest, &items);
+    // The revision a removal needs comes with the next whole list.
+    actions.can_remove &= matches!(manifest, Cow::Borrowed(_));
     let (status_label, status_bg, status_fg) = import_status_presentation(manifest.status);
     let source_ref = manifest.source_ref.clone().unwrap_or_default();
     let counts = summarize_import_preview(manifest, &items);
@@ -398,14 +401,15 @@ pub(super) fn render_manifest_detail(
         let (commit_ref, cancel_ref) = (manifest_ref.clone(), manifest_ref.clone());
         actions_row = actions_row
             .child(
-                components::primary_button("import-wizard-commit", "Commit import").on_click(
-                    cx.listener(move |s, _: &ClickEvent, _, cx| {
+                components::primary_button("import-wizard-commit", "Commit import")
+                    .debug_selector(|| "import-wizard-commit".to_owned())
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.commit_import(commit_ref.clone(), cx)
-                    }),
-                ),
+                    })),
             )
             .child(
                 components::danger_button("import-wizard-cancel-staged", "Cancel staged import")
+                    .debug_selector(|| "import-wizard-cancel-staged".to_owned())
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.cancel_import(cancel_ref.clone(), cx);
                     })),
@@ -425,6 +429,7 @@ pub(super) fn render_manifest_detail(
                 SharedString::from(format!("import-wizard-remove-{}", target_ref.id)),
                 label,
             )
+            .debug_selector(|| "import-wizard-remove".to_owned())
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 s.remove_import(target_ref.clone(), rev, cx);
             })),
@@ -592,3 +597,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "history_detail_tests.rs"]
+mod button_tests;

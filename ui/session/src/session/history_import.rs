@@ -4,12 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use akort_client::ActivityFeed;
 use gpui::{Context, SharedString};
 
 use super::history_reconcile::{everything_previewed, refresh_imported, run_history_op};
 use super::import_ops::ImportProgress;
-use super::import_outcome::is_commit_recorded;
+use super::import_outcome::SentCommits;
 use super::{DesktopSession, DeviceLogEntry, Failure, WorkspaceImportOp};
 use crate::command_center::{Action, ImportKey};
 use crate::v1;
@@ -50,6 +49,8 @@ pub struct HistoryImportSource {
     progress: ImportProgress,
     /// The load of the journal that last made it go on by itself.
     resumed_at_load: Option<u64>,
+    /// The import this one took the place of while a commit of that was under way; it goes on if the commit was made.
+    superseded: Option<Box<HistoryImportSource>>,
 }
 
 fn next_instance() -> u64 {
@@ -83,6 +84,7 @@ impl HistoryImportSource {
             op,
             progress: ImportProgress::default(),
             resumed_at_load: None,
+            superseded: None,
         }
     }
 
@@ -114,6 +116,16 @@ impl HistoryImportSource {
         self.progress = progress;
     }
 
+    /// What a new selection has to remember of this import, whose commit may have been made.
+    fn superseded(&self) -> Option<Box<Self>> {
+        let is_under_way = self.sent_manifest.is_some()
+            && (self.progress.unanswered || self.committed_manifest == self.sent_manifest);
+        match is_under_way && !self.progress.is_over {
+            true => Some(Box::new(self.clone())),
+            false => self.superseded.clone(),
+        }
+    }
+
     /// Its commit was sent, and the last call after that has no final answer.
     fn is_unfinished(&self) -> bool {
         self.phase == HistoryImportPhase::Failed
@@ -122,10 +134,9 @@ impl HistoryImportSource {
     }
 
     /// Whether the host is known to have made the commit that was sent.
-    fn is_commit_proven(&self, journal: &ActivityFeed) -> bool {
-        self.sent_manifest.as_deref().is_some_and(|sent| {
-            self.committed_manifest.as_deref() == Some(sent) || is_commit_recorded(journal, sent)
-        })
+    fn is_commit_proven(&self, sent: &SentCommits) -> bool {
+        let id = self.sent_manifest.as_ref();
+        id.is_some_and(|id| sent.is_made(id))
     }
 
     /// Not when its manifest is gone for good, because a retry could only say so again.
@@ -364,10 +375,7 @@ pub(super) struct AcceptedHistory {
 }
 
 /// Which items an op asks for, by source path, as far as the snapshot tells.
-pub(super) fn wanted_paths(
-    op: &WorkspaceImportOp,
-    items: &[&v1::ImportItem],
-) -> Option<BTreeSet<String>> {
+fn wanted_paths(op: &WorkspaceImportOp, items: &[&v1::ImportItem]) -> Option<BTreeSet<String>> {
     let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
     let path = |item: &&v1::ImportItem| item.source_path.clone();
     let paths = match op {
@@ -493,6 +501,7 @@ impl DesktopSession {
                 if let Some(source) = self.history_import.source_mut(id) {
                     source.set_op(accepted.op);
                     if !is_same {
+                        source.superseded = source.superseded();
                         source.instance = next_instance();
                         source.set_progress(ImportProgress {
                             everything: accepted.everything,
@@ -553,13 +562,16 @@ impl DesktopSession {
                     .iter()
                     .chain(earlier.sources.iter());
                 // Asking again for the same goes on from where that import stopped, like a retry.
-                if let Some(known) = ended.find(|known| known.id == source.id)
-                    && !known.progress.is_over
-                    && asks_same(&known.op, &source.op, &self.import_items(&source.id))
-                {
-                    source.instance = known.instance;
-                    source.set_progress(known.progress.clone());
-                    source.resumed_at_load = known.resumed_at_load;
+                if let Some(known) = ended.find(|known| known.id == source.id) {
+                    source.superseded = known.superseded();
+                    if !known.progress.is_over
+                        && asks_same(&known.op, &source.op, &self.import_items(&source.id))
+                    {
+                        source.instance = known.instance;
+                        source.set_progress(known.progress.clone());
+                        source.resumed_at_load = known.resumed_at_load;
+                        source.superseded = known.superseded.clone();
+                    }
                 }
                 self.history_import.put(source);
             } else if !self.history_runner.has_cleanup(&id) {
@@ -634,23 +646,27 @@ impl DesktopSession {
             }
         }
         if phase == HistoryImportPhase::Succeeded {
-            let is_own = |entry: &DeviceLogEntry| entry.manifest_id.as_ref() == Some(&work.id);
+            // A newer selection that was refused keeps its message.
+            let is_own = |entry: &DeviceLogEntry| {
+                let is_newer = matches!(&entry.action, Some(Action::RetryImport(key)) if key.instance > work.instance);
+                entry.manifest_id.as_ref() == Some(&work.id) && !is_newer
+            };
             self.retract_failures(is_own, None, cx);
         }
         if let Some(reason) = error {
             self.toast_history_failure(work, reason, cx);
+            self.restore_superseded(&work.id, cx);
         }
         cx.notify();
     }
 
     /// Goes on with every import that lost an answer after a commit the host is known to have made, at most once per source and load of the journal.
     pub(super) fn finish_open_imports(&mut self, cx: &mut Context<Self>) {
-        let journal = &self.snapshot.activity;
-        let load = Some(journal.loads);
+        let load = Some(self.snapshot.activity.loads);
         let open = self.history_import.sources.iter().filter(|source| {
             source.is_unfinished()
                 && source.resumed_at_load != load
-                && source.is_commit_proven(journal)
+                && source.is_commit_proven(&self.commit_proofs.sent)
         });
         let ids: Vec<String> = open.map(|source| source.id.clone()).collect();
         for id in ids {
@@ -661,6 +677,21 @@ impl DesktopSession {
                 source.committed_manifest = source.sent_manifest.clone();
             }
             self.retry_history_import(&id, cx);
+        }
+    }
+
+    /// Gives an import its place back when its commit was made after all, so that it finishes its own steps.
+    fn restore_superseded(&mut self, id: &str, cx: &mut Context<Self>) {
+        let sent = &self.commit_proofs.sent;
+        let source = self.history_import.source(id);
+        let earlier = source.and_then(|source| source.superseded.as_deref());
+        let made = earlier.filter(|earlier| earlier.is_commit_proven(sent));
+        if let Some(mut earlier) = made.cloned() {
+            earlier.phase = HistoryImportPhase::Failed;
+            earlier.progress.committed = earlier.sent_manifest.clone();
+            earlier.committed_manifest = earlier.sent_manifest.clone();
+            self.history_import.put(earlier);
+            self.retry_history_import(id, cx);
         }
     }
 

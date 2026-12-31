@@ -1,11 +1,13 @@
-//! Commits that were sent, by their source: while one has no outcome, or has left its original standing, nothing else commits from there blindly.
+//! Commits that were sent and have no outcome yet, by their source: nothing else commits from there before they have one.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_client::StoreSnapshot;
 use parking_lot::Mutex;
 
-use super::{CommitState, ImportHost, commit_state, status_of};
+use super::{ImportHost, is_commit_recorded, status_of};
 use crate::v1;
 
 /// Where a commit comes from, and which staged original it stands in for.
@@ -39,163 +41,180 @@ impl std::fmt::Display for Earlier {
     }
 }
 
+type SourceKey = (String, PathBuf);
+
+fn source_key(source: Option<&v1::Ref>) -> Option<SourceKey> {
+    source.map(|r| (r.kind.clone(), PathBuf::from(&r.id)))
+}
+
 #[derive(Debug, Clone)]
-struct SentCommit {
+struct OpenCommit {
     staged: v1::Ref,
-    source: Option<(String, PathBuf)>,
+    source: Option<SourceKey>,
     replaces: Option<String>,
-    /// Its call has not ended here yet.
-    is_awaited: bool,
-    is_committed: bool,
-    /// Whoever sent it, or a later import, has taken its success into account.
-    is_known: bool,
+    /// The call that is still awaited here.
+    turn: Option<u64>,
+    /// A call has ended without an answer, so a success would come as news.
+    was_lost: bool,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    open: Vec<OpenCommit>,
+    /// Manifests known to be committed, whatever a list still shows.
+    made: HashSet<String>,
+    /// Previews from before such news; only a new preview of their source may be committed.
+    outdated: HashSet<String>,
+    last_turn: u64,
 }
 
 /// Shared by every `ImportHost` of a session.
 #[derive(Clone, Default)]
-pub(in crate::session) struct SentCommits(Arc<Mutex<Vec<SentCommit>>>);
+pub(in crate::session) struct SentCommits(Arc<Mutex<State>>);
 
-fn source_key(source: Option<&v1::Ref>) -> Option<(String, PathBuf)> {
-    source.map(|r| (r.kind.clone(), PathBuf::from(&r.id)))
-}
-
-/// Marks a commit as awaited until it is dropped, also when its task is.
+/// The right to commit from a source, given back when it is dropped, also with its task.
 pub(super) struct Turn {
     sent: SentCommits,
-    id: String,
+    number: u64,
     /// An earlier attempt at the same commit has no outcome, so a refusal of this one does not end it.
     has_open_attempt: bool,
 }
 
 impl Turn {
+    /// The answer to this call was lost.
+    pub(super) fn lose(self) {
+        let mut state = self.sent.0.lock();
+        let own = |commit: &&mut OpenCommit| commit.turn == Some(self.number);
+        if let Some(commit) = state.open.iter_mut().find(own) {
+            commit.was_lost = true;
+        }
+    }
+
     /// The commit was refused for good, or never sent.
     pub(super) fn withdraw(self) {
         if !self.has_open_attempt {
-            self.sent.drop_commit(&self.id);
+            let mut state = self.sent.0.lock();
+            state.open.retain(|c| c.turn != Some(self.number));
         }
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.sent
-            .change(&self.id, |commit| commit.is_awaited = false);
+        let mut state = self.sent.0.lock();
+        let own = state
+            .open
+            .iter_mut()
+            .filter(|c| c.turn == Some(self.number));
+        own.for_each(|commit| commit.turn = None);
     }
 }
 
 impl SentCommits {
-    fn change(&self, id: &str, change: impl FnOnce(&mut SentCommit)) {
-        let mut commits = self.0.lock();
-        if let Some(commit) = commits.iter_mut().find(|commit| commit.staged.id == id) {
-            change(commit);
-        }
-    }
-
-    fn drop_commit(&self, id: &str) {
-        self.0.lock().retain(|commit| commit.staged.id != id);
-    }
-
     /// Remembers a replacement before it is staged: from then on it can be left behind, whatever answer is lost.
-    pub(in crate::session) fn note_replacement(&self, manifest: &v1::Ref, origin: &Origin) {
-        self.0.lock().push(SentCommit {
+    pub(in crate::session) fn note_replacement(&self, manifest: &v1::Ref, origin: Origin) {
+        self.0.lock().open.push(OpenCommit {
             staged: manifest.clone(),
             source: source_key(origin.source.as_ref()),
-            replaces: origin.replaces.clone(),
-            is_awaited: false,
-            is_committed: false,
-            is_known: false,
+            replaces: origin.replaces,
+            turn: None,
+            was_lost: false,
         });
     }
 
-    /// Reserves the source for this commit before anything is awaited, so that two cannot pass each other.
-    pub(super) fn begin(&self, staged: &v1::Ref, origin: &Origin) -> Result<Turn, Earlier> {
+    /// Reserves the source before anything is awaited, so that two commits cannot pass each other.
+    pub(super) fn begin(&self, staged: &v1::Ref, origin: Origin) -> Result<Turn, Earlier> {
         let source = source_key(origin.source.as_ref());
         if source.is_none() {
-            tracing::warn!(manifest_id = %staged.id, "a commit names no source, so earlier ones from there cannot be settled first");
+            tracing::warn!(manifest_id = %staged.id, "a commit names no source, so earlier ones from there are not looked for");
         }
-        let mut commits = self.0.lock();
-        let is_near = |commit: &SentCommit| {
-            commit.staged.id == staged.id || (source.is_some() && commit.source == source)
-        };
-        if commits.iter().any(|c| c.is_awaited && is_near(c)) {
+        let mut state = self.0.lock();
+        if state.outdated.contains(&staged.id) {
+            return Err(Earlier::Committed);
+        }
+        let is_near =
+            |c: &OpenCommit| c.staged.id == staged.id || (source.is_some() && c.source == source);
+        if state.open.iter().any(|c| c.turn.is_some() && is_near(c)) {
             return Err(Earlier::Running);
         }
-        let known = commits.iter_mut().find(|c| c.staged.id == staged.id);
+        state.last_turn += 1;
+        let number = state.last_turn;
+        let known = state.open.iter_mut().find(|c| c.staged.id == staged.id);
         let has_open_attempt = known.is_some();
         match known {
             Some(commit) => {
                 commit.staged = staged.clone();
-                commit.is_awaited = true;
+                commit.turn = Some(number);
             }
-            None => commits.push(SentCommit {
+            None => state.open.push(OpenCommit {
                 staged: staged.clone(),
                 source,
-                replaces: origin.replaces.clone(),
-                is_awaited: true,
-                is_committed: false,
-                is_known: false,
+                replaces: origin.replaces,
+                turn: Some(number),
+                was_lost: false,
             }),
         }
         Ok(Turn {
             sent: self.clone(),
-            id: staged.id.clone(),
+            number,
             has_open_attempt,
         })
     }
 
-    /// The manifest was committed, and whoever asked for it knows.
-    pub(super) fn note_committed(&self, id: &str) {
-        self.change(id, |commit| commit.is_committed = true);
-        self.acknowledge(id);
-        self.original_gone(id);
-    }
-
-    /// A success is remembered only while the original it stands in for can still be committed too.
-    pub(in crate::session) fn acknowledge(&self, id: &str) {
-        self.change(id, |commit| commit.is_known = true);
-        self.0
-            .lock()
-            .retain(|c| c.staged.id != id || !c.is_committed || c.replaces.is_some());
-    }
-
-    /// Nobody can commit this original any more.
-    pub(in crate::session) fn original_gone(&self, id: &str) {
-        self.0
-            .lock()
-            .retain(|c| !(c.is_committed && c.replaces.as_deref() == Some(id)));
+    /// Records for good that `id` is committed. News of a lost commit outdates every preview of its source.
+    pub(in crate::session) fn note_made(&self, id: &str, snapshot: &StoreSnapshot) {
+        let mut state = self.0.lock();
+        state.made.insert(id.to_owned());
+        let Some(at) = state.open.iter().position(|c| c.staged.id == id) else {
+            return;
+        };
+        let commit = state.open.remove(at);
+        state.outdated.extend(commit.replaces);
+        if commit.was_lost && commit.source.is_some() {
+            let old = snapshot
+                .import_manifests
+                .iter()
+                .filter(|(other, manifest)| {
+                    let status = status_of(manifest);
+                    *other != id
+                        && source_key(manifest.source_ref.as_ref()) == commit.source
+                        && matches!(
+                            status,
+                            Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged)
+                        )
+                });
+            state.outdated.extend(old.map(|(other, _)| other.clone()));
+        }
     }
 
     pub(super) fn note_cancelled(&self, id: &str) {
-        self.drop_commit(id);
-        self.original_gone(id);
+        self.0.lock().open.retain(|c| c.staged.id != id);
     }
 
-    /// The original a sent commit stands in for.
+    pub(in crate::session) fn is_made(&self, id: &str) -> bool {
+        self.0.lock().made.contains(id)
+    }
+
+    pub(in crate::session) fn is_outdated(&self, id: &str) -> bool {
+        self.0.lock().outdated.contains(id)
+    }
+
+    /// The original a replacement without an outcome stands in for.
     pub(in crate::session) fn original_of(&self, id: &str) -> Option<String> {
-        let commits = self.0.lock();
-        let commit = commits.iter().find(|commit| commit.staged.id == id)?;
+        let state = self.0.lock();
+        let commit = state.open.iter().find(|c| c.staged.id == id)?;
         commit.replaces.clone()
     }
 
-    fn of_source(&self, source: Option<&v1::Ref>, keep: &[&str]) -> Vec<SentCommit> {
+    fn others_of(&self, source: Option<&v1::Ref>, own: &str) -> Vec<v1::Ref> {
         let source = source_key(source);
-        let commits = self.0.lock();
-        let near = commits
+        let state = self.0.lock();
+        let near = state
+            .open
             .iter()
-            .filter(|c| c.source.is_some() && c.source == source);
-        near.filter(|c| !keep.contains(&c.staged.id.as_str()))
-            .cloned()
-            .collect()
+            .filter(|c| c.source.is_some() && c.source == source && c.staged.id != own);
+        near.map(|c| c.staged.clone()).collect()
     }
-}
-
-/// What earlier commits from a source came to.
-#[derive(Debug, Default)]
-pub(in crate::session) struct Settlement {
-    /// Committed manifests the new import has to take into account.
-    pub(in crate::session) committed: Vec<String>,
-    /// Manifests cancelled just now, so that their commit can never apply.
-    pub(in crate::session) called_off: Vec<String>,
 }
 
 /// How calling a manifest off ended.
@@ -207,94 +226,78 @@ pub(in crate::session) enum CalledOff {
 }
 
 impl ImportHost {
-    /// Finds out what became of the commits sent from `source`, except `keep`, and cancels those still open. `target` is the manifest about to be imported.
-    pub(in crate::session) async fn settle_earlier(
+    /// Gives every other commit sent from `source` an outcome.
+    pub(super) async fn end_earlier(
         &self,
         source: Option<&v1::Ref>,
-        target: Option<&str>,
-        keep: &[&str],
-    ) -> Result<Settlement, Earlier> {
-        let earlier = self.sent.of_source(source, keep);
-        let mut found = Settlement::default();
-        if earlier.is_empty() {
-            return Ok(found);
-        }
-        if earlier.iter().any(|commit| commit.is_awaited) {
-            return Err(Earlier::Running);
-        }
-        let listed = self.manifests().await.map_err(|error| {
-            tracing::warn!(%error, "earlier imports of a source could not be looked up");
-            Earlier::Open
-        })?;
-        for commit in earlier {
-            let id = commit.staged.id.as_str();
-            let state = match listed.get(id) {
-                // A stage on its way can still make it one to commit.
-                Ok(Some(row)) if status_of(row) == Some(v1::ImportStatus::Previewed) => {
-                    CommitState::Open
-                }
-                Ok(row) => commit_state(row, commit.is_committed),
-                Err(_) => CommitState::Open,
-            };
-            let ended = match state {
-                CommitState::Committed => CalledOff::Committed,
-                CommitState::Removed | CommitState::Never => {
-                    self.sent.drop_commit(id);
-                    continue;
-                }
-                CommitState::Open => self.call_off(commit.staged.clone()).await,
-            };
-            match ended {
-                CalledOff::Gone => found.called_off.push(id.to_owned()),
-                CalledOff::Committed => {
-                    self.sent.change(id, |commit| commit.is_committed = true);
-                    let stands_in = target.is_some() && commit.replaces.as_deref() == target;
-                    if !commit.is_known || stands_in {
-                        found.committed.push(id.to_owned());
-                    }
-                }
+        own: &str,
+    ) -> Result<(), Earlier> {
+        for staged in self.sent.others_of(source, own) {
+            match self.call_off(staged).await {
+                CalledOff::Gone => {}
+                CalledOff::Committed => return Err(Earlier::Committed),
                 CalledOff::Unknown => return Err(Earlier::Open),
             }
         }
-        Ok(found)
+        Ok(())
     }
 
     /// Cancels a manifest of ours, also when it has moved since `manifest_ref`. Only a definite answer counts, because a cancelled manifest refuses a commit that arrives later.
     pub(in crate::session) async fn call_off(&self, mut manifest_ref: v1::Ref) -> CalledOff {
         let id = manifest_ref.id.clone();
         for _ in 0..2 {
+            let snapshot = self.snapshot();
+            if self.sent.is_made(&id) || is_commit_recorded(&snapshot.activity, &id) {
+                self.sent.note_made(&id, &snapshot);
+                return CalledOff::Committed;
+            }
             let end = self.discard(manifest_ref.clone()).await;
             if end.is_ok_and(|end| end.is_done()) {
                 return CalledOff::Gone;
             }
-            let listed = match self.manifests().await {
-                Ok(listed) => listed,
-                Err(error) => {
-                    tracing::warn!(manifest_id = %id, %error, "a manifest could not be called off");
-                    return CalledOff::Unknown;
+            let listed = self.manifests().await;
+            let Ok(Some(row)) = listed.as_ref().map(|listed| listed.get(&id).ok().flatten()) else {
+                break;
+            };
+            match (status_of(row), row.r#ref.clone()) {
+                (Some(v1::ImportStatus::Committed), _) => {
+                    self.sent.note_made(&id, &self.snapshot());
+                    return CalledOff::Committed;
                 }
-            };
-            let Ok(row) = listed.get(&id) else {
-                tracing::warn!(manifest_id = %id, "a manifest to call off is missing in a list that ended early");
-                return CalledOff::Unknown;
-            };
-            let status = row.and_then(status_of);
-            let current = row.and_then(|row| row.r#ref.clone());
-            match (status, current) {
-                (Some(v1::ImportStatus::Committed), _) => return CalledOff::Committed,
-                (Some(v1::ImportStatus::Previewed | v1::ImportStatus::Staged), Some(current)) => {
-                    if current.revision == manifest_ref.revision {
-                        break;
-                    }
+                (_, Some(current)) if current.revision != manifest_ref.revision => {
                     manifest_ref = current;
                 }
-                _ => {
-                    self.sent.note_cancelled(&id);
-                    return CalledOff::Gone;
-                }
+                _ => break,
             }
         }
-        tracing::warn!(manifest_id = %id, "a manifest to call off still stands");
+        tracing::warn!(manifest_id = %id, "a manifest could not be called off");
         CalledOff::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_its_own_guard_gives_a_source_back() {
+        let sent = SentCommits::default();
+        let manifest = |id: &str| v1::Ref {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        let origin = || Origin {
+            source: Some(manifest("/history")),
+            replaces: None,
+        };
+        let begin = |id: &str| sent.begin(&manifest(id), origin());
+        let first = begin("a").expect("free");
+        // The journal proves it while its call is still awaited, and the same manifest is tried again.
+        sent.note_made("a", &StoreSnapshot::default());
+        let second = begin("a").expect("nothing is open");
+        drop(first);
+        assert_eq!(begin("b").err(), Some(Earlier::Running));
+        drop(second);
+        assert!(begin("b").is_ok());
     }
 }

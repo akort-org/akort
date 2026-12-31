@@ -44,12 +44,16 @@ fn a_list_that_leaves_a_manifest_out_says_nothing_about_it(cx: &mut TestAppConte
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
     let reason = setup.session.read_with(cx, |s, _| error_of(s, CODEX));
     assert!(reason.contains("ended early"), "{reason}");
-    assert_eq!(setup.count(&cancel), 1, "the host has cancelled it already");
+    let sent = setup.count(&cancel);
 
     setup.omit(&[]);
     setup.reconnect(cx);
     setup.finish(cx);
-    assert_eq!(setup.count(&cancel), 1);
+    assert_eq!(
+        setup.count(&cancel),
+        sent,
+        "the whole list shows it cancelled"
+    );
     assert_finished(&setup, cx, &new);
 }
 
@@ -334,31 +338,44 @@ fn a_lost_answer_of_a_plain_import_is_made_up_for(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_commit_that_never_reached_the_host_waits_for_the_user(cx: &mut TestAppContext) {
+fn a_commit_that_never_reached_the_host_is_called_off(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
     setup.lose("commit *", Loss::default());
     start_restage(&setup, cx);
     setup.finish(cx);
-    let new = sent_manifest(&setup);
+    let first = sent_manifest(&setup);
+    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
+    let reason = setup.session.read_with(cx, |s, _| error_of(s, CODEX));
+    assert!(reason.contains("was called off"), "{reason}");
+    assert_eq!(setup.status(&first), v1::ImportStatus::Cancelled);
+    assert_told(&setup, cx, 1);
     setup.reconnect(cx);
     setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]), "no proof");
-    assert_told(&setup, cx, 1);
-    assert_eq!(setup.commits_made(), 0);
-    assert_eq!(
-        setup.status(&new),
-        v1::ImportStatus::Staged,
-        "kept to go on"
-    );
+    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]), "a clean end");
 
     setup.session.update(cx, |s, cx| {
         assert!(s.retry_history_import(CODEX, cx));
     });
     setup.finish(cx);
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Succeeded)]));
-    assert_eq!((setup.commits_made(), setup.count_all("preview")), (1, 1));
-    assert_eq!(setup.status(&new), v1::ImportStatus::Committed);
+    assert_eq!((setup.commits_made(), setup.count_all("preview")), (1, 2));
     assert_told(&setup, cx, 0);
+}
+
+#[gpui::test]
+fn a_recorded_commit_needs_no_list(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx);
+    let release = setup.hold("commit *");
+    start_restage(&setup, cx);
+    setup.settle(cx);
+    let new = sent_manifest(&setup);
+    setup.lose("items *", Loss::default());
+    setup.omit(&[&new, CODEX]);
+    release.send(()).expect("the commit waits");
+    setup.finish(cx);
+    setup.omit(&[]);
+    assert_finished(&setup, cx, &new);
+    assert_eq!(setup.count(&format!("cancel {new}")), 0);
 }
 
 #[gpui::test]

@@ -20,6 +20,24 @@ pub(super) fn lost_after() -> Loss {
     }
 }
 
+/// The link breaks with the commit's answer, so calling the replacement off tells nothing either.
+pub(super) fn lose_outcome(setup: &Setup, is_made: bool) {
+    let loss = Loss {
+        is_done: is_made,
+        breaks_link: true,
+        ..Default::default()
+    };
+    setup.lose("commit *", loss);
+}
+
+/// Ends that run; the link is back, and nobody knows what became of the commit.
+pub(super) fn end_without_outcome(setup: &Setup, cx: &mut TestAppContext) {
+    setup.finish(cx);
+    setup.reconnect(cx);
+    setup.finish(cx);
+    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
+}
+
 /// Starts a restage of the staged Codex import to one of its items.
 pub(super) fn start_restage(setup: &Setup, cx: &mut TestAppContext) {
     let path = setup.read_import(CODEX)[0].source_path.clone();
@@ -89,10 +107,10 @@ pub(super) fn assert_finished(setup: &Setup, cx: &TestAppContext, new: &str) {
 #[gpui::test]
 fn a_lost_commit_answer_is_made_up_for_when_the_row_comes_later(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    setup.lose("commit *", lost_after());
+    lose_outcome(&setup, true);
     let release_cancel = setup.hold(&format!("cancel {CODEX}"));
     start_restage(&setup, cx);
-    setup.finish(cx);
+    end_without_outcome(&setup, cx);
     let new = sent_manifest(&setup);
     assert_ne!(new, CODEX);
     assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
@@ -176,9 +194,9 @@ fn a_step_cut_off_by_a_disconnect_runs_again_after_the_reconnect(cx: &mut TestAp
 #[gpui::test]
 fn a_host_that_never_answers_gets_one_automatic_retry_per_load(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    setup.lose("commit *", lost_after());
+    lose_outcome(&setup, true);
     start_restage(&setup, cx);
-    setup.finish(cx);
+    end_without_outcome(&setup, cx);
     let new = sent_manifest(&setup);
     setup.fall_silent();
     let before = setup.listings();
@@ -205,9 +223,9 @@ fn a_host_that_never_answers_gets_one_automatic_retry_per_load(cx: &mut TestAppC
 #[gpui::test]
 fn a_replacement_that_lacks_an_item_waits_for_the_user(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    setup.lose("commit *", lost_after());
+    lose_outcome(&setup, true);
     start_restage(&setup, cx);
-    setup.finish(cx);
+    end_without_outcome(&setup, cx);
     let new = sent_manifest(&setup);
     setup.skip_all_items();
     setup.record_commit(cx, &new);

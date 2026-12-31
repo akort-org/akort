@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use akort_client::StoreSnapshot;
 
-use super::history_import::wanted_paths;
 use super::import_ops::{ImportProgress, committed_items, finish_restage, is_imported};
 use super::import_outcome::{CommitState, Earlier, ImportHost, Manifests, commit_state, status_of};
 use super::{WorkspaceImportOp, execute_workspace_import_op};
@@ -149,6 +148,7 @@ async fn check_committed(
 /// Whether an earlier run of a restage left a replacement to go on with, so that nothing is imported twice.
 fn replacement_to_finish(
     op: &WorkspaceImportOp,
+    host: &ImportHost,
     imports: &Manifests,
     progress: &mut ImportProgress,
 ) -> Result<Option<Remaining>, String> {
@@ -164,8 +164,9 @@ fn replacement_to_finish(
         return Ok(None);
     };
     let staged = replacement.staged.clone();
-    let is_proven = progress.committed.as_ref() == Some(&staged.id);
-    let found = look_up(imports, &staged.id, progress)?;
+    let is_proven =
+        progress.committed.as_ref() == Some(&staged.id) || host.sent().is_made(&staged.id);
+    let found = look_up(imports, &staged.id, is_proven, progress)?;
     let is_committed = match commit_state(found, is_proven) {
         CommitState::Committed => true,
         CommitState::Open => false,
@@ -179,146 +180,41 @@ fn replacement_to_finish(
         }
     };
     if is_committed {
+        host.note_made(&staged.id);
         progress.committed = Some(staged.id);
     }
-    let old = look_up(imports, &seen.id, progress)?;
+    if is_committed && imports.get(&seen.id).is_err() {
+        // The list leaves the original out, so its cancel decides.
+        let (label, old) = (label.clone(), Some(seen.clone()));
+        return Ok(Some(Remaining::FinishRestage { label, old }));
+    }
+    let old = look_up(imports, &seen.id, false, progress)?;
     let old = match (old.and_then(status_of), old.and_then(|m| m.r#ref.clone())) {
         (Some(v1::ImportStatus::Staged), Some(old)) if is_same_revision(&old, seen) => Some(old),
         (Some(v1::ImportStatus::Staged | v1::ImportStatus::Previewed), _) => {
             return Err(CHANGED.to_owned());
         }
         // The old one is gone, but only a committed replacement makes up for it.
-        _ if is_committed || progress.has_cancelled_original => None,
+        _ if is_committed => None,
         _ => return Ok(None),
     };
     let label = label.clone();
     Ok(Some(Remaining::FinishRestage { label, old }))
 }
 
-/// Looks a manifest up in what the host just listed, and notes whether that was an answer.
+/// Looks a manifest up in what the host just listed, and notes whether that was an answer; one that `is_proven` may be missing.
 fn look_up<'a>(
     listed: &'a Manifests,
     id: &str,
+    is_proven: bool,
     progress: &mut ImportProgress,
 ) -> Result<Option<&'a v1::ImportManifest>, String> {
-    let found = listed.get(id);
+    let found = match listed.get(id) {
+        Err(_) if is_proven => Ok(None),
+        found => found,
+    };
     progress.unanswered = found.is_err();
     found.map_err(|error| format!("the import could not be read again: {error}"))
-}
-
-/// What is left of `op` when `committed` have already imported a part of its source. Skip never copies twice.
-async fn without_imported(
-    host: &ImportHost,
-    op: WorkspaceImportOp,
-    (current, status): (&v1::Ref, Option<v1::ImportStatus>),
-    committed: &[String],
-    progress: &mut ImportProgress,
-) -> Result<WorkspaceImportOp, String> {
-    let policy = v1::DuplicatePolicy::Skip;
-    let op = match op {
-        WorkspaceImportOp::StageAndCommit {
-            label,
-            manifest_ref,
-            selected_item_ids,
-            ..
-        } if status == Some(v1::ImportStatus::Previewed) => {
-            return Ok(WorkspaceImportOp::StageAndCommit {
-                label,
-                manifest_ref,
-                selected_item_ids,
-                policy,
-            });
-        }
-        op => op,
-    };
-    let source_ref = progress.source.clone();
-    let source_ref = source_ref.ok_or_else(|| "the import names no source any more".to_owned())?;
-    let items = committed_items(host, current.clone(), progress).await?;
-    let wanted = wanted_paths(&op, &items.iter().collect::<Vec<_>>());
-    let mut left = wanted.ok_or_else(|| CHANGED.to_owned())?;
-    for id in committed {
-        let earlier = v1::Ref {
-            id: id.clone(),
-            revision: 0,
-            ..current.clone()
-        };
-        let items = committed_items(host, earlier, progress).await?;
-        for item in items.iter().filter(|item| is_imported(item)) {
-            left.remove(&item.source_path);
-        }
-        progress.committed = Some(id.clone());
-    }
-    let label = op.label().to_owned();
-    let manifest_ref = current.clone();
-    Ok(match left.is_empty() {
-        true => WorkspaceImportOp::CancelUnselectedManifest {
-            label,
-            manifest_ref,
-        },
-        false => WorkspaceImportOp::RestageAndCommit {
-            label,
-            manifest_ref,
-            source_ref,
-            selected_source_paths: left.into_iter().collect(),
-            policy,
-        },
-    })
-}
-
-/// Gives every earlier commit from the source of `op` an outcome before anything else is committed from there, and returns what is left to import.
-async fn settle_source(
-    host: &ImportHost,
-    op: WorkspaceImportOp,
-    imports: &mut Manifests,
-    progress: &mut ImportProgress,
-) -> Result<WorkspaceImportOp, String> {
-    let Some(id) = op.manifest_ref().map(|r| r.id.clone()) else {
-        return Ok(op);
-    };
-    let is_restage = matches!(op, WorkspaceImportOp::RestageAndCommit { .. });
-    let row = look_up(imports, &id, progress)?;
-    let listed = row.and_then(|row| row.source_ref.clone());
-    progress.source = match &op {
-        WorkspaceImportOp::RestageAndCommit { source_ref, .. } => Some(source_ref.clone()),
-        _ => listed,
-    };
-    if op.is_cleanup() {
-        return Ok(op);
-    }
-    let own = progress.replacement.as_ref().map(|r| r.staged.id.clone());
-    let mut keep: Vec<&str> = own.as_deref().into_iter().collect();
-    if !is_restage {
-        // Its own commit is simply sent again: the host applies it once.
-        keep.push(&id);
-    }
-    // What the first look found is part of `instead` already.
-    let target = progress.instead.is_none().then_some(id.as_str());
-    let earlier = host.settle_earlier(progress.source.as_ref(), target, &keep);
-    let earlier = earlier.await.map_err(|earlier| {
-        progress.unanswered = earlier == Earlier::Open;
-        earlier.to_string()
-    })?;
-    if !earlier.called_off.is_empty() {
-        progress.has_cancelled_original |= earlier.called_off.contains(&id);
-        *imports = list(host, progress).await?;
-    }
-    let committed: Vec<String> = earlier.committed.into_iter().filter(|c| *c != id).collect();
-    let row = look_up(imports, &id, progress)?;
-    let current = row.and_then(|row| Some((row.r#ref.clone()?, status_of(row))));
-    let Some((current, status)) = current.filter(|_| !committed.is_empty()) else {
-        return Ok(op);
-    };
-    if status == Some(v1::ImportStatus::Committed) {
-        return Ok(op);
-    }
-    let left = without_imported(host, op, (&current, status), &committed, progress).await?;
-    // An earlier import may have cancelled it by now, which is what this one would do too.
-    progress.has_cancelled_original |= status == Some(v1::ImportStatus::Cancelled);
-    progress.instead = Some(left.clone());
-    for id in &committed {
-        host.sent().acknowledge(id);
-    }
-    Ok(left)
 }
 
 async fn list(host: &ImportHost, progress: &mut ImportProgress) -> Result<Manifests, String> {
@@ -337,12 +233,27 @@ async fn reconcile(
         Some(manifest_ref) => manifest_ref.id.clone(),
         None => return Err("a folder has no history to import".to_owned()),
     };
-    let mut imports = list(host, progress).await?;
-    let op = settle_source(host, op, &mut imports, progress).await?;
-    if let Some(remaining) = replacement_to_finish(&op, &imports, progress)? {
+    let imports = list(host, progress).await?;
+    if let Some(remaining) = replacement_to_finish(&op, host, &imports, progress)? {
         return Ok(remaining);
     }
-    let Some(manifest) = look_up(&imports, &id, progress)? else {
+    if !op.is_cleanup() && host.sent().is_outdated(&id) {
+        progress.is_over = true;
+        return Err(Earlier::Committed.to_string());
+    }
+    let is_made = host.sent().is_made(&id);
+    let found = look_up(&imports, &id, is_made, progress)?;
+    if found.is_none() && is_made && !op.is_cleanup() {
+        let staged = progress.own_stage.clone().or(op.manifest_ref().cloned());
+        let committed = staged.map(|staged| v1::Ref {
+            revision: staged.revision.saturating_add(1),
+            ..staged
+        });
+        progress.committed = Some(id);
+        check_committed(host, &op, progress, committed.unwrap_or_default()).await?;
+        return Ok(Remaining::Nothing);
+    }
+    let Some(manifest) = found else {
         return match op.is_cleanup() {
             true => Ok(Remaining::Nothing),
             false => {
@@ -357,6 +268,7 @@ async fn reconcile(
     if status == Some(v1::ImportStatus::Committed) {
         if !op.is_cleanup() {
             // The host did commit it, whether or not that covers the selection.
+            host.note_made(&id);
             progress.committed = Some(id);
             check_committed(host, &op, progress, current).await?;
         }
@@ -378,16 +290,6 @@ async fn reconcile(
             }
         }
     }
-    if progress.has_cancelled_original
-        && status == Some(v1::ImportStatus::Cancelled)
-        && matches!(op, WorkspaceImportOp::RestageAndCommit { .. })
-    {
-        return Ok(Remaining::Submit(op));
-    }
-    if op.is_cleanup() && progress.instead.is_some() && status == Some(v1::ImportStatus::Staged) {
-        // Everything wanted is imported already, so only the original is left to cancel.
-        return Ok(Remaining::Submit(op.with_manifest_ref(current)));
-    }
     progress.is_over = !op.is_cleanup()
         && matches!(
             status,
@@ -404,7 +306,6 @@ pub(super) async fn run_history_op(
     op: WorkspaceImportOp,
     mut progress: ImportProgress,
 ) -> (Result<(), String>, ImportProgress) {
-    let op = progress.instead.clone().unwrap_or(op);
     let manifest_id = op.manifest_ref().map(|r| r.id.clone());
     progress.touched = op.manifest_ref().cloned().into_iter().collect();
     let result = match reconcile(host, op, &mut progress).await {
