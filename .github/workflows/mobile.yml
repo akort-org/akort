@@ -1,0 +1,562 @@
+name: Mobile
+
+# Called by ci.yml (mode: ci) and release.yml (mode: release).
+# Release jobs name the `release-signing` environment themselves: a caller cannot pass environment secrets.
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: "ci builds and tests unsigned; release builds the signed APK and IPA"
+        type: string
+        required: true
+      version:
+        description: "Release version, such as 0.1.0-rc.1 (required when mode=release)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Artifacts read by release.yml:
+#   mobile-android  akort-<version>-android.apk
+#   mobile-ios      akort-<version>-ios.ipa   (only when vars.AKORT_APPLE_SIGNING is `required`)
+jobs:
+  bindings:
+    name: UniFFI bindings check
+    if: inputs.mode == 'ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            pkg-config
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile-bindings
+      - name: Build debug FFI library
+        run: cargo build --locked -p akort-mobile-ffi
+      - name: Regenerate Kotlin and Swift bindings
+        run: |
+          set -euo pipefail
+          cargo run --locked -p akort-mobile-ffi --bin uniffi-bindgen -- \
+            generate --library target/debug/libakort_mobile_ffi.so \
+            --language kotlin \
+            --config client/mobile-ffi/uniffi.toml \
+            --out-dir client/mobile-ffi/bindings/kotlin
+          cargo run --locked -p akort-mobile-ffi --bin uniffi-bindgen -- \
+            generate --library target/debug/libakort_mobile_ffi.so \
+            --language swift \
+            --config client/mobile-ffi/uniffi.toml \
+            --out-dir client/mobile-ffi/bindings/swift
+      - name: Check committed bindings are up to date
+        run: |
+          set -euo pipefail
+          git diff --exit-code client/mobile-ffi/bindings
+          test -z "$(git ls-files --others --exclude-standard client/mobile-ffi/bindings)"
+
+  android-ci:
+    name: Android (debug APK with Rust JNI libs)
+    if: inputs.mode == 'ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ANDROID_NDK_VERSION: "28.2.13676358"
+      CARGO_NDK_VERSION: "4.1.2"
+      CARGO_NDK_SHA256: "9451622c4567e8abb2c8005001855e32901c0b716ccdd3a173a4375fd03426e1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            pkg-config
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile-android-ci
+      - name: Install pinned cargo-ndk
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-ndk.tgz"
+          install_dir="$RUNNER_TEMP/cargo-ndk"
+          mkdir -p "$install_dir"
+          curl -fsSL "https://github.com/bbqsrc/cargo-ndk/releases/download/v${CARGO_NDK_VERSION}/cargo-ndk-x86_64-unknown-linux-gnu-v${CARGO_NDK_VERSION}.tgz" -o "$archive"
+          printf '%s  %s\n' "$CARGO_NDK_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$install_dir" --strip-components=1
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/cargo-ndk" --version
+      - name: Install pinned Android NDK
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+      - name: Build debug APK
+        working-directory: apps/mobile-android
+        run: ./gradlew assembleDebug -Pakort.buildRustJniLibs=true --stacktrace
+
+  android-release:
+    name: Android release (signed APK)
+    if: inputs.mode == 'release'
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    timeout-minutes: 90
+    env:
+      ANDROID_NDK_VERSION: "28.2.13676358"
+      CARGO_NDK_VERSION: "4.1.2"
+      CARGO_NDK_SHA256: "9451622c4567e8abb2c8005001855e32901c0b716ccdd3a173a4375fd03426e1"
+    steps:
+      - name: Validate Android release inputs and signing secrets
+        id: meta
+        env:
+          VERSION: ${{ inputs.version }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          for name in VERSION ANDROID_KEYSTORE_B64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD ANDROID_CERT_SHA256; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is required for Android release builds" >&2
+              exit 1
+            fi
+          done
+          version_code="$((10000 + GITHUB_RUN_NUMBER))"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+          echo "Android release version=$VERSION (versionCode=$version_code)"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            pkg-config
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile-android-release
+      - name: Refuse test-only features in the Android release build
+        run: |
+          set -euo pipefail
+          for target in aarch64-linux-android x86_64-linux-android; do
+            tree="$(cargo tree --locked --target "$target" -e no-dev,features -f '{p} [{f}]' -p akort-mobile-ffi)"
+            if [ -z "$tree" ]; then
+              echo "::error::cargo tree printed nothing for $target, so Android release features are unchecked" >&2
+              exit 1
+            fi
+            leaked="$(grep -E 'test-support|mesh-test-hooks|dev-insecure-plaintext' <<<"$tree" || [ $? -eq 1 ])"
+            if [ -n "$leaked" ]; then
+              echo "::error::test-only features are enabled in the Android release build ($target)" >&2
+              printf '%s\n' "$leaked" >&2
+              exit 1
+            fi
+          done
+      - name: Install pinned cargo-ndk
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-ndk.tgz"
+          install_dir="$RUNNER_TEMP/cargo-ndk"
+          mkdir -p "$install_dir"
+          curl -fsSL "https://github.com/bbqsrc/cargo-ndk/releases/download/v${CARGO_NDK_VERSION}/cargo-ndk-x86_64-unknown-linux-gnu-v${CARGO_NDK_VERSION}.tgz" -o "$archive"
+          printf '%s  %s\n' "$CARGO_NDK_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$install_dir" --strip-components=1
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/cargo-ndk" --version
+      - name: Install pinned Android NDK and build-tools
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "ndk;${ANDROID_NDK_VERSION}" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "${ANDROID_HOME}/build-tools/35.0.0" >> "$GITHUB_PATH"
+      - name: Decode Android upload keystore
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sign_dir="$RUNNER_TEMP/android-signing"
+          mkdir -p "$sign_dir"
+          keystore_path="$sign_dir/upload.jks"
+          printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          echo "keystore_path=$keystore_path" >> "$GITHUB_OUTPUT"
+      - name: Build signed release APK
+        working-directory: apps/mobile-android
+        env:
+          AKORT_SOURCE_SHA: ${{ github.sha }}
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: ./gradlew assembleRelease "-Pakort.versionCode=${VERSION_CODE}" --stacktrace
+      - name: Stage and verify signed APK
+        env:
+          VERSION: ${{ inputs.version }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          apk_out="dist/akort-${VERSION}-android.apk"
+          cp apps/mobile-android/app/build/outputs/apk/release/app-release.apk "$apk_out"
+          bash scripts/release/check-apk.sh "$apk_out" \
+            --cert-sha256 "$ANDROID_CERT_SHA256" \
+            --abis "arm64-v8a,x86_64"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mobile-android
+          path: dist/akort-${{ inputs.version }}-android.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Delete temporary keystore
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/android-signing"
+
+  ios-ci:
+    name: iOS (build and simulator tests)
+    if: inputs.mode == 'ci'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install iOS build tools
+        run: |
+          command -v protoc >/dev/null 2>&1 || brew install protobuf
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mobile-ios-ci
+      - name: Build Rust FFI static library (iOS Simulator)
+        run: cargo build --locked -p akort-mobile-ffi --target aarch64-apple-ios-sim
+      - name: Generate Xcode project
+        working-directory: apps/mobile-ios
+        run: xcodegen generate
+      - name: Pick available iPhone simulator and run tests
+        working-directory: apps/mobile-ios
+        run: |
+          set -euo pipefail
+          sim_udid="$(python3 - <<'PY'
+          import json, subprocess, sys
+
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for dev in devices:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      candidates.append((runtime, dev["name"], dev["udid"]))
+          if not candidates:
+              sys.exit("no available iPhone simulator found")
+          candidates.sort()
+          print(candidates[-1][2])
+          PY
+          )"
+          echo "Using simulator UDID: $sim_udid"
+          xcodebuild test \
+            -project Akort.xcodeproj \
+            -scheme Akort \
+            -destination "platform=iOS Simulator,id=$sim_udid" \
+            -only-testing:AkortUITests \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+  ios-release:
+    name: iOS release (signed IPA)
+    if: inputs.mode == 'release'
+    runs-on: macos-26
+    environment: release-signing
+    timeout-minutes: 90
+    steps:
+      - name: Check AKORT_APPLE_SIGNING policy
+        id: signing
+        env:
+          AKORT_APPLE_SIGNING: ${{ vars.AKORT_APPLE_SIGNING }}
+        run: |
+          set -euo pipefail
+          case "${AKORT_APPLE_SIGNING:-}" in
+            required)
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+              ;;
+            off)
+              echo "AKORT_APPLE_SIGNING is off: no iOS build" >> "$GITHUB_STEP_SUMMARY"
+              echo "::notice::AKORT_APPLE_SIGNING is off: no iOS build"
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::AKORT_APPLE_SIGNING must be 'required' or 'off', got '${AKORT_APPLE_SIGNING:-}'" >&2
+              exit 1
+              ;;
+          esac
+      - name: Resolve iOS release version and validate signing inputs
+        id: meta
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ inputs.version }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_DISTRIBUTION_P12_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+          APPLE_IOS_PROFILE: ${{ secrets.APPLE_IOS_PROFILE }}
+        run: |
+          set -euo pipefail
+          for name in VERSION APPLE_TEAM_ID APPLE_DISTRIBUTION_P12 APPLE_DISTRIBUTION_P12_PASSWORD APPLE_IOS_PROFILE; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::$name is required for iOS release builds" >&2
+              exit 1
+            fi
+          done
+          apple_version="${VERSION%%[-+]*}"
+          build_number="$((10000 + GITHUB_RUN_NUMBER))"
+          echo "apple_version=$apple_version" >> "$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >> "$GITHUB_OUTPUT"
+          echo "iOS release version=$VERSION (Apple short version=$apple_version, build=$build_number)"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+      - name: Install iOS build tools
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          command -v protoc >/dev/null 2>&1 || brew install protobuf
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          key: mobile-ios-release
+      - name: Refuse test-only features in the iOS release build
+        if: steps.signing.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --locked --target aarch64-apple-ios -e no-dev,features -f '{p} [{f}]' -p akort-mobile-ffi)"
+          if [ -z "$tree" ]; then
+            echo "::error::cargo tree printed nothing, so iOS release features are unchecked" >&2
+            exit 1
+          fi
+          leaked="$(grep -E 'test-support|mesh-test-hooks|dev-insecure-plaintext' <<<"$tree" || [ $? -eq 1 ])"
+          if [ -n "$leaked" ]; then
+            echo "::error::test-only features are enabled in the iOS release build" >&2
+            printf '%s\n' "$leaked" >&2
+            exit 1
+          fi
+      - name: Build Rust FFI static library (iOS device)
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          AKORT_SOURCE_SHA: ${{ github.sha }}
+        run: cargo build --release --locked -p akort-mobile-ffi --target aarch64-apple-ios
+      - name: Set up temporary keychain and provisioning profile
+        id: sign_setup
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_DISTRIBUTION_P12: ${{ secrets.APPLE_DISTRIBUTION_P12 }}
+          APPLE_DISTRIBUTION_P12_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_P12_PASSWORD }}
+          APPLE_IOS_PROFILE: ${{ secrets.APPLE_IOS_PROFILE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sign_dir="$RUNNER_TEMP/ios-signing"
+          mkdir -p "$sign_dir"
+          keychain="$sign_dir/akort-ios-signing.keychain-db"
+
+          printf '%s' "$APPLE_DISTRIBUTION_P12" | base64 --decode > "$sign_dir/dist.p12"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$sign_dir/dist.p12" -k "$keychain" -f pkcs12 \
+            -P "$APPLE_DISTRIBUTION_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+
+          saved_keychains=()
+          security list-keychains -d user > "$sign_dir/saved-keychains.raw"
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"
+            line="${line%\"}"
+            if [ -n "$line" ]; then
+              saved_keychains+=("$line")
+              printf '%s\n' "$line" >> "$sign_dir/saved-keychains.txt"
+            fi
+          done < "$sign_dir/saved-keychains.raw"
+          security list-keychains -d user -s "$keychain" ${saved_keychains[@]+"${saved_keychains[@]}"}
+
+          security find-identity -v -p codesigning "$keychain" > "$sign_dir/identities.txt"
+          identity="$(awk -v team="($APPLE_TEAM_ID)\"" \
+            '/"Apple Distribution: / && index($0, team) { print $2 }' "$sign_dir/identities.txt")"
+          [[ "$identity" =~ ^[0-9A-F]{40}$ ]] || {
+            echo "::error::expected one valid 'Apple Distribution' identity for team $APPLE_TEAM_ID" >&2
+            exit 1
+          }
+
+          printf '%s' "$APPLE_IOS_PROFILE" | base64 --decode > "$sign_dir/profile.mobileprovision"
+          security cms -D -i "$sign_dir/profile.mobileprovision" > "$sign_dir/profile.plist"
+          profile_uuid="$(plutil -extract UUID raw -o - "$sign_dir/profile.plist")"
+          profile_name="$(plutil -extract Name raw -o - "$sign_dir/profile.plist")"
+          test -n "$profile_uuid"
+          test -n "$profile_name"
+
+          profiles_dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$profiles_dir"
+          installed_profile="$profiles_dir/${profile_uuid}.mobileprovision"
+          cp "$sign_dir/profile.mobileprovision" "$installed_profile"
+
+          echo "keychain_path=$keychain" >> "$GITHUB_OUTPUT"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          echo "profile_name=$profile_name" >> "$GITHUB_OUTPUT"
+          echo "installed_profile=$installed_profile" >> "$GITHUB_OUTPUT"
+      - name: Archive and export signed IPA
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ inputs.version }}
+          APPLE_VERSION: ${{ steps.meta.outputs.apple_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          KEYCHAIN_PATH: ${{ steps.sign_setup.outputs.keychain_path }}
+          IDENTITY: ${{ steps.sign_setup.outputs.identity }}
+          PROFILE_NAME: ${{ steps.sign_setup.outputs.profile_name }}
+        run: |
+          set -euo pipefail
+          build_dir="$RUNNER_TEMP/ios-build"
+          mkdir -p "$build_dir" dist
+
+          (
+            cd apps/mobile-ios
+            xcodegen generate
+            xcodebuild archive \
+              -project Akort.xcodeproj \
+              -scheme Akort \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -archivePath "$build_dir/Akort.xcarchive" \
+              DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+              AKORT_DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+              CODE_SIGN_STYLE=Manual \
+              CODE_SIGN_IDENTITY="$IDENTITY" \
+              AKORT_PROVISIONING_PROFILE="$PROFILE_NAME" \
+              MARKETING_VERSION="$APPLE_VERSION" \
+              CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+              OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN_PATH"
+          )
+
+          python3 - apps/mobile-ios/ExportOptions.plist "$build_dir/ExportOptions.plist" "$APPLE_TEAM_ID" "$PROFILE_NAME" <<'PY'
+          import plistlib, sys
+
+          src, dst, team_id, profile_name = sys.argv[1:5]
+          with open(src, "rb") as handle:
+              data = plistlib.load(handle)
+          data["teamID"] = team_id
+          data["provisioningProfiles"]["dev.akort.mobile"] = profile_name
+          with open(dst, "wb") as handle:
+              plistlib.dump(data, handle, fmt=plistlib.FMT_XML)
+          PY
+
+          xcodebuild -exportArchive \
+            -archivePath "$build_dir/Akort.xcarchive" \
+            -exportPath "$build_dir/export" \
+            -exportOptionsPlist "$build_dir/ExportOptions.plist"
+
+          ipa_src="$(find "$build_dir/export" -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [ -z "$ipa_src" ]; then
+            echo "::error::xcodebuild -exportArchive produced no .ipa file" >&2
+            exit 1
+          fi
+          cp "$ipa_src" "dist/akort-${VERSION}-ios.ipa"
+      - name: Verify signed IPA
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          VERSION: ${{ inputs.version }}
+          APPLE_VERSION: ${{ steps.meta.outputs.apple_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          bash scripts/release/check-ipa.sh "dist/akort-${VERSION}-ios.ipa" \
+            --team-id "$APPLE_TEAM_ID" \
+            --bundle-id "dev.akort.mobile" \
+            --version "$APPLE_VERSION" \
+            --build-number "$BUILD_NUMBER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.signing.outputs.enabled == 'true'
+        with:
+          name: mobile-ios
+          path: dist/akort-${{ inputs.version }}-ios.ipa
+          if-no-files-found: error
+          retention-days: 14
+      - name: Clean up temporary keychain and provisioning profile
+        if: always()
+        env:
+          KEYCHAIN_PATH: ${{ steps.sign_setup.outputs.keychain_path }}
+          INSTALLED_PROFILE: ${{ steps.sign_setup.outputs.installed_profile }}
+        run: |
+          sign_dir="$RUNNER_TEMP/ios-signing"
+          if [ -f "$sign_dir/saved-keychains.txt" ]; then
+            saved=()
+            while IFS= read -r line; do
+              [ -z "$line" ] || saved+=("$line")
+            done < "$sign_dir/saved-keychains.txt"
+            security list-keychains -d user -s ${saved[@]+"${saved[@]}"} ||
+              echo "::warning::could not restore keychain search list" >&2
+          fi
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -e "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" ||
+              echo "::warning::could not delete temporary keychain" >&2
+          fi
+          if [ -n "${INSTALLED_PROFILE:-}" ] && [ -f "$INSTALLED_PROFILE" ]; then
+            rm -f "$INSTALLED_PROFILE" ||
+              echo "::warning::could not remove temporary provisioning profile" >&2
+          fi
+          rm -rf "$sign_dir"

@@ -13,12 +13,8 @@ settings:
   base:
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
-    DEVELOPMENT_TEAM: ""
-    INFOPLIST_KEY_CFBundleDisplayName: Akort
-    INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
-    INFOPLIST_KEY_UILaunchScreen_Generation: true
-    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
-    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    AKORT_DEVELOPMENT_TEAM: ""
+    DEVELOPMENT_TEAM: "$(AKORT_DEVELOPMENT_TEAM)"
 
 targets:
   Akort:
@@ -28,9 +24,21 @@ targets:
       path: Akort/Info.plist
       properties:
         CFBundleDisplayName: Akort
+        # XcodeGen writes "1.0" and "1" unless these name the build settings.
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # App Store upload refuses an iPad app with multitasking that lacks one of the four.
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UIBackgroundModes:
           - remote-notification
+        NSLocalNetworkUsageDescription: "Akort uses your local network to pair with and connect to your desktop hosts."
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
             CFBundleURLName: dev.akort.mobile
@@ -42,11 +50,15 @@ targets:
           - "**/*.md"
           - "**/*.xcstrings"
           - "Info.plist"
+          - "Akort.entitlements"
+          - "PrivacyInfo.xcprivacy"
       - path: Akort/Localizable.xcstrings
         buildPhase: resources
       - path: Akort/Chat.xcstrings
         buildPhase: resources
       - path: Akort/Inbox.xcstrings
+        buildPhase: resources
+      - path: Akort/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
       - target: AkortMobileFFI
@@ -58,6 +70,10 @@ targets:
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "10000"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Akort/Akort.entitlements
+        # Only the app takes a profile: Xcode refuses one on the static library target.
+        AKORT_PROVISIONING_PROFILE: ""
+        PROVISIONING_PROFILE_SPECIFIER: "$(AKORT_PROVISIONING_PROFILE)"
         OTHER_LDFLAGS: "$(inherited) -lc++ -lakort_mobile_ffi"
         SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../client/mobile-ffi/bindings/swift"
         HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../client/mobile-ffi/bindings/swift"
@@ -66,9 +82,11 @@ targets:
       configs:
         Debug:
           ENABLE_TESTABILITY: true
+          AKORT_APS_ENVIRONMENT: development
           "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/debug $(SRCROOT)/../../target/aarch64-apple-ios-sim/release $(SRCROOT)/../../target/x86_64-apple-ios/debug $(SRCROOT)/../../target/x86_64-apple-ios/release"
           "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/debug $(SRCROOT)/../../target/aarch64-apple-ios/release"
         Release:
+          AKORT_APS_ENVIRONMENT: production
           "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios-sim/release $(SRCROOT)/../../target/x86_64-apple-ios/release"
           "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": "$(inherited) $(SRCROOT)/../../target/aarch64-apple-ios/release"
 
