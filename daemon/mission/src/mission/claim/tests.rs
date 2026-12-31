@@ -86,7 +86,7 @@ fn a_send_waits_while_the_spawn_route_is_undecided() {
     .expect("claims");
 }
 
-/// Every kind of intent against a folder that is not ready: only those that start a turn wait for it.
+/// Every kind of intent against a folder that is not ready: only those that start a turn wait for it or fail with it.
 #[test]
 fn only_an_intent_that_starts_a_turn_waits_for_the_folder() {
     let attempt = ActiveAttempt {
@@ -164,16 +164,18 @@ fn only_an_intent_that_starts_a_turn_waits_for_the_folder() {
                 Ok(match claim {
                     IntentClaim::Claimed(..) => (true, row),
                     IntentClaim::Blocked(DispatchBlock::FenceMoved) => (false, row),
-                    _ => panic!("{name} {gate:?}: neither claimed nor kept waiting"),
+                    IntentClaim::Stale => (false, row),
+                    _ => panic!("{name} {gate:?}: not claimed, kept waiting or failed"),
                 })
             })
             .expect("ledger")
             .expect("claim");
-            let expected = match !waits || gate == ClaimGate::Ready {
-                true => (true, "claimed".to_owned()),
-                false => (false, "pending".to_owned()),
+            let (runs, row) = match (&gate, waits) {
+                (ClaimGate::Ready, _) | (_, false) => (true, "claimed"),
+                (ClaimGate::Blocked, true) => (false, "pending"),
+                (ClaimGate::Failed { .. }, true) => (false, "done"),
             };
-            assert_eq!(claimed, expected, "{name} {gate:?}");
+            assert_eq!(claimed, (runs, row.to_owned()), "{name} {gate:?}");
         }
     }
 }

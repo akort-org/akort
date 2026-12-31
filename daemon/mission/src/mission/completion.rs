@@ -5,8 +5,8 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 
 use super::{
-    ask, blockers, child_results, delivery, refresh_mission, set_agent_state, truncate_utf8,
-    watchers, waves,
+    ask, blockers, checkout, child_results, delivery, refresh_mission, set_agent_state,
+    truncate_utf8, watchers, waves,
 };
 use crate::error::{Rejection, issue};
 use crate::ledger::{bump, mission_of_agent, revision};
@@ -91,6 +91,8 @@ pub fn finish(
 /// Brings an ended agent back for new work. `false` when a `System` cause leaves a `Failed` agent ended: the caller
 /// may leave it a notice but must not start it. A `Stopped` agent stays stopped; only a resume or restart lifts that.
 pub fn reopen(tx: &mut Tx, agent_id: &str, cause: Cause) -> Result<bool, Rejection> {
+    // Before the state is looked at: an agent that only waits, or is stopped, can have a failed worktree too.
+    checkout::ask_again(tx, agent_id, cause);
     let state = tx.get::<v1::Agent>(agent_id).and_then(agent_state);
     match (state, cause) {
         (Some(AgentState::Failed), Cause::System) => return Ok(false),
@@ -110,6 +112,10 @@ pub fn reopen(tx: &mut Tx, agent_id: &str, cause: Cause) -> Result<bool, Rejecti
 
 /// Decides what follows a settled turn, after its attempt is cleared.
 pub fn on_attempt_settled(tx: &mut Tx, agent_id: &str, end: TurnEnd) -> Result<(), Rejection> {
+    // Another user of the folder may have waited for this turn, see `checkout::claim_gate`.
+    if checkout::uses_checkout(tx.state(), agent_id) {
+        tx.wake_outbox();
+    }
     let end = TurnEnd {
         reason: clean_reason(end.reason),
         ..end

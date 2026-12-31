@@ -2,6 +2,7 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use prost::Message;
 
+use super::completion::Cause;
 use super::envelope::{
     ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW, ENVELOPE_FRESH_CONTEXT,
     encode_intent, with_envelope,
@@ -12,7 +13,7 @@ use super::start_gate::Start;
 use super::threads::{
     MAX_INLINE_EXCERPT, MAX_QUEUE_PREVIEW, non_empty, thread_agent, truncate_utf8,
 };
-use super::{citations, person_work, queueing};
+use super::{checkout, citations, person_work, queueing};
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found};
 use crate::ledger::{enum_field, mission_of_agent, target};
@@ -180,6 +181,9 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     );
     if let Some(item_id) = promoted_item_id {
         queueing::claim_item(tx, &agent_id, &item_id, command_id, Start::JoinTurn)?;
+    }
+    if method == v1::SteerMethod::SafeRestart {
+        checkout::ask_again(tx, &agent_id, Cause::Message);
     }
     tx.put(item);
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty()) {

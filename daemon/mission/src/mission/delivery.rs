@@ -4,11 +4,13 @@ use prost::Message;
 
 use super::attachments::resolve_attachments;
 use super::auto_pin::{SendRoute, ensure_send_route, has_spawn_route, missing_reason, no_route};
+use super::checkout;
 use super::citations::{
     UNREADABLE_ATTACHMENT_REASON, decode_queued_attachments, encode_queued_attachments,
     format_turn_payload, from_queued_citations, next_ordinal, put_owner_item, to_queued_citations,
     validate_send_request_in_tx,
 };
+use super::completion::Cause;
 use super::person_work;
 use super::queueing::{
     claim_item, put_item, read_queued, read_sealed_text, reopen_for_message, send_meta,
@@ -611,6 +613,9 @@ fn enqueue_steer(
     bytes = with_envelope(&bytes, ENVELOPE_DRAFT_PREVIEW, &draft_preview)?;
     if request.fresh_context {
         bytes = with_envelope(&bytes, ENVELOPE_FRESH_CONTEXT, &true)?;
+    }
+    if method == v1::SteerMethod::SafeRestart {
+        checkout::ask_again(tx, &agent_id, Cause::Message);
     }
     tx.enqueue(
         steer_intent_key(&agent_id, &actor, &device_id, &cmd_id),
