@@ -170,6 +170,11 @@ impl DesktopSession {
                 tab = PanelTab::Tree;
                 self.portrait_fraction = 0.45;
             }
+            "w2-home" => {
+                self.dev_mode = false;
+                self.seed_command_center(view_stem, false, home_events());
+                management = Some(ManagementView::Home);
+            }
             "w2-command-center-drawer" => {
                 self.dev_mode = false;
                 if self.shadow.is_some() {
@@ -180,7 +185,7 @@ impl DesktopSession {
                         "keeping the current thread; the Atlas thread exists only on the simulated host"
                     );
                 }
-                self.seed_command_center(view_stem);
+                self.seed_command_center(view_stem, true, drawer_events());
                 self.center.drawer_open = true;
             }
             stem if stem.starts_with("w2-onboarding-connect") => {
@@ -230,10 +235,12 @@ impl DesktopSession {
     }
 }
 
-/// The events of the drawer's design, oldest first, by their age in minutes.
-fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
-    use v1::{ActivityKind as Kind, ActivitySeverity as Severity};
-    let row = |kind: Kind, severity: Severity, detail: &str| v1::ActivityEvent {
+fn captured_row(
+    kind: v1::ActivityKind,
+    severity: v1::ActivitySeverity,
+    detail: &str,
+) -> v1::ActivityEvent {
+    v1::ActivityEvent {
         kind: Some(kind as i32),
         severity: Some(severity as i32),
         audience: Some(v1::ActivityAudience::HostReaders as i32),
@@ -244,17 +251,26 @@ fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
         }),
         detail: detail.to_owned(),
         ..Default::default()
-    };
-    let failure = |agent: &str| v1::ActivityEvent {
+    }
+}
+
+fn atlas_failure(agent: &str) -> v1::ActivityEvent {
+    v1::ActivityEvent {
         agent_title: agent.to_owned(),
         project_id: Some(PROJECT_ATLAS.to_owned()),
         project_name: "Atlas".to_owned(),
-        ..row(Kind::AgentFailed, Severity::Error, "connection reset")
-    };
+        ..captured_row(
+            v1::ActivityKind::AgentFailed,
+            v1::ActivitySeverity::Error,
+            "connection reset",
+        )
+    }
+}
+
+/// The three events of the home page's design, oldest first, by their age in minutes.
+fn home_events() -> Vec<(i64, v1::ActivityEvent)> {
+    use v1::{ActivityKind as Kind, ActivitySeverity as Severity};
     vec![
-        (55, failure("Tile cache")),
-        (41, failure("Geocoder")),
-        (26, failure("Replay tests")),
         (
             18,
             v1::ActivityEvent {
@@ -262,7 +278,7 @@ fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
                 mission_title: "Usage export".to_owned(),
                 project_id: Some(PROJECT_BEACON.to_owned()),
                 project_name: "Beacon".to_owned(),
-                ..row(Kind::WaveFinished, Severity::Success, "6 of 6 done")
+                ..captured_row(Kind::WaveFinished, Severity::Success, "6 of 6 done")
             },
         ),
         (
@@ -270,15 +286,26 @@ fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
             v1::ActivityEvent {
                 agent_title: "Map view".to_owned(),
                 subject_title: "Codex".to_owned(),
-                ..row(
+                ..captured_row(
                     Kind::RouteRollover,
                     Severity::Warning,
                     "Live courier tracking",
                 )
             },
         ),
-        (2, failure("Address import")),
+        (2, atlas_failure("Address import")),
     ]
+}
+
+/// The events of the drawer's design, oldest first, by their age in minutes.
+fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
+    let mut events = vec![
+        (55, atlas_failure("Tile cache")),
+        (41, atlas_failure("Geocoder")),
+        (26, atlas_failure("Replay tests")),
+    ];
+    events.extend(home_events());
+    events
 }
 
 impl DesktopSession {
@@ -322,18 +349,25 @@ impl DesktopSession {
         }
     }
 
-    fn seed_command_center(&mut self, stem: &str) {
+    fn seed_command_center(
+        &mut self,
+        stem: &str,
+        with_import: bool,
+        events: Vec<(i64, v1::ActivityEvent)>,
+    ) {
         let Some(shadow) = self.shadow.clone() else {
             tracing::warn!(
                 stem,
-                "this board is only filled in on the simulated host; the drawer opens as it is"
+                "this board is only filled in on the simulated host; recent events stay as they are"
             );
             return;
         };
-        self.history_import
-            .put_staged(CAPTURED, "Codex", HistoryImportPhase::Running);
+        if with_import {
+            self.history_import
+                .put_staged(CAPTURED, "Codex", HistoryImportPhase::Running);
+        }
         let now = chrono::Utc::now();
-        let ids: Vec<String> = drawer_events()
+        let ids: Vec<String> = events
             .into_iter()
             .map(|(minutes, mut event)| {
                 // Half a minute more, so that the age still reads the same when the board is drawn.
@@ -418,7 +452,7 @@ mod tests {
                 let newest = [
                     "Address import failed",
                     "Map view moved to Codex",
-                    "Wave finished in Usage export",
+                    "Usage export wave finished",
                 ];
                 assert_eq!(titles[..3], newest);
                 assert_eq!(titles.len(), before.1 + 6);
@@ -432,6 +466,66 @@ mod tests {
             s.apply_initial_view("w2-tree").unwrap();
             assert!(!s.center.drawer_open);
             assert_eq!(s.active_mission_id, MISSION_LIVE);
+            let after = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            assert_eq!(after, before);
+        });
+    }
+
+    #[gpui::test]
+    fn the_home_board_shows_three_events_without_import_and_leaves_none_behind(
+        cx: &mut TestAppContext,
+    ) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            let before = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            for _ in 0..2 {
+                s.apply_initial_view("w2-home").unwrap();
+                assert_eq!(
+                    s.active_management,
+                    Some(crate::session::ManagementView::Home)
+                );
+                assert!(!s.center.drawer_open);
+                assert!(ongoing::jobs(s).is_empty());
+                assert_eq!(pulse(s).unread_failures, before.0.unread_failures + 1);
+                assert_eq!(pulse(s).job, None);
+                let shown = recent::items(s, &RecentQuery::default());
+                let titles: Vec<_> = shown.iter().map(|item| item.title.as_str()).collect();
+                assert_eq!(
+                    titles[..3],
+                    [
+                        "Address import failed",
+                        "Map view moved to Codex",
+                        "Usage export wave finished",
+                    ]
+                );
+                assert_eq!(titles.len(), before.1 + 3);
+                let marks = Arc::make_mut(&mut s.center.marks);
+                for key in shown[0].keys.iter() {
+                    if let EventKey::Host(id) = key {
+                        marks.read.insert(id.clone());
+                    }
+                }
+            }
+            s.apply_initial_view("w2-home-zero").unwrap();
+            assert_eq!(
+                s.active_management,
+                Some(crate::session::ManagementView::Home)
+            );
+            assert!(s.owner_requests().is_empty());
+            assert!(ongoing::jobs(s).is_empty());
+            assert_eq!(pulse(s).unread_failures, before.0.unread_failures);
+            assert_eq!(recent::items(s, &RecentQuery::default()).len(), before.1);
+            assert_eq!((*s.center.marks), before.2);
+
+            s.apply_initial_view("w2-tree").unwrap();
             let after = (
                 pulse(s),
                 recent::items(s, &RecentQuery::default()).len(),

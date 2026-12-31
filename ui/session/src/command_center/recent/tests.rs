@@ -257,3 +257,32 @@ fn rollover_without_agent_title_names_the_new_provider_when_known() {
         "2 route rollovers in Atlas"
     );
 }
+
+#[test]
+fn wave_finished_title_leads_with_thread_name_and_keeps_folded_form() {
+    use super::text::{folded_title, single_title};
+
+    let mut row = v1::ActivityEvent {
+        mission_title: "Usage export".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        single_title(v1::ActivityKind::WaveFinished, &row),
+        "Usage export wave finished"
+    );
+
+    row.mission_title.clear();
+    assert_eq!(
+        single_title(v1::ActivityKind::WaveFinished, &row),
+        "Wave finished"
+    );
+
+    assert_eq!(
+        folded_title(v1::ActivityKind::WaveFinished, 3, "Usage export", ""),
+        "3 waves finished in Usage export"
+    );
+    assert_eq!(
+        folded_title(v1::ActivityKind::WaveFinished, 3, "", ""),
+        "3 waves finished"
+    );
+}

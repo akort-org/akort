@@ -35,7 +35,34 @@ const HEADLINE_GAP: f32 = 6.0;
 const ICON_SIZE: f32 = 13.0;
 const DOT_SIZE: f32 = 7.0;
 const MONO_CHAR_EM: f32 = 0.62;
-const SANS_CHAR_EM: f32 = 0.58;
+const HEADLINE_SLACK_PX: f32 = 0.5;
+
+// Inter-Regular advance widths in thousandths of an em for printable ASCII (0x20..=0x7E).
+#[rustfmt::skip]
+const INTER_ASCII_EM_X1000: [u16; 95] = [
+    282, 288, 466, 634, 642, 982, 645, 300, 365, 365, 501, 662, 289, 460, 289, 361,
+    631, 407, 610, 618, 646, 594, 621, 566, 619, 621, 289, 302, 662, 662, 662, 512,
+    966, 690, 655, 731, 722, 602, 591, 747, 744, 269, 571, 672, 566, 904, 754, 765,
+    639, 765, 644, 642, 646, 745, 690, 986, 683, 679, 629, 365, 361, 365, 472, 457,
+    323, 562, 613, 572, 613, 584, 371, 614, 592, 243, 243, 549, 243, 876, 591, 600,
+    613, 613, 377, 528, 328, 592, 563, 819, 546, 563, 553, 427, 333, 427, 662,
+];
+
+fn sans_char_em(ch: char) -> f32 {
+    if ch.is_ascii() {
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) {
+            return f32::from(INTER_ASCII_EM_X1000[(code - 0x20) as usize]) * 0.001;
+        }
+    }
+    match ch {
+        '·' => 0.289,
+        '–' => 0.500,
+        '…' => 0.865,
+        '—' => 1.000,
+        _ => 1.050,
+    }
+}
 
 /// Formats a trigger counter, capping values above 99 as `99+`.
 pub fn format_count(n: usize) -> String {
@@ -67,8 +94,8 @@ fn mono_count_width(n: usize, bump: f32) -> f32 {
 }
 
 fn headline_width(label: &str, bump: f32) -> f32 {
-    let chars = label.chars().count() as f32;
-    (chars * (theme::size::CHROME_SMALL + bump) * SANS_CHAR_EM)
+    let em: f32 = label.chars().map(sans_char_em).sum();
+    (em * (theme::size::CHROME_SMALL + bump) + HEADLINE_SLACK_PX)
         .ceil()
         .min(HEADLINE_MAX_W)
 }
@@ -299,7 +326,7 @@ fn working_segment(pulse: &Pulse, header_w: f32, bump: f32, reduce_motion: bool)
                 )
                 .debug_selector(|| "cc-trigger-headline".to_owned())
                 .min_w_0()
-                .max_w(px(HEADLINE_MAX_W))
+                .max_w(px(headline_width(&job.label, bump)))
                 .whitespace_nowrap()
                 .truncate(),
             )
@@ -472,5 +499,108 @@ mod tests {
             trigger_tooltip(&pulse(0, 0, 0, job("Importing Codex"))),
             "Command Center · Importing Codex"
         );
+    }
+
+    fn inter_regular_em(ch: char) -> Option<f32> {
+        static FONT: &[u8] = include_bytes!("../../../../../assets/fonts/Inter-Regular.ttf");
+        let u16_at = |o: usize| u16::from_be_bytes([FONT[o], FONT[o + 1]]);
+        let i16_at = |o: usize| i16::from_be_bytes([FONT[o], FONT[o + 1]]);
+        let u32_at =
+            |o: usize| u32::from_be_bytes([FONT[o], FONT[o + 1], FONT[o + 2], FONT[o + 3]]);
+        let table = |tag: &[u8; 4]| -> usize {
+            let n = usize::from(u16_at(4));
+            (0..n)
+                .map(|i| 12 + i * 16)
+                .find(|&o| &FONT[o..o + 4] == tag)
+                .map(|o| u32_at(o + 8) as usize)
+                .expect("table in Inter-Regular.ttf")
+        };
+        let upem = f32::from(u16_at(table(b"head") + 18));
+        let num_hmetrics = usize::from(u16_at(table(b"hhea") + 34));
+        let cmap = table(b"cmap");
+        let f4 = (0..usize::from(u16_at(cmap + 2)))
+            .map(|i| cmap + 4 + i * 8)
+            .find_map(|o| {
+                let sub = cmap + u32_at(o + 4) as usize;
+                (u16_at(sub) == 4 && matches!((u16_at(o), u16_at(o + 2)), (3, 1) | (0, 3)))
+                    .then_some(sub)
+            })
+            .expect("format 4 cmap in Inter-Regular.ttf");
+        let segs = usize::from(u16_at(f4 + 6)) / 2;
+        let ends = f4 + 14;
+        let starts = ends + 2 * segs + 2;
+        let deltas = starts + 2 * segs;
+        let ranges = deltas + 2 * segs;
+        let cp = u16::try_from(ch as u32).ok()?;
+        let mut glyph = 0u16;
+        for i in 0..segs {
+            let start = u16_at(starts + 2 * i);
+            let end = u16_at(ends + 2 * i);
+            if (start..=end).contains(&cp) {
+                let range = usize::from(u16_at(ranges + 2 * i));
+                let delta = i16_at(deltas + 2 * i);
+                if range == 0 {
+                    glyph = cp.wrapping_add_signed(delta);
+                } else {
+                    let addr = ranges + 2 * i + range + 2 * usize::from(cp - start);
+                    let raw = u16_at(addr);
+                    if raw != 0 {
+                        glyph = raw.wrapping_add_signed(delta);
+                    }
+                }
+                break;
+            }
+        }
+        if glyph == 0 {
+            return None;
+        }
+        let idx = usize::from(glyph).min(num_hmetrics - 1);
+        let adv = f32::from(u16_at(table(b"hmtx") + 4 * idx));
+        Some(adv / upem)
+    }
+
+    #[test]
+    fn headline_width_matches_shaped_text_without_truncating() {
+        let samples = [
+            "Importing Codex",
+            "Importing Claude",
+            "Importing Umcode",
+            "Importing OpenCode",
+            "Downloading update",
+            "Downloading update 0.12.3",
+            "Preparing update",
+            "Installing update",
+            "Installing update 0.12.3",
+            "Installing update …",
+            "Importing WWWMMM",
+            "Importing 日本語",
+            "Importing Кириллица",
+            "Importing Ελληνικά",
+            "Importing Türkçe",
+        ];
+        for bump in [0.0, theme::WIDE_TYPE_BUMP] {
+            let font_size = theme::size::CHROME_SMALL + bump;
+            for label in samples {
+                let shaped: f32 = label
+                    .chars()
+                    .map(|ch| inter_regular_em(ch).unwrap_or(1.0) * font_size)
+                    .sum();
+                let est = headline_width(label, bump);
+                if shaped < HEADLINE_MAX_W {
+                    assert!(
+                        est >= shaped,
+                        "headline_width({label:?}, {bump}) = {est} < shaped {shaped}"
+                    );
+                } else {
+                    assert_eq!(est, HEADLINE_MAX_W);
+                }
+                if label.is_ascii() && shaped + 2.0 < HEADLINE_MAX_W {
+                    assert!(
+                        est - shaped <= 2.0,
+                        "headline_width({label:?}, {bump}) = {est} has too much slack over shaped {shaped}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -101,7 +101,7 @@ pub(super) fn single_title(kind: v1::ActivityKind, row: &v1::ActivityEvent) -> S
         }
         K::WaveFinished => mission.map_or_else(
             || "Wave finished".to_owned(),
-            |m| format!("Wave finished in {m}"),
+            |m| format!("{m} wave finished"),
         ),
         K::ScheduledRunStarted => with_subject("Scheduled run started", "started"),
         K::ScheduledRunFailed => with_subject("Scheduled run could not start", "could not start"),
