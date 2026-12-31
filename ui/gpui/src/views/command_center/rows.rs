@@ -14,7 +14,10 @@ use akort_ui_kit::format::relative_age;
 use akort_ui_kit::theme::{self, Token, radius};
 use akort_ui_session::command_center::{Action, EventKey, NeedsKey, OngoingKey, RecentItem};
 
+// Lane 6b removes these two allows once drawer and page import from rows.
+#[allow(unused_imports)]
 pub(crate) use items::{EventCallbacks, event_row, job_row, thread_row};
+#[allow(unused_imports)]
 pub(crate) use request::{
     RequestCallbacks, RequestCardContent, recommended_option_label, request_row,
 };
@@ -53,6 +56,7 @@ pub(crate) const ROW_HIGHLIGHT_BG: Token = theme::SURFACE_ACTIVE;
 pub(crate) const UNREAD_DOT_COLOR: Token = theme::DANGER;
 
 pub(crate) type ClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+/// For `Action::Stop`, both clicks arrive the same way; the owner checks the armed row before stopping.
 pub(crate) type ActionCallback = Rc<dyn Fn(Action, &ClickEvent, &mut Window, &mut App) + 'static>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,11 +111,10 @@ pub(crate) fn ongoing_element_id(key: &OngoingKey) -> String {
     }
 }
 
-pub(crate) fn event_element_id(item: &RecentItem) -> String {
-    match item.keys.first() {
-        Some(EventKey::Host(id)) => format!("cc-event-host-{id}"),
-        Some(EventKey::Device(id)) => format!("cc-event-device-{id}"),
-        None => "cc-event-unknown".to_owned(),
+pub(crate) fn event_element_id(item: &RecentItem) -> Option<String> {
+    match item.keys.first()? {
+        EventKey::Host(id) => Some(format!("cc-event-host-{id}")),
+        EventKey::Device(id) => Some(format!("cc-event-device-{id}")),
     }
 }
 
@@ -379,5 +382,19 @@ mod tests {
             "cc-job-import-imp-3"
         );
         assert_eq!(ongoing_element_id(&OngoingKey::Update), "cc-job-update");
+        let empty_event = RecentItem {
+            keys: Vec::new(),
+            at_ms: 1_000,
+            severity: akort_ui_session::command_center::Severity::Error,
+            class: akort_ui_session::command_center::EventClass::Failure,
+            title: "broken".into(),
+            detail: None,
+            times: 1,
+            project: None,
+            jump: None,
+            action: None,
+            unread: true,
+        };
+        assert_eq!(event_element_id(&empty_event), None);
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -122,6 +124,7 @@ pub(crate) fn job_row(
     container.into_any_element()
 }
 
+/// Both clicks on `Action::Stop` invoke `on_action` the same way; the owner checks the armed row before stopping.
 pub(crate) fn thread_row(
     item: &OngoingItem,
     flags: RowFlags,
@@ -250,14 +253,24 @@ fn event_detail_line(item: &RecentItem) -> Option<String> {
     }
 }
 
+static LOGGED_EMPTY_EVENT_KEYS: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn event_row(
     item: &RecentItem,
     now_ms: i64,
     flags: RowFlags,
     bump: f32,
     callbacks: EventCallbacks,
-) -> AnyElement {
-    let base_id = event_element_id(item);
+) -> Option<AnyElement> {
+    let Some(base_id) = event_element_id(item) else {
+        if !LOGGED_EMPTY_EVENT_KEYS.swap(true, Ordering::Relaxed) {
+            tracing::error!(
+                title = %item.title,
+                "command center event row has no keys; skipping render"
+            );
+        }
+        return None;
+    };
     let selector = base_id.clone();
     let (icon_name, icon_color) = event_glyph(item);
     let title_color = if item.class == EventClass::Failure {
@@ -352,7 +365,7 @@ pub(crate) fn event_row(
         );
     }
 
-    row_flex()
+    let row = row_flex()
         .id(SharedString::from(base_id))
         .debug_selector(move || selector.clone())
         .w_full()
@@ -374,5 +387,6 @@ pub(crate) fn event_row(
         })
         .child(lead)
         .child(trail)
-        .into_any_element()
+        .into_any_element();
+    Some(row)
 }
