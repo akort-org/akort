@@ -297,15 +297,22 @@ macro_rules! impl_journal_client {
 }
 for_each_unary_rpc!(impl_journal_client);
 
-fn settle(cx: &mut TestAppContext, rt: &tokio::runtime::Runtime) {
-    for _ in 0..32 {
-        rt.block_on(async {
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-        });
-        cx.run_until_parked();
-    }
+/// Waits until the journal's interest is as `is_reached` wants it, and returns its generation.
+fn wait_for_journal(
+    rt: &tokio::runtime::Runtime,
+    store: &AkortStore,
+    is_reached: impl Fn(&InterestPhase) -> bool + Send + 'static,
+) -> u64 {
+    let reached = store.wait_for(move |s| {
+        s.interest("activity")
+            .is_some_and(|journal| is_reached(&journal.phase))
+    });
+    let limit = std::time::Duration::from_secs(10);
+    let snapshot = rt
+        .block_on(async { tokio::time::timeout(limit, reached).await })
+        .expect("the journal gets there in time")
+        .expect("the store is open");
+    snapshot.interest("activity").expect("opened").generation
 }
 
 #[gpui::test]
@@ -339,12 +346,9 @@ fn a_stopped_journal_load_starts_again_once(cx: &mut TestAppContext) {
             cx,
         )
     });
-    settle(cx, &rt);
-    let phase = || {
-        let snapshot = store.snapshot();
-        snapshot.interest("activity").expect("opened").phase.clone()
-    };
-    assert!(matches!(phase(), InterestPhase::Failed(_)));
+    let failed = wait_for_journal(&rt, &store, |phase| {
+        matches!(phase, InterestPhase::Failed(_))
+    });
     assert!(store.snapshot().activity.load_failed);
     let failed_reads = journal.reads.load(Ordering::SeqCst);
 
@@ -352,18 +356,19 @@ fn a_stopped_journal_load_starts_again_once(cx: &mut TestAppContext) {
     let (release, held) = oneshot::channel();
     *journal.held.lock() = Some(held);
     session.update(cx, |s, _| {
-        assert!(s.reload_activity());
-        assert!(!s.reload_activity(), "the second click of a double click");
+        s.reload_activity();
+        s.reload_activity();
     });
-    settle(cx, &rt);
-    assert_eq!(phase(), InterestPhase::Loading);
-    session.update(cx, |s, _| {
-        assert!(!s.reload_activity(), "a load is running")
-    });
+    let loading = wait_for_journal(&rt, &store, |phase| *phase == InterestPhase::Loading);
+    assert_eq!(loading, failed + 1, "a double click starts one load");
+    session.update(cx, |s, _| s.reload_activity());
     release.send(()).expect("the load waits for its answer");
-    settle(cx, &rt);
-    assert_eq!(phase(), InterestPhase::Live);
+    let live = wait_for_journal(&rt, &store, |phase| *phase == InterestPhase::Live);
+    assert_eq!(live, loading, "a click while it loads starts nothing");
     assert!(!store.snapshot().activity.load_failed);
-    session.update(cx, |s, _| assert!(!s.reload_activity(), "nothing failed"));
+
+    session.update(cx, |s, _| s.reload_activity());
+    let after = wait_for_journal(&rt, &store, |phase| *phase == InterestPhase::Live);
+    assert_eq!(after, live, "nothing failed");
     assert_eq!(journal.reads.load(Ordering::SeqCst), failed_reads + 1);
 }
