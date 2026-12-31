@@ -31,10 +31,16 @@ struct PersistedScope {
     state: LocalState,
     /// Original refused `activity_marks` JSON value, written back verbatim until a marks save succeeds.
     raw_activity_marks: Option<Value>,
-    last_marks_seq: u64,
 }
 
 type PersistedScopes = BTreeMap<DeviceScope, PersistedScope>;
+
+#[derive(Debug, Default)]
+struct StorageState {
+    scopes: Option<PersistedScopes>,
+    /// Last accepted marks save sequence per scope, kept even when the scope entry is removed.
+    marks_seq: BTreeMap<DeviceScope, u64>,
+}
 
 /// Ensures `dir` exists as a real non-symlink directory, using mode `0700` on Unix when creating it.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -163,7 +169,7 @@ pub fn mirror_bridge_token(
 #[derive(Debug, Clone)]
 pub struct FileDeviceStorage {
     path: PathBuf,
-    state: Arc<Mutex<Option<PersistedScopes>>>,
+    state: Arc<Mutex<StorageState>>,
 }
 
 impl FileDeviceStorage {
@@ -183,7 +189,7 @@ impl FileDeviceStorage {
         reject_if_symlink(&path)?;
         Ok(Self {
             path,
-            state: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(StorageState::default())),
         })
     }
 
@@ -220,10 +226,11 @@ impl FileDeviceStorage {
             .state
             .lock()
             .map_err(|_| ClientError::DeviceStorage("device storage lock poisoned".to_owned()))?;
-        if guard.is_none() {
-            *guard = Some(self.load_from_disk()?);
+        if guard.scopes.is_none() {
+            guard.scopes = Some(self.load_from_disk()?);
         }
         Ok(guard
+            .scopes
             .as_ref()
             .and_then(|scopes| scopes.get(scope))
             .map(|entry| entry.state.clone())
@@ -240,11 +247,12 @@ impl FileDeviceStorage {
             .state
             .lock()
             .map_err(|_| ClientError::DeviceStorage("device storage lock poisoned".to_owned()))?;
-        if guard.is_none() {
-            *guard = Some(self.load_from_disk()?);
+        if guard.scopes.is_none() {
+            guard.scopes = Some(self.load_from_disk()?);
         }
-        let mut next = guard.as_ref().cloned().unwrap_or_default();
-        let changed = apply_batch(&mut next, batch);
+        let mut next = guard.scopes.as_ref().cloned().unwrap_or_default();
+        let mut next_seq = guard.marks_seq.clone();
+        let changed = apply_batch(&mut next, &mut next_seq, batch);
         if changed {
             let encoded = encode_scopes(&next);
             if encoded.len() as u64 > MAX_STORAGE_BYTES {
@@ -255,7 +263,8 @@ impl FileDeviceStorage {
             }
             write_private_atomic(&self.path, &encoded).map_err(ClientError::DeviceStorage)?;
         }
-        *guard = Some(next);
+        guard.scopes = Some(next);
+        guard.marks_seq = next_seq;
         Ok(())
     }
 }
@@ -284,7 +293,11 @@ async fn run_blocking<T: Send + 'static>(
     }
 }
 
-fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
+fn apply_batch(
+    scopes: &mut PersistedScopes,
+    marks_seq: &mut BTreeMap<DeviceScope, u64>,
+    batch: LocalBatch,
+) -> bool {
     let mut changed = false;
     let scope = batch.scope;
     let entry = scopes.entry(scope.clone()).or_default();
@@ -323,11 +336,11 @@ fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
         entry.state.setup_skipped = skipped;
     }
     if let Some(marks) = batch.activity_marks {
-        let stale =
-            batch.activity_marks_seq != 0 && batch.activity_marks_seq < entry.last_marks_seq;
+        let last = marks_seq.entry(scope.clone()).or_default();
+        let stale = batch.activity_marks_seq != 0 && batch.activity_marks_seq < *last;
         if !stale {
-            if batch.activity_marks_seq > entry.last_marks_seq {
-                entry.last_marks_seq = batch.activity_marks_seq;
+            if batch.activity_marks_seq > *last {
+                *last = batch.activity_marks_seq;
             }
             changed |= entry.state.activity_marks != marks
                 || entry.raw_activity_marks.is_some()
@@ -505,7 +518,6 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
         let entry = PersistedScope {
             state,
             raw_activity_marks,
-            last_marks_seq: 0,
         };
         if scopes.insert(scope, entry).is_some() {
             return Err("duplicate scope entry".to_owned());

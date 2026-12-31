@@ -350,7 +350,7 @@ fn malformed_or_oversized_activity_marks_are_refused_and_preserved_across_other_
 #[test]
 fn older_marks_save_is_skipped_when_a_newer_save_already_landed() {
     let dir = TempDir::new("storage-marks-order");
-    let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+    let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
     let mut newer = ActivityMarks::default();
     newer.read.insert(mark_id(20, 2));
     let mut older = ActivityMarks::default();
@@ -362,13 +362,47 @@ fn older_marks_save_is_skipped_when_a_newer_save_already_landed() {
     block_on(storage.commit(b_new)).unwrap();
 
     let mut b_old = LocalBatch::new(scope("e", "d"));
-    b_old.activity_marks = Some(older);
+    b_old.activity_marks = Some(older.clone());
     b_old.activity_marks_seq = 1;
     block_on(storage.commit(b_old)).unwrap();
 
     let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
     let loaded = block_on(reopened.load(scope("e", "d"))).unwrap();
     assert_eq!(loaded.activity_marks, newer);
+
+    // A newer empty save removes the scope entry; an older save must still be skipped.
+    let mut b_empty = LocalBatch::new(scope("e", "d"));
+    b_empty.activity_marks = Some(ActivityMarks::default());
+    b_empty.activity_marks_seq = 4;
+    block_on(storage.commit(b_empty)).unwrap();
+
+    let mut b_stale = LocalBatch::new(scope("e", "d"));
+    b_stale.activity_marks = Some(older);
+    b_stale.activity_marks_seq = 3;
+    block_on(storage.commit(b_stale)).unwrap();
+
+    let reopened_empty = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+    let loaded_empty = block_on(reopened_empty.load(scope("e", "d"))).unwrap();
+    assert!(loaded_empty.activity_marks.is_empty());
+
+    // A second AkortStore sharing the same storage gets higher sequence numbers and persists cleanly.
+    let open = || {
+        let connected = block_on(connect(BackendMode::Shadow)).unwrap();
+        AkortStore::with_storage(connected.client, scope("e2", "d"), storage.clone())
+    };
+    let first = open();
+    let mut m1 = ActivityMarks::default();
+    m1.read.insert(mark_id(30, 3));
+    block_on(first.save_activity_marks(&m1)).unwrap();
+
+    let second = open();
+    let mut m2 = ActivityMarks::default();
+    m2.dismissed.insert(mark_id(40, 4));
+    block_on(second.save_activity_marks(&m2)).unwrap();
+
+    let reopened_second = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+    let loaded_second = block_on(reopened_second.load(scope("e2", "d"))).unwrap();
+    assert_eq!(loaded_second.activity_marks, m2);
 }
 
 #[test]

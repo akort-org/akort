@@ -115,6 +115,9 @@ fn parse_id_line(name: &str, line: &str) -> Result<BTreeSet<String>, String> {
     Ok(set)
 }
 
+/// Process-wide monotonic sequence for activity marks saves across all `AkortStore` instances.
+static NEXT_MARKS_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 struct CachedMarks {
     marks: Option<ActivityMarks>,
@@ -126,7 +129,6 @@ struct CachedMarks {
 #[derive(Default)]
 pub(in crate::store) struct MarksState {
     cached: Mutex<CachedMarks>,
-    next_seq: AtomicU64,
     /// Held for a whole commit, so the last write to land carries the newest marks.
     write: tokio::sync::Mutex<()>,
 }
@@ -196,7 +198,7 @@ impl AkortStore {
             return Box::pin(async move { Err(ClientError::InvalidArgument(reason)) });
         }
         let inner = self.inner.clone();
-        let seq = inner.marks.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = NEXT_MARKS_SEQ.fetch_add(1, Ordering::Relaxed);
         let to_write = marks.clone();
         {
             let mut cached = inner.marks.cached.lock();
@@ -212,10 +214,8 @@ impl AkortStore {
             batch.activity_marks_seq = seq;
             inner.storage.commit(batch).await?;
             let mut cached = inner.marks.cached.lock();
-            if seq >= cached.seq {
-                cached.refused = None;
-                cached.logged_refused = false;
-            }
+            cached.refused = None;
+            cached.logged_refused = false;
             Ok(())
         })
     }

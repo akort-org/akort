@@ -118,12 +118,34 @@ async fn malformed_and_oversized_marks_are_refused_and_write_errors_surface() {
     assert!(store.activity_marks_refused().is_some());
 
     storage.fail_commits.store(false, Ordering::SeqCst);
-    store.save_activity_marks(&next).await.unwrap();
+    let mut newer = ActivityMarks::default();
+    newer.read.insert(mark_id(12, 2));
+    let older_ok = store.save_activity_marks(&next);
+    let newer_fail = store.save_activity_marks(&newer);
+    older_ok.await.unwrap();
+    storage.fail_commits.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        newer_fail.await,
+        Err(ClientError::DeviceStorage(_))
+    ));
     assert_eq!(store.activity_marks_refused(), None);
+    storage.fail_commits.store(false, Ordering::SeqCst);
+    store.save_activity_marks(&next).await.unwrap();
     assert_eq!(store.activity_marks(), next);
 
+    assert_eq!(
+        ActivityMarks::from_storage_string("\n"),
+        Ok(ActivityMarks::default())
+    );
+    let mut empty_id = ActivityMarks::default();
+    empty_id.read.insert(String::new());
+    assert!(matches!(
+        store.save_activity_marks(&empty_id).await,
+        Err(ClientError::InvalidArgument(_))
+    ));
+    assert!(ActivityMarks::from_storage_string(" \n").is_err());
+
     for bad_id in [
-        "",
         "short",
         "00000000000000000001-abc",
         "00000000000000000001-0000000000007000800000000000000A",
@@ -191,7 +213,8 @@ fn two_thousand_marks_encode_below_110_kb_and_round_trip() {
 async fn dropped_older_save_cannot_overwrite_a_newer_save() {
     let host = Host::with_rows(0);
     let storage = Arc::new(MemoryDeviceStorage::new());
-    let store = AkortStore::with_storage(Arc::new(host), scope("env-order"), storage.clone());
+    let store =
+        AkortStore::with_storage(Arc::new(host.clone()), scope("env-order"), storage.clone());
 
     let mut older = ActivityMarks::default();
     older.read.insert(mark_id(10, 1));
@@ -206,6 +229,24 @@ async fn dropped_older_save_cannot_overwrite_a_newer_save() {
 
     assert_eq!(store.activity_marks(), newer);
     assert_eq!(storage.state(&scope("env-order")).activity_marks, newer);
+
+    // An older save arriving after a newer empty save cannot bring old marks back.
+    let old_nonempty_fut = store.save_activity_marks(&older);
+    let empty_fut = store.save_activity_marks(&ActivityMarks::default());
+    empty_fut.await.unwrap();
+    old_nonempty_fut.await.unwrap();
+    assert!(store.activity_marks().is_empty());
+    assert!(storage.state(&scope("env-order")).activity_marks.is_empty());
+
+    // A second AkortStore on the same storage gets higher sequence numbers and is not skipped.
+    let second = AkortStore::with_storage(Arc::new(host), scope("env-order"), storage.clone());
+    let mut from_second = ActivityMarks::default();
+    from_second.dismissed.insert(mark_id(30, 3));
+    second.save_activity_marks(&from_second).await.unwrap();
+    assert_eq!(
+        storage.state(&scope("env-order")).activity_marks,
+        from_second
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -223,18 +264,30 @@ async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unre
     let store = open_with_storage(&host, storage);
     quiet().await;
 
+    let post_backup_ids: Vec<String> = store
+        .snapshot()
+        .activity
+        .rows
+        .keys()
+        .filter(|id| !pre_backup_ids.contains(*id))
+        .cloned()
+        .collect();
+    assert_eq!(post_backup_ids.len(), 4);
+
     let mut marks = ActivityMarks::default();
     marks.dismissed.insert(pre_backup_ids[0].clone());
-    for id in store.snapshot().activity.rows.keys() {
-        if id != &pre_backup_ids[0] {
-            marks.read.insert(id.clone());
-        }
+    for id in &pre_backup_ids[1..] {
+        marks.read.insert(id.clone());
+    }
+    // Dismiss one post-backup row and mark the rest read, so reused cursors cover both sets.
+    marks.dismissed.insert(post_backup_ids[0].clone());
+    for id in &post_backup_ids[1..] {
+        marks.read.insert(id.clone());
     }
     store.save_activity_marks(&marks).await.unwrap();
-    let old_post_backup_cursors: BTreeSet<String> = marks
-        .read
+    let reused_dismissed_cursor = post_backup_ids[0][..20].to_owned();
+    let old_post_backup_cursors: BTreeSet<String> = post_backup_ids
         .iter()
-        .filter(|id| !pre_backup_ids.contains(*id))
         .map(|id| id[..20].to_owned())
         .collect();
     assert_eq!(old_post_backup_cursors.len(), 4);
@@ -261,6 +314,7 @@ async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unre
         assert!(current_marks.is_read(id), "pre-backup row stays read");
     }
     let mut reused_cursor_hits = 0;
+    let mut saw_reused_dismissed_cursor = false;
     for id in snapshot.activity.rows.keys() {
         if !pre_backup_ids.contains(id) {
             assert!(
@@ -270,9 +324,13 @@ async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unre
             if old_post_backup_cursors.contains(&id[..20]) {
                 reused_cursor_hits += 1;
             }
+            if &id[..20] == reused_dismissed_cursor {
+                saw_reused_dismissed_cursor = true;
+            }
         }
     }
     assert_eq!(reused_cursor_hits, 4);
+    assert!(saw_reused_dismissed_cursor);
 }
 
 #[tokio::test(start_paused = true)]
@@ -288,21 +346,33 @@ async fn restored_host_while_client_was_closed_keeps_stored_marks_exact() {
 
     let storage = Arc::new(MemoryDeviceStorage::new());
     let old_post_backup_cursors: BTreeSet<String>;
+    let reused_dismissed_cursor: String;
     {
         let store = open_with_storage(&host, storage.clone());
         quiet().await;
+        let post_backup_ids: Vec<String> = store
+            .snapshot()
+            .activity
+            .rows
+            .keys()
+            .filter(|id| !pre_backup_ids.contains(*id))
+            .cloned()
+            .collect();
+        assert_eq!(post_backup_ids.len(), 4);
+
         let mut marks = ActivityMarks::default();
         marks.dismissed.insert(pre_backup_ids[0].clone());
-        for id in store.snapshot().activity.rows.keys() {
-            if id != &pre_backup_ids[0] {
-                marks.read.insert(id.clone());
-            }
+        for id in &pre_backup_ids[1..] {
+            marks.read.insert(id.clone());
+        }
+        marks.dismissed.insert(post_backup_ids[0].clone());
+        for id in &post_backup_ids[1..] {
+            marks.read.insert(id.clone());
         }
         store.save_activity_marks(&marks).await.unwrap();
-        old_post_backup_cursors = marks
-            .read
+        reused_dismissed_cursor = post_backup_ids[0][..20].to_owned();
+        old_post_backup_cursors = post_backup_ids
             .iter()
-            .filter(|id| !pre_backup_ids.contains(*id))
             .map(|id| id[..20].to_owned())
             .collect();
         store.close();
@@ -334,6 +404,7 @@ async fn restored_host_while_client_was_closed_keeps_stored_marks_exact() {
         assert!(loaded_marks.is_read(id), "pre-backup row stays read");
     }
     let mut reused_cursor_hits = 0;
+    let mut saw_reused_dismissed_cursor = false;
     for id in snapshot.activity.rows.keys() {
         if !pre_backup_ids.contains(id) {
             assert!(
@@ -343,7 +414,11 @@ async fn restored_host_while_client_was_closed_keeps_stored_marks_exact() {
             if old_post_backup_cursors.contains(&id[..20]) {
                 reused_cursor_hits += 1;
             }
+            if &id[..20] == reused_dismissed_cursor {
+                saw_reused_dismissed_cursor = true;
+            }
         }
     }
     assert_eq!(reused_cursor_hits, 4);
+    assert!(saw_reused_dismissed_cursor);
 }
