@@ -17,9 +17,12 @@ use akort_daemon_kernel::session::{self, HandleState, LaunchMarker};
 use akort_proto::v1;
 use serde::{Deserialize, Serialize};
 
+use super::session_proof::{self, NoSessionScopes, SessionScopes};
 use super::{holder_agents, holder_processes, ownership_revision};
 pub use crate::outbox::KIND_LEASE_SCOPE;
-use crate::state::{DaemonState, InternalState, LeaseScope, LeaseScopeState, ScopeParent};
+use crate::state::{
+    DaemonState, HeldSandboxes, InternalState, LeaseScope, LeaseScopeState, ScopeParent,
+};
 use crate::storage::Tx;
 
 #[cfg(target_os = "linux")]
@@ -45,6 +48,8 @@ pub enum Removal {
     Gone,
     /// `leases` under the current root is missing or another directory: nothing is provable here.
     ForeignParent,
+    /// A process is still in the scope and nothing was touched; the revocation retries.
+    Busy,
     /// Transient (kill, wait or `rmdir` failed); the revocation retries.
     Failed(String),
 }
@@ -58,6 +63,16 @@ pub trait ScopeFs: Send + Sync {
 
     /// Kills every process in the scope and removes it.
     fn remove<'a>(&'a self, parent: &'a ScopeParent, scope_id: &'a str) -> RemovalFuture<'a>;
+
+    /// Removes the scope only if it is empty, with one plain `rmdir`: never kills. For a lease that moved.
+    fn remove_if_empty(&self, _parent: &ScopeParent, _scope_id: &str) -> Removal {
+        Removal::Failed("this scope authority cannot remove an empty scope".to_owned())
+    }
+
+    /// The kernel groups sessions run in, for a proof without a lease scope.
+    fn sessions(&self) -> &dyn SessionScopes {
+        &NoSessionScopes
+    }
 
     /// The scope's `cgroup.procs` for a join (L11b opens it before fork and hands the fd to the launcher).
     fn open_procs(&self, parent: &ScopeParent, scope_id: &str) -> std::io::Result<ProcsFd>;
@@ -74,6 +89,10 @@ impl ScopeFs for Undelegated {
 
     fn remove<'a>(&'a self, _parent: &'a ScopeParent, _scope_id: &'a str) -> RemovalFuture<'a> {
         Box::pin(async { Removal::ForeignParent })
+    }
+
+    fn remove_if_empty(&self, _parent: &ScopeParent, _scope_id: &str) -> Removal {
+        Removal::ForeignParent
     }
 
     fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<ProcsFd> {
@@ -125,6 +144,10 @@ impl ScopeFs for CgroupFs {
         Box::pin(real::remove(&self.root, parent, scope_id, self.deadline))
     }
 
+    fn remove_if_empty(&self, parent: &ScopeParent, scope_id: &str) -> Removal {
+        real::remove_if_empty(&self.root, parent, scope_id)
+    }
+
     fn open_procs(&self, parent: &ScopeParent, scope_id: &str) -> std::io::Result<ProcsFd> {
         real::open_procs(&self.root, parent, scope_id)
     }
@@ -138,6 +161,10 @@ impl ScopeFs for CgroupFs {
 
     fn remove<'a>(&'a self, _parent: &'a ScopeParent, _scope_id: &'a str) -> RemovalFuture<'a> {
         Box::pin(async { Removal::ForeignParent })
+    }
+
+    fn remove_if_empty(&self, _parent: &ScopeParent, _scope_id: &str) -> Removal {
+        Removal::ForeignParent
     }
 
     fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<ProcsFd> {
@@ -165,6 +192,7 @@ pub fn join_current(_procs: ProcsFd) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod real {
+    use std::io::ErrorKind;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::Path;
     use std::time::Duration;
@@ -305,6 +333,26 @@ mod real {
         Ok(())
     }
 
+    pub(super) fn remove_if_empty(root: &Path, parent: &ScopeParent, scope_id: &str) -> Removal {
+        match open_leases(root, parent) {
+            Ok(leases) => rmdir_if_empty(&leases, scope_id),
+            // Another or a missing `leases` is foreign; any other OS error says nothing yet.
+            Err(err) if err.raw_os_error().is_some() && err.kind() != ErrorKind::NotFound => {
+                Removal::Failed(format!("open leases: {err}"))
+            }
+            Err(_) => Removal::ForeignParent,
+        }
+    }
+
+    /// The kernel orders this against a join: a process that got in first makes it `EBUSY`, a later one is refused.
+    pub(super) fn rmdir_if_empty(leases: impl AsFd, scope_id: &str) -> Removal {
+        match rustix::fs::unlinkat(leases, scope_id, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Removal::Gone,
+            Err(Errno::BUSY | Errno::NOTEMPTY) => Removal::Busy,
+            Err(err) => Removal::Failed(format!("rmdir scope: {err}")),
+        }
+    }
+
     pub(super) async fn remove(
         root: &Path,
         parent: &ScopeParent,
@@ -337,6 +385,9 @@ mod real {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod rmdir_tests;
+
 /// The durable key of one admitted process identity; a process ref alone is reused across launches.
 pub fn member_key(pid: u32, start_identity: &str) -> String {
     format!("{pid}:{start_identity}")
@@ -360,8 +411,8 @@ fn agent_scopes(state: &DaemonState, agent_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// The grant's coverage proof still holds: taken at the holder's current ownership revision, and no other live
-/// scope binds any of the holder's current agents (a reassignment can create an overlap the grant never saw).
+/// The grant's coverage proof still holds: the lease has not moved to another owner, and no other live scope binds
+/// any of the holder's current agents (a reassignment can create an overlap the grant never saw).
 pub(crate) fn coverage_holds(state: &DaemonState, lease_id: &str) -> bool {
     let (Some(scope), Some(lease)) = (
         state.internal.lease_scopes.get(lease_id),
@@ -370,7 +421,7 @@ pub(crate) fn coverage_holds(state: &DaemonState, lease_id: &str) -> bool {
         return false;
     };
     scope.covered
-        && scope.granted_revision == ownership_revision(state, &lease.holder_id)
+        && session_proof::unmoved(state, lease_id)
         && holder_agents(state, &lease.holder_id).iter().all(|agent| {
             agent_scopes(state, agent)
                 .iter()
@@ -409,6 +460,11 @@ pub(crate) fn grant_scope(tx: &mut Tx, lease_id: &str, holder_id: &str) {
         }
     }
     let granted_revision = ownership_revision(tx.state(), holder_id);
+    let held = session_proof::held_sessions(tx, &agents);
+    let sandboxes = match held {
+        Some(_) => HeldSandboxes::Pending,
+        None => HeldSandboxes::Incomplete,
+    };
     let seq = tx.next_id("scope");
     let scope_id = format!("{lease_id}-{}", seq.trim_start_matches("scope-"));
     tx.internal().lease_scopes.insert(
@@ -422,20 +478,24 @@ pub(crate) fn grant_scope(tx: &mut Tx, lease_id: &str, holder_id: &str) {
             parent: None,
             reservations: Default::default(),
             members: Default::default(),
-            granted_agents: Default::default(),
+            granted_agents: agents,
             moved: false,
-            sandboxes: Default::default(),
+            sandboxes,
         },
     );
+    let granted = session_proof::GrantedScope {
+        scope_id: scope_id.clone(),
+        held,
+    };
     tx.enqueue(
         format!("{KIND_LEASE_SCOPE}:{scope_id}"),
         KIND_LEASE_SCOPE,
         ("leases", lease_id),
-        scope_id.into_bytes(),
+        serde_json::to_vec(&granted).unwrap_or_default(),
     );
 }
 
-/// `AdoptAgent` gave the lane to another agent: its live leases count as moved for good. Read from lane N5 on.
+/// `AdoptAgent` gave the lane to another agent: its live leases count as moved for good.
 pub fn lane_adopted(tx: &mut Tx, node_id: &str) {
     let leases = tx.rows::<v1::Lease>().iter();
     let held: Vec<String> = leases
@@ -523,6 +583,7 @@ pub fn reserve(
     attempt_id: &str,
     joinable: bool,
 ) -> Option<JoinTarget> {
+    session_proof::void_sandboxes(tx, agent_id);
     let active: Vec<String> = agent_scopes(tx.state(), agent_id)
         .into_iter()
         .filter(|lease_id| {
@@ -591,6 +652,7 @@ pub fn invalidate(tx: &mut Tx, attempt_id: &str) {
 /// A launch that cannot keep its tree in a scope (shared host, uncontained) uncovers every live scope of the agent,
 /// Withdrawn ones included, in a tx before it may start anything.
 pub fn uncover_agent(tx: &mut Tx, agent_id: &str) {
+    session_proof::void_sandboxes(tx, agent_id);
     for lease_id in agent_scopes(tx.state(), agent_id) {
         if let Some(scope) = tx.internal().lease_scopes.get_mut(&lease_id) {
             scope.covered = false;

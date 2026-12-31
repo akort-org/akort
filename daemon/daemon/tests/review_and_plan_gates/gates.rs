@@ -1217,6 +1217,22 @@ async fn declare_rig(daemon: &AkortDaemon, key: &str) {
 }
 
 async fn hold_lease(daemon: &AkortDaemon, key: &str, lease_phase: v1::LeasePhase, node_id: &str) {
+    host(daemon, |tx| {
+        let r#ref = Some(tx.make_ref("agents", "agent-gate", 1));
+        tx.put(v1::Agent {
+            r#ref,
+            parent_id: Some(ids::AGENT_COORDINATOR.into()),
+            state: Some(v1::AgentState::Waiting as i32),
+            ..Default::default()
+        });
+        let meta = akort_daemon_kernel::state::AgentMeta {
+            mission_id: ids::MISSION_LIVE.into(),
+            turn_settled: true,
+            ..Default::default()
+        };
+        tx.internal().agents.insert("agent-gate".into(), meta);
+    })
+    .await;
     let leased = daemon
         .submit(
             &owner(),

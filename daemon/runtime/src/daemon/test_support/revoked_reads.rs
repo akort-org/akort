@@ -84,7 +84,7 @@ pub async fn seed(daemon: &AkortDaemon) {
                     device_id: ids::DEVICE_PHONE.into(),
                 }),
                 resource_key: "compile".into(),
-                holder_id: "holder-phone".into(),
+                holder_id: "agent-w002".into(),
                 slots: 1,
                 ..Default::default()
             },
