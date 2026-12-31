@@ -30,6 +30,16 @@ fn open_store(dir: &TempDir) -> Store {
     Store::open(options, |_| Ok(())).expect("open store")
 }
 
+/// The newest run's subject carries the revision its dispatch saved.
+fn assert_subject_names_revision(store: &Store, task_id: &str) {
+    let rows = activity_rows(store);
+    let subject = rows.last().and_then(|row| row.subject.as_ref());
+    let state = store.state.read();
+    let task = state.get::<v1::ScheduledTask>(task_id).expect("task");
+    let expected = format!("{task_id}#{}", task.revision);
+    assert_eq!(subject.map(|r| r.id.as_str()), Some(expected.as_str()));
+}
+
 fn activity_rows(store: &Store) -> Vec<v1::ActivityEvent> {
     store
         .state
@@ -152,6 +162,7 @@ async fn dispatches_record_started_and_failed_activity_rows() {
             .expect("fired");
         assert_eq!(outcome.mission_id.as_deref(), Some(mission_id.as_str()));
         assert_eq!(activity_rows(&store).len(), expected_run);
+        assert_subject_names_revision(&store, &ok_task_id);
     }
 
     let started = activity_rows(&store);
@@ -198,7 +209,7 @@ async fn dispatches_record_started_and_failed_activity_rows() {
     assert_eq!(failed.severity, Some(v1::ActivitySeverity::Error as i32));
     let subject = failed.subject.as_ref().expect("subject");
     assert_eq!(subject.kind, "schedule_run");
-    assert!(subject.id.starts_with(&format!("{fail_task_id}#")));
+    assert_subject_names_revision(&store, &fail_task_id);
     assert_eq!(failed.subject_title, "Unroutable sweep");
     assert_eq!(failed.detail, "no_route");
     assert!(failed.mission_id.is_none());
