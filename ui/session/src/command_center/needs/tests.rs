@@ -442,3 +442,137 @@ fn primary_resolve_action_returns_none_for_secondary_and_ghost_without_primary()
     let req = make_request("p-tabs", None, false, 1, Some(Body::ActionPrompt(prompt)));
     assert_eq!(safe_primary_action(&req), None);
 }
+
+#[gpui::test]
+fn request_is_listed_in_drawer_covers_first_three_only(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a")],
+        vec![
+            make_request("r1", Some("m1"), true, 1, None),
+            make_request("r2", Some("m1"), true, 2, None),
+            make_request("r3", Some("m1"), true, 3, None),
+            make_request("r4", Some("m1"), true, 4, None),
+        ],
+        Vec::new(),
+    );
+
+    session.update(cx, |s, _| {
+        s.active_mission_id = "m1".to_owned();
+        assert!(!s.request_is_listed(""));
+        assert!(!s.request_is_listed("r1"));
+        assert!(!s.request_is_listed("r3"));
+        assert!(!s.request_is_listed("r4"));
+
+        s.center.drawer_open = true;
+        assert!(s.request_is_listed("r1"));
+        assert!(s.request_is_listed("r2"));
+        assert!(s.request_is_listed("r3"));
+        assert!(!s.request_is_listed("r4"));
+
+        s.center.drawer_open = false;
+        assert!(!s.request_is_listed("r1"));
+    });
+}
+
+#[gpui::test]
+fn request_is_listed_on_page_respects_view_limit_and_project_filter(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a"), make_mission("m2", "proj-b")],
+        vec![
+            make_request("a1", Some("m1"), true, 1, None),
+            make_request("a2", Some("m1"), true, 2, None),
+            make_request("a3", Some("m1"), true, 3, None),
+            make_request("a4", Some("m1"), true, 4, None),
+            make_request("a5", Some("m1"), true, 5, None),
+            make_request("b1", Some("m2"), true, 6, None),
+        ],
+        Vec::new(),
+    );
+
+    session.update(cx, |s, cx| {
+        s.active_mission_id = "m1".to_owned();
+        s.open_command_center(CommandCenterView::Overview, cx);
+        assert!(s.request_is_listed("a1"));
+        assert!(s.request_is_listed("a4"));
+        assert!(!s.request_is_listed("a5"));
+        assert!(!s.request_is_listed("b1"));
+
+        s.center.view = CommandCenterView::NeedsYou;
+        assert!(s.request_is_listed("a1"));
+        assert!(s.request_is_listed("a5"));
+        assert!(s.request_is_listed("b1"));
+
+        s.center.view = CommandCenterView::Ongoing;
+        assert!(!s.request_is_listed("a1"));
+        assert!(!s.request_is_listed("b1"));
+
+        s.center.view = CommandCenterView::Recent;
+        assert!(!s.request_is_listed("a1"));
+        assert!(!s.request_is_listed("b1"));
+
+        s.center.project = Some("proj-b".to_owned());
+        s.center.view = CommandCenterView::Overview;
+        assert!(s.request_is_listed("b1"));
+        assert!(!s.request_is_listed("a1"));
+
+        s.center.view = CommandCenterView::NeedsYou;
+        assert!(s.request_is_listed("b1"));
+        assert!(!s.request_is_listed("a1"));
+
+        s.center.view = CommandCenterView::Ongoing;
+        assert!(!s.request_is_listed("b1"));
+
+        s.center.view = CommandCenterView::Recent;
+        assert!(!s.request_is_listed("b1"));
+    });
+}
+
+#[gpui::test]
+fn request_is_listed_handles_recovery_batch(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a")],
+        vec![
+            make_request("r1", Some("m1"), true, 1, None),
+            make_request("r2", Some("m1"), true, 2, None),
+        ],
+        vec![make_recovery("rec-1", 2, 10)],
+    );
+
+    session.update(cx, |s, cx| {
+        s.active_mission_id = "m1".to_owned();
+        assert!(!s.request_is_listed("rec-1"));
+
+        s.center.drawer_open = true;
+        assert!(s.request_is_listed("rec-1"));
+
+        s.publish_edit_for_test(
+            |next| {
+                Arc::make_mut(&mut next.requests).insert(
+                    "r3".to_owned(),
+                    make_request("r3", Some("m1"), true, 3, None),
+                );
+            },
+            cx,
+        );
+        assert!(!s.request_is_listed("rec-1"));
+
+        s.open_command_center(CommandCenterView::Overview, cx);
+        assert!(s.request_is_listed("rec-1"));
+
+        s.center.project = Some("proj-a".to_owned());
+        assert!(!s.request_is_listed("rec-1"));
+
+        s.center.project = None;
+        s.center.view = CommandCenterView::NeedsYou;
+        assert!(s.request_is_listed("rec-1"));
+
+        s.center.view = CommandCenterView::Ongoing;
+        assert!(!s.request_is_listed("rec-1"));
+
+        s.center.view = CommandCenterView::Recent;
+        assert!(!s.request_is_listed("rec-1"));
+    });
+}

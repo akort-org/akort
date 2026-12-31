@@ -2,13 +2,41 @@
 
 use crate::command_center::NeedsKey;
 use crate::command_center::scope::{NeedsScope, request_id};
-use crate::session::DesktopSession;
+use crate::session::{CommandCenterView, DesktopSession, ManagementView};
 use crate::v1;
 use crate::v1::owner_request::Body;
 use crate::v1::prompt_action::Behavior;
 
 #[cfg(test)]
 mod tests;
+
+pub const DRAWER_NEEDS_LIMIT: usize = 3;
+/// Matches `MAX_TRIAGE_CARDS` in `ui/gpui/src/views/home/triage.rs`.
+pub const OVERVIEW_NEEDS_LIMIT: usize = 4;
+
+impl DesktopSession {
+    /// Whether `request_id` (a request or recovery batch id) is drawn in the drawer or on the page.
+    pub fn request_is_listed(&self, request_id: &str) -> bool {
+        if request_id.is_empty() {
+            return false;
+        }
+        let listed = if self.center.drawer_open {
+            items(self, &NeedsScope::All, DRAWER_NEEDS_LIMIT)
+        } else if self.visible_management() == Some(ManagementView::Home) {
+            let scope = self.page_needs_scope();
+            match self.center.view {
+                CommandCenterView::Overview => items(self, &scope, OVERVIEW_NEEDS_LIMIT),
+                CommandCenterView::NeedsYou => items(self, &scope, usize::MAX),
+                CommandCenterView::Ongoing | CommandCenterView::Recent => return false,
+            }
+        } else {
+            return false;
+        };
+        listed.items.iter().any(|key| match key {
+            NeedsKey::Request(id) | NeedsKey::Recovery(id) => id == request_id,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NeedsView {
