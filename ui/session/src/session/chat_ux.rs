@@ -10,7 +10,7 @@ pub(crate) mod turns;
 
 use std::sync::Arc;
 
-use akort_client::{QueueEdit, StoreSnapshot};
+use akort_client::{ClientError, QueueEdit, StoreSnapshot};
 use gpui::{App, Context};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -28,6 +28,11 @@ use request::Delivery;
 use submission::Outgoing;
 #[doc(hidden)]
 pub use submission::SubmissionStatus;
+
+enum ReplaceOutcome {
+    Superseded,
+    Sent(Result<v1::Receipt, ClientError>),
+}
 
 /// The version of a queued prompt that an editor was opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,26 +243,53 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Option<v1::Receipt>, &mut Context<Self>) + 'static,
     ) {
-        if base.is_superseded(&self.store.snapshot()) {
-            self.report_failure(
-                Failure::input("edit queue: conflict: this prompt changed; nothing was saved"),
-                cx,
-            );
-            on_done(self, None, cx);
-            return;
-        }
-        let rpc = self
-            .store
-            .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text));
-        self.run_receipt_with_result(
-            "edit queue",
-            rpc,
-            |message| Failure::action(message, None),
-            cx,
-            move |session, result, cx| {
-                on_done(session, result.ok(), cx);
-            },
-        );
+        let store = self.store.clone();
+        let handle = self.rt.spawn(async move {
+            if base.is_superseded(&store.snapshot()) {
+                return ReplaceOutcome::Superseded;
+            }
+            ReplaceOutcome::Sent(
+                store
+                    .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
+                    .await,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                let receipt = match outcome {
+                    Ok(ReplaceOutcome::Superseded) => {
+                        session.report_failure(
+                            Failure::input(
+                                "edit queue: conflict: this prompt changed; nothing was saved",
+                            ),
+                            cx,
+                        );
+                        None
+                    }
+                    Ok(ReplaceOutcome::Sent(sent)) => session
+                        .settle_receipt_outcome(
+                            "edit queue",
+                            Ok(sent),
+                            |message| Failure::action(message, None),
+                            cx,
+                        )
+                        .ok(),
+                    Err(join) => session
+                        .settle_receipt_outcome(
+                            "edit queue",
+                            Err(join),
+                            |message| Failure::action(message, None),
+                            cx,
+                        )
+                        .ok(),
+                };
+                on_done(session, receipt, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Final: the client holds only a preview of the prompt, so views confirm first and offer no Undo.

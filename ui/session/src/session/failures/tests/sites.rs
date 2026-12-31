@@ -1,5 +1,11 @@
 //! Real failing calls across the session's error sites: each reports once and shows at most one toast.
 
+mod client;
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use akort_client::shadow::atlas::THREAD_COORDINATOR;
 use akort_client::{ClientError, QueueEdit};
 use gpui::TestAppContext;
 
@@ -9,6 +15,7 @@ use crate::session::failures::Failure;
 use crate::session::{AgentTarget, QueueItemBase, ToastKind};
 use crate::test_support::{shadow_session, wait_until};
 use crate::v1;
+use client::intercepted_session;
 
 #[gpui::test]
 fn run_receipt_with_toast_logs_once_with_one_toast(cx: &mut TestAppContext) {
@@ -71,15 +78,48 @@ fn run_owner_only_read_is_neither_logged_nor_toasted(cx: &mut TestAppContext) {
     });
 }
 
+fn seed_queued_prompt(env: &client::InterceptedSession, text: &str) -> QueueItemBase {
+    env.sync_rt
+        .block_on(env.store.queue_message(THREAD_COORDINATOR, text))
+        .expect("queue prompt");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = env.store.snapshot();
+        if let Some(item) = snap
+            .queue
+            .values()
+            .find(|item| item.thread_id == THREAD_COORDINATOR && item.text_preview == text)
+        {
+            let id = item.r#ref.as_ref().expect("queue ref").id.clone();
+            return QueueItemBase::of(&snap, &id).expect("queue item base");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queued item did not arrive"
+        );
+        env.sync_rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        });
+    }
+}
+
 #[gpui::test]
 fn queue_change_real_failure_logs_once_with_one_toast(cx: &mut TestAppContext) {
-    let (rt, _store, session) = shadow_session(cx);
-    session.update(cx, |s, cx| {
-        s.detach_store_feed();
-        s.edit_queue_item("missing-item", QueueEdit::Remove, cx, |_, _| {});
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    let base = seed_queued_prompt(&env, "First prompt");
+    env.faults.edit_queue_calls.store(0, Ordering::SeqCst);
+    env.faults.refuse_edit_queue.store(true, Ordering::SeqCst);
+
+    env.session.update(cx, |s, cx| {
+        s.replace_queue_item(base, "Edited prompt".into(), cx, |_, _, _| {});
     });
-    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
-    session.read_with(cx, |s, _| {
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.last_error.is_some()
+    });
+    assert_eq!(env.faults.edit_queue_calls.load(Ordering::SeqCst), 1);
+    env.session.read_with(cx, |s, _| {
         assert_eq!(s.center.log.len(), 1);
         assert_eq!(s.center.log[0].times, 1);
         assert_eq!(s.toasts.len(), 1);
@@ -88,16 +128,52 @@ fn queue_change_real_failure_logs_once_with_one_toast(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn replace_queue_item_superseded_guard_neither_logs_nor_toasts(cx: &mut TestAppContext) {
-    let session = quiet_session(cx);
-    session.update(cx, |s, cx| {
-        let base = QueueItemBase {
-            item_id: "missing-item".into(),
-            revision: 1,
-            preview: "old".into(),
-        };
-        s.replace_queue_item(base, "new".into(), cx, |_, _, _| {});
-        assert!(s.last_error.is_some());
+fn replace_queue_item_changed_before_task_runs_does_not_upload_send_log_or_toast(
+    cx: &mut TestAppContext,
+) {
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    let base = seed_queued_prompt(&env, "First prompt");
+    assert!(
+        !base.is_superseded(&env.store.snapshot()),
+        "prompt is still current at click time"
+    );
+
+    env.session.update(cx, |s, cx| {
+        s.replace_queue_item(base.clone(), "Outdated edit".into(), cx, |_, _, _| {});
+    });
+
+    // Mutate the prompt on sync_rt before session_rt polls the spawned replace task.
+    env.sync_rt
+        .block_on(env.store.edit_queue(
+            &base.item_id,
+            QueueEdit::Replace("Newer from elsewhere".into()),
+        ))
+        .expect("newer edit");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !base.is_superseded(&env.store.snapshot()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "newer edit did not land"
+        );
+        env.sync_rt.block_on(async {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        });
+    }
+
+    env.faults.stage_calls.store(0, Ordering::SeqCst);
+    env.faults.edit_queue_calls.store(0, Ordering::SeqCst);
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.last_error.is_some()
+    });
+    assert_eq!(env.faults.stage_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(env.faults.edit_queue_calls.load(Ordering::SeqCst), 0);
+    env.session.read_with(cx, |s, _| {
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("edit queue: conflict: this prompt changed; nothing was saved")
+        );
         assert!(s.center.log.is_empty());
         assert!(s.toasts.is_empty());
     });
@@ -128,13 +204,19 @@ fn run_receipt_with_result_carries_manifest_id(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn pr_guide_failure_logs_once_without_toast(cx: &mut TestAppContext) {
-    let (rt, _store, session) = shadow_session(cx);
-    session.update(cx, |s, cx| {
-        s.detach_store_feed();
-        s.refresh_pr_guide("", cx);
+    let env = intercepted_session(cx);
+    env.session.update(cx, |s, _| s.detach_store_feed());
+    env.faults.guide_calls.store(0, Ordering::SeqCst);
+    env.faults.fail_guide.store(true, Ordering::SeqCst);
+
+    env.session.update(cx, |s, cx| {
+        s.refresh_pr_guide("pr-1", cx);
     });
-    wait_until(cx, &rt, &session, |s| s.last_error.is_some());
-    session.read_with(cx, |s, _| {
+    wait_until(cx, &env.session_rt, &env.session, |s| {
+        s.last_error.is_some()
+    });
+    assert_eq!(env.faults.guide_calls.load(Ordering::SeqCst), 1);
+    env.session.read_with(cx, |s, _| {
         assert_eq!(s.center.log.len(), 1);
         assert_eq!(s.center.log[0].times, 1);
         assert!(s.toasts.is_empty());

@@ -184,6 +184,41 @@ impl DesktopSession {
         .detach();
     }
 
+    /// Classifies a receipt RPC outcome, reporting any refusal or error through `make_failure`.
+    pub(super) fn settle_receipt_outcome(
+        &mut self,
+        label: &'static str,
+        outcome: Result<Result<v1::Receipt, ClientError>, JoinError>,
+        make_failure: impl FnOnce(String) -> Failure,
+        cx: &mut Context<Self>,
+    ) -> Result<v1::Receipt, String> {
+        match outcome {
+            Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
+                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                    self.last_error = None;
+                    Ok(receipt)
+                }
+                ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                    tracing::warn!(reason = %message, action = label, "receipt rejected");
+                    self.report_failure(make_failure(message.clone()), cx);
+                    Err(message)
+                }
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(%error, action = label, "mutation failed");
+                let failure = client_error_failure(label, &error, make_failure);
+                let message = failure.inline_text();
+                self.report_failure(failure, cx);
+                Err(message)
+            }
+            Err(join) => {
+                let message = format!("{label}: {join}");
+                self.report_failure(make_failure(message.clone()), cx);
+                Err(message)
+            }
+        }
+    }
+
     /// Runs a receipt-returning mutation, invoking `on_done` with `Ok(receipt)` on acceptance or `Err(message)` on rejection/failure.
     pub(super) fn run_receipt_with_result(
         &mut self,
@@ -197,31 +232,7 @@ impl DesktopSession {
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
             this.update(cx, |session, cx| {
-                let result = match outcome {
-                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
-                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
-                            Ok(receipt)
-                        }
-                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
-                            tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.report_failure(make_failure(message.clone()), cx);
-                            Err(message)
-                        }
-                    },
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, action = label, "mutation failed");
-                        let failure = client_error_failure(label, &error, make_failure);
-                        let message = failure.inline_text();
-                        session.report_failure(failure, cx);
-                        Err(message)
-                    }
-                    Err(join) => {
-                        let message = format!("{label}: {join}");
-                        session.report_failure(make_failure(message.clone()), cx);
-                        Err(message)
-                    }
-                };
+                let result = session.settle_receipt_outcome(label, outcome, make_failure, cx);
                 on_done(session, result, cx);
                 cx.notify();
             })
