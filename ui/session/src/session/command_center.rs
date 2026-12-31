@@ -107,6 +107,8 @@ pub struct CommandCenter {
     drawn_page: PageList,
     pub exposure: ExposureState,
     pub(super) update_refresh: UpdateRefreshState,
+    /// Journal row ids seeded by the drawer board; only capture boards use it.
+    pub(super) captured_events: Vec<String>,
 }
 
 impl DesktopSession {

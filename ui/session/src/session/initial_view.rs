@@ -1,14 +1,13 @@
 //! Deterministic boards the capture harness opens by view stem.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::shadow::atlas::{
     AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, MISSION_LIVE, MISSION_USAGE, PR_248,
     PROJECT_ATLAS, PROJECT_BEACON, THREAD_MAP_VIEW,
 };
-use akort_client::{AkortStore, ClientError, StoreSnapshot};
+use akort_client::{ClientError, StoreSnapshot};
 
 use super::{
     AgentTarget, CommandCenterView, ContextMenuState, DesktopSession, DetailsSubView,
@@ -224,16 +223,6 @@ impl DesktopSession {
     }
 }
 
-/// Seeded drawer row ids per store, so reset deletes the exact rows it added.
-fn seeded_events() -> &'static Mutex<HashMap<usize, Vec<String>>> {
-    static IDS: OnceLock<Mutex<HashMap<usize, Vec<String>>>> = OnceLock::new();
-    IDS.get_or_init(Default::default)
-}
-
-fn store_key(store: &AkortStore) -> usize {
-    std::ptr::from_ref(store.scope()) as usize
-}
-
 /// The events of the drawer's design, oldest first, by their age in minutes.
 fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
     use v1::{ActivityKind as Kind, ActivitySeverity as Severity};
@@ -294,11 +283,7 @@ impl DesktopSession {
         self.center.inbox_filter = Default::default();
         self.center.reveal_request = None;
         self.history_import.remove(CAPTURED);
-        let ids = seeded_events()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&store_key(&self.store))
-            .unwrap_or_default();
+        let ids = std::mem::take(&mut self.center.captured_events);
         if ids.is_empty() {
             return;
         }
@@ -311,6 +296,12 @@ impl DesktopSession {
                 gone.iter()
                     .all(|id| !snapshot.activity.rows.contains_key(id))
             });
+        } else {
+            tracing::warn!(
+                stem,
+                count = ids.len(),
+                "cannot remove seeded drawer events without the simulated host"
+            );
         }
         let has_mark = ids
             .iter()
@@ -344,12 +335,7 @@ impl DesktopSession {
                 shadow.record_activity(event)
             })
             .collect();
-        seeded_events()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(store_key(&self.store))
-            .or_default()
-            .extend(ids.iter().cloned());
+        self.center.captured_events.extend(ids.iter().cloned());
         self.wait_for_events(stem, move |snapshot| {
             ids.iter().all(|id| snapshot.activity.rows.contains_key(id))
         });
@@ -397,8 +383,10 @@ mod tests {
     use akort_client::shadow::atlas::MISSION_LIVE;
     use gpui::TestAppContext;
 
+    use super::CAPTURED;
     use crate::command_center::{EventKey, RecentQuery, ongoing, pulse, recent};
     use crate::test_support::test_session;
+    use crate::v1;
 
     #[gpui::test]
     fn the_drawer_board_shows_its_events_and_leaves_none_behind(cx: &mut TestAppContext) {
@@ -443,6 +431,40 @@ mod tests {
                 (*s.center.marks).clone(),
             );
             assert_eq!(after, before);
+        });
+    }
+
+    #[gpui::test]
+    fn a_second_session_reset_leaves_rows_it_did_not_seed_alone(cx: &mut TestAppContext) {
+        let first = test_session(cx, false);
+        first.update(cx, |s, _| {
+            s.apply_initial_view("w2-command-center-drawer").unwrap();
+            assert_eq!(s.center.captured_events.len(), 6);
+        });
+        drop(first);
+
+        let second = test_session(cx, false);
+        second.update(cx, |s, _| {
+            let shadow = s.shadow.clone().expect("test session uses shadow");
+            let unseeded = shadow.record_activity(v1::ActivityEvent {
+                kind: Some(v1::ActivityKind::AgentFailed as i32),
+                severity: Some(v1::ActivitySeverity::Error as i32),
+                audience: Some(v1::ActivityAudience::HostReaders as i32),
+                subject: Some(v1::Ref {
+                    kind: "capture".to_owned(),
+                    id: CAPTURED.to_owned(),
+                    ..Default::default()
+                }),
+                detail: "left by another caller".to_owned(),
+                ..Default::default()
+            });
+            let wanted = unseeded.clone();
+            s.wait_for_events("test", move |snapshot| {
+                snapshot.activity.rows.contains_key(&wanted)
+            });
+
+            s.apply_initial_view("w2-tree").unwrap();
+            assert!(s.snapshot.activity.rows.contains_key(&unseeded));
         });
     }
 }
