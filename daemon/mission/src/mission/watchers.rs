@@ -6,10 +6,13 @@ use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
+use super::agent_state::{refresh_mission, set_agent_state};
+use super::threads::non_empty;
 use super::waves::{enqueue_system_wake, inbox_holds, withdraw_system_wake};
-use super::{bump, mission_of_agent};
+use super::{bump, mission_of_agent, watchers};
 use crate::clock::ts;
 use crate::error::{Rejection, issue, not_found};
+use crate::ledger::{enum_field, revision, target};
 use crate::state::{DaemonState, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -576,6 +579,89 @@ pub fn run_trigger(
     watcher.last_run_at = Some(ts(now));
     tx.put(watcher);
     Ok(())
+}
+
+#[doc(hidden)]
+pub fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decision {
+    let action: v1::WatcherAction = enum_field("action", request.action)?;
+    let entity = non_empty(&target(&request.meta)?.entity_id).map(str::to_owned);
+    let rule = request
+        .rule_ref
+        .as_ref()
+        .map(|r| r.id.as_str())
+        .filter(|id| !id.is_empty());
+    let watcher_id = entity
+        .as_deref()
+        .and_then(|id| {
+            if tx.get::<v1::Watcher>(id).is_some() {
+                Some(id.to_owned())
+            } else {
+                tx.rows::<v1::Watcher>()
+                    .iter()
+                    .find(|(_, watcher)| watcher.root_id == id)
+                    .map(|(wid, _)| wid.clone())
+            }
+        })
+        .or_else(|| {
+            rule.and_then(|rid| {
+                tx.rows::<v1::Watcher>()
+                    .iter()
+                    .find(|(_, watcher)| ref_id(&watcher.rule_ref) == rid)
+                    .map(|(wid, _)| wid.clone())
+            })
+        })
+        .ok_or_else(not_found)?;
+    let mut watcher = tx
+        .get::<v1::Watcher>(&watcher_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let rule_id = ref_id(&watcher.rule_ref);
+    let agent_id = watcher.root_id.clone();
+    let next_state = match action {
+        v1::WatcherAction::Enable => AgentState::Waiting,
+        v1::WatcherAction::Disable | v1::WatcherAction::Remove => AgentState::Stopped,
+    };
+    let (rev, result) = if action == v1::WatcherAction::Remove {
+        tx.remove::<v1::Watcher>(&watcher_id);
+        if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty())
+        {
+            let internal = tx.internal();
+            internal
+                .removed_watcher_missions
+                .insert(watcher_id.clone(), mission_id);
+            internal.removed_watcher_targets.insert(
+                watcher_id.clone(),
+                crate::state::RemovedWatcherTarget {
+                    root_id: agent_id.clone(),
+                    rule_id: rule_id.clone(),
+                    generation: 0,
+                    mission_id: String::new(),
+                },
+            );
+        }
+        let rev = revision(&watcher.r#ref) + 1;
+        tx.emit(v1::event::Change::Invalidated(tx.make_ref(
+            "watchers",
+            &watcher_id,
+            rev,
+        )));
+        (rev, watcher.r#ref)
+    } else {
+        let internal = tx.internal();
+        internal.removed_watcher_missions.remove(&watcher_id);
+        internal.removed_watcher_targets.remove(&watcher_id);
+        watcher.enabled = action == v1::WatcherAction::Enable;
+        let rev = bump(&mut watcher.r#ref);
+        let result = watcher.r#ref.clone();
+        tx.put(watcher);
+        (rev, result)
+    };
+    watchers::on_set_watcher(tx, &watcher_id, action)?;
+    set_agent_state(tx, &agent_id, next_state)?;
+    if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
+        refresh_mission(tx, &mission_id);
+    }
+    Ok(Accepted::completed(rev, result))
 }
 
 #[cfg(test)]

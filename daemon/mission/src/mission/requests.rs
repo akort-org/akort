@@ -1,0 +1,102 @@
+use akort_proto::v1;
+use akort_proto::v1::IssueCode;
+
+use super::blockers;
+use super::browser_grants::{
+    BROWSER_NO_TAB_ATTACHED_CATEGORY, BROWSER_POPUP_TAB_ACTION_PREFIX, grant_popup_tab_for_answer,
+};
+use crate::error::{conflict_with, invalid, issue, not_found};
+use crate::ledger::{enum_field, expect_revision, meta, mission_of_agent, revision};
+use crate::storage::{Accepted, Decision, Tx};
+
+const MODEL_CARD_ANSWER_REASON: &str =
+    "This request asks for a model approval. Approve or deny the model instead of answering it.";
+
+#[doc(hidden)]
+pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decision {
+    let owner_request = tx
+        .get::<v1::OwnerRequest>(&request.request_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if owner_request.resolution.is_some() {
+        let winner = owner_request.r#ref.clone().unwrap_or_default();
+        return Err(conflict_with(IssueCode::RevisionConflict, winner));
+    }
+    // Only approve and deny record the decision dispatch checks; a plain answer would close the card undecided.
+    if matches!(
+        owner_request.body,
+        Some(v1::owner_request::Body::ModelApproval(_))
+    ) {
+        return Err(issue(IssueCode::GateBlocked).with_reason(MODEL_CARD_ANSWER_REASON));
+    }
+    // MCP retries send 0 for a stable digest: it skips only the CAS, never the resolved check above.
+    if meta(&request.meta)?.expected_revision != 0 {
+        expect_revision(&request.meta, revision(&owner_request.r#ref))?;
+    }
+    let answer = request.answer.clone().ok_or_else(invalid)?;
+    let mut action_prompt_label = None;
+    let mut popup_tab_answer_key = None;
+    match (&owner_request.body, &answer.answer) {
+        (Some(v1::owner_request::Body::ActionPrompt(prompt)), _) => {
+            akort_proto::validate_action_prompt_answer(prompt, &answer).map_err(|_| invalid())?;
+            if let Some(v1::request_answer::Answer::OptionKey(key)) = &answer.answer {
+                action_prompt_label = prompt
+                    .actions
+                    .iter()
+                    .find(|action| &action.action_id == key)
+                    .map(|action| action.label.clone())
+                    .or_else(|| Some(key.clone()));
+                if prompt.category == BROWSER_NO_TAB_ATTACHED_CATEGORY
+                    && key.starts_with(BROWSER_POPUP_TAB_ACTION_PREFIX)
+                {
+                    popup_tab_answer_key = Some(key.clone());
+                }
+            }
+        }
+        (
+            Some(v1::owner_request::Body::Decision(decision)),
+            Some(v1::request_answer::Answer::OptionKey(key)),
+        ) => {
+            if !decision
+                .options
+                .iter()
+                .any(|option| &option.option_key == key)
+            {
+                return Err(invalid());
+            }
+        }
+        (_, Some(v1::request_answer::Answer::Approval(raw))) => {
+            let _: v1::ApprovalDecision = enum_field("answer.approval", Some(*raw))?;
+        }
+        (_, Some(_)) => {}
+        (_, None) => return Err(invalid()),
+    }
+    let source = owner_request.source_id.clone();
+    let source_mission_id = owner_request.source_mission_id.clone();
+    if let Some(option_key) = popup_tab_answer_key {
+        let Some(mission_id) = mission_of_agent(tx.state(), &source)
+            .filter(|m| !m.is_empty())
+            .or_else(|| source_mission_id.filter(|m| !m.is_empty()))
+        else {
+            tracing::warn!(source_id = %source, "cannot grant popup tabs: agent mission unknown");
+            return Err(not_found());
+        };
+        grant_popup_tab_for_answer(tx.sql, &mission_id, &source, &option_key)?;
+    }
+    let summary = match (action_prompt_label, &answer.answer) {
+        (Some(label), _) => label,
+        (None, Some(v1::request_answer::Answer::OptionKey(key))) => format!("option {key}"),
+        (None, Some(v1::request_answer::Answer::CustomRef(r))) => format!("{} {}", r.kind, r.id),
+        (None, Some(v1::request_answer::Answer::Approval(raw))) => {
+            format!("approval decision {raw}")
+        }
+        (None, None) => "no answer".to_owned(),
+    };
+    let request_id = &request.request_id;
+    let notice = blockers::Notice {
+        key: format!("request_answer:{request_id}"),
+        text: format!("Your request {request_id} was answered: {summary}."),
+    };
+    let result = blockers::close_request(tx, owner_request, answer, notice)?;
+    Ok(Accepted::completed(revision(&result), result))
+}

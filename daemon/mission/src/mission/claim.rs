@@ -1,0 +1,251 @@
+use akort_proto::v1::IssueCode;
+use rusqlite::{OptionalExtension, params};
+
+use super::envelope::{
+    ClaimRecord, ENVELOPE_CLAIM, ENVELOPE_PRE_RESERVATION, ENVELOPE_SAFE_RESTART,
+    decode_claimed_intent, envelope, hold_undecodable, with_envelope,
+};
+use super::intents::{AgentDispatchAction, ClaimedAgentIntent};
+use super::owner_recovery::{agent_dispatch_held, awaiting_repin};
+use super::settlement::{claim_held, fail_claim, fail_dispatched, finish_claim, requeue_claim};
+use super::{blockers, waves};
+use crate::error::issue;
+use crate::harness::session_store::{
+    DispatchAuthorization, DispatchBlock, DispatchCheck, check_dispatch, revalidate_dispatch,
+    turn_fence,
+};
+use crate::storage::{Tx, blob_payload};
+
+#[doc(hidden)]
+pub enum IntentClaim {
+    Claimed(Box<ClaimedAgentIntent>, DispatchAuthorization),
+    Cold,
+    Blocked(DispatchBlock),
+    /// Settled failed, never re-authorized: its turn or pin has moved.
+    Stale,
+    /// Another drain claimed or settled it first.
+    Gone,
+}
+
+/// Claims one pending intent only if `check_dispatch` authorizes its agent in this same transaction.
+#[doc(hidden)]
+pub fn claim_intent(
+    tx: &mut Tx,
+    intent_key: &str,
+    admission_open: bool,
+) -> Result<IntentClaim, crate::error::Rejection> {
+    let row: Option<(Option<Vec<u8>>, i64)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key],
+            |row| Ok((blob_payload(row, 0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some((payload, generation)) = row else {
+        return Ok(IntentClaim::Gone);
+    };
+    let next_gen = (generation.max(0) as u64) + 1;
+    let Some(payload) = payload else {
+        hold_undecodable(tx, intent_key.to_owned());
+        return Ok(IntentClaim::Gone);
+    };
+    let Ok(mut intent) = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload) else {
+        hold_undecodable(tx, intent_key.to_owned());
+        return Ok(IntentClaim::Gone);
+    };
+    if !admission_open {
+        return Ok(IntentClaim::Blocked(DispatchBlock::ShuttingDown));
+    }
+    // A Stop's cancel runs ahead of the resume fence: Stop itself raised that fence.
+    if let AgentDispatchAction::CancelTurn { attempt } = &intent.dispatch.action {
+        let record = ClaimRecord {
+            session: Some((
+                attempt.key.harness_key.clone(),
+                attempt.key.provider_key.clone(),
+                attempt.key.account_key.clone(),
+            )),
+            session_gen: attempt.session_gen,
+        };
+        let stamped = with_envelope(&payload, ENVELOPE_CLAIM, &record)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET state = 'claimed', claim_generation = ?2, payload = ?3
+                 WHERE intent_key = ?1 AND state = 'pending'",
+                params![intent_key, next_gen as i64, stamped],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let auth = DispatchAuthorization {
+            agent_id: intent.dispatch.agent_id.clone(),
+            key: None,
+            turn_gen: attempt.turn_generation,
+            pin_gen: attempt.pin_generation,
+            session_gen: attempt.session_gen,
+        };
+        return Ok(IntentClaim::Claimed(Box::new(intent), auth));
+    }
+    // Never two runtimes for one agent: nothing new starts on any route while any of its sessions is held.
+    if agent_dispatch_held(tx, &intent.dispatch.agent_id)? {
+        return Ok(IntentClaim::Blocked(DispatchBlock::RecoveryHold));
+    }
+    let restart = matches!(
+        intent.dispatch.action,
+        AgentDispatchAction::RestartAgent { .. }
+    );
+    // A resumed agent whose route could not be admitted has no pin yet: its Send waits for one instead of failing.
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
+        && awaiting_repin(tx, &intent.dispatch.agent_id)
+    {
+        return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+    }
+    let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
+        DispatchCheck::Authorized(auth) => auth,
+        // W0-F1: waking a cold source would resume its old context natively; the restart plan retires it instead.
+        DispatchCheck::Cold(key) if restart => {
+            let Some(handle) = crate::harness::session_store::load(tx.sql, &key)
+                .map_err(|_| issue(IssueCode::Unsupported))?
+            else {
+                return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+            };
+            let turn = turn_fence(tx, &intent.dispatch.agent_id);
+            DispatchAuthorization {
+                agent_id: intent.dispatch.agent_id.clone(),
+                key: Some(key),
+                turn_gen: turn.turn_gen,
+                pin_gen: turn.pin_gen,
+                session_gen: handle.session_gen,
+            }
+        }
+        DispatchCheck::Cold(_) => return Ok(IntentClaim::Cold),
+        DispatchCheck::Blocked(block) => return Ok(IntentClaim::Blocked(block)),
+    };
+    let record = ClaimRecord {
+        session: auth.key.as_ref().map(|key| {
+            (
+                key.harness_key.clone(),
+                key.provider_key.clone(),
+                key.account_key.clone(),
+            )
+        }),
+        session_gen: auth.session_gen,
+    };
+    let stamped = with_envelope(&payload, ENVELOPE_CLAIM, &record)?;
+    let stamped = with_envelope(&stamped, ENVELOPE_PRE_RESERVATION, &next_gen)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = ?2, payload = ?3
+             WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key, next_gen as i64, stamped],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let created_for = intent.dispatch.origin;
+    let owns_turn = envelope::<u64>(&payload, ENVELOPE_SAFE_RESTART) == Some(auth.turn_gen);
+    if !owns_turn && (created_for.turn_gen != auth.turn_gen || created_for.pin_gen != auth.pin_gen)
+    {
+        fail_claim(
+            tx,
+            intent.settlement(),
+            issue(IssueCode::StaleTurn).into_issue(),
+            None,
+        )?;
+        return Ok(IntentClaim::Stale);
+    }
+    intent.dispatch.authorization = Some(auth.clone());
+    Ok(IntentClaim::Claimed(Box::new(intent), auth))
+}
+
+/// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.
+/// `Ok(None)` retires a wake Send with nothing left to deliver.
+#[doc(hidden)]
+pub fn revalidate_for_dispatch(
+    tx: &mut Tx,
+    mut item: Box<ClaimedAgentIntent>,
+    auth: &DispatchAuthorization,
+) -> Result<Result<Option<Box<ClaimedAgentIntent>>, DispatchBlock>, crate::error::Rejection> {
+    let (intent_key, claim_generation) = (
+        item.dispatch.intent_key.clone(),
+        item.dispatch.claim_generation,
+    );
+    if !matches!(item.dispatch.action, AgentDispatchAction::CancelTurn { .. })
+        && agent_dispatch_held(tx, &item.dispatch.agent_id)?
+    {
+        requeue_claim(tx, &intent_key, claim_generation)?;
+        return Ok(Err(DispatchBlock::RecoveryHold));
+    }
+    if matches!(
+        item.dispatch.action,
+        AgentDispatchAction::RestartAgent { .. } | AgentDispatchAction::CancelTurn { .. }
+    ) {
+        // The restart's plan tx re-checks every fence against its durable progress; a cold source is expected here.
+        return Ok(match claim_held(tx, &intent_key, claim_generation)? {
+            true => Ok(Some(item)),
+            false => Err(DispatchBlock::FenceMoved),
+        });
+    }
+    if let Err(block) = revalidate_claim(tx, &intent_key, claim_generation, auth)? {
+        return Ok(Err(block));
+    }
+    if let AgentDispatchAction::Send { payload_text } = &mut item.dispatch.action
+        && !waves::copy_into_send(tx, &intent_key, &item.dispatch.agent_id, payload_text)?
+    {
+        finish_claim(tx, &intent_key, claim_generation, "done")?;
+        waves::continue_after_failure(tx, &item.dispatch.agent_id)?;
+        blockers::capacity_freed(tx, &item.dispatch.agent_id);
+        return Ok(Ok(None));
+    }
+    Ok(Ok(Some(item)))
+}
+
+/// Fails a pending intent whose session's resume the runtime permanently refused at this turn; never retried.
+#[doc(hidden)]
+pub fn refuse_intent(
+    tx: &mut Tx,
+    intent_key: &str,
+    reason: String,
+) -> Result<bool, crate::error::Rejection> {
+    let row: Option<(Vec<u8>, i64)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some((payload, generation)) = row else {
+        return Ok(false);
+    };
+    let next_gen = (generation.max(0) as u64) + 1;
+    let intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = ?2
+             WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key, next_gen as i64],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    fail_dispatched(
+        tx,
+        intent.settlement(),
+        format!("resume refused: {reason}"),
+        None,
+    )
+}
+
+/// Re-checks a claim's authorization right before runtime dispatch; a moved fence requeues it undispatched.
+fn revalidate_claim(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+    auth: &DispatchAuthorization,
+) -> Result<Result<(), DispatchBlock>, crate::error::Rejection> {
+    if !claim_held(tx, intent_key, claim_generation)? {
+        return Ok(Err(DispatchBlock::FenceMoved));
+    }
+    let checked = revalidate_dispatch(tx, auth);
+    if checked.is_err() {
+        requeue_claim(tx, intent_key, claim_generation)?;
+    }
+    Ok(checked)
+}
