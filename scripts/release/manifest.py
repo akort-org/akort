@@ -470,14 +470,18 @@ def cmd_keygen(args: argparse.Namespace) -> None:
     public_raw = private_key.public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
     )
-    payload = {
-        "seed_b64url": b64url_encode(seed),
-        "public_key_b64url": b64url_encode(public_raw),
-    }
-    if args.output_seed:
-        Path(args.output_seed).write_text(payload["seed_b64url"] + "\n", encoding="utf-8")
-        os.chmod(args.output_seed, 0o600)
-    print(json.dumps(payload, indent=2))
+    seed_b64url = b64url_encode(seed)
+    public_b64url = b64url_encode(public_raw)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(args.output_seed, flags, 0o600)
+    except FileExistsError as exc:
+        raise ManifestError(f"seed file already exists: {args.output_seed}") from exc
+    except OSError as exc:
+        raise ManifestError(f"cannot create seed file {args.output_seed}: {exc}") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(seed_b64url + "\n")
+    print(public_b64url)
 
 
 def cmd_dry_run(args: argparse.Namespace) -> None:
@@ -588,7 +592,9 @@ def build_parser() -> argparse.ArgumentParser:
     verify.set_defaults(func=cmd_verify)
 
     keygen = sub.add_parser("keygen", help="generate an Ed25519 release keypair")
-    keygen.add_argument("--output-seed", help="write the base64url seed to this file (0600)")
+    keygen.add_argument(
+        "--output-seed", required=True, help="write the base64url seed to this file (0600)"
+    )
     keygen.set_defaults(func=cmd_keygen)
 
     dry = sub.add_parser("dry-run", help="build, sign, verify and tamper-test a manifest")

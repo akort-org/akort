@@ -39,9 +39,27 @@ env:
   PYTHON_VERSION: "3.12"
 
 jobs:
+  ci-gate:
+    name: Require green CI for this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the newest CI push run on main to be green
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/release/ci_gate.py --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA"
+
   check-versions:
     name: Version gate and release tooling tests
+    needs: ci-gate
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       version: ${{ steps.version.outputs.version }}
       min_schema_version: ${{ steps.version.outputs.min_schema_version }}
@@ -55,7 +73,7 @@ jobs:
       - name: Install release script test dependencies
         run: python3 -m pip install -r scripts/release/requirements.txt
       - name: Check versions agree
-        run: bash scripts/release/check-versions.sh
+        run: bash scripts/release/check-versions.sh --require-release-key
       - name: Release script tests
         run: python3 -m unittest discover -s scripts/release -p "test_*.py" -v
       - name: Resolve release metadata
@@ -68,58 +86,77 @@ jobs:
           echo "min_schema_version=$schema" >> "$GITHUB_OUTPUT"
           echo "Release version $version, min_schema_version $schema"
 
+  signing-mode:
+    name: Read the Apple signing mode
+    needs: ci-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-signing
+    outputs:
+      apple_signing: ${{ steps.mode.outputs.apple_signing }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate AKORT_APPLE_SIGNING
+        id: mode
+        env:
+          AKORT_APPLE_SIGNING: ${{ vars.AKORT_APPLE_SIGNING }}
+        run: |
+          set -euo pipefail
+          mode="$(python3 scripts/release/inventory.py signing-mode --apple-signing="$AKORT_APPLE_SIGNING")"
+          echo "apple_signing=$mode" >> "$GITHUB_OUTPUT"
+          python3 scripts/release/inventory.py notice --apple-signing="$mode" >> "$GITHUB_STEP_SUMMARY"
+
   build-native:
     name: Build ${{ matrix.target }}
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs: check-versions
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      AKORT_SOURCE_SHA: ${{ github.sha }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             rust_target: x86_64-unknown-linux-gnu
-            archive: tar.gz
+            artifact: native-linux-x86_64
           - target: linux-aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             rust_target: aarch64-unknown-linux-gnu
-            archive: tar.gz
+            artifact: native-linux-aarch64
           - target: macos-arm64
-            runner: macos-14
+            runner: macos-15
             rust_target: aarch64-apple-darwin
-            archive: tar.gz
+            artifact: unsigned-macos-arm64
           - target: macos-x86_64
             runner: macos-15-intel
             rust_target: x86_64-apple-darwin
-            archive: tar.gz
-          - target: windows-x86_64
-            runner: windows-latest
-            rust_target: x86_64-pc-windows-msvc
-            archive: zip
+            artifact: unsigned-macos-x86_64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            protobuf-compiler libprotobuf-dev pkg-config \
+            pkg-config \
             libfontconfig1-dev libwayland-dev libx11-dev libxkbcommon-dev \
             libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libvulkan-dev libasound2-dev
-      - name: Install macOS build dependencies
-        if: runner.os == 'macOS'
-        run: |
-          command -v protoc >/dev/null 2>&1 || brew install protobuf
-      - name: Install Windows build dependencies
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          command -v protoc >/dev/null 2>&1 || choco install protoc -y --no-progress
-          protoc --version
+      # Ubuntu 22.04 ships protoc 3.12, which is too old.
+      - name: Install protoc
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: protoc@3.36.2
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -127,63 +164,171 @@ jobs:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.target }}
-      - name: Refuse test-only features in the release build
-        shell: bash
+          key: release-${{ matrix.runner }}-${{ matrix.target }}
+      - name: Refuse test-only features and build release binaries
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: bash scripts/release/build-native.sh "$RUST_TARGET"
+      - name: Package ${{ matrix.target }}
+        env:
+          VERSION: ${{ needs.check-versions.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust_target }}
         run: |
           set -euo pipefail
-          tree="$(cargo tree --locked --target "${{ matrix.rust_target }}" -e no-dev,features -f '{p} [{f}]' \
-            -p akort-daemon -p akort-mcp-bridge -p akort-desktop -p akort-browser-host -p akort-shim)"
-          if [ -z "$tree" ]; then
-            echo "::error::cargo tree printed nothing, so the release features are unchecked" >&2
-            exit 1
-          fi
-          leaked="$(grep -E 'test-support|mesh-test-hooks|dev-insecure-plaintext' <<<"$tree" || [ $? -eq 1 ])"
-          if [ -n "$leaked" ]; then
-            echo "::error::test-only features are enabled in the release build" >&2
-            printf '%s\n' "$leaked" >&2
-            exit 1
-          fi
-      - name: Build release binaries
-        shell: bash
+          name="akort-${VERSION}-${TARGET}"
+          mkdir -p "dist/$name"
+          for bin in akortd akort-mcp-bridge akort-browser-host akort-desktop akort-shim; do
+            cp "target/${RUST_TARGET}/release/$bin" "dist/$name/$bin"
+          done
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - name: Smoke test and size gate
+        env:
+          VERSION: ${{ needs.check-versions.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
-          cargo build --release --locked --target "${{ matrix.rust_target }}" \
-            -p akort-daemon -p akort-mcp-bridge -p akort-desktop -p akort-browser-host -p akort-shim
+          python3 scripts/release/smoke_test.py --archive "dist/akort-${VERSION}-${TARGET}.tar.gz" \
+            --version "$VERSION" --target "$TARGET" --source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/akort-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  # Apart from the build, so third-party build scripts never run beside the Apple secrets.
+  sign-macos:
+    name: Sign ${{ matrix.target }}
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
+    needs:
+      - check-versions
+      - signing-mode
+      - build-native
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    environment: release-signing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-15
+          - target: macos-x86_64
+            runner: macos-15-intel
+    env:
+      VERSION: ${{ needs.check-versions.outputs.version }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: unsigned
+      - name: Unpack the unsigned binaries
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -C dist -xzf "unsigned/akort-${VERSION}-${TARGET}.tar.gz"
+      - name: Sign and notarize
+        env:
+          AKORT_APPLE_SIGNING: ${{ needs.signing-mode.outputs.apple_signing }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/release/sign-macos.sh "dist/akort-${VERSION}-${TARGET}"
       - name: Package ${{ matrix.target }}
+        run: |
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/akort-${VERSION}-${TARGET}.tar.gz" "akort-${VERSION}-${TARGET}"
+      - name: Smoke test and size gate
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 scripts/release/smoke_test.py --archive "dist/akort-${VERSION}-${TARGET}.tar.gz" \
+            --version "$VERSION" --target "$TARGET" --source-sha "$SOURCE_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: dist/akort-*-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  # Never signed, published or self-updating, so no other job needs it.
+  build-windows:
+    name: Build windows-x86_64 (experimental)
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
+    needs: check-versions
+    runs-on: windows-latest
+    timeout-minutes: 180
+    continue-on-error: true
+    env:
+      AKORT_SOURCE_SHA: ${{ github.sha }}
+    defaults:
+      run:
         shell: bash
+    steps:
+      - name: Keep LF line endings for the shell scripts
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Windows build dependencies
+        run: |
+          command -v protoc >/dev/null 2>&1 || choco install protoc -y --no-progress
+          protoc --version
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-windows-x86_64
+      - name: Refuse test-only features and build release binaries
+        run: bash scripts/release/build-native.sh x86_64-pc-windows-msvc
+      - name: Package windows-x86_64
         env:
           VERSION: ${{ needs.check-versions.outputs.version }}
         run: |
           set -euo pipefail
-          target_dir="target/${{ matrix.rust_target }}/release"
-          stage="dist/akort-${VERSION}-${{ matrix.target }}"
+          stage="dist/akort-${VERSION}-windows-x86_64"
           mkdir -p "$stage"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            for bin in akortd.exe akort-mcp-bridge.exe akort-browser-host.exe akort-desktop.exe; do
-              test -f "$target_dir/$bin"
-              cp "$target_dir/$bin" "$stage/$bin"
-            done
-            7z a "dist/akort-${VERSION}-${{ matrix.target }}.zip" "$stage" >/dev/null
-          else
-            for bin in akortd akort-mcp-bridge akort-browser-host akort-desktop akort-shim; do
-              test -f "$target_dir/$bin"
-              cp "$target_dir/$bin" "$stage/$bin"
-            done
-            tar -C dist -czf "dist/akort-${VERSION}-${{ matrix.target }}.${{ matrix.archive }}" "akort-${VERSION}-${{ matrix.target }}"
-          fi
-          ls -l dist
+          for bin in akortd akort-mcp-bridge akort-browser-host akort-desktop; do
+            cp "target/x86_64-pc-windows-msvc/release/$bin.exe" "$stage/$bin.exe"
+          done
+          7z a "$stage.zip" "./$stage" >/dev/null
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: native-${{ matrix.target }}
-          path: dist/akort-*-${{ matrix.target }}.${{ matrix.archive }}
+          name: experimental-windows-x86_64
+          path: dist/akort-*-windows-x86_64.zip
           if-no-files-found: error
           retention-days: 14
+
+  mobile:
+    name: Mobile release builds
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
+    needs: check-versions
+    uses: ./.github/workflows/mobile.yml
+    with:
+      mode: release
+      version: ${{ needs.check-versions.outputs.version }}
+    # Without this, GitHub leaves environment secrets empty inside a called workflow.
+    secrets: inherit
 
   build-oci:
     name: OCI ${{ matrix.image }} (${{ matrix.arch }})
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs: check-versions
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
     strategy:
@@ -238,6 +383,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs: check-versions
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -281,10 +427,15 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'release'
     needs:
       - check-versions
+      - signing-mode
       - build-native
+      - sign-macos
       - build-oci
       - package-browser-extension
+      - mobile
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release-signing
     permissions:
       contents: read
       id-token: write
@@ -302,59 +453,24 @@ jobs:
         run: python3 -m pip install -r scripts/release/requirements.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: "{native-*,oci-*,browser-extension,mobile-*}"
           path: downloaded
       - name: Assemble artifacts
         env:
           VERSION: ${{ needs.check-versions.outputs.version }}
           SOURCE_SHA: ${{ github.sha }}
+          APPLE_SIGNING: ${{ needs.signing-mode.outputs.apple_signing }}
         run: |
           set -euo pipefail
-          mkdir -p artifacts dist
-          find downloaded -type f \( \
-            -name "akort-${VERSION}-*.tar.gz" -o -name "akort-${VERSION}-*.zip" -o -name "*.oci.tar" \
-            -o -name "akort-browser-extension-chrome-mv3-${VERSION}.zip" \
-            -o -name "akort-browser-extension-firefox-${VERSION}.xpi" \) \
-            -exec cp {} artifacts/ \;
-          package_manifest="$(find downloaded/browser-extension -type f -name package-manifest.json | head -n 1)"
-          if [ -z "$package_manifest" ]; then
-            echo "browser extension package-manifest.json is missing from downloaded/browser-extension" >&2
-            exit 1
-          fi
-          cp "$package_manifest" "artifacts/akort-browser-extension-${VERSION}-package-manifest.json"
-          python3 - "$VERSION" "$SOURCE_SHA" <<'PY'
-          import hashlib, json, pathlib, sys
-          version, source_sha = sys.argv[1], sys.argv[2]
-          root = pathlib.Path("artifacts")
-          targets = {}
-          for target in ["linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64", "windows-x86_64"]:
-              ext = "zip" if target == "windows-x86_64" else "tar.gz"
-              name = f"akort-{version}-{target}.{ext}"
-              path = root / name
-              if not path.is_file():
-                  raise SystemExit(f"missing artifact {path}")
-              targets[target] = {
-                  "path": str(path),
-                  "url": f"https://github.com/akort-org/akort/releases/download/v{version}/{name}",
-              }
-          pathlib.Path("targets.json").write_text(json.dumps(targets), encoding="utf-8")
-          package_manifest = root / f"akort-browser-extension-{version}-package-manifest.json"
-          records = json.loads(package_manifest.read_text(encoding="utf-8"))["artifacts"]
-          lines = [f"Akort {version} candidate built from {source_sha}"]
-          for key, name in (
-              ("chrome_mv3_zip", f"akort-browser-extension-chrome-mv3-{version}.zip"),
-              ("firefox_xpi", f"akort-browser-extension-firefox-{version}.xpi"),
-          ):
-              path = root / name
-              if not path.is_file():
-                  raise SystemExit(f"missing browser extension artifact {path}")
-              data = path.read_bytes()
-              digest = hashlib.sha256(data).hexdigest()
-              record = records[key]
-              if record["sha256"] != digest or record["size_bytes"] != len(data):
-                  raise SystemExit(f"{name} does not match package-manifest.json {key}")
-              lines.append(f"{name} sha256={digest}")
-          pathlib.Path("dist/release-changelog.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-          PY
+          mkdir -p dist
+          python3 scripts/release/assemble_candidate.py \
+            --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --apple-signing="$APPLE_SIGNING" \
+            --downloaded downloaded \
+            --output artifacts \
+            --targets-config targets.json \
+            --changelog-file dist/release-changelog.txt
       - name: Build unsigned manifest
         env:
           VERSION: ${{ needs.check-versions.outputs.version }}
@@ -401,6 +517,7 @@ jobs:
         env:
           VERSION: ${{ needs.check-versions.outputs.version }}
           SOURCE_SHA: ${{ github.sha }}
+          APPLE_SIGNING: ${{ needs.signing-mode.outputs.apple_signing }}
         run: |
           set -euo pipefail
           mkdir -p release-candidate/artifacts
@@ -412,8 +529,11 @@ jobs:
             echo "- run_id: \`${GITHUB_RUN_ID}\`"
             echo "- source_sha: \`${SOURCE_SHA}\`"
             echo "- version: \`${VERSION}\`"
+            echo "- Apple signing: \`${APPLE_SIGNING}\`"
             echo "- artifacts.sha256: \`$(sha256sum release-candidate/artifacts.sha256 | cut -d' ' -f1)\`"
             echo "- release-manifest.json: \`$(sha256sum release-candidate/release-manifest.json | cut -d' ' -f1)\`"
+            echo
+            python3 scripts/release/inventory.py notice --apple-signing="$APPLE_SIGNING"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -427,7 +547,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && startsWith(github.ref, 'refs/tags/v')
     needs:
       - check-versions
+      - signing-mode
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     environment: release
     permissions:
       contents: write
@@ -446,69 +568,78 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.check-versions.outputs.version }}
           MIN_SCHEMA: ${{ needs.check-versions.outputs.min_schema_version }}
+          APPLE_SIGNING: ${{ needs.signing-mode.outputs.apple_signing }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           CERTIFIED_SOURCE_SHA: ${{ inputs.certified_source_sha }}
           CERTIFIED_ARTIFACTS_SHA256: ${{ inputs.certified_artifacts_sha256 }}
         run: |
-          set -euo pipefail
-          [[ "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]] || { echo "candidate_run_id must be numeric" >&2; exit 1; }
-          [[ "$CERTIFIED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "certified_source_sha must be 40 lowercase hex chars" >&2; exit 1; }
-          [[ "$CERTIFIED_ARTIFACTS_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "certified_artifacts_sha256 must be 64 lowercase hex chars" >&2; exit 1; }
-          tag="${GITHUB_REF#refs/tags/}"
-          test "$tag" = "v${VERSION}"
-          test "${GITHUB_SHA}" = "${CERTIFIED_SOURCE_SHA}"
-          run_meta="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN_ID}" \
-            --jq '[(.path | split("@")[0]), .head_sha, .status, .conclusion] | @tsv')"
-          expected="$(printf '%s\t%s\t%s\t%s' ".github/workflows/release.yml" "$CERTIFIED_SOURCE_SHA" completed success)"
-          test "$run_meta" = "$expected" || { echo "candidate run metadata mismatch: $run_meta" >&2; exit 1; }
-          gh run download "$CANDIDATE_RUN_ID" --name release-candidate --dir candidate
-          actual_digest="$(sha256sum candidate/artifacts.sha256 | cut -d' ' -f1)"
-          test "$actual_digest" = "$CERTIFIED_ARTIFACTS_SHA256" || { echo "artifacts.sha256 digest mismatch: $actual_digest" >&2; exit 1; }
-          (cd candidate/artifacts && sha256sum -c ../artifacts.sha256)
-          listed="$(sed 's/^[0-9a-f]\{64\}[ *]*//' candidate/artifacts.sha256 | LC_ALL=C sort)"
-          present="$(find candidate/artifacts -mindepth 1 -printf '%P\n' | LC_ALL=C sort)"
-          test "$listed" = "$present" || { echo "candidate/artifacts does not match artifacts.sha256 one-to-one" >&2; exit 1; }
-          for name in \
-            "akort-browser-extension-chrome-mv3-${VERSION}.zip" \
-            "akort-browser-extension-firefox-${VERSION}.xpi" \
-            "akort-browser-extension-${VERSION}-package-manifest.json"; do
-            test -f "candidate/artifacts/${name}"
-            grep -qF "  ${name}" candidate/artifacts.sha256
-          done
-          python3 scripts/release/manifest.py verify \
-            --manifest candidate/release-manifest.json \
+          python3 scripts/release/verify_candidate.py \
+            --repository="$GITHUB_REPOSITORY" \
+            --ref="$GITHUB_REF" \
+            --checkout-sha="$GITHUB_SHA" \
+            --version="$VERSION" \
+            --min-schema-version="$MIN_SCHEMA" \
+            --apple-signing="$APPLE_SIGNING" \
+            --run-id="$CANDIDATE_RUN_ID" \
+            --source-sha="$CERTIFIED_SOURCE_SHA" \
+            --artifacts-sha256="$CERTIFIED_ARTIFACTS_SHA256" \
             --pubkey-from-rust daemon/updater/src/updater/manifest.rs \
-            --verify-files candidate/artifacts \
-            --expect-version "$VERSION" \
-            --expect-source-sha "$CERTIFIED_SOURCE_SHA" \
-            --min-schema-version "$MIN_SCHEMA"
-          python3 - "$VERSION" <<'PY'
-          import hashlib, json, pathlib, re, sys
-          version = sys.argv[1]
-          changelog = json.loads(pathlib.Path("candidate/release-manifest.json").read_text(encoding="utf-8"))["changelog"]
-          for name in (
-              f"akort-browser-extension-chrome-mv3-{version}.zip",
-              f"akort-browser-extension-firefox-{version}.xpi",
-          ):
-              match = re.search(re.escape(name) + r" sha256=([0-9a-f]{64})", changelog)
-              if not match:
-                  raise SystemExit(f"signed changelog does not record {name}")
-              actual = hashlib.sha256(pathlib.Path("candidate/artifacts", name).read_bytes()).hexdigest()
-              if match.group(1) != actual:
-                  raise SystemExit(f"signed changelog digest mismatch for {name}")
-          PY
+            --dir candidate
       - name: Publish candidate artifacts to the tag release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.check-versions.outputs.version }}
+          APPLE_SIGNING: ${{ needs.signing-mode.outputs.apple_signing }}
+        run: bash scripts/release/publish-github.sh candidate
+
+  publish-ios:
+    name: Upload the certified iOS build to TestFlight
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && startsWith(github.ref, 'refs/tags/v') && needs.signing-mode.outputs.apple_signing == 'required'
+    needs:
+      - check-versions
+      - signing-mode
+      - publish-candidate
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: release-signing
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install release script dependencies
+        run: python3 -m pip install -r scripts/release/requirements.txt
+      - name: Verify certified candidate without rebuilding
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.check-versions.outputs.version }}
+          MIN_SCHEMA: ${{ needs.check-versions.outputs.min_schema_version }}
+          APPLE_SIGNING: ${{ needs.signing-mode.outputs.apple_signing }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CERTIFIED_SOURCE_SHA: ${{ inputs.certified_source_sha }}
+          CERTIFIED_ARTIFACTS_SHA256: ${{ inputs.certified_artifacts_sha256 }}
         run: |
-          set -euo pipefail
-          tag="${GITHUB_REF#refs/tags/}"
-          notes="candidate-notes.md"
-          printf 'Certified candidate release for %s\n' "${GITHUB_SHA}" > "$notes"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" candidate/release-manifest.json candidate/artifacts.sha256 candidate/artifacts/* --clobber
-          else
-            gh release create "$tag" candidate/release-manifest.json candidate/artifacts.sha256 candidate/artifacts/* \
-              --title "Akort ${VERSION}" --notes-file "$notes"
-          fi
+          python3 scripts/release/verify_candidate.py \
+            --repository="$GITHUB_REPOSITORY" \
+            --ref="$GITHUB_REF" \
+            --checkout-sha="$GITHUB_SHA" \
+            --version="$VERSION" \
+            --min-schema-version="$MIN_SCHEMA" \
+            --apple-signing="$APPLE_SIGNING" \
+            --run-id="$CANDIDATE_RUN_ID" \
+            --source-sha="$CERTIFIED_SOURCE_SHA" \
+            --artifacts-sha256="$CERTIFIED_ARTIFACTS_SHA256" \
+            --pubkey-from-rust daemon/updater/src/updater/manifest.rs \
+            --dir candidate
+      - name: Upload the verified .ipa
+        env:
+          VERSION: ${{ needs.check-versions.outputs.version }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/release/upload-ios.sh "candidate/artifacts/akort-${VERSION}-ios.ipa"

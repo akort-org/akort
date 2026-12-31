@@ -3,11 +3,13 @@
 # candidate is built. Fail-closed: missing required sources or keys are errors.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+REQUIRE_RELEASE_KEY=0
 
 usage() {
   cat <<'EOF'
-usage: scripts/release/check-versions.sh [--root <repo-root>]
+usage: scripts/release/check-versions.sh [--root <repo-root>] [--require-release-key]
 
 Fail-closed verification that Cargo.toml workspace version,
 apps/mobile-android/app/build.gradle.kts versionName, apps/mobile-ios/Project.yml
@@ -15,6 +17,10 @@ marketing version (MARKETING_VERSION or CFBundleShortVersionString),
 nix/package.nix version and shipped binaries (including akort-browser-host),
 apps/browser-extension/package.json and the other shipped package manifests
 all exist and agree on the exact same version.
+
+When --require-release-key is passed, also verify that
+RELEASE_SIGNING_PUBLIC_KEY_B64URL in daemon/updater/src/updater/manifest.rs
+is a valid base64url 32-byte Ed25519 public key.
 EOF
 }
 
@@ -27,6 +33,10 @@ while [ $# -gt 0 ]; do
       fi
       ROOT="$2"
       shift 2
+      ;;
+    --require-release-key)
+      REQUIRE_RELEASE_KEY=1
+      shift
       ;;
     -h|--help)
       usage
@@ -116,9 +126,17 @@ fi
 # --- iOS Project.yml marketing version --------------------------------------
 PROJECT_YML="apps/mobile-ios/Project.yml"
 if require_file "$PROJECT_YML"; then
-  IOS_VERSION="$(sed -nE 's/^[[:space:]]*(MARKETING_VERSION|CFBundleShortVersionString|INFOPLIST_KEY_CFBundleShortVersionString)[[:space:]]*:[[:space:]]*"?([^"[:space:]]+)"?.*/\2/p' "$ROOT/$PROJECT_YML" | head -n 1)"
+  IOS_VERSION="$(sed -nE 's/^[[:space:]]*(MARKETING_VERSION|CFBundleShortVersionString|INFOPLIST_KEY_CFBundleShortVersionString)[[:space:]]*:[[:space:]]*"?([0-9][^"[:space:]]*)"?.*/\2/p' "$ROOT/$PROJECT_YML" | head -n 1)"
   if [ -z "$IOS_VERSION" ]; then
     fail "$PROJECT_YML: marketing version (MARKETING_VERSION or CFBundleShortVersionString) not found"
+  elif [ -n "$BASELINE" ]; then
+    IOS_EXPECTED="${BASELINE%%[-+]*}"
+    MATCHES+=("$PROJECT_YML marketing version=$IOS_VERSION")
+    if [ "$IOS_VERSION" != "$IOS_EXPECTED" ]; then
+      fail "$PROJECT_YML marketing version has version '$IOS_VERSION' but $BASELINE_SOURCE expects '$IOS_EXPECTED' (from '$BASELINE')"
+    else
+      echo "check-versions: ok $PROJECT_YML marketing version = $IOS_VERSION"
+    fi
   else
     agree "$PROJECT_YML marketing version" "$IOS_VERSION"
   fi
@@ -215,6 +233,42 @@ check_cargo_crate() {
 }
 
 check_cargo_crate "apps/coordination-server/Cargo.toml"
+
+if [ "$REQUIRE_RELEASE_KEY" -eq 1 ]; then
+  MANIFEST_RS="daemon/updater/src/updater/manifest.rs"
+  if require_file "$MANIFEST_RS"; then
+    KEY_ERR="$(python3 - "$SCRIPT_DIR" "$ROOT/$MANIFEST_RS" <<'PY' 2>&1
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import manifest as m
+
+path = Path(sys.argv[2])
+source = path.read_text(encoding="utf-8")
+match = re.search(
+    r'pub\s+const\s+' + m.RUST_PUBKEY_CONST + r'\s*:\s*&str\s*=\s*"([^"]*)"\s*;',
+    source,
+)
+if not match:
+    raise SystemExit(f"{path}: const {m.RUST_PUBKEY_CONST} not found")
+value = match.group(1)
+if not value:
+    raise SystemExit(f"{path}: {m.RUST_PUBKEY_CONST} is empty")
+try:
+    m.b64url_decode_strict(value)
+    m.load_public_key_from_rust(path)
+except m.ManifestError as exc:
+    raise SystemExit(str(exc))
+PY
+    )" && {
+      echo "check-versions: ok $MANIFEST_RS RELEASE_SIGNING_PUBLIC_KEY_B64URL"
+    } || {
+      fail "${KEY_ERR:-$MANIFEST_RS: invalid RELEASE_SIGNING_PUBLIC_KEY_B64URL}"
+    }
+  fi
+fi
 
 if [ "${#FAILURES[@]}" -gt 0 ]; then
   echo "check-versions: FAILED (${#FAILURES[@]} problem(s), baseline ${BASELINE:-unknown} from ${BASELINE_SOURCE:-unknown})" >&2
