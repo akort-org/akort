@@ -2,6 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+mod tokens;
+
+use tokens::{strip_cfg_test, tokenize_rust};
+
 /// Folders of `ui/` whose crate holds more than its `lib.rs`; each crate cut from this one adds its own.
 const CRATES_WITH_CODE: [&str; 10] = [
     "chat",
@@ -50,4 +54,38 @@ pub fn ui_sources() -> Vec<PathBuf> {
     with_code.sort();
     assert_eq!(with_code, CRATES_WITH_CODE, "UI crates that hold code");
     files
+}
+
+/// The code of `root` and of each module it declares outside `#[cfg(test)]`, without comments and test-only items.
+pub fn production_code(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut open = vec![root.to_path_buf()];
+    let mut read = Vec::new();
+    while let Some(path) = open.pop() {
+        let source = std::fs::read_to_string(&path).expect("read module");
+        let code = strip_cfg_test(&tokenize_rust(&source));
+        assert!(
+            !code.windows(3).any(|t| t == ["#", "[", "path"]),
+            "{}: a production module with #[path] is not followed",
+            path.display()
+        );
+        let declared = code.windows(3).filter(|t| t[0] == "mod" && t[2] == ";");
+        open.extend(declared.map(|t| module_file(&path, t[1])));
+        read.push((path, code.concat()));
+    }
+    read
+}
+
+/// The file of `mod name;` as declared in `parent`.
+fn module_file(parent: &Path, name: &str) -> PathBuf {
+    let dir = if parent.ends_with("mod.rs") {
+        parent.with_file_name("")
+    } else {
+        parent.with_extension("")
+    };
+    let files = [
+        dir.join(format!("{name}.rs")),
+        dir.join(name).join("mod.rs"),
+    ];
+    let found = files.into_iter().find(|file| file.is_file());
+    found.unwrap_or_else(|| panic!("{}: no file for `mod {name};`", parent.display()))
 }

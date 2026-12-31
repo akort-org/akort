@@ -1,5 +1,8 @@
 //! How the window divides into the rail, chat, panel and bands.
 
+use std::path::Path;
+
+use crate::ui_sources::production_code;
 use akort_gpui::layout::{
     LayoutMode, LayoutRects, PORTRAIT_SPLIT_MAX, PORTRAIT_SPLIT_MIN, PORTRAIT_TOP_FRACTION, Rect,
     compute_layout, compute_layout_with_split, portrait_fraction_from_pointer_y,
@@ -346,33 +349,30 @@ fn sidebar_collapse_is_reversible() {
 
 #[test]
 fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let views = src.join("views");
-    let mut dirs = vec![views.join("shell"), views.join("home")];
-    let mut files = vec![src.join("../../kit/src/format.rs")];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).expect("read view module") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
+    let files: Vec<_> = [
+        views.join("shell/mod.rs"),
+        views.join("home/mod.rs"),
+        src.join("../../kit/src/format.rs"),
+    ]
+    .iter()
+    .flat_map(|root| production_code(root))
+    .collect();
     for dir in ["shell/models", "shell/regions"] {
         assert!(
-            files.iter().any(|path| path.starts_with(views.join(dir))),
+            files
+                .iter()
+                .any(|(path, _)| path.starts_with(views.join(dir))),
             "no file read under {dir}"
         );
     }
     assert!(
         files.len() >= 10,
-        "expected every shell module, got {files:?}"
+        "expected every shell module, got {}",
+        files.len()
     );
-    for path in files {
-        let full = std::fs::read_to_string(&path).expect("read view source");
-        let prod = full.split("#[cfg(test)]").next().unwrap_or(&full);
+    for (path, code) in files {
         for forbidden in [
             "shadow::atlas",
             "PROJECT_ATLAS",
@@ -387,7 +387,7 @@ fn shell_source_has_no_atlas_beacon_or_shadow_fixtures() {
             "1.24M tok",
         ] {
             assert!(
-                !prod.contains(forbidden),
+                !code.contains(forbidden),
                 "production {} must not contain fixture reference `{forbidden}`",
                 path.display()
             );
