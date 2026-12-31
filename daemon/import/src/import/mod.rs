@@ -697,11 +697,33 @@ fn source_title(row: &ImportRow) -> &str {
     let resolved = row.record.resolved_workspace_root.as_deref();
     let folder = Path::new(resolved.unwrap_or(&row.path)).file_name();
     let name = folder.and_then(|name| name.to_str()).map(str::trim);
-    let is_readable = |name: &&str| name.chars().any(|c| !c.is_whitespace() && !c.is_control());
-    name.filter(is_readable).unwrap_or_else(|| {
-        tracing::warn!(import = %row.id, source, "the imported folder has no readable name; its event names the source");
-        source
-    })
+    name.filter(|name| name.chars().any(is_visible_char))
+        .unwrap_or_else(|| {
+            tracing::warn!(import = %row.id, source, "the imported folder has no readable name; its event names the source");
+            source
+        })
+}
+
+fn is_visible_char(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{e0000}'..='\u{e01ef}'
+        )
 }
 
 fn manifest_ref(row: &ImportRow) -> Option<v1::Ref> {

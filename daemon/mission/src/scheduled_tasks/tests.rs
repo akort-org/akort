@@ -424,3 +424,86 @@ async fn schedule_bound_to_imported_thread_is_host_readers_for_success_and_failu
 
     store.shutdown();
 }
+
+#[tokio::test]
+async fn schedule_saved_at_next_revision_before_flush_keeps_dispatched_revision() {
+    let dir = TempDir::new("sched-rev-before-flush");
+    let store = open_store(&dir);
+
+    let task_id = store
+        .run(|writer| {
+            writer.internal(|tx| {
+                tx.put(v1::Project {
+                    r#ref: Some(tx.make_ref("projects", "proj-rev", 1)),
+                    name: "Atlas".to_owned(),
+                    ..Default::default()
+                });
+                let (mission_id, root_id) =
+                    create_mission_in_tx(tx, "proj-rev", "Revision thread", false);
+                pin_agent(tx, &root_id);
+                let now_ms = tx.now.timestamp_millis();
+                let id = "sched-rev".to_owned();
+                tx.put(v1::ScheduledTask {
+                    id: id.clone(),
+                    project_id: "proj-rev".to_owned(),
+                    bound_mission_id: Some(mission_id),
+                    title: "Revision triage".to_owned(),
+                    prompt: "Check revision".to_owned(),
+                    trigger: Some(interval_trigger()),
+                    enabled: true,
+                    fresh_session: false,
+                    next_run_at_ms: Some(now_ms + 3_600_000),
+                    last_run_status: Some(v1::ScheduledTaskRunStatus::Never as i32),
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                    revision: 1,
+                    ..Default::default()
+                });
+                Ok(id)
+            })
+        })
+        .await
+        .expect("run")
+        .expect("storage")
+        .expect("seed");
+
+    let tid = task_id.clone();
+    store
+        .run(move |writer| {
+            writer.internal(move |tx| {
+                let now_ms = tx.now.timestamp_millis();
+                let fired = fire_task_at_ms(tx, &tid, now_ms, true)?;
+                assert!(fired.is_some());
+                assert_eq!(tx.get::<v1::ScheduledTask>(&tid).expect("task").revision, 2);
+                let _ = decide_upsert(
+                    tx,
+                    &v1::UpsertScheduledTaskRequest {
+                        scheduled_task_id: Some(tid.clone()),
+                        title: Some("Revision triage updated".to_owned()),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(tx.get::<v1::ScheduledTask>(&tid).expect("task").revision, 3);
+                Ok(())
+            })
+        })
+        .await
+        .expect("run")
+        .expect("storage")
+        .expect("fire and save");
+
+    let rows = activity_rows(&store);
+    assert_eq!(rows.len(), 1);
+    let subject = rows[0].subject.as_ref().expect("subject");
+    assert_eq!(subject.kind, "schedule_run");
+    assert_eq!(subject.id, format!("{task_id}#2"));
+    let latest_rev = store
+        .state
+        .read()
+        .get::<v1::ScheduledTask>(&task_id)
+        .expect("task")
+        .revision;
+    assert_eq!(latest_rev, 3);
+
+    store.shutdown();
+}

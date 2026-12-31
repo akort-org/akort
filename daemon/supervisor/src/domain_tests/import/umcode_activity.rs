@@ -371,6 +371,10 @@ async fn a_removal_with_folded_counts_keeps_the_events_of_others_exactly() {
     assert_eq!(old_failure[0].owning_manifest_id, None);
 
     let imported = rig.import(&source, DuplicatePolicy::Skip, &[]).await;
+    let second_source = Source::full("activity-folded-second");
+    let second = rig
+        .import(&second_source, DuplicatePolicy::KeepBoth, &[])
+        .await;
     let mission = imported.mission("r");
     let project = rig.daemon.read(|s| {
         let pr = s.get::<v1::PullRequest>(PR).expect("imported again");
@@ -418,10 +422,21 @@ async fn a_removal_with_folded_counts_keeps_the_events_of_others_exactly() {
     };
     let events = [&before, &after].map(|rows| counted(rows, in_import));
     assert_eq!(events, [52, 0], "events in the scope of the import");
-    let goes =
-        |row: &v1::ActivityEvent| in_import(row) || row.kind() == ActivityKind::ImportCommitted;
+    let goes = |row: &v1::ActivityEvent| {
+        in_import(row)
+            || (row.kind() == ActivityKind::ImportCommitted
+                && row.owning_manifest_id.as_deref() == Some(imported.id.as_str()))
+    };
     let kept: Vec<_> = before.iter().filter(|row| !goes(row)).cloned().collect();
     assert_eq!(after, kept, "the other rows are untouched");
+    let second_rows: Vec<_> = after
+        .iter()
+        .filter(|row| {
+            row.kind() == ActivityKind::ImportCommitted
+                && row.owning_manifest_id.as_deref() == Some(second.id.as_str())
+        })
+        .collect();
+    assert_eq!(second_rows.len(), 1, "the second import's row survives");
     let elsewhere = |row: &v1::ActivityEvent| row.mission_id.as_ref() == Some(&elsewhere);
     assert_eq!(counted(&after, elsewhere), 40);
     assert_eq!(after.first(), old_failure.first());

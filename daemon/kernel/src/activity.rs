@@ -302,8 +302,19 @@ impl Tx<'_> {
         if to == key(&event.from_route) {
             return String::new();
         }
-        let label = self.get::<v1::Harness>(&to).map(|h| h.label.clone());
-        label.filter(|label| !label.is_empty()).unwrap_or(to)
+        if let Some(label) = self
+            .get::<v1::Harness>(&to)
+            .map(|h| h.label.as_str())
+            .filter(|label| !label.is_empty())
+        {
+            return label.to_owned();
+        }
+        tracing::warn!(
+            harness_key = %to,
+            agent_id = %event.agent_id,
+            "the harness a rollover moved to has no catalog label; its key is used"
+        );
+        to
     }
 
     /// The draft of a change this transaction made to the row `id`; `None` when its thread cannot be told.

@@ -125,6 +125,11 @@ fn a_folder_is_named_by_its_own_last_part_or_else_by_its_source() {
         ("/home/parent/ spaced out ", "spaced out"),
         ("/home/parent/   ", "Folder"),
         ("/home/parent/\u{7}\t", "Folder"),
+        ("/home/parent/\u{200b}", "Folder"),
+        ("/home/parent/\u{feff}", "Folder"),
+        ("/home/parent/my\u{200b}app", "my\u{200b}app"),
+        ("/home/parent/\u{feff}app", "\u{feff}app"),
+        ("/home/parent/プロジェクト", "プロジェクト"),
         ("/", "Folder"),
     ] {
         row.path = path.into();
