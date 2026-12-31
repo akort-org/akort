@@ -156,7 +156,9 @@ fn the_walk_entry_budget_is_cumulative_across_directories() {
         }
     }
     let mut budget = MAX_ENTRIES;
-    let (plan, _) = codex::scan(&root, true, &mut budget).expect("soft-cap scan succeeds");
+    let plan = codex::scan(&root, true, &mut budget)
+        .expect("soft-cap scan succeeds")
+        .plan;
     assert_eq!(budget, 0, "cumulative budget stops once exhausted");
     assert!(
         plan.threads
