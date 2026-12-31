@@ -24,6 +24,7 @@ fn ready(frame: v1::ClientFrame) -> Option<v1::ServerFrame> {
         interest_id: request.interest_id,
         generation: request.generation,
         snapshot_cursor: 1,
+        stream_epoch: "epoch-1".into(),
     };
     Some(v1::ServerFrame {
         frame: Some(v1::server_frame::Frame::Ready(ready)),

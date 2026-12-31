@@ -155,6 +155,7 @@ async fn load(store: &AkortStore) {
             interest_id: "routing".into(),
             generation,
             snapshot_cursor: 1,
+            stream_epoch: "epoch-1".into(),
         };
         state.table.on_frame(v1::ServerFrame {
             frame: Some(v1::server_frame::Frame::Ready(ready)),

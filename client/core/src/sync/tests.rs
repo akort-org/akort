@@ -241,6 +241,7 @@ fn loading_at(cut: u64, budget: usize) -> InterestTable {
         interest_id: "A".into(),
         generation: 1,
         snapshot_cursor: cut,
+        stream_epoch: "epoch-1".into(),
     });
     t
 }
@@ -361,6 +362,7 @@ fn advance(t: &mut InterestTable, from: u64, to: u64) {
         interest_id: "A".into(),
         generation,
         snapshot_cursor: from,
+        stream_epoch: "epoch-1".into(),
     };
     assert!(t.on_ready(ready).is_empty(), "a resume loads nothing");
     let actions = t.on_delta(v1::DeltaFrame {

@@ -41,6 +41,7 @@ fn ready(state: &mut State, interest_id: &str, cursor: u64) {
         interest_id: interest_id.into(),
         generation: state.table.generation(interest_id).unwrap(),
         snapshot_cursor: cursor,
+        stream_epoch: "epoch-1".into(),
     };
     frame(state, Frame::Ready(ready));
 }

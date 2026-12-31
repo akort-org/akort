@@ -212,6 +212,7 @@ impl State {
             interest_id: to.interest_id.clone(),
             generation: to.generation,
             snapshot_cursor: resumed.unwrap_or(self.head),
+            stream_epoch: self.epoch.clone(),
         };
         self.send(session, Frame::Ready(ready));
         if let Some(after) = resumed.filter(|_| is_journal) {

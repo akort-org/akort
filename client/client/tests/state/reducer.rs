@@ -36,6 +36,7 @@ fn ready(id: &str, generation: u64, cut: u64) -> v1::ServerFrame {
             interest_id: id.into(),
             generation,
             snapshot_cursor: cut,
+            stream_epoch: "epoch-1".into(),
         })),
     }
 }

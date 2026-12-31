@@ -49,6 +49,7 @@ impl World {
                 interest_id: request.interest_id.clone(),
                 generation: request.generation,
                 snapshot_cursor: replay_from.unwrap_or(head),
+                stream_epoch: self.epoch.clone(),
             })),
         });
         if let Some(after) = replay_from {

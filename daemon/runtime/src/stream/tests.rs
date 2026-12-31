@@ -241,6 +241,36 @@ async fn a_device_without_a_grant_cannot_stream_with_or_without_a_proof() {
 }
 
 #[tokio::test]
+async fn every_ready_names_the_epoch_of_the_store() {
+    let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
+    let daemon = open(&dir, &clock).await;
+    let own = daemon.stream_epoch().to_owned();
+    assert!(!own.is_empty());
+    let head = daemon.head();
+    let subscriptions = [
+        (None, None),
+        (Some(head), Some(own.clone())),
+        (Some(head), Some("another".to_owned())),
+        (Some(head + 1), Some(own.clone())),
+    ];
+    for (nonce, (after_cursor, stream_epoch)) in (1..).zip(subscriptions) {
+        let case = format!("{after_cursor:?} {stream_epoch:?}");
+        let request = v1::SubscribeRequest {
+            after_cursor,
+            stream_epoch,
+            ..subscribe("env-a", 1)
+        };
+        let request = proved(request, nonce, 60_000);
+        let (_tx, mut frames) = open_stream(&daemon, phone(), direct(), request);
+        let first = next(&mut frames).await.expect("stream open");
+        let Some(Frame::Ready(ready)) = first.expect("admitted").frame else {
+            panic!("{case}: Ready comes first");
+        };
+        assert_eq!(ready.stream_epoch, own, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn bridge_actor_stream_is_refused_before_subscribing_or_delivering_events() {
     let (dir, clock) = (TempDir::new(), Arc::new(FakeBootClock::new(T0)));
     let daemon = open(&dir, &clock).await;

@@ -56,6 +56,7 @@ fn ready(interest_id: &str, generation: u64) -> Frame {
         interest_id: interest_id.into(),
         generation,
         snapshot_cursor: CUT,
+        stream_epoch: "epoch-1".into(),
     })
 }
 

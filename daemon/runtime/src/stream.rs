@@ -723,6 +723,7 @@ async fn serve_interest(
             interest_id: interest_id.clone(),
             generation,
             snapshot_cursor: start,
+            stream_epoch: daemon.stream_epoch().to_owned(),
         }))
         .await
     {

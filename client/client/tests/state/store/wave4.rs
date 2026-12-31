@@ -1,4 +1,3 @@
-
 use crate::common::{DEVICE, phase, provider_descriptor, scope, target, until, within};
 use akort_client::shadow::atlas::*;
 use akort_client::{
@@ -516,6 +515,7 @@ impl AkortClient for MockClient {
                                             interest_id: request.interest_id.clone(),
                                             generation: request.generation,
                                             snapshot_cursor: 0,
+                                            stream_epoch: "epoch-1".into(),
                                         },
                                     )),
                                 }))

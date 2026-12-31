@@ -694,6 +694,8 @@ fn sync_events_frames_scope_by_interest_and_generation() {
             "{name}.generation"
         );
     }
+    let ready = message("SubscribeReady");
+    assert_eq!(field(&ready, "stream_epoch").r#type(), Type::String);
     let client = message("ClientFrame");
     assert_eq!(client.oneof_decl.len(), 1);
     assert_eq!(client.field.len(), 3);

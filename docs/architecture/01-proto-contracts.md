@@ -117,7 +117,7 @@ Submit distinct unresolved lead IDs in stable order in bounded chunks, one key p
 | `ClientFrame` | oneof `subscribe:SubscribeRequest`, `ack:AckFrame`, `close:Close`. Close names `interest_id, generation`. |
 | `SubscribeRequest` | `interest_id:string, generation:uint64, target:Target, collection:string, filter:string, after_cursor:uint64?, stream_epoch:id?, read_proof:DeviceReadProof?, gateway_read_proof:DeviceReadProof?` |
 | `ServerFrame` | oneof `ready:SubscribeReady`, `delta:DeltaFrame`, `gap:GapFrame`, `caught_up:CaughtUpFrame` |
-| `SubscribeReady` | `interest_id:string, generation:uint64, snapshot_cursor:uint64` |
+| `SubscribeReady` | `interest_id:string, generation:uint64, snapshot_cursor:uint64, stream_epoch:string` |
 | `DeltaFrame` | `cursor:uint64, interest_id:string, generation:uint64, event:Event` |
 | `GapFrame` | `interest_id:string, generation:uint64, from_cursor:uint64, to_cursor:uint64, reason:string` |
 | `CaughtUpFrame` | `interest_id:string, generation:uint64, cursor:uint64` |
