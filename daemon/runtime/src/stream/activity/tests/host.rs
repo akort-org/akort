@@ -102,6 +102,11 @@ impl Host {
             .await;
     }
 
+    pub(super) fn rows(&self) -> Vec<v1::ActivityEvent> {
+        let rows = |state: &crate::DaemonState| state.tables.activity.values().cloned().collect();
+        self.daemon.read(rows)
+    }
+
     pub(super) async fn remove(&self, ids: Vec<String>) {
         self.write(move |tx| {
             for id in ids {

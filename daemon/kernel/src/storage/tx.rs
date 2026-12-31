@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use super::events::change_identity;
 use super::flush::{flush, persist_snapshot};
 use super::staged::{Flushed, Staged};
+use crate::activity::Journal;
 use crate::error::DaemonError;
 use crate::event_scope::{EventScope, event_scope};
 use crate::provider_catalog::ProviderCatalog;
@@ -107,6 +108,7 @@ pub struct Tx<'a> {
     pub(super) file_lock_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
     pub(super) mesh_effects: Vec<crate::mesh::MeshEffect>,
     pub(super) rollback_hooks: RollbackHooks,
+    pub(crate) journal: Journal,
 }
 
 impl<'a> Tx<'a> {
@@ -239,6 +241,7 @@ impl<'a> Tx<'a> {
                 .entry(key.clone())
                 .or_insert_with(|| previous.as_ref().map(Message::encode_to_vec));
         }
+        self.journal.note(&key, previous.as_ref());
         let undo_key = key.clone();
         self.undo.push(Box::new(move |tables| {
             let table = T::table_mut(tables);
@@ -410,6 +413,7 @@ impl<'a> Tx<'a> {
         let undo = self.undo.len();
         let mesh_effects = self.mesh_effects.len();
         let rollback_hooks = self.rollback_hooks.len();
+        let journal = self.journal.mark();
         let outer_backup = self.internal_backup.take();
         let result = body(self).and_then(|value| {
             self.flush_staged()?;
@@ -439,6 +443,7 @@ impl<'a> Tx<'a> {
                 self.wake_outbox = false;
                 self.writes.clear();
                 self.mesh_effects.truncate(mesh_effects);
+                self.journal.rewind(journal);
                 self.internal_backup = outer_backup;
                 self.flushed.rewind(flushed);
                 self.sql
@@ -503,7 +508,7 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
-    /// Ends the decision: a poisoned tx aborts with its reason and never reaches the S8 interlock.
+    /// Ends the decision: a poisoned tx aborts with its reason and never reaches the S8 interlock or the journal.
     pub(super) fn close<R>(
         mut self,
         decision: Result<R, crate::error::Rejection>,
@@ -515,6 +520,12 @@ impl<'a> Tx<'a> {
             return (self.into_staged(), Err(refusal));
         }
         let decision = decision.and_then(|value| self.check_interlock().map(|()| value));
+        if decision.is_ok() {
+            self.write_journal();
+            if let Some(refusal) = self.refusal() {
+                return (self.into_staged(), Err(refusal));
+            }
+        }
         (self.into_staged(), Ok(decision))
     }
 

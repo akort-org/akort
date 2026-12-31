@@ -198,6 +198,7 @@ impl Writer {
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
             rollback_hooks: RollbackHooks::default(),
+            journal: Default::default(),
         };
         let decision = decide(&mut tx);
         let (mut staged, decision) = tx.close(decision);
@@ -351,6 +352,7 @@ impl Writer {
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
             rollback_hooks: RollbackHooks::default(),
+            journal: Default::default(),
         };
         let decision = decide(&mut tx);
         let (mut staged, decision) = tx.close(decision);
@@ -438,6 +440,7 @@ impl Writer {
             file_lock_before: Default::default(),
             mesh_effects: Vec::new(),
             rollback_hooks: RollbackHooks::default(),
+            journal: Default::default(),
         });
         drop(sql);
         super::commit_check::report(what, found);

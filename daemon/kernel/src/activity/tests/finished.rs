@@ -1,0 +1,119 @@
+//! "Thread finished" needs a noted turn and the final state.
+
+use super::*;
+use crate::state::{AgentHold, AgentMeta, HoldReason, PendingRouteSwitch};
+
+fn settle(tx: &mut Tx) {
+    set_state(tx, "root", AgentState::Waiting);
+    root_meta(tx, |meta| {
+        meta.turn_id = "turn".into();
+        meta.turn_settled = true;
+    });
+}
+
+fn root_meta(tx: &mut Tx, change: impl FnOnce(&mut AgentMeta)) {
+    change(tx.internal().agents.get_mut("root").expect("root"));
+}
+
+#[tokio::test]
+async fn a_thread_is_finished_only_with_a_noted_turn_and_the_final_state() {
+    type Blocker = fn(&mut Tx);
+    let blockers: [(&str, Blocker); 9] = [
+        ("a hold", |tx| {
+            root_meta(tx, |meta| {
+                meta.hold = Some(AgentHold {
+                    reason: HoldReason::Outage {
+                        account: "account".into(),
+                        class: 0,
+                        retry_after_until_ms: None,
+                        resets_at: None,
+                    },
+                    since_ms: 1,
+                });
+            });
+        }),
+        ("a held session", |tx| {
+            root_meta(tx, |meta| {
+                meta.session_holds.insert("slot".into(), 1);
+            });
+        }),
+        ("a parked route", |tx| {
+            root_meta(tx, |meta| {
+                meta.pending_route = Some(PendingRouteSwitch {
+                    route_bytes: Vec::new(),
+                    account_key: None,
+                    context_policy: 0,
+                    requested_generation: 1,
+                    command_id: String::new(),
+                    actor: String::new(),
+                    device_id: String::new(),
+                    target_bytes: Vec::new(),
+                });
+            });
+        }),
+        ("a running child", |tx| {
+            put_agent(tx, "child", "mission", Some("root"), AgentState::Running);
+        }),
+        ("a queued agent", |tx| {
+            put_agent(tx, "child", "mission", Some("root"), AgentState::Queued);
+        }),
+        ("a paused thread", |tx| {
+            let mut mission = tx.get::<v1::Mission>("mission").cloned().expect("mission");
+            mission.pause_phase = Some(v1::PausePhase::Paused as i32);
+            tx.put(mission);
+        }),
+        ("a newer turn", |tx| {
+            root_meta(tx, |meta| meta.turn_id = "newer".into());
+        }),
+        ("an unsettled turn", |tx| {
+            root_meta(tx, |meta| meta.turn_settled = false);
+        }),
+        ("another state", |tx| {
+            set_state(tx, "root", AgentState::NeedsYou)
+        }),
+    ];
+    for (what, block) in blockers {
+        let host = Host::open();
+        host.write(seed_quiet).await;
+        host.write(move |tx| {
+            settle(tx);
+            tx.note_turn_completed("root", "turn");
+            block(tx);
+        })
+        .await;
+        assert_eq!(host.kinds(), [], "{what}");
+    }
+
+    let host = Host::open();
+    host.write(seed_quiet).await;
+    host.write(settle).await;
+    assert_eq!(host.kinds(), [], "no note");
+    host.write(|tx| {
+        let refused = tx.savepoint(|tx| {
+            tx.note_turn_completed("root", "turn");
+            Err::<(), _>(DaemonError::Invalid("refused".into()))
+        });
+        assert!(refused.expect("rolled back").is_err());
+    })
+    .await;
+    assert_eq!(host.kinds(), [], "the note rolled back");
+    host.write(|tx| {
+        put_agent(tx, "child", "mission", Some("root"), AgentState::Waiting);
+        let child = tx.internal().agents.get_mut("child").expect("child");
+        child.turn_id = "turn".into();
+        child.turn_settled = true;
+        tx.note_turn_completed("child", "turn");
+    })
+    .await;
+    assert_eq!(host.kinds(), [], "a child");
+    host.write(|tx| {
+        let kept = tx.savepoint(|tx| {
+            tx.note_turn_completed("root", "turn");
+            Ok::<_, DaemonError>(())
+        });
+        kept.expect("released").expect("kept");
+        tx.note_turn_completed("root", "turn");
+    })
+    .await;
+    assert_eq!(host.kinds(), [ActivityKind::ThreadFinished]);
+}

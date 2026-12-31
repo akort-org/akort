@@ -1,5 +1,6 @@
 //! Daemon kernel: errors, clock, state, SQLite storage and migrations, transcripts, telemetry rows and local IPC.
 
+pub mod activity;
 pub mod clock;
 pub mod error;
 #[doc(hidden)]
