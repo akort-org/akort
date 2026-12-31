@@ -1,12 +1,15 @@
 //! An answer as every surface draws it, and which option the host was sent.
 
-use akort_client::shadow::atlas::{MISSION_LIVE, REQUEST_REFRESH, REQUEST_SNAPSHOTS};
+use akort_client::shadow::atlas::{
+    MISSION_LIVE, MISSION_USAGE, PROJECT_ATLAS, REQUEST_REFRESH, REQUEST_SNAPSHOTS,
+};
 use akort_client::v1;
 use akort_client::v1::request_answer::Answer;
 use akort_gpui::session::{ManagementView, PanelTab};
+use akort_ui_session::command_center::NeedsScope;
 use gpui::{Bounds, Pixels, TestAppContext, point, px};
 
-use super::super::Center;
+use super::super::{Center, prompt};
 use super::drawn::{Badges, Readable, Spot};
 
 /// The icon and gap of the trigger's segment.
@@ -155,26 +158,57 @@ fn the_last_answer_of_the_host_empties_every_surface_in_one_frame() {
     window.close();
 }
 
+/// Ids of the open requests in `scope`, in their order.
+fn open_in(app: &Center, scope: &NeedsScope) -> Vec<String> {
+    app.read(|s| {
+        let requests = s.requests_in(scope).into_iter();
+        requests
+            .map(|request| request.r#ref.as_ref().expect("a ref").id.clone())
+            .collect()
+    })
+}
+
 #[gpui::test]
-fn a_digit_picks_the_option_that_the_shortcut_sends(cx: &mut TestAppContext) {
+fn a_digit_picks_the_option_of_the_chosen_request_in_the_filtered_list(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
-    app.open_inbox_page();
-    app.click_near_left(&format!("inbox-card-{REQUEST_REFRESH}"));
+    // A blocking request of Beacon, older than both of Atlas.
+    app.seed_request(v1::OwnerRequest {
+        source_id: String::new(),
+        source_mission_id: Some(MISSION_USAGE.to_owned()),
+        blocking: true,
+        created_at: Some(Default::default()),
+        ..prompt("beacon", v1::PromptSurface::Banner)
+    });
+    app.open_page();
+    app.click(&format!("home-filter-{PROJECT_ATLAS}"));
+    app.click("cc-seg-needs-you");
+    let all = open_in(&app, &NeedsScope::All);
+    assert_eq!(all, ["beacon", REQUEST_REFRESH, REQUEST_SNAPSHOTS]);
+    let filtered = app.read(|s| s.needs_scope());
+    assert_eq!(filtered, NeedsScope::Project(PROJECT_ATLAS.to_owned()));
+    assert_eq!(app.painted_cards(), [REQUEST_REFRESH, REQUEST_SNAPSHOTS]);
+
     let question = app.read(|s| s.snapshot.requests[REQUEST_REFRESH].clone());
     let Some(v1::owner_request::Body::Decision(decision)) = question.body else {
         panic!("a decision");
     };
     let second = &decision.options[1];
     assert!(!second.recommended && second.option_key == "every-15s");
+    app.click_near_left(&format!("inbox-card-{REQUEST_REFRESH}"));
     app.press("2");
-    assert!(
-        !app.read(|s| s.is_answering(REQUEST_REFRESH)),
+    assert_eq!(
+        app.shadow().dispatch_count("answer_request"),
+        0,
         "only picked"
     );
     app.press("ctrl-enter");
-    assert!(app.read(|s| s.is_answering(REQUEST_REFRESH)));
     let sent = sent_option(&mut app, REQUEST_REFRESH);
     assert_eq!(sent.as_deref(), Some("every-15s"));
+    assert_eq!(app.shadow().dispatch_count("answer_request"), 1);
+    let snapshot = app.read(|s| s.store.snapshot());
+    for id in ["beacon", REQUEST_SNAPSHOTS] {
+        assert_eq!(snapshot.requests[id].resolution, None, "{id}");
+    }
 }
 
 fn width(app: &mut Center, selector: &str) -> Pixels {

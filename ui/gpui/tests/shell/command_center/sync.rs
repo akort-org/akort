@@ -2,6 +2,7 @@
 
 mod answers;
 pub(super) mod drawn;
+mod reveal;
 
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use akort_ui_session::command_center::{
 };
 use gpui::{Context, TestAppContext, point, px};
 
-use super::{Center, put_questions, question, row_ref};
+use super::{Center, question, row_ref};
 
 /// A question of thread `mission`.
 pub(super) fn question_of(id: &str, mission: &str) -> v1::OwnerRequest {
@@ -156,36 +157,6 @@ fn the_tab_lists_one_thread_and_the_page_lists_both(cx: &mut TestAppContext) {
     app.open_inbox_page();
     assert_eq!(app.painted_cards(), ["a1", "a2", "b1", "b2"]);
     assert_eq!(app.read(page_needs_count), 4);
-}
-
-#[gpui::test]
-fn a_reveal_happens_once_over_two_frames(cx: &mut TestAppContext) {
-    let mut app = Center::open_active(cx);
-    app.edit(|next| put_questions(next, 20));
-    app.open_inbox_page();
-    let last = "inbox-card-question-19";
-    let is_in_view = |app: &mut Center| {
-        let view = app.session.update(&mut app.vcx, |_, cx| {
-            akort_gpui::views::needs_you::inbox_scroll(cx).bounds()
-        });
-        let card = app.bounds(last);
-        card.top() >= view.top() && card.bottom() <= view.bottom()
-    };
-    assert!(!is_in_view(&mut app), "it is far below");
-    assert_ne!(app.selected().as_deref(), Some("question-19"));
-
-    app.act(|s, cx| s.open_request("question-19", cx));
-    assert!(is_in_view(&mut app), "it was scrolled there");
-    assert_eq!(app.selected().as_deref(), Some("question-19"));
-    let pending = app.read(|s| s.center.reveal_request.clone());
-    assert_eq!(pending, None, "the first frame used it up");
-
-    app.press("k");
-    assert_eq!(app.selected().as_deref(), Some("question-18"));
-    app.act(|_, cx| cx.notify());
-    app.act(|_, cx| cx.notify());
-    let chosen = app.selected();
-    assert_eq!(chosen.as_deref(), Some("question-18"), "not pulled back");
 }
 
 #[gpui::test]

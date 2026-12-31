@@ -8,10 +8,11 @@ use std::sync::Arc;
 use akort_gpui::components::Tone;
 use akort_gpui::{RootView, theme};
 use gpui::{
-    AppContext as _, Bounds, Context, DevicePixels, Entity, Font, FontId, FontMetrics, FontRun,
-    GlyphId, IntoElement, LineLayout, NoopTextSystem, ParentElement, Pixels, PlatformTextSystem,
-    Render, RenderGlyphParams, Result, Size, Styled, TestAppContext, TestDispatcher,
-    TextRenderingMode, VisualTestContext, Window, div, point, px, size,
+    App, AppContext as _, Bounds, Context, DevicePixels, Entity, Font, FontId, FontMetrics,
+    FontRun, GlyphId, IntoElement, LineLayout, NoopTextSystem, ParentElement, Pixels,
+    PlatformTextSystem, Quad, Render, RenderGlyphParams, Result, ScaledPixels, Size, Styled,
+    TestAppContext, TestDispatcher, TextRenderingMode, VisualTestContext, Window, div, point, px,
+    size,
 };
 use parking_lot::Mutex;
 
@@ -94,35 +95,64 @@ impl PlatformTextSystem for TellingText {
     }
 }
 
-/// The amber count badges of one painted frame.
+/// The amber count badges that can be read in one painted frame.
 pub(in super::super) type Badges = Vec<Bounds<Pixels>>;
 
+/// Only badges that show their whole area and that no opaque area painted later touches.
+/// Not seen: covers that are images, paths, glyphs or see-through; rounded corners count as filled.
 fn badges(window: &Window) -> Badges {
     let scale = window.scale_factor();
     let amber = gpui::solid_background(Tone::Warn.fill().hsla());
-    let quads = window.painted_quads().into_iter();
-    quads
-        .filter(|quad| quad.background == amber)
-        .map(|quad| {
-            let place = |value: gpui::ScaledPixels| px(value.as_f32() / scale);
-            let (origin, area) = (quad.bounds.origin, quad.bounds.size);
-            Bounds::new(
-                point(place(origin.x), place(origin.y)),
-                size(place(area.width), place(area.height)),
-            )
+    // They are listed in the order in which they are drawn.
+    let quads = window.painted_quads();
+    let area = |bounds: Bounds<ScaledPixels>| {
+        bounds.size.width.as_f32().max(0.0) * bounds.size.height.as_f32().max(0.0)
+    };
+    let shown = |quad: &Quad| quad.bounds.intersect(&quad.content_mask.bounds);
+    // A rounded area is painted in pieces: the same bounds, each time with a clip of its own.
+    let mut pieces: Vec<(Bounds<ScaledPixels>, f32, usize)> = Vec::new();
+    for (at, quad) in quads.iter().enumerate() {
+        if quad.background != amber {
+            continue;
+        }
+        let seen = area(shown(quad));
+        match pieces.iter_mut().find(|(b, _, _)| *b == quad.bounds) {
+            Some((_, sum, last)) => (*sum, *last) = (*sum + seen, at),
+            None => pieces.push((quad.bounds, seen, at)),
+        }
+    }
+    let is_free = |bounds: &Bounds<ScaledPixels>, last: usize| {
+        !quads[last + 1..].iter().any(|cover| {
+            let is_opaque = cover.background.as_solid().is_some_and(|c| c.a >= 1.0);
+            is_opaque && !shown(cover).intersect(bounds).is_empty()
         })
-        .collect()
+    };
+    let place = |value: ScaledPixels| px(value.as_f32() / scale);
+    let readable = pieces
+        .iter()
+        .filter(|(bounds, seen, last)| *seen > 0.99 * area(*bounds) && is_free(bounds, *last));
+    let badges = readable.map(|(bounds, _, _)| {
+        Bounds::new(
+            point(place(bounds.origin.x), place(bounds.origin.y)),
+            size(place(bounds.size.width), place(bounds.size.height)),
+        )
+    });
+    badges.collect()
 }
 
-/// Draws the main window and keeps the badges of every frame before the one it is part of.
+type Look = Box<dyn FnMut(&mut Window, &mut App)>;
+
+/// Draws the main window and has a look at each frame just before the next one is drawn.
 struct Witness {
     root: Entity<RootView>,
-    frames: Rc<RefCell<Vec<Badges>>>,
+    look: Rc<RefCell<Option<Look>>>,
 }
 
 impl Render for Witness {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.frames.borrow_mut().push(badges(window));
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(look) = self.look.borrow_mut().as_mut() {
+            look(window, cx);
+        }
         div().size_full().child(self.root.clone())
     }
 }
@@ -131,7 +161,7 @@ impl Render for Witness {
 pub(in super::super) struct Readable {
     pub(in super::super) app: Center,
     cx: TestAppContext,
-    frames: Rc<RefCell<Vec<Badges>>>,
+    look: Rc<RefCell<Option<Look>>>,
     laid_out: Arc<Mutex<Vec<String>>>,
 }
 
@@ -149,13 +179,13 @@ impl Readable {
         // The same session in a window that keeps its frames.
         app.vcx.update(|window, _| window.remove_window());
         app.vcx.run_until_parked();
-        let frames = Rc::new(RefCell::new(Vec::new()));
+        let look = Rc::new(RefCell::new(None));
         let session = app.session.clone();
         let window = cx.open_window(size(px(1512.0), px(960.0)), {
-            let frames = frames.clone();
+            let look = look.clone();
             move |window, cx| Witness {
                 root: cx.new(|cx| RootView::new(session, window, cx)),
-                frames,
+                look,
             }
         });
         app.vcx = VisualTestContext::from_window(window.into(), &cx);
@@ -164,20 +194,48 @@ impl Readable {
         Self {
             app,
             cx,
-            frames,
+            look,
             laid_out,
         }
     }
 
-    /// Every frame painted while `act` ran, and the one on screen after it.
+    /// The badges of the frame before `act`, and of every frame painted because of it.
     pub(in super::super) fn frames_of(&mut self, act: impl FnOnce(&mut Center)) -> Vec<Badges> {
-        self.app.vcx.run_until_parked();
-        self.frames.borrow_mut().clear();
+        self.states_of(|window, _| badges(window), act)
+    }
+
+    /// What `look` finds before `act`, and after every frame that is painted because of it.
+    pub(in super::super) fn states_of<T: 'static>(
+        &mut self,
+        mut look: impl FnMut(&mut Window, &mut App) -> T + 'static,
+        act: impl FnOnce(&mut Center),
+    ) -> Vec<T> {
+        self.settle();
+        let states = Rc::new(RefCell::new(Vec::new()));
+        let seen = states.clone();
+        *self.look.borrow_mut() = Some(Box::new(move |window, cx| {
+            let state = look(window, cx);
+            seen.borrow_mut().push(state);
+        }));
         act(&mut self.app);
-        self.app.vcx.run_until_parked();
-        let mut frames = self.frames.take();
-        frames.push(self.app.vcx.update(|window, _| badges(window)));
-        frames
+        self.settle();
+        let last = self.look.borrow_mut().take();
+        let mut last = last.expect("it was just set");
+        self.app.vcx.update(|window, cx| last(window, cx));
+        drop(last);
+        states.take()
+    }
+
+    /// Paints until no callback waits for a next frame.
+    fn settle(&mut self) {
+        for _ in 0..50 {
+            self.app.vcx.run_until_parked();
+            let update = |window: &mut Window, cx: &mut App| window.simulate_next_frame(cx);
+            if self.app.vcx.update(update) == 0 {
+                return;
+            }
+        }
+        panic!("the window asks for one frame after another");
     }
 
     /// Texts that came new on screen while `act` ran.
@@ -185,7 +243,7 @@ impl Readable {
         self.app.vcx.run_until_parked();
         self.laid_out.lock().clear();
         act(&mut self.app);
-        self.app.vcx.run_until_parked();
+        self.settle();
         std::mem::take(&mut *self.laid_out.lock())
     }
 
@@ -221,4 +279,43 @@ impl Spot {
         assert!(off_by(&nearest) < 0.8, "no number is as wide as {badge:?}");
         nearest
     }
+}
+
+/// Amber areas in a row, square and round, some of which are cut off or covered.
+struct Samples;
+
+impl Render for Samples {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let at = |x: f32, width: f32| {
+            let place = div().absolute().left(px(x)).top(px(10.0));
+            place.w(px(width)).h(px(20.0))
+        };
+        let badge = |x: f32| at(x, 30.0).bg(Tone::Warn.fill().hsla());
+        let cut = |x: f32| at(x, 20.0).overflow_hidden();
+        let dark = gpui::black();
+        div()
+            .size_full()
+            .child(badge(0.0))
+            .child(badge(50.0).rounded_full())
+            .child(cut(100.0).child(badge(0.0).top(px(0.0))))
+            .child(cut(150.0).child(badge(0.0).top(px(0.0)).rounded_full()))
+            // An opaque edge over the right end of each.
+            .child(badge(200.0))
+            .child(badge(250.0).rounded_full())
+            .child(at(225.0, 10.0).bg(dark))
+            .child(at(275.0, 10.0).bg(dark))
+            // A see-through layer over one, and an opaque area below another.
+            .child(badge(300.0).rounded_full())
+            .child(at(300.0, 30.0).bg(dark.opacity(0.4)))
+            .child(at(350.0, 60.0).bg(dark))
+            .child(badge(360.0).rounded_full())
+    }
+}
+
+#[gpui::test]
+fn only_badges_in_the_open_are_read(cx: &mut TestAppContext) {
+    let (_, vcx) = cx.add_window_view(|_, _| Samples);
+    let found = vcx.update(|window, _| badges(window));
+    let lefts: Vec<_> = found.iter().map(|badge| f32::from(badge.left())).collect();
+    assert_eq!(lefts, [0.0, 50.0, 300.0, 360.0]);
 }
