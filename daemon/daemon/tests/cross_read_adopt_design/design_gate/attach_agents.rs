@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Agents that attach a design. Authorization still refuses them all, so these tests call admission and command.
+//! Agents that attach a design, at admission and in the command; `authz/tests/attach_design.rs` covers who is authorized.
 
 use std::sync::atomic::Ordering;
 
+use akort_daemon_authz::authz::CommandAction;
 use akort_daemon_kernel::error::Rejection;
 use akort_daemon_kernel::identity::Actor;
 use akort_daemon_kernel::state::AgentMeta;
+use akort_daemon_runtime::daemon::Command;
 use akort_daemon_runtime::fixture::ids;
 use akort_daemon_workspace::design::gate::{
     AdmittedDesignAttachment, VerifiedDesign, attach_design_command,
@@ -98,6 +100,14 @@ fn assert_denied<T>(result: Result<T, Rejection>, what: &str) {
         panic!("{what} was allowed");
     };
     assert_eq!(code(&refused), Some(IssueCode::PermissionDenied), "{what}");
+}
+
+#[test]
+fn an_attach_is_authorized_by_the_rule_for_agents() {
+    let request = attach_request(LANE, PATH, "");
+    let identity = request.identity(ids::ENV_LOCAL).expect("identity");
+    assert_eq!(identity.target.node_id.as_deref(), Some(LANE));
+    assert_eq!(request.auth_action(&identity), CommandAction::AttachDesign);
 }
 
 #[tokio::test]

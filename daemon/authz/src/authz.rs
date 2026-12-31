@@ -36,7 +36,7 @@ pub use roles::{
 pub use schedule::mission_project;
 use scope::non_empty;
 pub use scope::{
-    canonical_agent_mission, canonical_node_mission, canonical_thread_agent,
+    agent_may_attach, canonical_agent_mission, canonical_node_mission, canonical_thread_agent,
     coordinator_scopes_node, is_direct_child, is_direct_scope_role, is_same_or_descendant,
     is_self_or_direct_child, node_in_subtree, review_slot_holder, spawn_children,
     spawn_placement_allowed,

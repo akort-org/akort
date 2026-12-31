@@ -1,3 +1,4 @@
+mod attach_design;
 mod dispatch;
 mod prs_and_schedules;
 mod reads;

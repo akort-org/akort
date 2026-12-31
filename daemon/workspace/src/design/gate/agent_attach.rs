@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Which agents may attach a design, what a blocked agent does next, and the folders that designs still need.
+//! What an agent blocked by the design gate does next, and the folders that designs still need.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -10,42 +10,11 @@ use rusqlite::{OptionalExtension, params};
 
 use super::native::read_native_binding;
 use super::{sql_failed, sql_revision};
-use crate::authz::{CanonicalRole, canonical_agent_mission, coordinator_scopes_node};
 use crate::error::{Rejection, unsupported};
-use crate::state::DaemonState;
 use crate::storage::Tx;
 
 #[cfg(test)]
 mod tests;
-
-/// Root: any live step of its mission. Sub-coordinator and Lead: their subtree. Implementer: a live step it owns.
-pub fn agent_may_attach(
-    state: &DaemonState,
-    agent_id: &str,
-    mission_id: &str,
-    node: &v1::PlanNode,
-) -> bool {
-    let is_live = state
-        .internal
-        .nodes
-        .get(&node.id)
-        .is_some_and(|meta| meta.mission_id == mission_id && !meta.done);
-    if !is_live || canonical_agent_mission(state, agent_id) != Some(mission_id) {
-        return false;
-    }
-    let role = state
-        .get::<v1::Agent>(agent_id)
-        .and_then(|agent| CanonicalRole::parse(&agent.role_key));
-    match role {
-        Some(CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead) => {
-            coordinator_scopes_node(state, agent_id, mission_id, &node.id)
-        }
-        Some(CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer) => {
-            node.owner == agent_id
-        }
-        _ => false,
-    }
-}
 
 /// The next step for an agent refused with blocker kind `design_gate`; `None` for other kinds.
 pub fn design_gate_hint(blockers: &v1::Ref) -> Option<String> {

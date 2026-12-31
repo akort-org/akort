@@ -167,6 +167,7 @@ pub(super) fn authorize_agent_command(call: &AgentCall<'_>) -> Result<(), Status
         CommandAction::PlanEdit { .. }
         | CommandAction::RunReady { .. }
         | CommandAction::ReviewDelta
+        | CommandAction::AttachDesign
         | CommandAction::PlanCompact { .. }
         | CommandAction::GrantFiles
         | CommandAction::ReleaseFiles { .. }

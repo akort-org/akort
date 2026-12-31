@@ -43,10 +43,11 @@ pub enum BuiltInTool {
     FindingUpdate,
     LaneComplete,
     PrManage,
+    AttachDesign,
 }
 
 impl BuiltInTool {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::StageUpdate,
         Self::TodoUpdate,
         Self::AskParent,
@@ -70,6 +71,7 @@ impl BuiltInTool {
         Self::FindingUpdate,
         Self::LaneComplete,
         Self::PrManage,
+        Self::AttachDesign,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -97,6 +99,7 @@ impl BuiltInTool {
             Self::FindingUpdate => "finding_update",
             Self::LaneComplete => "lane_complete",
             Self::PrManage => "pr_manage",
+            Self::AttachDesign => "attach_design",
         }
     }
 }

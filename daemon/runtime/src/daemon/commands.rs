@@ -205,7 +205,7 @@ commands! {
             ..Default::default()
         }),
     }, admit crate::design::gate::admit_adopt_agent => crate::design::gate::adopt_agent_command;
-    AttachDesignRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("AttachDesignRequest"), redact source, validate admit::attach_design, admit crate::design::gate::admit_attach_design => crate::design::gate::attach_design_command;
+    AttachDesignRequest => requires_admission, auth |_r, _id| CommandAction::AttachDesign, redact source, validate admit::attach_design, admit crate::design::gate::admit_attach_design => crate::design::gate::attach_design_command;
     ApproveDesignRequest => crate::design::gate::approve_design_command, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
     ReviseDesignRequest => crate::design::gate::revise_design_command, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), redact feedback, validate admit::revise_design;
     WaiveDesignGateRequest => crate::design::gate::waive_design_gate_command, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), redact reason, validate admit::waive_design_gate;

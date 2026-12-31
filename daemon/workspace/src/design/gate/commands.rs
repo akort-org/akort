@@ -6,7 +6,7 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
 
-use super::agent_attach::agent_may_attach;
+use super::agent_may_attach;
 use super::decide::{decide_rev, waive_design_gate};
 use super::folders::FolderView;
 use super::native::{NativeBindingMeta, Runner, write_native_binding};
