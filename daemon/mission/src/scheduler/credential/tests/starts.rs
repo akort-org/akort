@@ -215,6 +215,25 @@ fn a_delegated_parent_cannot_resume_past_the_hold() {
     });
 }
 
+/// An open restart would make the handoff gate refuse the account that could take the agent over.
+#[test]
+fn a_restart_command_is_refused_while_the_agent_is_held() {
+    for before in [AgentState::Stopped, AgentState::NeedsYou] {
+        held(before, Some(credential()), |tx| {
+            free_account(tx);
+            let request = v1::RestartAgentRequest {
+                meta: command(),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            };
+            names_the_account(crate::mission::restart_agent(tx, &request).err());
+            assert!(!crate::handoff::restart_open(tx, AGENT).expect("outbox"));
+            assert_eq!(hold(tx), Some(credential()));
+            assert_eq!(state(tx), Some(before));
+            assert_eq!(tx.get::<v1::Pin>(AGENT), None);
+        });
+    }
+}
+
 #[test]
 fn a_refused_resume_of_a_stopped_agent_changes_nothing() {
     let now = Utc.timestamp_opt(0, 0).unwrap();

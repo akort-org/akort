@@ -204,7 +204,7 @@ fn create_mission_with_workspaces(
         target_folders,
         ..Default::default()
     };
-    let result = mission.r#ref.clone();
+    let mut result = mission.r#ref.clone();
     // Insert the mission before its child agent and transcript so event_scope resolves project_id on them.
     tx.put(mission);
     let thread_id = format!("thread-{root_id}");
@@ -236,8 +236,11 @@ fn create_mission_with_workspaces(
     } else if !auto_pin::pin_best_route(tx, &root_id, None, None)? {
         tracing::warn!(agent_id = %root_id, "mission created without a route pin; its first Send looks again");
     }
-    person_work::stamp(tx, &mission_id)?;
-    Ok(Accepted::completed(1, result))
+    let stamped = person_work::stamp(tx, &mission_id)?;
+    if let (Some(rev), Some(result)) = (stamped, &mut result) {
+        result.revision = rev;
+    }
+    Ok(Accepted::completed(stamped.unwrap_or(1), result))
 }
 
 #[doc(hidden)]

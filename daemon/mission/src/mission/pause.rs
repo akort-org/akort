@@ -77,8 +77,8 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
         _ => return Err(issue(IssueCode::GateBlocked)),
     };
     mission.pause_phase = Some(next as i32);
-    let rev = bump(&mut mission.r#ref);
-    let result = mission.r#ref.clone();
+    let mut rev = bump(&mut mission.r#ref);
+    let mut result = mission.r#ref.clone();
     tx.put(mission);
     if let Some(owner) = tx.internal().missions.get_mut(&mission_id) {
         let owner_epoch = owner.owner_epoch;
@@ -102,8 +102,11 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
             false => waves::on_parent_resumed(tx, &agent_id)?,
         }
     }
-    if !pause {
-        person_work::stamp(tx, &mission_id)?;
+    if !pause && let Some(stamped) = person_work::stamp(tx, &mission_id)? {
+        rev = stamped;
+        if let Some(result) = &mut result {
+            result.revision = stamped;
+        }
     }
     if next == v1::PausePhase::PausePending {
         Ok(Accepted::intent(rev, result))

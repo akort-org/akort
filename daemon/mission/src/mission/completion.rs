@@ -23,7 +23,7 @@ pub enum Cause {
 pub enum DeliveryEnd {
     /// The Send was refused or provably never ran.
     Refused { reason: String },
-    /// The agent's turn or pin had moved on before the Send started.
+    /// The agent's turn or pin had moved on before the Send or restart started.
     Stale,
     /// A wake whose notices no longer applied.
     NothingToSay,
@@ -64,9 +64,10 @@ pub fn finish(
     Ok(Some(rev))
 }
 
-/// Brings an ended agent back for new work. No effect yet; lane N1 fills it.
-pub fn reopen(_tx: &mut Tx, _agent_id: &str, _cause: Cause) -> Result<(), Rejection> {
-    Ok(())
+/// Brings an ended agent back for new work. `false` when a `System` cause leaves a `Failed` agent ended: the caller
+/// may leave it a notice but must not start it. No effect yet; lane N1 fills it.
+pub fn reopen(_tx: &mut Tx, _agent_id: &str, _cause: Cause) -> Result<bool, Rejection> {
+    Ok(true)
 }
 
 /// Decides what follows a settled turn, after its attempt is cleared. No effect yet; lane N1 fills it.
@@ -74,10 +75,12 @@ pub fn on_attempt_settled(_tx: &mut Tx, _agent_id: &str, _end: TurnEnd) -> Resul
     Ok(())
 }
 
-/// Decides what follows a Send or restart that ended without a turn. No effect yet; lane N1 fills it.
+/// Decides what follows a Send or restart that ended without a turn; `intent_key` tells a system wake from a
+/// message. No effect yet; lane N1 fills it.
 pub fn on_delivery_ended(
     _tx: &mut Tx,
     _agent_id: &str,
+    _intent_key: &str,
     _outcome: DeliveryEnd,
 ) -> Result<(), Rejection> {
     Ok(())

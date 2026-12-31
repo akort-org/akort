@@ -234,7 +234,12 @@ pub fn revalidate_for_dispatch(
         finish_claim(tx, &intent_key, claim_generation, "done")?;
         waves::continue_after_failure(tx, &item.dispatch.agent_id)?;
         blockers::capacity_freed(tx, &item.dispatch.agent_id);
-        completion::on_delivery_ended(tx, &item.dispatch.agent_id, DeliveryEnd::NothingToSay)?;
+        completion::on_delivery_ended(
+            tx,
+            &item.dispatch.agent_id,
+            &intent_key,
+            DeliveryEnd::NothingToSay,
+        )?;
         return Ok(Ok(None));
     }
     Ok(Ok(Some(item)))

@@ -158,11 +158,20 @@ fn only_an_intent_that_starts_a_turn_waits_for_the_folder() {
                     )
                     .expect("outbox row");
                 let claim = claim_through(tx, "i1", true, |_, _| Ok(gate.clone()))?;
-                Ok(matches!(claim, IntentClaim::Claimed(..)))
+                let sql = "SELECT state FROM outbox WHERE intent_key = 'i1'";
+                let row: String = tx.sql.query_row(sql, [], |row| row.get(0)).expect("row");
+                Ok(match claim {
+                    IntentClaim::Claimed(..) => (true, row),
+                    IntentClaim::Blocked(DispatchBlock::FenceMoved) => (false, row),
+                    _ => panic!("{name} {gate:?}: neither claimed nor kept waiting"),
+                })
             })
             .expect("ledger")
             .expect("claim");
-            let expected = !waits || gate == ClaimGate::Ready;
+            let expected = match !waits || gate == ClaimGate::Ready {
+                true => (true, "claimed".to_owned()),
+                false => (false, "pending".to_owned()),
+            };
             assert_eq!(claimed, expected, "{name} {gate:?}");
         }
     }

@@ -197,7 +197,7 @@ pub fn settle_dispatched(
     {
         close_send(tx, &s.intent_key, true, "stale")?;
         waves::continue_after_failure(tx, &s.agent_id)?;
-        completion::on_delivery_ended(tx, &s.agent_id, DeliveryEnd::Stale)?;
+        completion::on_delivery_ended(tx, &s.agent_id, &s.intent_key, DeliveryEnd::Stale)?;
         return Ok(Dispatched::Settled);
     }
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
@@ -260,10 +260,12 @@ pub(super) fn fail_claim(
         return Ok(false);
     }
     let agent_id = s.agent_id.clone();
-    // Only a Send ends here: a Steer gives its draft back, and `fail_restart` reports a restart's end.
-    let ended = s.started_turn.is_some().then(|| match failure.code {
-        Some(code) if code == IssueCode::StaleTurn as i32 => DeliveryEnd::Stale,
-        _ => DeliveryEnd::Refused {
+    // A Steer gives its draft back. A restart ends here only when stale; `fail_restart` reports every other end of one.
+    let stale = failure.code == Some(IssueCode::StaleTurn as i32);
+    let reported = s.started_turn.is_some() || (stale && s.restart_turn.is_some());
+    let ended = reported.then(|| match stale {
+        true => DeliveryEnd::Stale,
+        false => DeliveryEnd::Refused {
             reason: delivery::undelivered_reason(&failure, shown).to_owned(),
         },
     });
@@ -315,7 +317,7 @@ pub(super) fn fail_claim(
     }
     blockers::capacity_freed(tx, &agent_id);
     if let Some(ended) = ended {
-        completion::on_delivery_ended(tx, &agent_id, ended)?;
+        completion::on_delivery_ended(tx, &agent_id, &s.intent_key, ended)?;
     }
     Ok(true)
 }

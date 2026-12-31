@@ -90,6 +90,7 @@ pub fn fail_restart(
         rotation::abandon_in_tx(tx, &agent_id, rotation.rotation_gen);
     }
     crate::restart_keys::release_attempt_in_tx(tx, &agent_id, &s.intent_key);
+    let intent_key = s.intent_key.clone();
     if !fail_dispatched(tx, s, reason.clone(), None)? {
         return Ok(RestartEnd::Moved);
     }
@@ -108,7 +109,12 @@ pub fn fail_restart(
         }
         Err(rejection) => return Err(rejection),
     }
-    completion::on_delivery_ended(tx, &agent_id, DeliveryEnd::RestartFailed { reason })?;
+    completion::on_delivery_ended(
+        tx,
+        &agent_id,
+        &intent_key,
+        DeliveryEnd::RestartFailed { reason },
+    )?;
     Ok(RestartEnd::Failed)
 }
 

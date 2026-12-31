@@ -204,7 +204,7 @@ fn outbox_open(tx: &Tx, agent_id: &str, kinds: &[&str]) -> Result<bool, Rejectio
 }
 
 /// True while a Send, Steer or Restart for the agent is not done, written or staged; a restart would close it unexecuted.
-fn queued_work(tx: &Tx, agent_id: &str) -> Result<bool, Rejection> {
+pub(crate) fn queued_work(tx: &Tx, agent_id: &str) -> Result<bool, Rejection> {
     use crate::mission::{OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_SEND, OUTBOX_KIND_STEER};
     outbox_open(
         tx,

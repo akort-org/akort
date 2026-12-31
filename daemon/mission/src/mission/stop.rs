@@ -6,6 +6,7 @@ use super::close_sends::close_unsettled_sends;
 use super::completion;
 use super::intents::{CancelOutboxPayload, cancel_intent_key};
 use super::owner_recovery::drop_owner_recovery;
+use super::person_work;
 use crate::error::{invalid, issue, not_found};
 use crate::ledger::{bump, descendants, mission_of_agent, revision};
 use crate::outbox::OUTBOX_KIND_CANCEL_TURN;
@@ -77,6 +78,9 @@ pub fn stop_agent(tx: &mut Tx, request: &v1::StopAgentRequest) -> Decision {
     if !request.turn_id.is_empty() && !current_turn.is_empty() && request.turn_id != current_turn {
         return Err(issue(IssueCode::StaleTurn));
     }
+    if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
+        person_work::fence_stop(tx, &mission_id, &request.meta)?;
+    }
     stop_one(tx, &agent_id)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
         refresh_mission(tx, &mission_id);
@@ -93,6 +97,9 @@ pub fn stop_subtree(tx: &mut Tx, request: &v1::StopSubtreeRequest) -> Decision {
     let scope = request.scope_ref.clone().ok_or_else(invalid)?;
     if tx.get::<v1::Agent>(&scope.id).is_none() {
         return Err(not_found());
+    }
+    if let Some(mission_id) = mission_of_agent(tx.state(), &scope.id) {
+        person_work::fence_stop(tx, &mission_id, &request.meta)?;
     }
     let members = descendants(tx.state(), &scope.id);
     let mut stopped = 0u64;
@@ -115,6 +122,7 @@ pub fn stop_all(tx: &mut Tx, request: &v1::StopAllRequest) -> Decision {
     {
         return Err(invalid());
     }
+    person_work::fence_stop(tx, &scope.id, &request.meta)?;
     let members: Vec<String> = tx
         .internal_ref()
         .agents

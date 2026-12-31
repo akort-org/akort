@@ -78,6 +78,14 @@ pub(crate) fn nobody_admits(tx: &Tx, account: &str) -> Rejection {
     ))
 }
 
+/// The refusal of `RestartAgent` while the agent is held.
+pub(crate) fn restart_refused(tx: &Tx, account: &str) -> Rejection {
+    let label = account_label(tx, account);
+    issue(IssueCode::GateBlocked).with_reason(&format!(
+        "The provider rejected the login of account {label}. Resume the agent to run it on another account, or sign in to {label} again; then restart it."
+    ))
+}
+
 /// Ends a credential or outage hold, in the transaction that made the agent's Send runnable. A `SettleFailed` hold
 /// and a held session stay; an agent that ended or is stopping keeps its state.
 pub fn leave_hold(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {

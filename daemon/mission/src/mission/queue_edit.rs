@@ -90,6 +90,7 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
     if item.claim_id.is_some() {
         return Err(issue(IssueCode::StaleTurn));
     }
+    let was_held = item.held;
     match request.edit.as_ref().ok_or_else(invalid)? {
         Edit::ReplaceMessageRef(message) => {
             queueing::send_meta(tx, &request.item_id)?;
@@ -161,7 +162,10 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
             result = updated.r#ref.clone();
         }
     }
-    if unheld && let Some(mission_id) = stored_target.mission_id.as_deref() {
+    if unheld
+        && was_held
+        && let Some(mission_id) = stored_target.mission_id.as_deref()
+    {
         person_work::stamp(tx, mission_id)?;
     }
     Ok(Accepted::completed(rev, result))

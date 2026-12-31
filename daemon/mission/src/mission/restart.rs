@@ -14,6 +14,7 @@ use crate::clock::ts;
 use crate::error::{issue, not_found};
 use crate::ledger::{enum_field, mission_of_agent, pause_phase};
 use crate::outbox::OUTBOX_KIND_RESTART_AGENT;
+use crate::scheduler::credential;
 use crate::storage::{Accepted, Decision, Tx};
 
 #[doc(hidden)]
@@ -22,6 +23,10 @@ pub fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision
     // Unknown agent wins over a bad policy, as before the restart_in_tx split.
     tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
     let policy: v1::ContextPolicy = enum_field("context_policy", request.context_policy)?;
+    // An open restart would close the handoff gate to the account change that ends the hold.
+    if let Some(account) = credential::held_account(tx, &agent_id) {
+        return Err(credential::restart_refused(tx, account));
+    }
     let mission_id = mission_of_agent(tx.state(), &agent_id);
     let accepted = restart_in_tx(
         tx,
@@ -68,7 +73,10 @@ pub(crate) fn restart_seeded_in_tx(
     {
         return Err(issue(IssueCode::GateBlocked));
     }
-    completion::reopen(tx, &agent_id, cause)?;
+    if !completion::reopen(tx, &agent_id, cause)? {
+        return Err(issue(IssueCode::GateBlocked)
+            .with_reason("The agent has failed. Send it a message to start it again."));
+    }
     close_unsettled_sends(tx, &agent_id, "restart")?;
     repin_after_stop(tx, &agent_id)?;
     let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
