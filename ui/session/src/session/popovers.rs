@@ -83,6 +83,7 @@ impl DesktopSession {
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.reset_palette_search_state();
+        self.center.drawer_open = false;
         self.import_modal_open = true;
         self.refresh_imports(cx);
         cx.notify();

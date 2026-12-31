@@ -95,7 +95,14 @@ impl DesktopSession {
                 self.answer_request(request_id, answer, cx);
                 return;
             }
-            Some(Behavior::NavigateRoute(route)) => self.navigate_action_prompt_route(route, cx),
+            Some(Behavior::NavigateRoute(route)) => {
+                if parse_action_prompt_route(route) == Some(ActionPromptRouteTarget::NeedsYou) {
+                    self.open_request(request_id, cx);
+                    true
+                } else {
+                    self.navigate_action_prompt_route(route, cx)
+                }
+            }
             Some(Behavior::OpenDocUrl(url)) => self.open_action_prompt_doc_url(url, cx),
             None | Some(Behavior::Resolve(false)) => {
                 tracing::warn!(

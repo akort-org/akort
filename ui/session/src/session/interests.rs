@@ -114,10 +114,22 @@ pub async fn sync_mission_interests(
     Ok(())
 }
 
+pub(super) fn open_activity_interest(store: &AkortStore) {
+    use akort_client::{Collection, InterestSpec};
+    store.open_interest(InterestSpec {
+        interest_id: "activity".to_owned(),
+        collection: Collection::Activity,
+        target: v1::Target::default(),
+        filter: String::new(),
+        page_size: 0,
+    });
+}
+
 /// Starts the store and opens the main window's interests in dependency order: environment, the
 /// mission tree, then the Coordinator queue and transcript. Returns the active mission ID (empty when none).
 pub async fn bootstrap_store(store: &AkortStore) -> Result<String, akort_client::ClientError> {
     store.open_environment_interest();
+    open_activity_interest(store);
     store.start();
     let snapshot = store.wait_for(settled).await?;
     let Some(mission) = snapshot

@@ -33,9 +33,8 @@ fn not_started_title(count: u64) -> String {
 }
 
 impl DesktopSession {
-    pub fn stop_all_agents(&mut self, cx: &mut Context<Self>) {
-        let mission_id = self.active_mission_id.clone();
-        let rpc = self.store.stop_all(&mission_id);
+    pub fn stop_mission(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.stop_all(mission_id);
         self.run_receipt_with_toast(
             "stop all",
             rpc,
@@ -45,9 +44,13 @@ impl DesktopSession {
         );
     }
 
-    pub fn resume_active_tree(&mut self, cx: &mut Context<Self>) {
-        let mission_id = self.active_mission_id.clone();
-        let rpc = self.store.resume_tree(&mission_id);
+    pub fn pause_thread(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.pause_tree(mission_id);
+        self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn resume_thread(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.resume_tree(mission_id);
         self.run_receipt_with_toast(
             "resume thread",
             rpc,
@@ -55,6 +58,16 @@ impl DesktopSession {
             cx,
             |_, _, _| {},
         );
+    }
+
+    pub fn stop_all_agents(&mut self, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        self.stop_mission(&mission_id, cx);
+    }
+
+    pub fn resume_active_tree(&mut self, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        self.resume_thread(&mission_id, cx);
     }
 
     pub fn run_ready_lanes(&mut self, node_ids: Vec<String>, cx: &mut Context<Self>) {
@@ -219,12 +232,11 @@ impl DesktopSession {
 
     pub fn pause_or_resume_tree(&mut self, cx: &mut Context<Self>) {
         let mission = self.active_mission_id.clone();
-        let rpc = if self.is_paused() {
-            self.store.resume_tree(&mission)
+        if self.is_paused() {
+            self.resume_thread(&mission, cx);
         } else {
-            self.store.pause_tree(&mission)
-        };
-        self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
+            self.pause_thread(&mission, cx);
+        }
     }
 
     pub fn triage_follow_up(
