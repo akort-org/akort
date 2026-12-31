@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
@@ -300,13 +299,10 @@ pub(super) fn render_manifest_detail(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let manifest = &session.proven_manifest(manifest);
     let manifest_ref = manifest.r#ref.clone().unwrap_or_default();
     let manifest_id = manifest_ref.id.clone();
     let items = session.import_items(&manifest_id);
-    let mut actions = available_import_actions(manifest, &items);
-    // The revision a removal needs comes with the next whole list.
-    actions.can_remove &= matches!(manifest, Cow::Borrowed(_));
+    let actions = available_import_actions(manifest, &items);
     let (status_label, status_bg, status_fg) = import_status_presentation(manifest.status);
     let source_ref = manifest.source_ref.clone().unwrap_or_default();
     let counts = summarize_import_preview(manifest, &items);

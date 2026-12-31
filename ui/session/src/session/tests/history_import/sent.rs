@@ -20,24 +20,6 @@ pub(super) fn lost_after() -> Loss {
     }
 }
 
-/// The link breaks with the commit's answer, so calling the replacement off tells nothing either.
-pub(super) fn lose_outcome(setup: &Setup, is_made: bool) {
-    let loss = Loss {
-        is_done: is_made,
-        breaks_link: true,
-        ..Default::default()
-    };
-    setup.lose("commit *", loss);
-}
-
-/// Ends that run; the link is back, and nobody knows what became of the commit.
-pub(super) fn end_without_outcome(setup: &Setup, cx: &mut TestAppContext) {
-    setup.finish(cx);
-    setup.reconnect(cx);
-    setup.finish(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-}
-
 /// Starts a restage of the staged Codex import to one of its items.
 pub(super) fn start_restage(setup: &Setup, cx: &mut TestAppContext) {
     let path = setup.read_import(CODEX)[0].source_path.clone();
@@ -105,58 +87,51 @@ pub(super) fn assert_finished(setup: &Setup, cx: &TestAppContext, new: &str) {
 }
 
 #[gpui::test]
-fn a_lost_commit_answer_is_made_up_for_when_the_row_comes_later(cx: &mut TestAppContext) {
-    let setup = Setup::open(cx);
-    lose_outcome(&setup, true);
-    let release_cancel = setup.hold(&format!("cancel {CODEX}"));
-    start_restage(&setup, cx);
-    end_without_outcome(&setup, cx);
-    let new = sent_manifest(&setup);
-    assert_ne!(new, CODEX);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
-    setup.session.read_with(cx, |s, _| {
-        let source = s.history_import.source(CODEX).expect("a source");
-        assert_eq!(source.sent_manifest.as_deref(), Some(new.as_str()));
-        assert_eq!(source.committed_manifest, None);
-    });
-    assert_eq!(failures(&setup, cx)[0].action, retry_codex(&setup, cx));
+fn a_lost_commit_answer_is_made_up_for_in_both_orders(cx: &mut TestAppContext) {
+    for is_row_first in [true, false] {
+        let setup = Setup::open(cx);
+        let (lose, held) = oneshot::channel();
+        let loss = Loss {
+            held: Some(held),
+            ..lost_after()
+        };
+        setup.lose("commit *", loss);
+        let release_cancel = setup.hold(&format!("cancel {CODEX}"));
+        start_restage(&setup, cx);
+        setup.settle(cx);
+        let new = sent_manifest(&setup);
+        assert_ne!(new, CODEX);
+        if is_row_first {
+            setup.record_commit(cx, &new);
+            assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
+            assert_eq!(failures(&setup, cx), []);
+            lose.send(()).expect("the answer waits");
+        } else {
+            lose.send(()).expect("the answer waits");
+            setup.finish(cx);
+            assert_eq!(setup.phases(cx), listed(&[(CODEX, Failed)]));
+            setup.session.read_with(cx, |s, _| {
+                let source = s.history_import.source(CODEX).expect("a source");
+                assert_eq!(source.sent_manifest.as_deref(), Some(new.as_str()));
+                assert_eq!(source.committed_manifest, None);
+            });
+            assert_eq!(failures(&setup, cx)[0].action, retry_codex(&setup, cx));
+            setup.record_commit(cx, &new);
+        }
 
-    setup.record_commit(cx, &new);
-    setup.settle(cx);
-    assert_eq!(setup.count(&format!("cancel {CODEX}")), 1);
-    assert_eq!(setup.status(CODEX), v1::ImportStatus::Staged);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
-    let shown = failures(&setup, cx);
-    assert_eq!(shown.len(), 1, "it stays until both steps are done");
-    assert_eq!(shown[0].action, None, "no Retry while it runs");
-    assert_told(&setup, cx, 1);
+        setup.until(cx, |s| s.center.log.len() == 1);
+        setup.settle(cx);
+        assert_eq!(setup.count(&format!("cancel {CODEX}")), 1);
+        assert_eq!(setup.status(CODEX), v1::ImportStatus::Staged);
+        assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
+        let shown = failures(&setup, cx);
+        assert_eq!(shown.len(), 1, "it stays until both steps are done");
+        assert_eq!(shown[0].action, None, "no Retry while it runs");
 
-    release_cancel.send(()).expect("the cancel waits");
-    setup.finish(cx);
-    assert_finished(&setup, cx, &new);
-}
-
-#[gpui::test]
-fn a_row_that_comes_first_takes_the_place_of_the_answer(cx: &mut TestAppContext) {
-    let setup = Setup::open(cx);
-    let (_never, held) = oneshot::channel();
-    let loss = Loss {
-        held: Some(held),
-        ..lost_after()
-    };
-    setup.lose("commit *", loss);
-    let release_cancel = setup.hold(&format!("cancel {CODEX}"));
-    start_restage(&setup, cx);
-    setup.settle(cx);
-    assert_eq!(setup.phases(cx), listed(&[(CODEX, Running)]));
-    let new = sent_manifest(&setup);
-    setup.record_commit(cx, &new);
-    setup.settle(cx);
-    assert_eq!(setup.count(&format!("cancel {CODEX}")), 1, "it went on");
-    assert_told(&setup, cx, 0);
-    release_cancel.send(()).expect("the cancel waits");
-    setup.finish(cx);
-    assert_finished(&setup, cx, &new);
+        release_cancel.send(()).expect("the cancel waits");
+        setup.finish(cx);
+        assert_finished(&setup, cx, &new);
+    }
 }
 
 #[gpui::test]
@@ -194,9 +169,9 @@ fn a_step_cut_off_by_a_disconnect_runs_again_after_the_reconnect(cx: &mut TestAp
 #[gpui::test]
 fn a_host_that_never_answers_gets_one_automatic_retry_per_load(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    lose_outcome(&setup, true);
+    setup.lose("commit *", lost_after());
     start_restage(&setup, cx);
-    end_without_outcome(&setup, cx);
+    setup.finish(cx);
     let new = sent_manifest(&setup);
     setup.fall_silent();
     let before = setup.listings();
@@ -223,9 +198,9 @@ fn a_host_that_never_answers_gets_one_automatic_retry_per_load(cx: &mut TestAppC
 #[gpui::test]
 fn a_replacement_that_lacks_an_item_waits_for_the_user(cx: &mut TestAppContext) {
     let setup = Setup::open(cx);
-    lose_outcome(&setup, true);
+    setup.lose("commit *", lost_after());
     start_restage(&setup, cx);
-    end_without_outcome(&setup, cx);
+    setup.finish(cx);
     let new = sent_manifest(&setup);
     setup.skip_all_items();
     setup.record_commit(cx, &new);

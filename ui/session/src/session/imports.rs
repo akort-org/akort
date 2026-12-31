@@ -1,13 +1,16 @@
 //! Import manifests: listing, previewing, staging, committing and removing them.
 
+use std::collections::BTreeSet;
+
 use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
-use super::import_outcome::{
-    COMMIT_LABEL, Command as ImportCommand, CommandError, Origin, Outcome,
-};
+use super::history_import::is_commit_recorded;
 use super::receipts::BackgroundCall;
-use super::{DesktopSession, Failure, ReceiptOutcome, classify_receipt, sorted_import_manifests};
+use super::{
+    DesktopSession, DeviceLogEntry, ErrorOwner, Failure, ReceiptOutcome, classify_receipt,
+    sorted_import_manifests,
+};
 use crate::v1;
 
 /// How a preview request ended, as far as the host said.
@@ -63,6 +66,12 @@ fn previewed_manifest(label: &str, receipt: v1::Receipt) -> Result<v1::Ref, Stri
             .ok_or_else(|| format!("{label}: the receipt names no import manifest")),
         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
     }
+}
+
+/// The manifest of a wizard commit that failed; a history import has Retry and stays until its source succeeds.
+fn failed_commit(entry: &DeviceLogEntry) -> Option<&str> {
+    let is_history = entry.action.is_some();
+    entry.manifest_id.as_deref().filter(|_| !is_history)
 }
 
 impl DesktopSession {
@@ -254,42 +263,50 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         self.run_receipt(label, rpc, cx, move |s, receipt, cx| {
-            let manifest_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
-            s.read_back_import(label, manifest_ref, cx);
+            s.read_back_import(label, manifest_ref, receipt, cx);
         });
     }
 
-    /// Leaves the inline error alone unless a read fails: a read that succeeds says nothing about it.
-    pub(super) fn read_back_import(
+    fn read_back_import(
         &mut self,
         label: &'static str,
         manifest_ref: Option<v1::Ref>,
+        receipt: v1::Receipt,
         cx: &mut Context<Self>,
     ) {
-        fn tell<T>(
-            s: &mut DesktopSession,
-            read: Result<T, String>,
-            cx: &mut Context<DesktopSession>,
-        ) {
-            if let Err(error) = read {
-                s.report_failure(Failure::read(error), cx);
-            }
+        self.refresh_imports(cx);
+        let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
+        if let Some(manifest_ref) = refresh_ref {
+            self.refresh_import_items(manifest_ref, cx);
         }
-        self.refresh_imports_then(cx, move |s, listed, cx| {
-            if matches!(listed, Ok(false)) {
-                tracing::warn!(
-                    label,
-                    "the list of imports ended early, so some may show an old state"
-                );
-            }
-            tell(s, listed, cx);
-        });
-        if let Some(manifest_ref) = manifest_ref {
-            self.refresh_import_items_then(manifest_ref, cx, tell);
-        }
-        if matches!(label, COMMIT_LABEL | "remove import") {
+        if matches!(label, "commit import" | "remove import") {
             self.refresh_projects(cx);
             crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
+        }
+    }
+
+    /// The host's row about a wizard commit takes back what this device said when that commit failed here, and has the wizard read what the host has now.
+    pub(super) fn settle_recorded_commits(&mut self, cx: &mut Context<Self>) {
+        let logged = self.center.log.iter().filter_map(failed_commit);
+        let mut proven: BTreeSet<String> = logged
+            .chain(self.last_error.failed_commit())
+            .map(str::to_owned)
+            .collect();
+        proven.retain(|id| is_commit_recorded(&self.snapshot.activity, id));
+        for id in proven {
+            tracing::info!(manifest_id = %id, "the journal proves a commit whose answer was lost");
+            self.remove_log_entries(|entry| failed_commit(entry) == Some(id.as_str()), cx);
+            let manifest = self.import_manifest(&id);
+            let manifest_ref = manifest.and_then(|manifest| manifest.r#ref.clone());
+            self.clear_error_of(&ErrorOwner::ImportCommit { manifest_id: id });
+            // These reads leave an unrelated inline error alone.
+            self.refresh_imports_then(cx, |_, _, _| {});
+            if let Some(manifest_ref) = manifest_ref {
+                self.refresh_import_items_then(manifest_ref, cx, |_, _, _| {});
+            }
+            self.refresh_projects(cx);
+            crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
+            cx.notify();
         }
     }
 
@@ -326,84 +343,26 @@ impl DesktopSession {
     }
 
     pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
-        let source = self.import_manifest(&manifest_ref.id);
-        let origin = Origin {
-            source: source.and_then(|manifest| manifest.source_ref.clone()),
-            replaces: self.commit_proofs.sent.original_of(&manifest_ref.id),
+        let label = "commit import";
+        let rpc = self.store.commit_import(manifest_ref.clone());
+        let manifest_id = manifest_ref.id.clone();
+        let make_failure = move |message| {
+            Failure::action(message, None)
+                .with_manifest(manifest_id.as_str())
+                .with_owner(ErrorOwner::ImportCommit { manifest_id })
         };
-        let command = self
-            .import_host(cx)
-            .commit_import(manifest_ref.clone(), origin);
-        let id = manifest_ref.id.clone();
-        let make_failure = |message| Failure::action(message, None).with_manifest(id);
-        self.run_import_command(
-            COMMIT_LABEL,
-            command,
-            make_failure,
-            cx,
-            move |s, end, cx| match end {
-                Ok(outcome) if outcome.is_done() => s.finish_commit(manifest_ref, cx),
-                Ok(_) => {
-                    s.read_back_import(COMMIT_LABEL, Some(manifest_ref.clone()), cx);
-                    s.note_open_commit(manifest_ref, None, cx);
-                }
-                Err(_) => {
-                    let told = s.last_error.clone();
-                    s.note_open_commit(manifest_ref, told, cx);
-                }
-            },
-        );
-    }
-
-    pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
-        let label = "cancel import";
-        let command = self.import_host(cx).cancel_import(manifest_ref.clone());
-        let make_failure = |message| Failure::action(message, None);
-        self.run_import_command(label, command, make_failure, cx, move |s, end, cx| {
-            if end.is_ok() {
-                s.read_back_import(label, Some(manifest_ref), cx);
+        self.run_receipt_with_result(label, rpc, make_failure, cx, move |s, result, cx| {
+            match result {
+                Ok(receipt) => s.read_back_import(label, Some(manifest_ref), receipt, cx),
+                // The row can be there before the failure.
+                Err(_) => s.settle_recorded_commits(cx),
             }
         });
     }
 
-    /// Runs a command whose outcome can be proven without a receipt; only a receipt of the host is treated as one.
-    fn run_import_command(
-        &mut self,
-        label: &'static str,
-        command: ImportCommand,
-        make_failure: impl FnOnce(String) -> Failure + 'static,
-        cx: &mut Context<Self>,
-        on_done: impl FnOnce(&mut Self, Result<Outcome, String>, &mut Context<Self>) + 'static,
-    ) {
-        let handle = self.rt.spawn(command);
-        cx.spawn(async move |this, cx| {
-            let ended = handle.await;
-            this.update(cx, |s, cx| {
-                let end = match ended {
-                    Ok(Ok(Outcome::Proven)) => Ok(Outcome::Proven),
-                    Ok(Err(error @ (CommandError::Earlier(_) | CommandError::CalledOff))) => {
-                        let message = format!("{label}: {error}");
-                        s.report_failure(make_failure(message.clone()), cx);
-                        Err(message)
-                    }
-                    Ok(Ok(Outcome::Answered(receipt))) => s
-                        .settle_receipt_outcome(label, Ok(Ok(*receipt)), make_failure, cx)
-                        .map(|receipt| Outcome::Answered(Box::new(receipt))),
-                    Ok(Err(CommandError::Call(error))) => s
-                        .settle_receipt_outcome(label, Ok(Err(error)), make_failure, cx)
-                        .map(|receipt| Outcome::Answered(Box::new(receipt))),
-                    Err(join) => s
-                        .settle_receipt_outcome(label, Err(join), make_failure, cx)
-                        .map(|receipt| Outcome::Answered(Box::new(receipt))),
-                };
-                on_done(s, end, cx);
-                // It can have found out that an earlier import was made.
-                s.finish_open_imports(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let rpc = self.store.cancel_import(manifest_ref.clone());
+        self.run_import_receipt("cancel import", Some(manifest_ref), rpc, cx);
     }
 
     pub fn remove_import(

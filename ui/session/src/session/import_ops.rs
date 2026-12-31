@@ -2,16 +2,14 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use akort_client::{ClientError, PagedList};
+use akort_client::{AkortStore, ClientError, PagedList};
 use akort_host_fs::discovery::normalize_workspace_key;
 use akort_host_fs::worktree::{
     ResolvedWorkspace, collect_known_workspace_roots, deterministic_cwd_project_key,
     resolve_workspace_path,
 };
 
-use super::import_outcome::{
-    CommandEnd, CommandError, Earlier, ImportHost, Origin, Outcome, is_open,
-};
+use super::history_reconcile::{Imports, status_of};
 use super::{ReceiptOutcome, WorkspaceImportOp, classify_receipt};
 use crate::v1;
 
@@ -30,15 +28,24 @@ pub(super) struct ImportProgress {
     pub(super) committed: Option<String>,
     /// The last commit, read or cancel of the original ended without a final answer.
     pub(super) unanswered: bool,
-    /// The manifest is gone for good, so a retry could only say the same again.
+    /// The replacement was committed and removed since, so a retry must not import it again.
     pub(super) is_over: bool,
     /// For an import of everything: the source paths that were not skipped at preview, which no later listing tells.
     pub(super) everything: Option<BTreeSet<String>>,
 }
 
 impl ImportProgress {
-    fn note_end(&mut self, end: &CommandEnd) {
-        self.unanswered = is_open(end);
+    /// The replacement is known to be committed.
+    pub(super) fn is_replaced(&self) -> bool {
+        let staged = self.replacement.as_ref().map(|new| &new.staged.id);
+        staged.is_some() && staged == self.committed.as_ref()
+    }
+
+    fn note_receipt(&mut self, answer: &Result<v1::Receipt, ClientError>) {
+        self.unanswered = match answer {
+            Ok(receipt) => receipt.phase == Some(v1::ReceiptPhase::Accepted as i32),
+            Err(error) => error.is_transport(),
+        };
     }
 
     pub(super) fn note_list<T>(&mut self, answer: &Result<PagedList<T>, ClientError>) {
@@ -65,11 +72,11 @@ pub(super) fn is_imported(item: &v1::ImportItem) -> bool {
 
 /// All items of a committed manifest; a part of them proves nothing.
 pub(super) async fn committed_items(
-    host: &ImportHost,
+    store: &AkortStore,
     manifest_ref: v1::Ref,
     progress: &mut ImportProgress,
 ) -> Result<Vec<v1::ImportItem>, String> {
-    let answer = host.import_items(manifest_ref).await;
+    let answer = store.import_items(manifest_ref).await;
     progress.note_list(&answer);
     let listed =
         answer.map_err(|error| format!("the imported items could not be read: {error}"))?;
@@ -82,8 +89,6 @@ pub(super) async fn committed_items(
 #[derive(Debug, Clone)]
 pub(super) struct Replacement {
     pub(super) staged: v1::Ref,
-    /// The staged manifest it stands in for.
-    pub(super) original: String,
     /// Source paths its commit has to hold before the old manifest is cancelled.
     confirm_paths: BTreeSet<String>,
 }
@@ -96,23 +101,9 @@ pub(super) fn require_completed_receipt(label: &str, receipt: &v1::Receipt) -> R
     }
 }
 
-/// The manifest a finished command left, or why it is not finished.
-fn require_done(
-    label: &str,
-    step: &str,
-    end: CommandEnd,
-    sent: &v1::Ref,
-) -> Result<v1::Ref, String> {
-    match end.map_err(|error| format!("{label}: {error}"))? {
-        Outcome::Answered(receipt) => {
-            require_completed_receipt(label, &receipt)?;
-            manifest_ref_from_receipt(label, step, &receipt, Some(sent))
-        }
-        Outcome::Proven => Ok(v1::Ref {
-            revision: sent.revision.saturating_add(1),
-            ..sent.clone()
-        }),
-    }
+fn is_conflict(receipt: &v1::Receipt) -> bool {
+    let code = receipt.issue.as_ref().and_then(|issue| issue.code);
+    code == Some(v1::IssueCode::RevisionConflict as i32)
 }
 
 fn manifest_ref_from_receipt(
@@ -148,14 +139,27 @@ fn manifest_ref_from_receipt(
 }
 
 async fn cancel_temp_import(
-    host: &ImportHost,
+    store: &AkortStore,
     label: &str,
     temp_ref: v1::Ref,
     touched: &mut Vec<v1::Ref>,
 ) {
-    let ended = host.call_off(temp_ref.clone()).await;
-    tracing::info!(%label, manifest_id = %temp_ref.id, ?ended, "called off a temporary import manifest");
-    touched.push(temp_ref);
+    match store.cancel_import(temp_ref.clone()).await {
+        Ok(receipt) => match require_completed_receipt(label, &receipt) {
+            Ok(()) => {
+                if let Ok(r) = manifest_ref_from_receipt(label, "cancel", &receipt, Some(&temp_ref))
+                {
+                    touched.push(r);
+                }
+            }
+            Err(reason) => {
+                tracing::warn!(%label, manifest_id = %temp_ref.id, %reason, "cleanup cancel of temporary import manifest did not complete");
+            }
+        },
+        Err(error) => {
+            tracing::warn!(%label, manifest_id = %temp_ref.id, %error, "cleanup cancel of temporary import manifest failed");
+        }
+    }
 }
 
 fn trimmed_non_empty(raw: Option<&str>) -> Option<&str> {
@@ -310,15 +314,15 @@ fn reconcile_project_source_paths<'a>(
 }
 
 async fn stage_selected(
-    host: &ImportHost,
+    store: &AkortStore,
     label: &str,
     manifest_ref: v1::Ref,
     policy: v1::DuplicatePolicy,
     selected_item_ids: Vec<String>,
     progress: &mut ImportProgress,
 ) -> Result<v1::Ref, String> {
-    let staged = host
-        .stage_import(manifest_ref.clone(), policy, selected_item_ids)
+    let staged = store
+        .stage_import_selected(manifest_ref.clone(), policy, selected_item_ids)
         .await
         .map_err(|e| format!("{label}: {e}"))?;
     require_completed_receipt(label, &staged)?;
@@ -329,33 +333,31 @@ async fn stage_selected(
 }
 
 async fn commit_staged(
-    host: &ImportHost,
+    store: &AkortStore,
     label: &str,
     staged_ref: v1::Ref,
-    replaces: Option<String>,
     progress: &mut ImportProgress,
 ) -> Result<(), String> {
     progress.sent = Some(staged_ref.id.clone());
-    let source = host.source_of(replaces.as_ref().unwrap_or(&staged_ref.id));
-    let origin = Origin { source, replaces };
-    let end = host.commit_import(staged_ref.clone(), origin).await;
-    progress.note_end(&end);
-    let committed_ref = require_done(label, "commit", end, &staged_ref)?;
+    let answer = store.commit_import(staged_ref.clone()).await;
+    progress.note_receipt(&answer);
+    let committed = answer.map_err(|e| format!("{label}: {e}"))?;
+    require_completed_receipt(label, &committed)?;
     progress.committed = Some(staged_ref.id.clone());
+    let committed_ref = manifest_ref_from_receipt(label, "commit", &committed, Some(&staged_ref))?;
     progress.touched.push(committed_ref);
     Ok(())
 }
 
 /// Commits the replacement unless that is done, checks it and cancels `old`, unless that one is gone.
 pub(super) async fn finish_restage(
-    host: &ImportHost,
+    store: &AkortStore,
     label: &str,
     old: Option<v1::Ref>,
     progress: &mut ImportProgress,
 ) -> Result<(), String> {
     let Some(Replacement {
         staged,
-        original,
         confirm_paths,
     }) = progress.replacement.clone()
     else {
@@ -363,10 +365,15 @@ pub(super) async fn finish_restage(
             "{label}: nothing was staged in place of the import"
         ));
     };
-    if progress.committed.as_ref() != Some(&staged.id) {
-        commit_staged(host, label, staged.clone(), Some(original), progress).await?;
+    if progress.committed.as_ref() != Some(&staged.id)
+        && let Err(reason) = commit_staged(store, label, staged.clone(), progress).await
+    {
+        if progress.committed.as_ref() != Some(&staged.id) {
+            cancel_temp_import(store, label, staged, &mut progress.touched).await;
+        }
+        return Err(reason);
     }
-    let items = committed_items(host, staged, progress)
+    let items = committed_items(store, staged, progress)
         .await
         .map_err(|error| format!("{label}: {error}; original staged import was preserved"))?;
     let confirmed = items.iter().filter(|item| is_imported(item));
@@ -381,16 +388,25 @@ pub(super) async fn finish_restage(
     let Some(old) = old else {
         return Ok(());
     };
-    let end = host.cancel_import(old.clone()).await;
-    progress.note_end(&end);
-    progress
-        .touched
-        .push(require_done(label, "cancel", end, &old)?);
+    let answer = store.cancel_import(old.clone()).await;
+    progress.note_receipt(&answer);
+    let cancelled = answer.map_err(|e| format!("{label}: {e}"))?;
+    if is_conflict(&cancelled) {
+        // An earlier cancel whose answer was lost can have taken effect by now.
+        let imports = Imports::read(store, progress).await?;
+        let found = imports.get(&old.id, progress)?;
+        if found.and_then(status_of) == Some(v1::ImportStatus::Cancelled) {
+            return Ok(());
+        }
+    }
+    require_completed_receipt(label, &cancelled)?;
+    let cancelled_ref = manifest_ref_from_receipt(label, "cancel", &cancelled, Some(&old))?;
+    progress.touched.push(cancelled_ref);
     Ok(())
 }
 
 pub(super) async fn execute_workspace_import_op(
-    host: &ImportHost,
+    store: &AkortStore,
     env_id: &str,
     op: WorkspaceImportOp,
     progress: &mut ImportProgress,
@@ -403,7 +419,7 @@ pub(super) async fn execute_workspace_import_op(
             policy,
         } => {
             let staged_ref = stage_selected(
-                host,
+                store,
                 &label,
                 manifest_ref,
                 policy,
@@ -411,12 +427,12 @@ pub(super) async fn execute_workspace_import_op(
                 progress,
             )
             .await?;
-            commit_staged(host, &label, staged_ref, None, progress).await
+            commit_staged(store, &label, staged_ref, progress).await
         }
         WorkspaceImportOp::CommitStaged {
             label,
             manifest_ref,
-        } => commit_staged(host, &label, manifest_ref, None, progress).await,
+        } => commit_staged(store, &label, manifest_ref, progress).await,
         WorkspaceImportOp::RestageAndCommit {
             label,
             manifest_ref,
@@ -433,17 +449,18 @@ pub(super) async fn execute_workspace_import_op(
                 return Err(format!("{label}: no selected source paths to restage"));
             }
             let source_kind = source_ref.kind.clone();
-            let previewed = host
+            let previewed = store
                 .preview_import(source_ref)
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &previewed)?;
             let new_manifest_ref = manifest_ref_from_receipt(&label, "preview", &previewed, None)?;
             progress.touched.push(new_manifest_ref.clone());
-            let listed = match host.import_items(new_manifest_ref.clone()).await {
+            let listed = match store.import_items(new_manifest_ref.clone()).await {
                 Ok(listed) => listed,
                 Err(e) => {
-                    cancel_temp_import(host, &label, new_manifest_ref, &mut progress.touched).await;
+                    cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched)
+                        .await;
                     return Err(format!("{label}: {e}"));
                 }
             };
@@ -473,7 +490,7 @@ pub(super) async fn execute_workspace_import_op(
                 && matches!(source_kind.as_str(), "claude_code" | "codex")
                 && expected_paths.iter().any(|p| p.starts_with("project:"))
             {
-                match host.import_items(manifest_ref.clone()).await {
+                match store.import_items(manifest_ref.clone()).await {
                     Ok(old_listed) => {
                         let mut out = ReconcileOut {
                             matched_paths: &mut matched_paths,
@@ -496,30 +513,26 @@ pub(super) async fn execute_workspace_import_op(
             }
             if matched_paths.len() < expected_paths.len() {
                 let missing = expected_paths.len() - matched_paths.len();
-                cancel_temp_import(host, &label, new_manifest_ref, &mut progress.touched).await;
+                cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched).await;
                 return Err(format!(
                     "{label}: Refreshed source is missing {missing} selected item(s); original staged import was preserved"
                 ));
             }
-            let origin = Origin {
-                source: host.source_of(&manifest_ref.id),
-                replaces: Some(manifest_ref.id.clone()),
-            };
-            host.sent().note_replacement(&new_manifest_ref, origin);
-            let staged = match host
-                .stage_import(new_manifest_ref.clone(), policy, matched_ids)
+            let staged = match store
+                .stage_import_selected(new_manifest_ref.clone(), policy, matched_ids)
                 .await
             {
                 Ok(receipt) => match require_completed_receipt(&label, &receipt) {
                     Ok(()) => receipt,
                     Err(err) => {
-                        cancel_temp_import(host, &label, new_manifest_ref, &mut progress.touched)
+                        cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched)
                             .await;
                         return Err(err);
                     }
                 },
                 Err(e) => {
-                    cancel_temp_import(host, &label, new_manifest_ref, &mut progress.touched).await;
+                    cancel_temp_import(store, &label, new_manifest_ref, &mut progress.touched)
+                        .await;
                     return Err(format!("{label}: {e}"));
                 }
             };
@@ -528,10 +541,9 @@ pub(super) async fn execute_workspace_import_op(
             progress.touched.push(staged_ref.clone());
             progress.replacement = Some(Replacement {
                 staged: staged_ref,
-                original: manifest_ref.id.clone(),
                 confirm_paths: confirm_paths.into_iter().map(str::to_owned).collect(),
             });
-            finish_restage(host, &label, Some(manifest_ref), progress).await
+            finish_restage(store, &label, Some(manifest_ref), progress).await
         }
         WorkspaceImportOp::ImportLocalRepo {
             label,
@@ -556,44 +568,49 @@ pub(super) async fn execute_workspace_import_op(
                 revision: 0,
                 environment_id: env_id.to_owned(),
             };
-            let previewed = host
-                .preview_import(source_ref.clone())
+            let previewed = store
+                .preview_import(source_ref)
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &previewed)?;
             let manifest_ref = manifest_ref_from_receipt(&label, "preview", &previewed, None)?;
             progress.touched.push(manifest_ref.clone());
-            let staged = host
-                .stage_import(manifest_ref.clone(), v1::DuplicatePolicy::Skip, Vec::new())
+            let staged = store
+                .stage_import(manifest_ref.clone(), v1::DuplicatePolicy::Skip)
                 .await
                 .map_err(|e| format!("{label}: {e}"))?;
             require_completed_receipt(&label, &staged)?;
             let staged_ref =
                 manifest_ref_from_receipt(&label, "stage", &staged, Some(&manifest_ref))?;
             progress.touched.push(staged_ref.clone());
-            let origin = Origin {
-                source: Some(source_ref),
-                replaces: None,
-            };
-            let end = host.commit_import(staged_ref.clone(), origin).await;
-            if matches!(end, Err(CommandError::Earlier(Earlier::Committed))) {
-                tracing::info!(%label, "an earlier import of this folder was completed after all");
-                cancel_temp_import(host, &label, staged_ref, &mut progress.touched).await;
-                return Ok(());
-            }
-            let committed = require_done(&label, "commit", end, &staged_ref)?;
-            progress.touched.push(committed);
+            let committed = store
+                .commit_import(staged_ref.clone())
+                .await
+                .map_err(|e| format!("{label}: {e}"))?;
+            require_completed_receipt(&label, &committed)?;
+            progress.touched.push(manifest_ref_from_receipt(
+                &label,
+                "commit",
+                &committed,
+                Some(&staged_ref),
+            )?);
             Ok(())
         }
         WorkspaceImportOp::CancelUnselectedManifest {
             label,
             manifest_ref,
         } => {
-            let end = host.cancel_import(manifest_ref.clone()).await;
-            progress.note_end(&end);
-            progress
-                .touched
-                .push(require_done(&label, "cancel", end, &manifest_ref)?);
+            let cancelled = store
+                .cancel_import(manifest_ref.clone())
+                .await
+                .map_err(|e| format!("{label}: {e}"))?;
+            require_completed_receipt(&label, &cancelled)?;
+            progress.touched.push(manifest_ref_from_receipt(
+                &label,
+                "cancel",
+                &cancelled,
+                Some(&manifest_ref),
+            )?);
             Ok(())
         }
     }
@@ -671,10 +688,10 @@ mod tests {
     #[test]
     fn only_a_missing_or_unfinished_answer_leaves_a_call_unanswered() {
         let receipt = |phase| {
-            Ok(Outcome::Answered(Box::new(v1::Receipt {
+            Ok(v1::Receipt {
                 phase: Some(phase as i32),
                 ..Default::default()
-            })))
+            })
         };
         let list = |complete| {
             Ok(PagedList::<()> {
@@ -689,18 +706,14 @@ mod tests {
         for (answer, expected) in [
             (receipt(v1::ReceiptPhase::Accepted), true),
             (receipt(v1::ReceiptPhase::Completed), false),
-            (Err(CommandError::Call(ClientError::Closed)), true),
-            (Ok(Outcome::Proven), false),
+            (Err(ClientError::Closed), true),
             (receipt(v1::ReceiptPhase::Rejected), false),
-            (Err(CommandError::Call(lost())), true),
+            (Err(lost()), true),
             (receipt(v1::ReceiptPhase::Failed), false),
-            (Err(CommandError::Call(lost())), true),
-            (Err(CommandError::Call(refused())), false),
-            (Err(CommandError::Earlier(Earlier::Open)), true),
-            (Err(CommandError::Earlier(Earlier::Committed)), false),
-            (Err(CommandError::CalledOff), false),
+            (Err(lost()), true),
+            (Err(refused()), false),
         ] {
-            progress.note_end(&answer);
+            progress.note_receipt(&answer);
             assert_eq!(progress.unanswered, expected, "{answer:?}");
         }
         for (answer, expected) in [

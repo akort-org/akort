@@ -1,11 +1,14 @@
-//! The buttons of one import, as drawn.
+//! The wizard goes by what the host lists, also when the journal says something else.
 
 use std::sync::Arc;
 
 use gpui::{Entity, Render, TestAppContext, VisualTestContext, size};
 
 use akort_client::shadow::atlas::IMPORT_SHADOW_CODEX as MANIFEST;
+use akort_ui_session::session::WorkspaceImportOp;
 use akort_ui_session::test_support::test_session;
+
+use crate::import_wizard::{build_workspace_import_plan, set_selected_workspace_paths};
 
 use super::*;
 
@@ -72,18 +75,49 @@ fn shown(host: &Entity<Detail>, vcx: &mut VisualTestContext) -> [bool; 3] {
 }
 
 #[gpui::test]
-fn a_proven_import_offers_nothing_until_a_list_shows_it(cx: &mut TestAppContext) {
+fn the_buttons_follow_the_host_and_not_the_journal(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.apply_initial_view("imports").expect("a known view");
+        s.detach_store_feed();
+        list(s, v1::ImportStatus::Committed, cx);
+        record_commit(s, cx);
+    });
+    let (host, vcx) = cx.add_window_view(|_, _| Detail(session.clone()));
+    vcx.simulate_resize(size(px(900.0), px(900.0)));
+    assert_eq!(shown(&host, vcx), [false, false, true]);
+    // A restored backup has the import staged again.
+    session.update(vcx, |s, cx| list(s, v1::ImportStatus::Staged, cx));
+    assert_eq!(shown(&host, vcx), [true, true, false]);
+}
+
+#[gpui::test]
+fn a_second_workspace_is_planned_although_the_journal_has_the_commit(cx: &mut TestAppContext) {
     let session = test_session(cx, false);
     session.update(cx, |s, cx| {
         s.apply_initial_view("imports").expect("a known view");
         s.detach_store_feed();
         list(s, v1::ImportStatus::Staged, cx);
+        s.publish_edit_for_test(
+            |next| {
+                let items = Arc::make_mut(&mut next.import_items).values_mut();
+                let own = items.filter(|item| item.manifest_id == MANIFEST);
+                for (at, item) in own.enumerate() {
+                    item.disposition = Some(v1::ImportItemDisposition::New as i32);
+                    item.selected = Some(at == 0);
+                    let root = if at == 0 { "/repos/a" } else { "/repos/b" };
+                    item.workspace_root = Some(root.to_owned());
+                }
+            },
+            cx,
+        );
+        record_commit(s, cx);
+        set_selected_workspace_paths(["/repos/b".to_owned()], cx);
+        let (plan, selected) = build_workspace_import_plan(s, cx);
+        assert_eq!(selected, 1);
+        let is_planned = plan.history.iter().any(|op| {
+            matches!(op, WorkspaceImportOp::RestageAndCommit { manifest_ref, .. } if manifest_ref.id == MANIFEST)
+        });
+        assert!(is_planned, "{:?}", plan.history);
     });
-    let (host, vcx) = cx.add_window_view(|_, _| Detail(session.clone()));
-    vcx.simulate_resize(size(px(900.0), px(900.0)));
-    assert_eq!(shown(&host, vcx), [true, true, false]);
-    session.update(vcx, record_commit);
-    assert_eq!(shown(&host, vcx), [false; 3]);
-    session.update(vcx, |s, cx| list(s, v1::ImportStatus::Committed, cx));
-    assert_eq!(shown(&host, vcx), [false, false, true]);
 }

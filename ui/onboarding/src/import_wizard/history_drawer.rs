@@ -290,9 +290,7 @@ pub(super) fn render_history_drawer(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let listed = session.import_manifests().into_iter();
-    let proven: Vec<_> = listed.map(|m| session.proven_manifest(m)).collect();
-    let manifests: Vec<&v1::ImportManifest> = proven.iter().map(|m| &**m).collect();
+    let manifests = session.import_manifests();
     let (open, source_kind, duplicate_policy, selected_id) = {
         let st = ui_state(cx);
         (

@@ -169,7 +169,6 @@ pub fn build_workspace_import_plan(
             let Some(manifest) = session.import_manifest(&binding.manifest_id) else {
                 continue;
             };
-            let manifest = &*session.proven_manifest(manifest);
             let Some(m_ref) = manifest.r#ref.clone() else {
                 continue;
             };
@@ -206,7 +205,6 @@ pub fn build_workspace_import_plan(
         let Some(manifest) = session.import_manifest(manifest_id) else {
             continue;
         };
-        let manifest = &*session.proven_manifest(manifest);
         let label = manifest_label(manifest, manifest_id);
         match manifest
             .status

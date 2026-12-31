@@ -28,7 +28,6 @@ mod history_import;
 mod history_reconcile;
 mod home;
 mod import_ops;
-mod import_outcome;
 mod import_plan;
 #[cfg(test)]
 mod import_settle_tests;
@@ -124,6 +123,7 @@ pub use request_answers::AnswerNotice;
 pub use schedules::SchedulesUi;
 pub use settings_nav::{SettingsAnchor, SettingsPage};
 pub use thread_launch::ThreadLaunch;
+pub use toasts::Toasts;
 pub use types::{
     AccountCopy, AccountCopyFailure, AccountCopyRequest, AccountCopyState, AccountsBatch,
     ContextMenuState, DetailsSubView, ManagementView, OnboardingBatchPhase, OnboardingBatchState,
@@ -165,7 +165,8 @@ pub struct DesktopSession {
     /// Their history, imported in the background; it outlives setup.
     pub history_import: HistoryImportState,
     history_runner: history_import::HistoryRunner,
-    commit_proofs: import_outcome::CommitProofs,
+    /// The journal last searched for commits; holding it keeps its address from being reused.
+    followed_journal: Option<Arc<akort_client::ActivityFeed>>,
     /// Previews sent and not answered yet, by request id.
     open_previews: HashMap<String, v1::Ref>,
     onboarding_accounts_batch_seq: u64,
@@ -222,7 +223,7 @@ pub struct DesktopSession {
     pub pending_reveal_agent: Option<String>,
     pub recovery_drawer_open: bool,
     pub queue_editor_open: bool,
-    pub toasts: Vec<ToastItem>,
+    pub toasts: Toasts,
     next_toast_id: u64,
     toast_timers: toasts::ToastTimers,
     pub capture_hover_agent: Option<String>,

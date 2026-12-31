@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use akort_client::StoreSnapshot;
+use akort_client::{AkortStore, PagedList, StoreSnapshot};
 
 use super::import_ops::{ImportProgress, committed_items, finish_restage, is_imported};
-use super::import_outcome::{CommitState, Earlier, ImportHost, Manifests, commit_state, status_of};
 use super::{WorkspaceImportOp, execute_workspace_import_op};
 use crate::v1;
 
 const REMOVED: &str = "this import was removed; scan the source again to import it";
+const COMMIT_IS_GONE: &str =
+    "the host no longer shows this import as committed; retry to import it";
 const CHANGED: &str = "the selection was changed elsewhere; review it and import again";
 const NOT_ALL_IMPORTED: &str = "this import was committed without some of the selected items; preview the source again to see them";
 const SELECTION_UNKNOWN: &str = "it was imported elsewhere and what was selected is no longer known; preview the source again to compare";
@@ -103,7 +104,7 @@ pub(super) fn everything_previewed(
 
 /// Fails unless a committed manifest holds what `op` was going to import.
 async fn check_committed(
-    host: &ImportHost,
+    store: &AkortStore,
     op: &WorkspaceImportOp,
     progress: &mut ImportProgress,
     current: v1::Ref,
@@ -114,7 +115,7 @@ async fn check_committed(
     if matches!(op, CommitStaged { manifest_ref, .. } if !is_next(manifest_ref)) {
         return Err(CHANGED.to_owned());
     }
-    let items = committed_items(host, current, progress).await?;
+    let items = committed_items(store, current, progress).await?;
     let imported = || items.iter().filter(|item| is_imported(item));
     let has_path = |path: &String| imported().any(|item| item.source_path == *path);
     let has_id =
@@ -145,11 +146,15 @@ async fn check_committed(
     }
 }
 
+pub(super) fn status_of(manifest: &v1::ImportManifest) -> Option<v1::ImportStatus> {
+    let raw = manifest.status?;
+    v1::ImportStatus::try_from(raw).ok()
+}
+
 /// Whether an earlier run of a restage left a replacement to go on with, so that nothing is imported twice.
 fn replacement_to_finish(
     op: &WorkspaceImportOp,
-    host: &ImportHost,
-    imports: &Manifests,
+    imports: &Imports,
     progress: &mut ImportProgress,
 ) -> Result<Option<Remaining>, String> {
     let WorkspaceImportOp::RestageAndCommit {
@@ -164,31 +169,24 @@ fn replacement_to_finish(
         return Ok(None);
     };
     let staged = replacement.staged.clone();
-    let is_proven =
-        progress.committed.as_ref() == Some(&staged.id) || host.sent().is_made(&staged.id);
-    let found = look_up(imports, &staged.id, is_proven, progress)?;
-    let is_committed = match commit_state(found, is_proven) {
-        CommitState::Committed => true,
-        CommitState::Open => false,
-        CommitState::Removed => {
+    let found = imports.get(&staged.id, progress)?;
+    let is_committed = match found.and_then(status_of) {
+        Some(v1::ImportStatus::Committed) => true,
+        Some(v1::ImportStatus::Staged) => false,
+        // Only a committed import can be removed.
+        Some(v1::ImportStatus::Removed) => {
             progress.is_over = true;
             return Err(REMOVED.to_owned());
         }
-        CommitState::Never => {
+        _ => {
             progress.replacement = None;
             return Ok(None);
         }
     };
     if is_committed {
-        host.note_made(&staged.id);
         progress.committed = Some(staged.id);
     }
-    if is_committed && imports.get(&seen.id).is_err() {
-        // The list leaves the original out, so its cancel decides.
-        let (label, old) = (label.clone(), Some(seen.clone()));
-        return Ok(Some(Remaining::FinishRestage { label, old }));
-    }
-    let old = look_up(imports, &seen.id, false, progress)?;
+    let old = imports.get(&seen.id, progress)?;
     let old = match (old.and_then(status_of), old.and_then(|m| m.r#ref.clone())) {
         (Some(v1::ImportStatus::Staged), Some(old)) if is_same_revision(&old, seen) => Some(old),
         (Some(v1::ImportStatus::Staged | v1::ImportStatus::Previewed), _) => {
@@ -202,30 +200,40 @@ fn replacement_to_finish(
     Ok(Some(Remaining::FinishRestage { label, old }))
 }
 
-/// Looks a manifest up in what the host just listed, and notes whether that was an answer; one that `is_proven` may be missing.
-fn look_up<'a>(
-    listed: &'a Manifests,
-    id: &str,
-    is_proven: bool,
-    progress: &mut ImportProgress,
-) -> Result<Option<&'a v1::ImportManifest>, String> {
-    let found = match listed.get(id) {
-        Err(_) if is_proven => Ok(None),
-        found => found,
-    };
-    progress.unanswered = found.is_err();
-    found.map_err(|error| format!("the import could not be read again: {error}"))
-}
+/// The manifests one listing showed; rows the store had before say nothing about now.
+pub(super) struct Imports(PagedList<v1::ImportManifest>);
 
-async fn list(host: &ImportHost, progress: &mut ImportProgress) -> Result<Manifests, String> {
-    let listed = host.manifests().await;
-    progress.unanswered = listed.as_ref().is_err_and(|error| error.is_transport());
-    listed.map_err(|error| format!("the import could not be read again: {error}"))
+impl Imports {
+    pub(super) async fn read(
+        store: &AkortStore,
+        progress: &mut ImportProgress,
+    ) -> Result<Self, String> {
+        let listed = store.refresh_imports().await;
+        progress.note_list(&listed);
+        listed
+            .map(Self)
+            .map_err(|error| format!("the import could not be read again: {error}"))
+    }
+
+    /// `None` only if the host has no such manifest; a list that ended early still answers for those it shows.
+    pub(super) fn get(
+        &self,
+        id: &str,
+        progress: &mut ImportProgress,
+    ) -> Result<Option<&v1::ImportManifest>, String> {
+        let is_it = |row: &&v1::ImportManifest| row.r#ref.as_ref().is_some_and(|r| r.id == id);
+        let found = self.0.rows.iter().find(is_it);
+        progress.unanswered = found.is_none() && !self.0.complete;
+        if progress.unanswered {
+            return Err("the list of imports ended early and does not show this one".to_owned());
+        }
+        Ok(found)
+    }
 }
 
 /// Reads the manifest again to find out what is left to do.
 async fn reconcile(
-    host: &ImportHost,
+    store: &AkortStore,
     op: WorkspaceImportOp,
     progress: &mut ImportProgress,
 ) -> Result<Remaining, String> {
@@ -233,31 +241,14 @@ async fn reconcile(
         Some(manifest_ref) => manifest_ref.id.clone(),
         None => return Err("a folder has no history to import".to_owned()),
     };
-    let imports = list(host, progress).await?;
-    if let Some(remaining) = replacement_to_finish(&op, host, &imports, progress)? {
+    let imports = Imports::read(store, progress).await?;
+    if let Some(remaining) = replacement_to_finish(&op, &imports, progress)? {
         return Ok(remaining);
     }
-    if !op.is_cleanup() && host.sent().is_outdated(&id) {
-        progress.is_over = true;
-        return Err(Earlier::Committed.to_string());
-    }
-    let is_made = host.sent().is_made(&id);
-    let found = look_up(&imports, &id, is_made, progress)?;
-    if found.is_none() && is_made && !op.is_cleanup() {
-        let staged = progress.own_stage.clone().or(op.manifest_ref().cloned());
-        let committed = staged.map(|staged| v1::Ref {
-            revision: staged.revision.saturating_add(1),
-            ..staged
-        });
-        progress.committed = Some(id);
-        check_committed(host, &op, progress, committed.unwrap_or_default()).await?;
-        return Ok(Remaining::Nothing);
-    }
-    let Some(manifest) = found else {
+    let Some(manifest) = imports.get(&id, progress)? else {
         return match op.is_cleanup() {
             true => Ok(Remaining::Nothing),
             false => {
-                progress.is_over = true;
                 Err("this import no longer exists; scan the source again to import it".to_owned())
             }
         };
@@ -268,9 +259,8 @@ async fn reconcile(
     if status == Some(v1::ImportStatus::Committed) {
         if !op.is_cleanup() {
             // The host did commit it, whether or not that covers the selection.
-            host.note_made(&id);
             progress.committed = Some(id);
-            check_committed(host, &op, progress, current).await?;
+            check_committed(store, &op, progress, current).await?;
         }
         return Ok(Remaining::Nothing);
     }
@@ -278,9 +268,9 @@ async fn reconcile(
         && is_import_of_everything(&op)
         && progress.everything.is_none()
     {
-        match host.import_items(current.clone()).await {
+        match store.import_items(current.clone()).await {
             Ok(listed) if listed.complete => {
-                progress.everything = everything_previewed(&op, &host.snapshot());
+                progress.everything = everything_previewed(&op, &store.snapshot());
             }
             Ok(_) => {
                 tracing::warn!(manifest_id = %id, "the previewed items were listed only in part")
@@ -290,30 +280,31 @@ async fn reconcile(
             }
         }
     }
-    progress.is_over = !op.is_cleanup()
-        && matches!(
-            status,
-            Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
-        );
     let own_stage = progress.own_stage.as_ref();
     remaining_op(op, own_stage, status, current)
 }
 
-/// Runs what is left of `op`; `progress` comes from an earlier run of the same import, if there was one.
+/// Runs what is left of `op`; `progress` comes from an earlier run of the same import, if there was one. With `only_finish` it checks and cancels, but previews, stages and commits nothing.
 pub(super) async fn run_history_op(
-    host: &ImportHost,
+    store: &AkortStore,
     env_id: &str,
     op: WorkspaceImportOp,
     mut progress: ImportProgress,
+    only_finish: bool,
 ) -> (Result<(), String>, ImportProgress) {
     let manifest_id = op.manifest_ref().map(|r| r.id.clone());
     progress.touched = op.manifest_ref().cloned().into_iter().collect();
-    let result = match reconcile(host, op, &mut progress).await {
+    let result = match reconcile(store, op, &mut progress).await {
+        // The host no longer has the commit, as after a restored backup; only the user can ask for a new one.
+        Ok(Remaining::Submit(_)) if only_finish => Err(COMMIT_IS_GONE.to_owned()),
+        Ok(Remaining::FinishRestage { .. }) if only_finish && !progress.is_replaced() => {
+            Err(COMMIT_IS_GONE.to_owned())
+        }
         Ok(Remaining::Submit(op)) => {
-            execute_workspace_import_op(host, env_id, op, &mut progress).await
+            execute_workspace_import_op(store, env_id, op, &mut progress).await
         }
         Ok(Remaining::FinishRestage { label, old }) => {
-            finish_restage(host, &label, old, &mut progress).await
+            finish_restage(store, &label, old, &mut progress).await
         }
         Ok(Remaining::Nothing) => {
             tracing::info!(?manifest_id, "nothing is left to do for this import");
@@ -326,27 +317,20 @@ pub(super) async fn run_history_op(
 
 /// Reads back what imports changed; only the project list decides the result, the rest is logged.
 pub(super) async fn refresh_imported(
-    host: ImportHost,
+    store: AkortStore,
     touched: Vec<v1::Ref>,
 ) -> Result<(), String> {
-    let mut is_answering = true;
-    if let Err(error) = host.manifests().await {
-        is_answering = !error.is_transport();
+    if let Err(error) = store.refresh_imports().await {
         tracing::warn!(%error, "imports could not be read back");
     }
     let touched: BTreeMap<String, v1::Ref> =
         touched.into_iter().map(|r| (r.id.clone(), r)).collect();
     for (manifest_id, manifest_ref) in touched {
-        if !is_answering {
-            tracing::warn!(%manifest_id, "skipped reading import items back from a host that does not answer");
-            continue;
-        }
-        if let Err(error) = host.import_items(manifest_ref).await {
-            is_answering = !error.is_transport();
+        if let Err(error) = store.import_items(manifest_ref).await {
             tracing::warn!(%error, %manifest_id, "import items could not be read back");
         }
     }
-    let read = match host.refresh_projects().await {
+    let read = match store.refresh_projects().await {
         Ok(listed) if listed.complete => Ok(()),
         Ok(listed) => Err(format!(
             "the list ended early, after {} projects",

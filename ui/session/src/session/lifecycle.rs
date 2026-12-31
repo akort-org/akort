@@ -12,7 +12,7 @@ use gpui::{App, Context};
 use super::{
     AccountsBatch, COORDINATOR_TRANSCRIPT, CommandCenter, DesktopSession, DetailsSubView,
     HistoryImportState, LastError, OnboardingBatchState, PanelTab, PlanSubView, PrSubTab,
-    SchedulesUi, SessionEvent, SettingsPage, WindowSlot, chat_ux, default_workflow_stages,
+    SchedulesUi, SessionEvent, SettingsPage, Toasts, WindowSlot, chat_ux, default_workflow_stages,
     history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
@@ -101,7 +101,7 @@ impl DesktopSession {
             onboarding_workspaces_batch: OnboardingBatchState::default(),
             history_import: HistoryImportState::default(),
             history_runner: HistoryRunner::default(),
-            commit_proofs: Default::default(),
+            followed_journal: None,
             open_previews: HashMap::new(),
             onboarding_accounts_batch_seq: 0,
             named_sign_ins: Vec::new(),
@@ -151,7 +151,7 @@ impl DesktopSession {
             pending_reveal_agent: None,
             recovery_drawer_open: false,
             queue_editor_open: false,
-            toasts: Vec::new(),
+            toasts: Toasts::new(),
             next_toast_id: 0,
             toast_timers: Default::default(),
             capture_hover_agent: None,

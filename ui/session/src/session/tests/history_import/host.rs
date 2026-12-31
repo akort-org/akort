@@ -1,9 +1,8 @@
 //! The in-memory host with import commits a test can hold or refuse.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use akort_client::shadow::atlas::ENV_LOCAL;
 use akort_client::{
@@ -41,8 +40,6 @@ struct Script {
     is_offline: Mutex<bool>,
     /// The host answers no call about imports, but its event stream goes on.
     is_silent: Mutex<bool>,
-    /// Calls about imports reach the host and are never answered, while its event stream goes on.
-    is_hanging: Mutex<bool>,
     /// Lists of manifests end early, without these.
     omitted: Mutex<HashSet<String>>,
     /// How often the manifests were listed.
@@ -54,8 +51,6 @@ struct Script {
 pub(super) struct Loss {
     /// The host did what was asked.
     pub(super) is_done: bool,
-    /// The host's own receipt comes after all, once `held` ends.
-    pub(super) is_only_late: bool,
     /// The connection breaks with it, until `Setup::reconnect`.
     pub(super) breaks_link: bool,
     /// The call ends only when the sender is used or dropped.
@@ -69,7 +64,6 @@ struct Verdict {
     is_down: bool,
     is_cut_short: bool,
     is_skipped: bool,
-    is_hanging: bool,
     omitted: HashSet<String>,
     loss: Option<Loss>,
 }
@@ -91,7 +85,6 @@ impl Script {
             || request.is::<v1::ListImportItemsRequest>()
             || request.is::<v1::CommitImportRequest>()
             || request.is::<v1::CancelImportRequest>();
-        verdict.is_hanging = is_import && *self.is_hanging.lock();
         if is_listing {
             verdict.omitted = self.omitted.lock().clone();
         }
@@ -192,13 +185,6 @@ impl ScriptedClient {
                 return Ok(as_answer(refusal).expect("a receipt"));
             }
             if let Some(loss) = verdict.loss {
-                if loss.is_only_late {
-                    let answer = ask(inner.as_ref(), request).await;
-                    if let Some(held) = loss.held {
-                        held.await.ok();
-                    }
-                    return answer;
-                }
                 if loss.is_done {
                     ask(inner.as_ref(), request).await?;
                 }
@@ -213,9 +199,6 @@ impl ScriptedClient {
                     cut.await.expect("the link breaks");
                 }
                 return Err(ClientError::Transport("answer lost".into()));
-            }
-            if verdict.is_hanging {
-                std::future::pending::<()>().await;
             }
             let mut answer = ask(inner.as_ref(), request).await?;
             if !verdict.omitted.is_empty()
@@ -381,21 +364,9 @@ impl Setup {
         *self.script.is_silent.lock() = true;
     }
 
-    /// From now on calls about imports stay pending, or are answered again; those already sent stay as they are.
-    pub(super) fn hang(&self, is_hanging: bool) {
-        *self.script.is_hanging.lock() = is_hanging;
-    }
-
     /// Lists of manifests end early without `ids`; with none they are whole again.
     pub(super) fn omit(&self, ids: &[&str]) {
         *self.script.omitted.lock() = ids.iter().map(|id| (*id).to_owned()).collect();
-    }
-
-    /// Lets the time of limits pass.
-    pub(super) fn wait(&self, cx: &mut TestAppContext, by: Duration) {
-        self.settle(cx);
-        cx.executor().advance_clock(by);
-        self.settle(cx);
     }
 
     /// Removes a committed import as another device does.
@@ -443,26 +414,6 @@ impl Setup {
             ..Default::default()
         });
         self.until(cx, |s| s.snapshot.activity.rows.contains_key(&id));
-    }
-
-    /// How often the host has copied each item, over all imports.
-    pub(super) fn copies(&self) -> BTreeMap<String, usize> {
-        let ids: Vec<String> = self
-            .store
-            .snapshot()
-            .import_manifests
-            .keys()
-            .cloned()
-            .collect();
-        let mut copies = BTreeMap::new();
-        for id in ids {
-            for item in self.read_import(&id) {
-                if item.disposition == Some(v1::ImportItemDisposition::Imported as i32) {
-                    *copies.entry(item.source_path).or_default() += 1;
-                }
-            }
-        }
-        copies
     }
 
     /// Commits the host really made.
@@ -516,10 +467,7 @@ impl Setup {
 
     /// Stages a manifest behind the session's back; no `ids` means every item.
     pub(super) fn stage_on_host(&self, id: &str, ids: Vec<String>) {
-        self.stage_with(id, v1::DuplicatePolicy::Skip, ids);
-    }
-
-    pub(super) fn stage_with(&self, id: &str, policy: v1::DuplicatePolicy, ids: Vec<String>) {
+        let policy = v1::DuplicatePolicy::Skip;
         let stage = self
             .store
             .stage_import_selected(self.manifest_ref(id), policy, ids);

@@ -28,6 +28,9 @@ pub enum ErrorOwner {
         mission_id: String,
         node_id: String,
     },
+    ImportCommit {
+        manifest_id: String,
+    },
 }
 
 /// Readable everywhere, writable only in this module.
@@ -42,6 +45,14 @@ impl LastError {
         Self {
             text: None,
             owner: None,
+        }
+    }
+
+    /// The manifest of the wizard commit whose failure this is.
+    pub(super) fn failed_commit(&self) -> Option<&str> {
+        match &self.owner {
+            Some(ErrorOwner::ImportCommit { manifest_id }) => Some(manifest_id),
+            _ => None,
         }
     }
 
