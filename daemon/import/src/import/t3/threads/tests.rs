@@ -237,7 +237,12 @@ fn a_blank_cut_or_id_title_gets_a_neutral_name_and_the_detail_is_scrubbed() {
     let secret = "ghp_abcdefghijklmnop1234";
     let selection = format!(r#"{{"modelSelection":{{"model":"{secret}"}}}}"#);
     let conn = umcode_db(&[(secret, "1", &selection)]);
-    for title in [" ", secret, token().as_str()] {
+    for title in [
+        " ",
+        secret,
+        token().as_str(),
+        "<external_umcode_orchestration>meta</external_umcode_orchestration>",
+    ] {
         conn.execute(
             "UPDATE orchestration_v2_projection_threads SET title = ?1",
             [title],
@@ -247,6 +252,12 @@ fn a_blank_cut_or_id_title_gets_a_neutral_name_and_the_detail_is_scrubbed() {
         assert_eq!(found[0].title, "Untitled thread");
         assert_eq!(found[0].detail, "claude · [redacted] · 0 messages");
     }
+    conn.execute(
+        "UPDATE orchestration_v2_projection_threads SET title = ?1",
+        ["<system-reminder>x</system-reminder><user_request>Clean title</user_request>"],
+    )
+    .unwrap();
+    assert_eq!(candidates(&conn).0[0].title, "Clean title");
     let messages = Connection::open_in_memory().unwrap();
     messages
         .execute_batch(

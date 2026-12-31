@@ -410,6 +410,14 @@ fn an_id_uuid_or_blank_title_is_replaced_and_a_secret_one_is_scrubbed() {
     assert!(!secret.contains("hunter2"), "{secret}");
     let split = "a".repeat(600);
     assert_eq!(titled("f", &split, &split), "Subagent · was running");
+    assert_eq!(
+        titled(
+            "g",
+            "<external_umcode_orchestration>m</external_umcode_orchestration><user_request>Fix bug</user_request>",
+            "x",
+        ),
+        "Fix bug · was running"
+    );
 }
 
 #[test]

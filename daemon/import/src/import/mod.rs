@@ -4,6 +4,7 @@
 
 mod commit;
 mod consistency;
+mod envelope;
 mod preview;
 mod removal;
 mod snapshots;

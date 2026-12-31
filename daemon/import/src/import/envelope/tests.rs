@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Table-driven synthetic tests for injected envelope stripping and ownership signals.
+
+use super::*;
+
+#[test]
+fn every_known_drop_tag_is_stripped_from_leading_and_trailing_positions() {
+    let tags = [
+        "system-reminder",
+        "ide_opened_file",
+        "ide_selection",
+        "local-command-caveat",
+        "local-command-stdout",
+        "local-command-stderr",
+        "command-name",
+        "command-message",
+        "command-args",
+        "external_umcode_orchestration",
+        "external_umcode_orchestration_roles",
+        "external_umcode_orchestration_status",
+        "external_umcode_orchestration_promotion",
+        "external_custom-1",
+        "t3_code_instructions",
+        "t3_code_orchestration_instructions",
+        "role_guidelines",
+        "t3_context",
+        "runtime_info",
+        "ADDITIONAL_METADATA",
+        "environment_context",
+        "user_instructions",
+        "INSTRUCTIONS",
+        "recommended_plugins",
+        "in-app-browser-context",
+        "task-notification",
+        "bash-input",
+        "bash-stdout",
+        "bash-stderr",
+    ];
+    for tag in tags {
+        let leading = format!("<{tag}>injected</{tag}>\nUser prompt");
+        assert_eq!(title_text(&leading), Some("User prompt"), "leading {tag}");
+
+        let trailing = format!("User prompt\n<{tag}>injected</{tag}>");
+        assert_eq!(title_text(&trailing), Some("User prompt"), "trailing {tag}");
+
+        let only = format!("  <{tag}>only boilerplate</{tag}>  ");
+        assert_eq!(title_text(&only), None, "only {tag}");
+    }
+}
+
+#[test]
+fn title_text_handles_chains_unwrap_attributes_nesting_unclosed_and_prose() {
+    let cases = [
+        (
+            "chained leading and trailing with unwrap",
+            "<external_umcode_orchestration updated_at=\"2026-01-01\">meta</external_umcode_orchestration>\
+             <t3_code_instructions>rules</t3_code_instructions>\n\
+             <user_request>\n<role_guidelines role=\"implementer\" bytes=\"42\">g</role_guidelines>\n\
+             Fix parser edge case\n<system-reminder>note</system-reminder>\n</user_request>\
+             <runtime_info>info</runtime_info>",
+            Some("Fix parser edge case"),
+        ),
+        (
+            "wake unwrap with attributes and nested reminder",
+            "<wake id=\"w1\" from=\"parent\"><system-reminder>ctx</system-reminder>Resume work</wake>",
+            Some("Resume work"),
+        ),
+        (
+            "codex heading and request marker",
+            "# AGENTS.md instructions for /work/repo\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>\n\
+             <environment_context>env</environment_context>\n## My request for Codex:\nAdd unit tests",
+            Some("Add unit tests"),
+        ),
+        (
+            "interrupted markers alone are boilerplate",
+            "[Request interrupted by user]",
+            None,
+        ),
+        (
+            "interrupted for tool use alone is boilerplate",
+            "[Request interrupted by user for tool use]\n<system-reminder>x</system-reminder>",
+            None,
+        ),
+        (
+            "interrupted marker followed by real prompt",
+            "[Request interrupted by user]\nActually run the migration",
+            Some("Actually run the migration"),
+        ),
+        (
+            "same-name nested drop tag",
+            "<system-reminder>outer <system-reminder>inner</system-reminder> tail</system-reminder>Real title",
+            Some("Real title"),
+        ),
+        (
+            "same-name nested trailing drop tag",
+            "Real title <system-reminder>outer <system-reminder>inner</system-reminder> tail</system-reminder>",
+            Some("Real title"),
+        ),
+        (
+            "attribute with closing angle bracket inside quotes",
+            "<role_guidelines note=\"a > b\" role=\"impl\" bytes=\"1\">body</role_guidelines>Keep this",
+            Some("Keep this"),
+        ),
+        (
+            "unclosed leading drop tag yields none",
+            "<t3_code_instructions>cut off before close\nreal text?",
+            None,
+        ),
+        (
+            "unclosed leading opening tag yields none",
+            "<external_umcode_orchestration updated_at=\"cut",
+            None,
+        ),
+        (
+            "unclosed nested same-name tag yields none",
+            "<system-reminder>a <system-reminder>b</system-reminder> still open",
+            None,
+        ),
+        (
+            "unclosed unwrap tag yields none",
+            "<user_request>never closed",
+            None,
+        ),
+        (
+            "tag name boundary prevents prefix collision",
+            "<command-names>not a command-name</command-names>",
+            Some("<command-names>not a command-name</command-names>"),
+        ),
+        (
+            "empty external suffix is unknown",
+            "<external_>keep</external_>",
+            Some("<external_>keep</external_>"),
+        ),
+        (
+            "unknown html and jsx tags stay untouched",
+            "<Button variant=\"primary\"><div>Submit</div></Button>",
+            Some("<Button variant=\"primary\"><div>Submit</div></Button>"),
+        ),
+        (
+            "mid-sentence prose mentions stay untouched",
+            "Why does <system-reminder> or <role_guidelines> appear in logs?",
+            Some("Why does <system-reminder> or <role_guidelines> appear in logs?"),
+        ),
+        (
+            "only boilerplate chain yields none",
+            "# AGENTS.md instructions for /r\n<INSTRUCTIONS>x</INSTRUCTIONS><system-reminder>y</system-reminder>",
+            None,
+        ),
+    ];
+    for (label, input, expected) in cases {
+        assert_eq!(title_text(input), expected, "{label}");
+    }
+}
+
+#[test]
+fn managed_signal_distinguishes_exact_injected_shapes_weak_and_prose() {
+    let cases = [
+        (
+            "exact orchestration root",
+            "<external_umcode_orchestration updated_at=\"1\">x</external_umcode_orchestration>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "exact orchestration roles",
+            "<external_umcode_orchestration_roles>x</external_umcode_orchestration_roles>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "exact orchestration status",
+            "<external_umcode_orchestration_status>x</external_umcode_orchestration_status>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "exact orchestration promotion",
+            "<external_umcode_orchestration_promotion>x</external_umcode_orchestration_promotion>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "role_guidelines with role and bytes",
+            "<system-reminder>ok</system-reminder><role_guidelines role=\"implementer\" bytes=\"99\">g</role_guidelines>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "role_guidelines inside wake",
+            "<wake id=\"1\"><role_guidelines role=\"lead\" bytes=\"12\">g</role_guidelines>hi</wake>",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "t3_context with version",
+            "<t3_context version=\"1\">ctx</t3_context>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "t3_code_instructions followed by user_request",
+            "<t3_code_instructions>rules</t3_code_instructions>\n<user_request>do it</user_request>",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "t3_code_orchestration_instructions followed by cut user_request",
+            "<t3_code_orchestration_instructions>rules</t3_code_orchestration_instructions><user_request>cut",
+            true,
+            Signal::Strong,
+        ),
+        (
+            "cut strong block accepted only when cut is true",
+            "<role_guidelines role=\"impl\" bytes=\"100\">cut mid-body",
+            true,
+            Signal::Strong,
+        ),
+        (
+            "unclosed strong block rejected when not cut",
+            "<role_guidelines role=\"impl\" bytes=\"100\">unclosed",
+            false,
+            Signal::None,
+        ),
+        (
+            "bare role_guidelines without required attrs is not strong",
+            "<role_guidelines>just talking about guidelines</role_guidelines>",
+            false,
+            Signal::None,
+        ),
+        (
+            "quoted bare role_guidelines is not strong",
+            "> <role_guidelines role=\"implementer\" bytes=\"99\">quoted</role_guidelines>",
+            false,
+            Signal::None,
+        ),
+        (
+            "t3_context without version is not strong",
+            "<t3_context>plain</t3_context>hi",
+            false,
+            Signal::None,
+        ),
+        (
+            "t3_code_instructions without user_request is not strong",
+            "<t3_code_instructions>rules</t3_code_instructions>plain text",
+            false,
+            Signal::None,
+        ),
+        (
+            "other external tag is weak",
+            "<external_other_tool>x</external_other_tool>hi",
+            false,
+            Signal::Weak,
+        ),
+        (
+            "unknown external_umcode_orchestration suffix is weak",
+            "<external_umcode_orchestration_extra>x</external_umcode_orchestration_extra>hi",
+            false,
+            Signal::Weak,
+        ),
+        (
+            "leading runtime_info is weak",
+            "<system-reminder>a</system-reminder><runtime_info>info</runtime_info>hi",
+            false,
+            Signal::Weak,
+        ),
+        (
+            "weak followed by strong upgrades to strong",
+            "<external_other>x</external_other><t3_context version=\"2\">c</t3_context>hi",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "mid-sentence strong tag is ignored",
+            "Please explain <external_umcode_orchestration>x</external_umcode_orchestration>",
+            false,
+            Signal::None,
+        ),
+    ];
+    for (label, input, cut, expected) in cases {
+        assert_eq!(managed_signal(input, cut), expected, "{label}");
+    }
+}
+
+#[test]
+fn thread_title_scrubs_before_clipping_and_handles_multibyte_cuts() {
+    let prefix = "a ".repeat(58);
+    let raw = format!("<system-reminder>x</system-reminder>{prefix}ghp_abcdefghijklmnop1234");
+    let title = thread_title(&raw).unwrap();
+    assert!(!title.contains("ghp_"), "{title}");
+    assert!(title.len() <= MAX_TITLE_BYTES, "{}", title.len());
+
+    let multi = format!(
+        "<wake id=\"1\">{}ğüşöç🚀日本語</wake><system-reminder>end</system-reminder>",
+        "é".repeat(70)
+    );
+    for bound in 0..=multi.len() {
+        let _ = thread_title_bounded(&multi, bound);
+    }
+    let clipped = thread_title(&multi).unwrap();
+    assert!(clipped.starts_with('é'));
+    assert!(clipped.len() <= MAX_TITLE_BYTES);
+    assert_eq!(
+        thread_title("<system-reminder>only</system-reminder>"),
+        None
+    );
+}
+
+#[test]
+fn hostile_unclosed_and_nested_inputs_stay_linear() {
+    let unclosed = "<system-reminder>".repeat(20_000);
+    assert_eq!(title_text(&unclosed), None);
+    assert_eq!(managed_signal(&unclosed, false), Signal::None);
+
+    let trailing_closes = format!("hello {}", "</system-reminder>".repeat(20_000));
+    assert_eq!(title_text(&trailing_closes), Some(trailing_closes.as_str()));
+
+    let deep_unwrap = format!(
+        "{}hello{}",
+        "<user_request>".repeat(200),
+        "</user_request>".repeat(200)
+    );
+    assert_eq!(title_text(&deep_unwrap), None);
+    assert_eq!(managed_signal(&deep_unwrap, false), Signal::None);
+}
