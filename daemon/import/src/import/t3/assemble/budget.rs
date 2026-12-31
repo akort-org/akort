@@ -11,7 +11,8 @@ use crate::import::t3::raw::{KeptAgent, TurnShare};
 use crate::import::t3::report::Report;
 use crate::import::umcode::{AgentSlot, LoadedPr, LoadedTodo};
 
-const MAX_AGENTS: usize = 200;
+/// Child agents of one mission.
+pub(in crate::import) const MAX_AGENTS: usize = 200;
 const MAX_PRS: usize = 32;
 const MAX_TODOS: usize = 200;
 const MAX_IMPORT_PRS: u32 = 500;
@@ -137,13 +138,18 @@ pub(super) fn share(missions: &mut [Mission]) -> Shares {
             outline.plan_damaged = plan.damaged;
         }
     }
-    let children = children.max(1);
     Shares {
         missions: shares,
-        turns: TurnShare {
-            turns: MAX_CHILD_TURNS.min(MAX_IMPORT_CHILD_TURNS / children),
-            bytes: MAX_CHILD_BYTES.min(MAX_IMPORT_CHILD_BYTES / children),
-        },
+        turns: turn_share(children),
+    }
+}
+
+/// The equal share of each of all `children` one import keeps.
+pub(in crate::import) fn turn_share(children: usize) -> TurnShare {
+    let children = children.max(1);
+    TurnShare {
+        turns: MAX_CHILD_TURNS.min(MAX_IMPORT_CHILD_TURNS / children),
+        bytes: MAX_CHILD_BYTES.min(MAX_IMPORT_CHILD_BYTES / children),
     }
 }
 

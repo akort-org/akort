@@ -73,6 +73,7 @@ pub(super) fn commit_threads(
         });
         let note = part.as_ref().and_then(|part| {
             root_note(
+                row.kind,
                 part.tree,
                 &part.outline,
                 part.prs.already_linked,
@@ -142,21 +143,33 @@ pub(super) fn commit_threads(
             "threads without a message to import were left out"
         );
     }
-    if row.kind == SourceKind::T3Code {
-        report(&left, scrub.redacted);
-    }
+    report(row.kind, &left, scrub.redacted);
     Ok(created_missions)
 }
 
-fn report(left: &Left, redacted: u32) {
-    let counts = [
-        ("umcode_pr_taken", left.prs_taken),
-        ("umcode_pr_invalid", left.prs_invalid),
-        ("umcode_text_redacted", redacted),
-    ];
+fn report(kind: SourceKind, left: &Left, redacted: u32) {
+    let (counts, message) = if kind == SourceKind::T3Code {
+        (
+            [
+                ("umcode_pr_taken", left.prs_taken),
+                ("umcode_pr_invalid", left.prs_invalid),
+                ("umcode_text_redacted", redacted),
+            ],
+            "part of an Umcode import was left out",
+        )
+    } else {
+        (
+            [
+                ("import_pr_taken", left.prs_taken),
+                ("import_pr_invalid", left.prs_invalid),
+                ("import_text_redacted", redacted),
+            ],
+            "part of an import was left out",
+        )
+    };
     for (reason, count) in counts {
         if count > 0 {
-            tracing::warn!(reason, count, "part of an Umcode import was left out");
+            tracing::warn!(reason, count, "{message}");
         }
     }
 }
@@ -223,13 +236,20 @@ fn put_mission(
     };
     put_agent(tx, &at.mission_id, root, &mut agent_refs)?;
     if let Some(tree) = tree {
-        put_agents(tx, &at, tree, scrub, &mut agent_refs)?;
+        put_agents(tx, row.kind, &at, tree, scrub, &mut agent_refs)?;
     }
 
     let created = &mut row.record.created;
-    put_transcript(tx, &at.root_id, root_turns.iter().copied(), scrub, created);
+    put_transcript(
+        tx,
+        row.kind,
+        &at.root_id,
+        root_turns.iter().copied(),
+        scrub,
+        created,
+    );
     for (agent, id) in tree.iter().flat_map(|tree| &tree.agents).zip(&at.child_ids) {
-        put_transcript(tx, id, &agent.turns, scrub, created);
+        put_transcript(tx, row.kind, id, &agent.turns, scrub, created);
     }
     created.append(&mut agent_refs);
     created.push(mission_ref.clone());

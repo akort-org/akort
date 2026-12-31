@@ -277,6 +277,17 @@ pub(super) fn id_of(agent: &v1::Agent) -> &str {
 
 /// The agent's transcript as `(role, text)`, checked to be ordinals `1..=n` with a turn id each.
 pub(super) fn transcript(tx: &Tx, agent: &v1::Agent) -> Vec<(i32, String)> {
+    transcript_with_labels(tx, agent)
+        .into_iter()
+        .map(|(role, _, text)| (role, text))
+        .collect()
+}
+
+/// The agent's transcript as `(role, author_label, text)`, checked to be ordinals `1..=n`.
+pub(super) fn transcript_with_labels(
+    tx: &Tx,
+    agent: &v1::Agent,
+) -> Vec<(i32, Option<String>, String)> {
     let ids = tx.transcripts().thread_item_ids(&agent.thread_id);
     let mut rows: Vec<v1::TranscriptItem> = ids
         .expect("ids")
@@ -291,7 +302,9 @@ pub(super) fn transcript(tx: &Tx, agent: &v1::Agent) -> Vec<(i32, String)> {
             format!("turn-{}-{}", id_of(agent), item.ordinal)
         );
         match item.body {
-            Some(v1::transcript_item::Body::Text(text)) => (text.author_role.unwrap(), text.text),
+            Some(v1::transcript_item::Body::Text(text)) => {
+                (text.author_role.unwrap(), text.author_label, text.text)
+            }
             other => panic!("{other:?}"),
         }
     });

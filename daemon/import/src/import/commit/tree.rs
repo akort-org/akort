@@ -60,8 +60,20 @@ fn turn_id(agent_id: &str, ordinal: u64) -> String {
     format!("turn-{agent_id}-{ordinal}")
 }
 
+fn import_source_name(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::T3Code => "Umcode",
+        SourceKind::ClaudeCode => "Claude Code",
+        SourceKind::Codex => "Codex",
+        SourceKind::Session => "Session",
+        SourceKind::Repo => "Repo",
+        SourceKind::Dir => "Folder",
+    }
+}
+
 /// Rejects a malformed tree or an import over the state budget; runs before the first write.
 pub(super) fn check_trees<'a>(
+    kind: SourceKind,
     trees: impl Iterator<Item = &'a LoadedTree>,
 ) -> Result<(), Rejection> {
     let mut entities = 0usize;
@@ -70,11 +82,12 @@ pub(super) fn check_trees<'a>(
         entities += tree.state_entities();
     }
     if entities > MAX_STATE_ENTITIES {
-        tracing::error!(
-            reason = "umcode_state_budget",
-            entities,
-            limit = MAX_STATE_ENTITIES
-        );
+        let reason = if kind == SourceKind::T3Code {
+            "umcode_state_budget"
+        } else {
+            "import_state_budget"
+        };
+        tracing::error!(reason, entities, limit = MAX_STATE_ENTITIES);
         return Err(invalid());
     }
     Ok(())
@@ -203,6 +216,7 @@ pub(super) fn agent_counts(tree: Option<&LoadedTree>) -> v1::AgentCounts {
 /// Writes the child agents, parents first; the root must already be written.
 pub(super) fn put_agents(
     tx: &mut Tx,
+    kind: SourceKind,
     at: &Placed,
     tree: &LoadedTree,
     scrub: &mut Scrubber,
@@ -220,7 +234,7 @@ pub(super) fn put_agents(
             child_count: direct_children(tree, AgentSlot::Child(index)),
             ordinal,
             origin: MigratedThreadMeta {
-                source_flavor: SourceKind::T3Code.as_str().to_owned(),
+                source_flavor: kind.as_str().to_owned(),
                 source_thread_id: agent.source_id.clone(),
                 source_provider: agent.provider.clone(),
                 source_model: agent.model.clone(),
@@ -245,6 +259,7 @@ fn parse_turn_timestamp(
 /// Writes one agent's turns as ordinals `1..=n`.
 pub(super) fn put_transcript<'a>(
     tx: &mut Tx,
+    kind: SourceKind,
     agent_id: &str,
     turns: impl IntoIterator<Item = &'a MigrationTurn>,
     scrub: &mut Scrubber,
@@ -258,9 +273,13 @@ pub(super) fn put_transcript<'a>(
         let item_id = tx.next_id(TRANSCRIPT);
         let item_ref = tx.make_ref(TRANSCRIPT, &item_id, 1);
         let (role, author_id, author_label) = match turn.role.as_str() {
-            "user" => (TranscriptSpeakerOwner, "owner", "Owner"),
-            SYSTEM_ROLE => (TranscriptSpeakerSystem, "system", "Umcode import"),
-            _ => (TranscriptSpeakerAgent, agent_id, "Assistant"),
+            "user" => (TranscriptSpeakerOwner, "owner", "Owner".to_owned()),
+            SYSTEM_ROLE => (
+                TranscriptSpeakerSystem,
+                "system",
+                format!("{} import", import_source_name(kind)),
+            ),
+            _ => (TranscriptSpeakerAgent, agent_id, "Assistant".to_owned()),
         };
         tx.put(v1::TranscriptItem {
             r#ref: Some(item_ref.clone()),
@@ -273,7 +292,7 @@ pub(super) fn put_transcript<'a>(
                 text: scrub.turn(turn),
                 continuation_ref: None,
                 author_role: Some(role as i32),
-                author_label: Some(author_label.to_owned()),
+                author_label: Some(author_label),
             })),
             ..Default::default()
         });
@@ -313,6 +332,7 @@ fn plural(count: u64, noun: &str) -> String {
 
 /// The closing system note of the root, or `None` when the import left nothing to explain.
 pub(super) fn root_note(
+    kind: SourceKind,
     tree: &LoadedTree,
     outline: &TreeOutline,
     already_linked: u32,
@@ -331,7 +351,10 @@ pub(super) fn root_note(
         format!("{found} ({})", notes.join(", "))
     };
     let total = |tally: Tally, extra| counted(tally, shown_count(tally.found), extra);
-    let mut parts = vec!["Imported from Umcode; nothing was resumed.".to_owned()];
+    let mut parts = vec![format!(
+        "Imported from {}; nothing was resumed.",
+        import_source_name(kind)
+    )];
     if outline.fork {
         parts.push("This thread is a fork; messages from before the fork are not here.".into());
     }

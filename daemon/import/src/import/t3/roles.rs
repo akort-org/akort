@@ -7,7 +7,7 @@ mod tests;
 use super::reader::{Query, ReadError, Reader, id_sql, id_too_long_sql};
 
 /// The base Akort gives custom roles, and the least privileged working role.
-const FALLBACK: &str = "researcher";
+pub(in crate::import) const FALLBACK: &str = "researcher";
 const ROLE_KEYS: [(&str, &str); 10] = [
     ("implementer", "implementer"),
     ("speccer", "speccer"),
@@ -21,7 +21,7 @@ const ROLE_KEYS: [(&str, &str); 10] = [
     ("spec-reviewer", "spec_reviewer"),
 ];
 
-fn role_key(slug: &str) -> Option<&'static str> {
+pub(in crate::import) fn role_key(slug: &str) -> Option<&'static str> {
     ROLE_KEYS
         .iter()
         .find(|(known, _)| *known == slug)

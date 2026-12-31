@@ -17,9 +17,8 @@ use super::reader::{Query, Reader, id_sql, id_too_long_sql, messages_unreadable}
 use super::schema::Schema;
 use super::turns::choose_source;
 use crate::error::Rejection;
-use crate::import::snapshots::{
-    MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MAX_TITLE_BYTES, MigrationThread, clip_clean, scrub_title,
-};
+use crate::import::envelope::thread_title;
+use crate::import::snapshots::{MAX_DETAIL_BYTES, MAX_IMPORT_THREADS, MigrationThread, clip_clean};
 use crate::import::umcode::TreeOutline;
 use crate::import::worktree_collapse::{
     CollapsedT3Project, append_workspace_provenance, resolve_t3_thread_project,
@@ -144,8 +143,7 @@ fn describe(
         .as_deref()
         .map(str::trim)
         .filter(|title| *title != thread_id)
-        .map(|title| clip_clean(&scrub_title(title), MAX_TITLE_BYTES))
-        .filter(|title| !title.is_empty())
+        .and_then(thread_title)
         .unwrap_or_else(|| UNTITLED.to_owned());
     let mut detail = thread_detail(provider.as_deref(), model.as_deref(), message_count);
     let worktree = dropped_ws.map(|ws| shown(&ws, MAX_DETAIL_BYTES));

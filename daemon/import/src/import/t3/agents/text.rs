@@ -3,7 +3,8 @@
 
 use akort_host_fs::discovery::is_raw_project_key_title;
 
-use crate::import::snapshots::{MAX_TITLE_BYTES, MigrationTurn, clip_clean, scrub_title};
+use crate::import::envelope::thread_title_bounded;
+use crate::import::snapshots::{MAX_TITLE_BYTES, MigrationTurn};
 use crate::import::source::scrub_session_text;
 use crate::import::t3::raw::{RawSub, RawThread, SourceStatus};
 use crate::import::t3::roles::Role;
@@ -58,8 +59,9 @@ pub(super) fn title(
         if is_id || !part.whole_words {
             return None;
         }
-        let clean = clip_clean(&scrub_title(raw), MAX_TITLE_BYTES - suffix.len());
-        Some(clean.trim_end().to_owned()).filter(|clean| !clean.is_empty())
+        let clean = thread_title_bounded(raw, MAX_TITLE_BYTES - suffix.len())?;
+        let trimmed = clean.trim_end();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     };
     let base = text
         .title

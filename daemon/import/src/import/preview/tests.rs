@@ -29,9 +29,15 @@ fn detached(body: impl FnOnce(&mut Tx) -> Result<(), Rejection>) {
         .expect("accepted");
 }
 
-/// Two top-level Umcode threads, `t-a` and `t-b`, with the given native session ids.
-fn t3_source(tmp: &TempDir, native_a: &str, native_b: &str) -> String {
-    let dir = tmp.path().join("t3");
+/// Two top-level Umcode threads, `t-a` and `t-b`, with the given provider and native session ids.
+fn t3_source_with_provider(
+    tmp: &TempDir,
+    dir_name: &str,
+    provider: &str,
+    native_a: &str,
+    native_b: &str,
+) -> String {
+    let dir = tmp.path().join(dir_name);
     write_t3_db(
         &dir,
         "title",
@@ -46,10 +52,14 @@ fn t3_source(tmp: &TempDir, native_a: &str, native_b: &str) -> String {
                  ('m-a', 't-a', 'user', 'a', '2026-04-01T01:00:00Z'),
                  ('m-b', 't-b', 'user', 'b', '2026-04-02T01:00:00Z');
              INSERT INTO projection_thread_sessions VALUES
-                 ('t-a', 'codex', '{native_a}'), ('t-b', 'codex', '{native_b}');"
+                 ('t-a', '{provider}', '{native_a}'), ('t-b', '{provider}', '{native_b}');"
         ),
     );
     pstr(&dir)
+}
+
+fn t3_source(tmp: &TempDir, native_a: &str, native_b: &str) -> String {
+    t3_source_with_provider(tmp, "t3", "codex", native_a, native_b)
 }
 
 fn write_codex_session(path: &Path, session_id: &str, cwd: &str, prompt: &str) {
@@ -63,11 +73,15 @@ fn write_codex_session(path: &Path, session_id: &str, cwd: &str, prompt: &str) {
     std::fs::write(path, format!("{body}\n")).expect("rollout");
 }
 
-/// Two Claude or Codex sessions with the given session ids.
-fn session_source(tmp: &TempDir, kind: SourceKind, native_a: &str, native_b: &str) -> String {
+fn session_source_many(
+    tmp: &TempDir,
+    dir_name: &str,
+    kind: SourceKind,
+    entries: &[(&str, &str, &str)],
+) -> String {
     let cwd = pstr(tmp.path());
-    let root = tmp.path().join(kind.as_str());
-    for (file, native, prompt) in [("a.jsonl", native_a, A), ("b.jsonl", native_b, B)] {
+    let root = tmp.path().join(dir_name);
+    for (file, native, prompt) in entries {
         if kind == SourceKind::Codex {
             let path = root.join("sessions/2026/04/01").join(file);
             write_codex_session(&path, native, &cwd, prompt);
@@ -76,6 +90,16 @@ fn session_source(tmp: &TempDir, kind: SourceKind, native_a: &str, native_b: &st
         }
     }
     pstr(&root)
+}
+
+/// Two Claude or Codex sessions with the given session ids.
+fn session_source(tmp: &TempDir, kind: SourceKind, native_a: &str, native_b: &str) -> String {
+    session_source_many(
+        tmp,
+        kind.as_str(),
+        kind,
+        &[("a.jsonl", native_a, A), ("b.jsonl", native_b, B)],
+    )
 }
 
 /// Imports the threads with `titles`; each thread's title, whether it was imported now, and its copy mark.
@@ -122,12 +146,19 @@ fn agent_of_thread(tx: &Tx, thread_id: &str) -> String {
         .expect("imported agent")
 }
 
-fn put_child(tx: &mut Tx, kind: SourceKind, parent: &str, thread_id: &str, native: &str) {
+fn put_child(
+    tx: &mut Tx,
+    kind: SourceKind,
+    parent: &str,
+    thread_id: &str,
+    provider: Option<&str>,
+    native: &str,
+) {
     let id = tx.next_id("agent");
     let meta = MigratedThreadMeta {
         source_flavor: kind.as_str().to_owned(),
         source_thread_id: thread_id.to_owned(),
-        source_provider: None,
+        source_provider: provider.map(str::to_owned),
         source_model: None,
         native_session_id: Some(native.to_owned()),
         imported_through_ordinal: 1,
@@ -150,12 +181,15 @@ fn umcode_roots_sharing_a_native_session_are_confirmed_one_by_one() {
         let path = t3_source(&tmp, "native-1", "native-1");
         detached(|tx| {
             let kind = SourceKind::T3Code;
-            let (_, natives) = {
+            let identities = {
                 let out = import(tx, kind, &path, &state_dir, &[first])?;
                 assert_eq!((out[first], out[second]), ((true, None), (false, None)));
-                committed_thread_identities(tx, kind.as_str())?
+                committed_thread_identities(tx, kind)?
             };
-            assert!(natives.contains("native-1"), "the fixture must collide");
+            assert!(
+                identities.native_ids.contains("native-1"),
+                "the fixture must collide"
+            );
 
             let out = import(tx, kind, &path, &state_dir, &[first])?;
             assert_eq!(out[first], (false, Some(true)));
@@ -182,11 +216,14 @@ fn an_umcode_child_with_the_ids_of_a_root_does_not_confirm_that_root() {
         import(tx, kind, &path, &state_dir, &[A, B])?;
         let (root_a, root_b) = (agent_of_thread(tx, "t-a"), agent_of_thread(tx, "t-b"));
         tx.remove::<v1::Agent>(&root_b).expect("root b");
-        put_child(tx, kind, &root_a, "t-b", "native-b");
+        put_child(tx, kind, &root_a, "t-b", None, "native-b");
 
-        let (threads, natives) = committed_thread_identities(tx, kind.as_str())?;
-        assert_eq!(threads, HashSet::from(["t-a".to_owned()]));
-        assert_eq!(natives, HashSet::from(["native-a".to_owned()]));
+        let identities = committed_thread_identities(tx, kind)?;
+        assert_eq!(identities.thread_ids, HashSet::from(["t-a".to_owned()]));
+        assert_eq!(
+            identities.native_ids,
+            HashSet::from(["native-a".to_owned()])
+        );
         let out = import(tx, kind, &path, &state_dir, &[A, B])?;
         assert_eq!(out[A], (false, Some(true)));
         assert_eq!(out[B], (false, None), "only a child holds these ids");
@@ -203,7 +240,24 @@ fn a_child_with_the_native_session_of_a_root_does_not_confirm_that_root() {
         detached(|tx| {
             import(tx, kind, &path, &state_dir, &[A])?;
             let root = tx.rows::<v1::Agent>().keys().next().cloned().expect("root");
-            put_child(tx, kind, &root, "child", "native-b");
+            put_child(tx, kind, &root, "child", None, "native-b");
+            let manifest = preview_import(
+                tx,
+                &preview_req(kind, &path),
+                admit_with_turns(kind, &path, &state_dir),
+            )?
+            .result
+            .expect("manifest");
+            let items = list_manifest_items(tx, &manifest.id);
+            let b_item = items_of_kind(&items, "thread")
+                .into_iter()
+                .find(|item| item.title.as_deref() == Some(B))
+                .expect("B");
+            assert_eq!(
+                b_item.disposition,
+                Some(v1::ImportItemDisposition::New as i32),
+                "{kind:?}"
+            );
             let out = import(tx, kind, &path, &state_dir, &[A])?;
             assert_eq!(out[A], (false, Some(true)), "{kind:?}");
             assert_eq!(out[B], (false, None), "{kind:?}");
@@ -217,11 +271,19 @@ fn claude_and_codex_still_confirm_a_copy_by_native_session() {
     for kind in [SourceKind::ClaudeCode, SourceKind::Codex] {
         let tmp = TempDir::new("native-match");
         let state_dir = tmp.state_dir();
-        let path = session_source(&tmp, kind, "native-1", "native-1");
+        let path = session_source(&tmp, kind, "native-1", "native-other");
+        let second = session_source_many(
+            &tmp,
+            "second",
+            kind,
+            &[("c.jsonl", "native-2", A), ("d.jsonl", "native-1", B)],
+        );
         detached(|tx| {
             import(tx, kind, &path, &state_dir, &[A])?;
-            let out = import(tx, kind, &path, &state_dir, &[A])?;
-            assert_eq!(out[A], (false, Some(true)), "{kind:?}");
+            let again = import(tx, kind, &path, &state_dir, &[A])?;
+            assert_eq!(again[A], (false, Some(true)), "{kind:?}");
+            let out = import(tx, kind, &second, &state_dir, &[A])?;
+            assert_eq!(out[A], (true, None), "{kind:?}");
             assert_eq!(out[B], (false, Some(true)), "{kind:?}");
             Ok(())
         });
@@ -265,6 +327,160 @@ fn stage_and_commit_keep_a_scan_reason_and_hide_every_other_rejection() {
             assert_conflict(refused.expect_err("commit"), 2);
         }
         commit_import(tx, &commit, admit())?;
+        Ok(())
+    });
+}
+
+fn thread_dispositions(
+    tx: &Tx,
+    manifest_id: &str,
+) -> BTreeMap<String, (Option<i32>, Option<bool>)> {
+    let items = list_manifest_items(tx, manifest_id);
+    items_of_kind(&items, "thread")
+        .into_iter()
+        .map(|item| {
+            (
+                item.title.clone().expect("title"),
+                (item.disposition, item.verified_existing_copy),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn t3_root_and_child_native_ids_match_same_provider_even_under_keep_both() {
+    const FRESH: &str = "Fresh task";
+    for (kind, provider) in [
+        (SourceKind::ClaudeCode, "claudeAgent"),
+        (SourceKind::Codex, "codex_2"),
+    ] {
+        let tmp = TempDir::new("t3-provider-dup");
+        let state_dir = tmp.state_dir();
+        let t3_path = t3_source_with_provider(&tmp, "t3", provider, "native-root", "native-unused");
+        let src_path = session_source_many(
+            &tmp,
+            kind.as_str(),
+            kind,
+            &[
+                ("a.jsonl", "native-root", A),
+                ("b.jsonl", "native-child", B),
+                ("c.jsonl", "native-fresh", FRESH),
+            ],
+        );
+        detached(|tx| {
+            let t3_out = import(tx, SourceKind::T3Code, &t3_path, &state_dir, &[A])?;
+            assert_eq!(t3_out[A], (true, None));
+            let root_a = agent_of_thread(tx, "t-a");
+            put_child(
+                tx,
+                SourceKind::T3Code,
+                &root_a,
+                "t-child",
+                Some(provider),
+                "native-child",
+            );
+
+            let admit = || admit_with_turns(kind, &src_path, &state_dir);
+            let manifest = preview_import(tx, &preview_req(kind, &src_path), admit())?
+                .result
+                .expect("manifest");
+            let preview_disps = thread_dispositions(tx, &manifest.id);
+            let dup = Some(v1::ImportItemDisposition::Duplicate as i32);
+            let new = Some(v1::ImportItemDisposition::New as i32);
+            assert_eq!(preview_disps[A].0, dup, "{kind:?} root");
+            assert_eq!(preview_disps[B].0, dup, "{kind:?} child");
+            assert_eq!(preview_disps[FRESH].0, new, "{kind:?} fresh");
+
+            let mut stage = stage_req(manifest, Vec::new());
+            stage.duplicate_policy = Some(v1::DuplicatePolicy::KeepBoth as i32);
+            let staged = stage_import(tx, &stage, admit())?.result.expect("staged");
+            let stage_disps = thread_dispositions(tx, &staged.id);
+            assert_eq!(stage_disps[A].0, dup, "{kind:?} staged root");
+            assert_eq!(stage_disps[B].0, dup, "{kind:?} staged child");
+            assert_eq!(stage_disps[FRESH].0, new, "{kind:?} staged fresh");
+
+            commit_import(tx, &commit_req(staged.clone()), admit())?;
+            let commit_disps = thread_dispositions(tx, &staged.id);
+            let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+            let imported = Some(v1::ImportItemDisposition::Imported as i32);
+            assert_eq!(commit_disps[A], (skipped, Some(true)), "{kind:?} root");
+            assert_eq!(commit_disps[B], (skipped, Some(true)), "{kind:?} child");
+            assert_eq!(commit_disps[FRESH], (imported, None), "{kind:?} fresh");
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn t3_native_id_under_other_or_unknown_provider_is_imported() {
+    let tmp = TempDir::new("t3-other-provider");
+    let state_dir = tmp.state_dir();
+    let t3_codex = t3_source_with_provider(&tmp, "t3-codex", "codex", "shared-id", "unused-1");
+    let t3_claude =
+        t3_source_with_provider(&tmp, "t3-claude", "claudeAgent", "unused-2", "claude-only");
+    let claude_src = session_source(&tmp, SourceKind::ClaudeCode, "shared-id", "unknown-prov-id");
+    let codex_src = session_source(&tmp, SourceKind::Codex, "claude-only", "fresh-codex");
+    detached(|tx| {
+        let t3_codex_out = import(tx, SourceKind::T3Code, &t3_codex, &state_dir, &[A])?;
+        assert_eq!(t3_codex_out[A], (true, None));
+        let root_a = agent_of_thread(tx, "t-a");
+        put_child(
+            tx,
+            SourceKind::T3Code,
+            &root_a,
+            "t-unknown",
+            Some("gemini"),
+            "unknown-prov-id",
+        );
+
+        let claude_out = import(tx, SourceKind::ClaudeCode, &claude_src, &state_dir, &[A, B])?;
+        assert_eq!(claude_out[A], (true, None), "codex id imported by claude");
+        assert_eq!(
+            claude_out[B],
+            (true, None),
+            "unknown provider id imported by claude"
+        );
+
+        let t3_claude_out = import(tx, SourceKind::T3Code, &t3_claude, &state_dir, &[B])?;
+        assert_eq!(t3_claude_out[B], (true, None));
+        let codex_out = import(tx, SourceKind::Codex, &codex_src, &state_dir, &[A])?;
+        assert_eq!(codex_out[A], (true, None), "claude id imported by codex");
+        Ok(())
+    });
+}
+
+#[test]
+fn t3_import_committed_after_stage_excludes_thread_at_commit() {
+    let tmp = TempDir::new("t3-after-stage");
+    let state_dir = tmp.state_dir();
+    let claude_src = session_source(&tmp, SourceKind::ClaudeCode, "native-race", "native-other");
+    let t3_path = t3_source_with_provider(&tmp, "t3", "claude", "native-race", "native-unused");
+    detached(|tx| {
+        let admit = || admit_with_turns(SourceKind::ClaudeCode, &claude_src, &state_dir);
+        let manifest = preview_import(
+            tx,
+            &preview_req(SourceKind::ClaudeCode, &claude_src),
+            admit(),
+        )?
+        .result
+        .expect("manifest");
+        let mut stage = stage_req(manifest, Vec::new());
+        stage.duplicate_policy = Some(v1::DuplicatePolicy::KeepBoth as i32);
+        let staged = stage_import(tx, &stage, admit())?.result.expect("staged");
+        let staged_disps = thread_dispositions(tx, &staged.id);
+        let new = Some(v1::ImportItemDisposition::New as i32);
+        assert_eq!(staged_disps[A].0, new);
+        assert_eq!(staged_disps[B].0, new);
+
+        let t3_out = import(tx, SourceKind::T3Code, &t3_path, &state_dir, &[A])?;
+        assert_eq!(t3_out[A], (true, None));
+
+        commit_import(tx, &commit_req(staged.clone()), admit())?;
+        let commit_disps = thread_dispositions(tx, &staged.id);
+        let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
+        let imported = Some(v1::ImportItemDisposition::Imported as i32);
+        assert_eq!(commit_disps[A], (skipped, Some(true)));
+        assert_eq!(commit_disps[B], (imported, None));
         Ok(())
     });
 }

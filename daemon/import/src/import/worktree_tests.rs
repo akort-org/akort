@@ -639,12 +639,13 @@ fn rootless_t3_untitled_projects_do_not_collide_across_imports() {
         let rescan = source::scan(SourceKind::T3Code, &t3_s, &state_dir).expect("rescan");
         let plan = rescan.migration.as_ref().expect("plan");
         let empty = HashSet::new();
+        let identities = preview::CommittedThreadIdentities::default();
         for item in rescan
             .items
             .iter()
             .filter(|i| i.source_path.starts_with("project:"))
         {
-            let d = snapshot_item_disposition(tx, item, plan, &empty)?;
+            let d = snapshot_item_disposition(tx, item, plan, &empty, &identities)?;
             assert_eq!(d, v1::ImportItemDisposition::Duplicate);
         }
 
