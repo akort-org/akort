@@ -90,7 +90,7 @@ component-set "DrawerRequest" id="cc.request" w=hug h=hug layout=column gap=$tok
         text "Blocking" id="cc.request.blocking.kind" font="Inter" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-meta
         text "Live courier tracking" id="cc.request.blocking.thread" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
       }
-      text "4m" id="cc.request.blocking.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+      text "25d" id="cc.request.blocking.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
     }
     text "How often should we refresh the map?" id="cc.request.blocking.question" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
     frame "Request Blocking Actions" id="cc.request.blocking.actions" w=fill h=28 layout=row items=center gap=$tok.space.sm {
@@ -108,7 +108,7 @@ component-set "DrawerRequest" id="cc.request" w=hug h=hug layout=column gap=$tok
         text "Approval" id="cc.request.approval.kind" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
         text "Live courier tracking" id="cc.request.approval.thread" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
       }
-      text "11m" id="cc.request.approval.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+      text "25d" id="cc.request.approval.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
     }
     text "Allow map snapshots?" id="cc.request.approval.question" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
     frame "Request Approval Actions" id="cc.request.approval.actions" w=fill h=28 layout=row items=center gap=$tok.space.sm {
@@ -223,6 +223,10 @@ component-set "DrawerEvent" id="cc.event" w=hug h=hug layout=column gap=$tok.spa
     text "18m" id="cc.event.finished.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
   }
 }
+component "DrawerRecentMore" id="cc.recent-more" w=388 h=28 layout=row justify=between items=center px=$tok.space.sm fill=$tok.bg.tonal {
+  text "3 more unread failures" id="cc.recent-more.label" font="Inter" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-meta
+  text "View all" id="cc.recent-more.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+}
 component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=true fill=$tok.bg.tonal stroke-weights=[0, 0, 0, 1] {
   stroke $tok.border.hover
   shadow x=0 y=10 blur=15 spread=-3 color=#0000001a
@@ -268,9 +272,9 @@ component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=tr
       instance "cc.thread.idle" id="cc.drawer.ongoing.live" {
         override "cc.thread.idle.dot" fill=$tok.state.needs-you
         override "cc.thread.idle.title" text="Live courier tracking"
-        override "cc.thread.idle.summary" text="18 agents working, 6 waiting, 1 queued, 1 waiting for you"
+        override "cc.thread.idle.summary" text="18 agents working, 6 waiting, 1 queued, 1 waiting for you, wave 4 of 6 done"
       }
-      instance "cc.thread.hover" id="cc.drawer.ongoing.search"
+      instance "cc.thread.idle" id="cc.drawer.ongoing.search"
       instance "cc.thread.idle" id="cc.drawer.ongoing.usage" {
         override "cc.thread.idle.title" text="Usage export"
         override "cc.thread.idle.summary" text="2 agents working"
@@ -281,12 +285,20 @@ component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=tr
         text "RECENT" id="cc.drawer.recent.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
         text "Clear" id="cc.drawer.recent.clear" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
       }
-      instance "cc.event.failure-hover" id="cc.drawer.recent.failure"
+      instance "cc.event.failure" id="cc.drawer.recent.failure"
       instance "cc.event.route" id="cc.drawer.recent.route"
       instance "cc.event.finished" id="cc.drawer.recent.finished"
-      frame "Drawer Recent More" id="cc.drawer.recent.more" w=fill h=28 layout=row justify=between items=center px=$tok.space.sm {
-        text "3 more unread failures" id="cc.drawer.recent.more.label" font="Inter" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-meta
-        text "View all" id="cc.drawer.recent.more.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      instance "cc.event.failure" id="cc.drawer.recent.replay" {
+        override "cc.event.failure.title" text="Replay tests failed"
+        override "cc.event.failure.age" text="26m"
+      }
+      instance "cc.event.failure" id="cc.drawer.recent.geocoder" {
+        override "cc.event.failure.title" text="Geocoder failed"
+        override "cc.event.failure.age" text="41m"
+      }
+      instance "cc.event.failure" id="cc.drawer.recent.tile" {
+        override "cc.event.failure.title" text="Tile cache failed"
+        override "cc.event.failure.age" text="55m"
       }
     }
   }
