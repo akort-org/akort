@@ -271,11 +271,19 @@ fn claude_and_codex_still_confirm_a_copy_by_native_session() {
     for kind in [SourceKind::ClaudeCode, SourceKind::Codex] {
         let tmp = TempDir::new("native-match");
         let state_dir = tmp.state_dir();
-        let path = session_source(&tmp, kind, "native-1", "native-1");
+        let path = session_source(&tmp, kind, "native-1", "native-other");
+        let second = session_source_many(
+            &tmp,
+            "second",
+            kind,
+            &[("c.jsonl", "native-2", A), ("d.jsonl", "native-1", B)],
+        );
         detached(|tx| {
             import(tx, kind, &path, &state_dir, &[A])?;
-            let out = import(tx, kind, &path, &state_dir, &[A])?;
-            assert_eq!(out[A], (false, Some(true)), "{kind:?}");
+            let again = import(tx, kind, &path, &state_dir, &[A])?;
+            assert_eq!(again[A], (false, Some(true)), "{kind:?}");
+            let out = import(tx, kind, &second, &state_dir, &[A])?;
+            assert_eq!(out[A], (true, None), "{kind:?}");
             assert_eq!(out[B], (false, Some(true)), "{kind:?}");
             Ok(())
         });
