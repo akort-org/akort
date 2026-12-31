@@ -339,3 +339,23 @@ fn growing_the_trigger_count_does_not_scroll_the_segments_back(cx: &mut TestAppC
         "narrowing the window still brings the selected segment into view"
     );
 }
+
+/// At 430 px the title and Home appear and take room from the strip, although the window has grown.
+#[gpui::test]
+fn widening_the_window_past_a_breakpoint_keeps_the_selected_segment_in_view(
+    cx: &mut TestAppContext,
+) {
+    let mut app = Center::open(cx);
+    app.edit(quiet);
+    app.resize(429.0, 900.0);
+    app.act(|s, cx| s.open_command_center(CommandCenterView::Recent, cx));
+    let narrow = app.bounds("chrome-page-segments").size.width;
+    app.resize(430.0, 900.0);
+    let strip = app.bounds("chrome-page-segments");
+    let recent = app.bounds("cc-seg-recent");
+    assert!(strip.size.width < narrow, "the strip has less room");
+    assert!(
+        recent.left() >= strip.left() && recent.right() <= strip.right(),
+        "Recent at {recent:?} is outside {strip:?}"
+    );
+}

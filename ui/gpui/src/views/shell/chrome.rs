@@ -347,10 +347,10 @@ fn render_page_segments(
             .sessions
             .entry(session_id)
             .or_insert_with(|| (ScrollHandle::new(), None));
-        // Reveal only when the selection changes or the window narrows, never when the trigger widens.
+        // Reveal when the selection or the window's width changes, never when only the trigger widens.
         let should_reveal = match *revealed {
             None => true,
-            Some((prev_view, prev_w)) => prev_view != segments.view || header_w < prev_w,
+            Some((prev_view, prev_w)) => prev_view != segments.view || header_w != prev_w,
         };
         *revealed = Some((segments.view, header_w));
         if should_reveal {
