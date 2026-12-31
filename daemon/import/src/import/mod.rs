@@ -704,6 +704,7 @@ fn source_title(row: &ImportRow) -> &str {
         })
 }
 
+/// Not whitespace, a control or one of Unicode's `Default_Ignorable_Code_Point`s, which draw nothing on their own.
 fn is_visible_char(c: char) -> bool {
     !c.is_whitespace()
         && !c.is_control()
@@ -714,7 +715,7 @@ fn is_visible_char(c: char) -> bool {
                 | '\u{061c}'
                 | '\u{115f}'..='\u{1160}'
                 | '\u{17b4}'..='\u{17b5}'
-                | '\u{180e}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
@@ -722,7 +723,10 @@ fn is_visible_char(c: char) -> bool {
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
                 | '\u{ffa0}'
-                | '\u{e0000}'..='\u{e01ef}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
