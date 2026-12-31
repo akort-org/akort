@@ -89,7 +89,7 @@ impl DesktopSession {
 
     #[doc(hidden)]
     pub fn clear_toasts_for_test(&mut self) {
-        self.toasts.clear_for_test();
+        self.toasts.clear();
         self.toast_timers.clear_for_test();
     }
 }

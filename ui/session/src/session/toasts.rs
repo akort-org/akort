@@ -21,7 +21,7 @@ impl Toasts {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn clear_for_test(&mut self) {
+    pub fn clear(&mut self) {
         self.0.clear();
     }
 }
