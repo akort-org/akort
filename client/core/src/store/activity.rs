@@ -11,7 +11,7 @@ use super::bounded::{BoundedRow, check_row, rid, rrev};
 use crate::{ClientError, v1};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// The kind of a journal row in `Ref.kind`, also on its deletion.
 pub(super) const ACTIVITY_KIND: &str = "activity";

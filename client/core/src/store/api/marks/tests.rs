@@ -1,15 +1,10 @@
 //! Tests for activity marks persistence, refusal, size budget, save ordering, and restore semantics.
 
-#[allow(dead_code)]
-#[path = "../../activity/tests/host.rs"]
-mod host;
-
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use akort_proto::MAX_ACTIVITY_ROWS;
-use host::{Host, journal_interest, quiet};
 use parking_lot::Mutex;
 
 use super::ActivityMarks;
@@ -17,6 +12,7 @@ use crate::ClientError;
 use crate::client::Rpc;
 use crate::outbox::{DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage};
 use crate::store::AkortStore;
+use crate::store::activity::tests::host::{Host, journal_interest, quiet};
 
 fn scope(env: &str) -> DeviceScope {
     DeviceScope {
@@ -324,7 +320,7 @@ async fn restored_host_keeps_pre_backup_rows_read_and_leaves_reused_cursors_unre
             if old_post_backup_cursors.contains(&id[..20]) {
                 reused_cursor_hits += 1;
             }
-            if &id[..20] == reused_dismissed_cursor {
+            if id[..20] == *reused_dismissed_cursor {
                 saw_reused_dismissed_cursor = true;
             }
         }
@@ -414,7 +410,7 @@ async fn restored_host_while_client_was_closed_keeps_stored_marks_exact() {
             if old_post_backup_cursors.contains(&id[..20]) {
                 reused_cursor_hits += 1;
             }
-            if &id[..20] == reused_dismissed_cursor {
+            if id[..20] == *reused_dismissed_cursor {
                 saw_reused_dismissed_cursor = true;
             }
         }

@@ -1,6 +1,6 @@
 //! The feed equals the host's table, whatever the host does while the journal loads.
 
-mod host;
+pub(in crate::store) mod host;
 mod rows;
 
 use std::sync::Arc;

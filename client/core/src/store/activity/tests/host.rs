@@ -21,11 +21,11 @@ use crate::v1::server_frame::Frame;
 use crate::{ClientError, for_each_unary_rpc, v1};
 
 /// Rows the host's journal has room for in these tests.
-pub(super) const LIMIT: usize = 5;
+pub(in crate::store) const LIMIT: usize = 5;
 const ACTIVITY: &str = "activity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Moment {
+pub(in crate::store) enum Moment {
     /// The interest is ready and the call has not read yet.
     BeforeRead,
     /// The answer is on its way; the client gets these events before it.
@@ -37,7 +37,7 @@ pub(super) enum Moment {
 type Step = Box<dyn FnOnce(&mut State) + Send>;
 type FrameTx = mpsc::Sender<Result<v1::ServerFrame, ClientError>>;
 
-pub(super) struct Backup {
+pub(in crate::store) struct Backup {
     rows: BTreeMap<String, v1::ActivityEvent>,
     floor: u64,
     head: u64,
@@ -51,22 +51,22 @@ struct Subscription {
     has_lagged: bool,
 }
 
-pub(super) struct State {
-    pub(super) rows: BTreeMap<String, v1::ActivityEvent>,
-    pub(super) floor: u64,
-    pub(super) head: u64,
-    pub(super) epoch: String,
-    pub(super) is_served: bool,
+pub(in crate::store) struct State {
+    pub(in crate::store) rows: BTreeMap<String, v1::ActivityEvent>,
+    pub(in crate::store) floor: u64,
+    pub(in crate::store) head: u64,
+    pub(in crate::store) epoch: String,
+    pub(in crate::store) is_served: bool,
     /// Calls of `GetActivity` that were answered.
-    pub(super) reads: usize,
+    pub(in crate::store) reads: usize,
     /// `after_cursor` of each subscription to the journal.
-    pub(super) subscribed_after: Vec<Option<u64>>,
+    pub(in crate::store) subscribed_after: Vec<Option<u64>>,
     /// Changes the next answer.
-    pub(super) tamper: Option<fn(&mut v1::ActivityJournal)>,
+    pub(in crate::store) tamper: Option<fn(&mut v1::ActivityJournal)>,
     /// The next answer waits for this after it was read.
-    pub(super) hold: Option<oneshot::Receiver<()>>,
+    pub(in crate::store) hold: Option<oneshot::Receiver<()>>,
     /// Whether `Ready` carries the epoch.
-    pub(super) names_epoch: bool,
+    pub(in crate::store) names_epoch: bool,
     unique: u64,
     log: Vec<(u64, v1::Event)>,
     sessions: BTreeMap<u64, FrameTx>,
@@ -75,7 +75,7 @@ pub(super) struct State {
     steps: BTreeMap<Moment, Step>,
 }
 
-pub(super) fn event(cursor: u64, unique: u64, evicted_through: u64) -> v1::ActivityEvent {
+pub(in crate::store) fn event(cursor: u64, unique: u64, evicted_through: u64) -> v1::ActivityEvent {
     v1::ActivityEvent {
         r#ref: Some(v1::Ref {
             kind: ACTIVITY.into(),
@@ -116,7 +116,7 @@ impl State {
     }
 
     /// Writes one row and evicts the oldest ones, so that `limit` remain.
-    pub(super) fn write(&mut self, limit: usize) {
+    pub(in crate::store) fn write(&mut self, limit: usize) {
         self.unique += 1;
         let excess = (self.rows.len() + 1).saturating_sub(limit);
         let evicted: Vec<String> = self.rows.keys().take(excess).cloned().collect();
@@ -133,12 +133,12 @@ impl State {
     }
 
     /// Sends a row that the table does not have.
-    pub(super) fn send_forged(&mut self, row: v1::ActivityEvent) {
+    pub(in crate::store) fn send_forged(&mut self, row: v1::ActivityEvent) {
         self.emit(Change::Activity(row));
     }
 
     /// Lets the host do other things, so that the row lands `cursors` further on.
-    pub(super) fn skip_and_write(&mut self, cursors: u64) {
+    pub(in crate::store) fn skip_and_write(&mut self, cursors: u64) {
         self.head += cursors - 1;
         self.write(usize::MAX);
     }
@@ -153,14 +153,14 @@ impl State {
     }
 
     /// Removes a row as the removal of an import does, which is no eviction.
-    pub(super) fn remove_newest(&mut self) {
+    pub(in crate::store) fn remove_newest(&mut self) {
         if let Some(id) = self.rows.keys().next_back().cloned() {
             self.remove(&id);
         }
     }
 
     /// The live channel falls behind: the client gets nothing more until it subscribes again.
-    pub(super) fn lag(&mut self) {
+    pub(in crate::store) fn lag(&mut self) {
         let head = self.head;
         let mut gaps = Vec::new();
         for to in &mut self.subscriptions {
@@ -180,7 +180,7 @@ impl State {
         }
     }
 
-    pub(super) fn backup(&self) -> Backup {
+    pub(in crate::store) fn backup(&self) -> Backup {
         Backup {
             rows: self.rows.clone(),
             floor: self.floor,
@@ -188,12 +188,12 @@ impl State {
         }
     }
 
-    pub(super) fn disconnect(&mut self) {
+    pub(in crate::store) fn disconnect(&mut self) {
         self.sessions.clear();
         self.subscriptions.clear();
     }
 
-    pub(super) fn restore(&mut self, backup: Backup) {
+    pub(in crate::store) fn restore(&mut self, backup: Backup) {
         self.disconnect();
         self.log.retain(|(cursor, _)| *cursor <= backup.head);
         self.rows = backup.rows;
@@ -221,10 +221,11 @@ impl State {
             interest_id: to.interest_id.clone(),
             generation: to.generation,
             snapshot_cursor: resumed.unwrap_or(self.head),
-            stream_epoch: self
-                .names_epoch
-                .then(|| self.epoch.clone())
-                .unwrap_or_default(),
+            stream_epoch: if self.names_epoch {
+                self.epoch.clone()
+            } else {
+                Default::default()
+            },
         };
         self.send(session, Frame::Ready(ready));
         if let Some(after) = resumed.filter(|_| is_journal) {
@@ -276,10 +277,10 @@ fn delta(to: &Subscription, cursor: u64, event: v1::Event) -> Frame {
 }
 
 #[derive(Clone)]
-pub(super) struct Host(Arc<Mutex<State>>);
+pub(in crate::store) struct Host(Arc<Mutex<State>>);
 
 impl Host {
-    pub(super) fn with_rows(count: usize) -> Self {
+    pub(in crate::store) fn with_rows(count: usize) -> Self {
         let mut state = State {
             rows: BTreeMap::new(),
             floor: 0,
@@ -304,12 +305,16 @@ impl Host {
         Self(Arc::new(Mutex::new(state)))
     }
 
-    pub(super) fn state(&self) -> MutexGuard<'_, State> {
+    pub(in crate::store) fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock()
     }
 
     /// Runs `step` once, at this moment of the next load.
-    pub(super) fn at(&self, moment: Moment, step: impl FnOnce(&mut State) + Send + 'static) {
+    pub(in crate::store) fn at(
+        &self,
+        moment: Moment,
+        step: impl FnOnce(&mut State) + Send + 'static,
+    ) {
         self.state().steps.insert(moment, Box::new(step));
     }
 
@@ -437,7 +442,7 @@ fn empty<R: Message + Default + 'static>(method: &str) -> Rpc<R> {
     Box::pin(async move { Ok(answer) })
 }
 
-pub(super) fn journal_interest() -> InterestSpec {
+pub(in crate::store) fn journal_interest() -> InterestSpec {
     InterestSpec {
         interest_id: ACTIVITY.into(),
         collection: Collection::Activity,
@@ -447,7 +452,7 @@ pub(super) fn journal_interest() -> InterestSpec {
     }
 }
 
-pub(super) fn open(host: &Host) -> AkortStore {
+pub(in crate::store) fn open(host: &Host) -> AkortStore {
     let scope = DeviceScope {
         environment_id: "env-local".into(),
         principal_id: "owner".into(),
@@ -460,11 +465,11 @@ pub(super) fn open(host: &Host) -> AkortStore {
 }
 
 /// Paused time moves on only once every task waits, so all sent frames have been handled then.
-pub(super) async fn settle() {
+pub(in crate::store) async fn settle() {
     tokio::time::sleep(Duration::from_millis(1)).await;
 }
 
 /// Longer than a few retries wait.
-pub(super) async fn quiet() {
+pub(in crate::store) async fn quiet() {
     tokio::time::sleep(Duration::from_secs(60)).await;
 }
