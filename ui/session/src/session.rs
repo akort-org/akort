@@ -55,6 +55,7 @@ mod route_handoffs;
 mod schedules;
 mod send;
 mod settings_nav;
+mod stop;
 mod targets;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
