@@ -219,6 +219,7 @@ impl AkortDaemon {
                 config.design_preview.slots,
                 config.design_preview.timeout,
             ),
+            resources: config.resources,
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
             schedule_notify: Arc::new(Notify::new()),

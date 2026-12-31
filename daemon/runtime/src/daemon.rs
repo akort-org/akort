@@ -6,6 +6,7 @@ use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use akort_daemon_containment::daemon::instance;
+use akort_daemon_containment::resources::Resources;
 pub use akort_daemon_kernel::ipc::{LOCK_FILE, SESSION_TOKEN_FILE, UNIX_SOCKET_FILE};
 use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
@@ -96,6 +97,7 @@ pub struct AkortDaemon {
     verify: plan_engine::verify::VerifyConfig,
     design_previewer: crate::design::preview::DesignPreviewer,
     design_jobs: akort_design_host::DesignJobs,
+    resources: Option<Arc<Resources>>,
     /// Serializes bridge mints so `reconcile_bridge_token_files` never sweeps a concurrent mint's pending secret.
     bridge_mint: Arc<tokio::sync::Mutex<()>>,
     /// Signalled after an `ApplyUpdate(Daemon)` intent commits; the activation dispatcher waits on it.
@@ -116,6 +118,10 @@ impl AkortDaemon {
     /// The slots shared by every design preview and attach of this daemon.
     pub fn design_jobs(&self) -> &akort_design_host::DesignJobs {
         &self.design_jobs
+    }
+
+    pub fn resources(&self) -> Option<&Arc<Resources>> {
+        self.resources.as_ref()
     }
 }
 

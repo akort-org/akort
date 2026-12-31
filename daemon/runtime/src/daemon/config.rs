@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_containment::resources::Resources;
 use akort_daemon_kernel::mesh::PeerDaemons;
 use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::{AccountProviders, NoAccountProviders};
@@ -48,6 +49,7 @@ pub struct DaemonConfig {
     pub peer_daemons: PeerDaemons,
     /// Runs on the writer thread, once, if the writer fails while the daemon is open.
     pub writer_failure_hook: Option<WriterFailureHook>,
+    pub resources: Option<Arc<Resources>>,
 }
 
 impl DaemonConfig {
@@ -80,6 +82,7 @@ impl DaemonConfig {
             design_preview: DesignPreviewConfig::default(),
             peer_daemons: PeerDaemons::default(),
             writer_failure_hook: None,
+            resources: None,
         }
     }
 
@@ -189,6 +192,11 @@ impl DaemonConfig {
 
     pub fn with_writer_failure_hook(mut self, hook: WriterFailureHook) -> Self {
         self.writer_failure_hook = Some(hook);
+        self
+    }
+
+    pub fn with_resources(mut self, resources: Arc<Resources>) -> Self {
+        self.resources = Some(resources);
         self
     }
 
