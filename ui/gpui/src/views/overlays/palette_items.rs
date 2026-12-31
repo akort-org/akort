@@ -8,8 +8,8 @@ use crate::v1;
 use akort_ui_kit::shortcuts::{chord, shift_chord};
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::DesktopSession;
+use akort_ui_session::thread_recency::{Recency, cached_thread_recency};
 
-use super::thread_recency::{Recency, cached_thread_recency};
 use super::{
     PaletteAction, PaletteEntry, PaletteProjectIcon, active_context_thread_id, active_scope,
     capitalize_role, project_display_name,

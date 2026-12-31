@@ -35,7 +35,6 @@ mod recovery_banner;
 mod route_picker;
 #[cfg(test)]
 mod tests;
-mod thread_recency;
 mod toasts;
 
 pub(crate) use action_prompt::prompt_severity;

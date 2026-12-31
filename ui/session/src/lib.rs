@@ -33,4 +33,6 @@ pub mod session;
 #[doc(hidden)]
 pub mod test_support;
 #[doc(hidden)]
+pub mod thread_recency;
+#[doc(hidden)]
 pub mod workspace_links;

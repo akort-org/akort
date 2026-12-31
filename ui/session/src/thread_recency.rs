@@ -7,11 +7,11 @@ use std::sync::{Arc, Weak};
 
 use akort_client::{StoreSnapshot, ThreadSummaries};
 
+use crate::mission_lookup::MissionLookup;
 use crate::v1;
-use akort_ui_session::mission_lookup::MissionLookup;
 
 /// Seconds, nanos and mission revision; later sorts first in the palette.
-pub(super) type Recency = (i64, i32, u64);
+pub type Recency = (i64, i32, u64);
 
 type Stamp = (i64, i32);
 
@@ -116,7 +116,7 @@ thread_local! {
 }
 
 /// Recency of every mission, computed again only when something it is built from changed.
-pub(super) fn cached_thread_recency(snapshot: &StoreSnapshot) -> Rc<HashMap<String, Recency>> {
+pub fn cached_thread_recency(snapshot: &StoreSnapshot) -> Rc<HashMap<String, Recency>> {
     CACHE.with_borrow_mut(|cache| {
         if let Some((sources, recency)) = cache
             && sources.are_current(snapshot)
