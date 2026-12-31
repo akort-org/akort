@@ -15,6 +15,7 @@ mod optional_reads;
 mod pins;
 mod prefetched_pages;
 mod provider_rows;
+mod recovery;
 mod queue_message;
 mod repeated_message;
 mod replace;

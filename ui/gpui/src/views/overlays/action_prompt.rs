@@ -222,7 +222,7 @@ pub(super) fn render_action_prompt_banner(
     let w = BANNER_W.min((layout.window.w - 24.0).max(320.0));
     let x = (layout.window.w - w - 16.0).max(8.0).round();
     let below = recovery.map_or(0.0, |banner| {
-        recovery_height(banner, session.recovery_drawer_open) + 8.0
+        recovery_height(banner, session.open_recovery_drawer_id().is_some()) + 8.0
     });
     let (y, max_h) = banner_placement(layout.window.h, layout.chrome.bottom(), below);
 

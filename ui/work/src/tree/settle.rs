@@ -23,14 +23,7 @@ pub(super) fn after_frame(frame: BoardFrame<'_>, window: &mut Window, cx: &mut A
             commit_camera(&session, &target, &layout, window_id, cx);
         });
     }
-    if frame.target.is_popout() {
-        return;
-    }
-    let has_pending = {
-        let session = frame.session.read(cx);
-        session.pending_reveal_agent.is_some() || session.center.pending_agent_jump.is_some()
-    };
-    if !has_pending {
+    if frame.target.is_popout() || frame.session.read(cx).pending_reveal_agent.is_none() {
         return;
     }
     let reveal = Reveal {
@@ -93,12 +86,6 @@ struct Reveal {
 
 impl Reveal {
     fn run(self, window: &mut Window, cx: &mut App) {
-        if self
-            .session
-            .update(cx, |session, cx| session.settle_pending_agent_jump(cx))
-        {
-            return;
-        }
         let pending = self
             .session
             .update(cx, |session, _| session.take_pending_reveal_agent());

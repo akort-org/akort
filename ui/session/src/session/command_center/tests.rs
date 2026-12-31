@@ -1,13 +1,12 @@
 use std::sync::Arc;
 
-use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, ENV_LOCAL, MISSION_LIVE, MISSION_SEARCH, PR_248,
-};
+use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE, MISSION_SEARCH, PR_248};
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, InterestPhase,
-    InterestStatus, Rpc, connect,
+    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, Rpc, StoreSnapshot,
+    connect,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
+use akort_ui_kit::shortcuts::DismissTarget;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use parking_lot::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
@@ -17,8 +16,10 @@ use crate::session::{
     CommandCenterView, DesktopSession, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
     bootstrap_store,
 };
-use crate::test_support::{test_runtime, test_session, wait_until};
+use crate::test_support::{test_runtime, test_session};
 use crate::v1;
+
+mod jumps;
 
 #[derive(Default)]
 struct RecordedRpc {
@@ -33,6 +34,18 @@ struct RecordingClient {
 
 fn total_failures(s: &DesktopSession) -> u32 {
     s.center.log.iter().map(|entry| entry.times).sum()
+}
+
+/// Runs both executors until nothing is left to do; the shadow host answers without waiting.
+fn settle(cx: &mut TestAppContext, rt: &tokio::runtime::Runtime) {
+    for _ in 0..32 {
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+        cx.run_until_parked();
+    }
 }
 
 fn make_agent(id: &str, thread_id: &str) -> v1::Agent {
@@ -86,7 +99,7 @@ macro_rules! forward_unary {
     };
     (@one stop_all, $req:ident, $resp:ident) => {
         fn stop_all(&self, request: v1::$req) -> Rpc<v1::$resp> {
-            let id = request.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.mission_id.clone()).unwrap_or_default();
+            let id = request.scope_ref.as_ref().map(|scope| scope.id.clone()).unwrap_or_default();
             self.rec.mission_calls.lock().push(("stop_all", id));
             self.inner.stop_all(request)
         }
@@ -253,6 +266,14 @@ fn jump_opens_valid_targets_and_reports_a_new_failure_for_each_missing_one(
             cx,
         );
 
+        // Its tree is loaded, so that this one fails at once.
+        let missing_agent = Jump::Agent {
+            mission_id: MISSION_LIVE.to_owned(),
+            agent_id: "missing-agent".to_owned(),
+        };
+        s.jump(missing_agent, cx);
+        assert_eq!(total_failures(s), 1);
+
         s.jump(Jump::Thread(MISSION_SEARCH.to_owned()), cx);
         assert_eq!(s.active_mission_id, MISSION_SEARCH);
 
@@ -279,10 +300,6 @@ fn jump_opens_valid_targets_and_reports_a_new_failure_for_each_missing_one(
 
         for missing in [
             Jump::Thread("missing-mission".to_owned()),
-            Jump::Agent {
-                mission_id: MISSION_LIVE.to_owned(),
-                agent_id: "missing-agent".to_owned(),
-            },
             Jump::Pr {
                 mission_id: MISSION_LIVE.to_owned(),
                 pr_id: "missing-pr".to_owned(),
@@ -295,106 +312,6 @@ fn jump_opens_valid_targets_and_reports_a_new_failure_for_each_missing_one(
             s.jump(missing, cx);
             assert_eq!(total_failures(s), before + 1);
         }
-    });
-}
-
-#[gpui::test]
-fn agent_jump_selects_thread_waits_for_tree_and_cancels_on_navigation(cx: &mut TestAppContext) {
-    let session = test_session(cx, false);
-    session.update(cx, |s, cx| {
-        s.detach_store_feed();
-        let search_root = s.snapshot.missions[MISSION_SEARCH].root_id.clone();
-
-        // Cached agent on another thread still selects that thread.
-        s.publish_edit_for_test(
-            |next| {
-                let mut agents = (*next.agents).clone();
-                agents.insert(
-                    search_root.clone(),
-                    make_agent(&search_root, "thread-search-root"),
-                );
-                next.agents = Arc::new(agents);
-            },
-            cx,
-        );
-        assert_eq!(s.active_mission_id, MISSION_LIVE);
-        s.jump(
-            Jump::Agent {
-                mission_id: MISSION_SEARCH.to_owned(),
-                agent_id: search_root.clone(),
-            },
-            cx,
-        );
-        assert_eq!(s.active_mission_id, MISSION_SEARCH);
-        assert_eq!(
-            s.inline_agent.as_ref().map(|a| a.agent_id.as_str()),
-            Some(search_root.as_str())
-        );
-
-        // Unloaded tree: waits without failing until that thread's tree loads, then opens or fails.
-        s.jump(Jump::Thread(MISSION_LIVE.to_owned()), cx);
-        s.publish_edit_for_test(
-            |next| {
-                let mut agents = (*next.agents).clone();
-                agents.remove(&search_root);
-                next.agents = Arc::new(agents);
-            },
-            cx,
-        );
-        let prev_gen = s.snapshot.interest("tree").map_or(0, |i| i.generation);
-        let log_before = total_failures(s);
-        s.jump(
-            Jump::Agent {
-                mission_id: MISSION_SEARCH.to_owned(),
-                agent_id: "missing-in-search".to_owned(),
-            },
-            cx,
-        );
-        assert_eq!(s.active_mission_id, MISSION_SEARCH);
-        assert!(s.center.pending_agent_jump.is_some());
-        assert!(!s.settle_pending_agent_jump(cx));
-        assert_eq!(total_failures(s), log_before);
-
-        // Tree finishes loading without the agent -> reports failure.
-        s.publish_edit_for_test(
-            |next| {
-                let mut agents = (*next.agents).clone();
-                agents.insert(
-                    search_root.clone(),
-                    make_agent(&search_root, "thread-search-root"),
-                );
-                next.agents = Arc::new(agents);
-                let mut interests = (*next.interests).clone();
-                interests.retain(|i| i.interest_id != "tree");
-                interests.push(InterestStatus {
-                    interest_id: "tree".to_owned(),
-                    generation: prev_gen + 1,
-                    phase: InterestPhase::Live,
-                    applied_cursor: Some(1),
-                    caught_up: true,
-                });
-                next.interests = Arc::new(interests);
-            },
-            cx,
-        );
-        assert!(s.settle_pending_agent_jump(cx));
-        assert!(s.center.pending_agent_jump.is_none());
-        assert_eq!(total_failures(s), log_before + 1);
-
-        // User navigation cancels a pending jump.
-        s.jump(Jump::Thread(MISSION_LIVE.to_owned()), cx);
-        s.jump(
-            Jump::Agent {
-                mission_id: MISSION_SEARCH.to_owned(),
-                agent_id: AGENT_MAP_VIEW.to_owned(),
-            },
-            cx,
-        );
-        assert!(s.center.pending_agent_jump.is_some());
-        s.set_tab(PanelTab::Plan, cx);
-        assert!(s.settle_pending_agent_jump(cx));
-        assert!(s.center.pending_agent_jump.is_none());
-        assert_eq!(total_failures(s), log_before + 1);
     });
 }
 
@@ -438,6 +355,36 @@ fn recovery_jump_opens_named_batch_even_when_finished_and_newer_exists(cx: &mut 
 }
 
 #[gpui::test]
+fn escape_closes_only_a_recovery_drawer_that_is_drawn(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        let show = |next: &mut StoreSnapshot| {
+            let batch = v1::RecoveryBatch {
+                recovery_id: "rec-a".to_owned(),
+                unresolved_count: 1,
+                ..Default::default()
+            };
+            Arc::make_mut(&mut next.recovery_batches).insert("rec-a".to_owned(), batch);
+        };
+        s.publish_edit_for_test(show, cx);
+        s.jump(Jump::Recovery("rec-a".to_owned()), cx);
+        let top = s.top_dismiss_target(false);
+        assert_eq!(top, Some(DismissTarget::RecoveryDrawer));
+
+        s.publish_edit_for_test(|next| next.recovery_batches = Arc::default(), cx);
+        assert_eq!(s.open_recovery_drawer_id(), None);
+        let top = s.top_dismiss_target(false);
+        assert_ne!(top, Some(DismissTarget::RecoveryDrawer));
+
+        s.publish_edit_for_test(show, cx);
+        s.dismiss_layer(DismissTarget::RecoveryDrawer, cx);
+        assert!(!s.recovery_drawer_open);
+        assert_eq!(s.center.recovery_drawer_batch, None);
+    });
+}
+
+#[gpui::test]
 fn noop_import_actions_and_missing_recovery_retry_report_failures(cx: &mut TestAppContext) {
     let (rt, session, _rec, store) = setup_recording(cx, true);
     session.update(cx, |s, cx| {
@@ -465,7 +412,7 @@ fn thread_pause_resume_and_stop_target_named_mission_without_switching(cx: &mut 
         s.run_action(Action::Resume(MISSION_SEARCH.to_owned()), cx);
         s.run_action(Action::Stop(MISSION_SEARCH.to_owned()), cx);
     });
-    wait_until(cx, &rt, &session, |_| rec.mission_calls.lock().len() == 3);
+    settle(cx, &rt);
     assert_eq!(
         session.read_with(cx, |s, _| s.active_mission_id.clone()),
         MISSION_LIVE

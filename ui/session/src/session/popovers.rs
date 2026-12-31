@@ -182,10 +182,18 @@ impl DesktopSession {
         }
     }
 
+    /// The batch whose drawer is drawn; one that has left the snapshot is not.
     pub fn open_recovery_drawer_id(&self) -> Option<&str> {
-        self.recovery_drawer_open
-            .then_some(self.center.recovery_drawer_batch.as_deref())
-            .flatten()
+        let batch = self.center.recovery_drawer_batch.as_deref();
+        batch.filter(|id| {
+            self.recovery_drawer_open && self.snapshot.recovery_batches.contains_key(*id)
+        })
+    }
+
+    /// The flag without a batch, which only tests set, still takes one Escape.
+    pub(super) fn recovery_drawer_takes_escape(&self) -> bool {
+        self.open_recovery_drawer_id().is_some()
+            || (self.recovery_drawer_open && self.center.recovery_drawer_batch.is_none())
     }
 
     pub fn active_recovery_banner(&self) -> Option<akort_client::RecoveryBanner> {

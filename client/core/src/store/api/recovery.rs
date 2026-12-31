@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::client::Rpc;
 use crate::outbox::{LocalBatch, PendingIntent};
-use crate::store::{AkortStore, RESUME_GROUP};
-use crate::v1;
+use crate::store::listing::{MAX_LIST_PAGES, collect_pages, with_page};
+use crate::store::{AkortStore, PagedList, RESUME_GROUP};
+use crate::{ClientError, v1};
 
 impl AkortStore {
     /// Merges attempt outcomes per lead only; never touches the confirmed `RecoveryBatch` or banner count.
@@ -96,20 +97,13 @@ impl AkortStore {
         let store = self.clone();
         let recovery_id = recovery_id.to_owned();
         Box::pin(async move {
-            let batches = store
-                .inner
-                .client
-                .list_recovery_batches(v1::ListRecoveryBatchesRequest {
-                    window: Some(v1::Window {
-                        target: Some(store.target()),
-                        ..Default::default()
-                    }),
-                })
-                .await?;
+            let batches = store.list_recovery_batches().await?;
             if !batches.rows.iter().any(|b| b.recovery_id == recovery_id) {
-                return Err(crate::ClientError::NotFound(format!(
-                    "recovery {recovery_id}"
-                )));
+                return Err(if batches.complete {
+                    ClientError::NotFound(format!("recovery {recovery_id}"))
+                } else {
+                    ClientError::InvalidPageCut("the list of recovery batches never ended".into())
+                });
             }
             let mut unresolved = Vec::new();
             let mut token = String::new();
@@ -143,25 +137,36 @@ impl AkortStore {
         })
     }
 
+    /// Every page, because the host has no call for one batch.
+    async fn list_recovery_batches(&self) -> Result<PagedList<v1::RecoveryBatch>, ClientError> {
+        let client = &self.inner.client;
+        collect_pages(MAX_LIST_PAGES, usize::MAX, None, |token, size| {
+            let window = v1::Window {
+                target: Some(self.target()),
+                ..Default::default()
+            };
+            let call = client.list_recovery_batches(v1::ListRecoveryBatchesRequest {
+                window: with_page(Some(window), token, size),
+            });
+            async move { call.await.map(|r| (r.rows, r.page)) }
+        })
+        .await
+    }
+
     /// Re-reads the confirmed recovery batches; stale revisions never overwrite newer ones.
     pub fn refresh_recovery(&self) -> Rpc<()> {
-        let inner = self.inner.clone();
-        let target = self.target();
+        let store = self.clone();
         Box::pin(async move {
-            let response = inner
-                .client
-                .list_recovery_batches(v1::ListRecoveryBatchesRequest {
-                    window: Some(v1::Window {
-                        target: Some(target),
-                        ..Default::default()
-                    }),
-                })
-                .await?;
-            let mut state = inner.state.lock();
-            for batch in response.rows {
+            let batches = store.list_recovery_batches().await?;
+            if !batches.complete {
+                let rows = batches.rows.len();
+                tracing::warn!(rows, "the list of recovery batches never ended");
+            }
+            let mut state = store.inner.state.lock();
+            for batch in batches.rows {
                 state.view.apply_recovery_batch(batch);
             }
-            inner.publish(&mut state);
+            store.inner.publish(&mut state);
             Ok(())
         })
     }

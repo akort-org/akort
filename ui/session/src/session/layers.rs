@@ -24,7 +24,7 @@ impl DesktopSession {
             action_prompt_modal_open: self.active_action_prompt_modal().is_some(),
             command_center_drawer_open: self.center.drawer_open,
             shell_dropdown_open,
-            recovery_drawer_open: self.recovery_drawer_open,
+            recovery_drawer_open: self.recovery_drawer_takes_escape(),
             queue_editor_open: self.queue_editor_open && thread_visible,
             drawer_open: self.drawer_open,
             settings_menu_open: self.full_page_open() && self.settings_menu.is_some(),
@@ -68,7 +68,7 @@ impl DesktopSession {
             }
             DismissTarget::CommandCenterDrawer => self.center.drawer_open = false,
             DismissTarget::ShellDropdown => {}
-            DismissTarget::RecoveryDrawer => self.recovery_drawer_open = false,
+            DismissTarget::RecoveryDrawer => self.close_recovery_drawer(cx),
             DismissTarget::QueueEditor => self.queue_editor_open = false,
             DismissTarget::SidebarDrawer => self.set_drawer_open(false, cx),
             DismissTarget::SettingsMenu => self.settings_menu = None,
