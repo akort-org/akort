@@ -12,13 +12,15 @@ use akort_daemon_kernel::identity::Actor;
 use akort_daemon_kernel::storage::{CommitBatch, LATEST_SCHEMA_VERSION};
 use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use akort_daemon_runtime::fixture::at;
+use akort_daemon_runtime::internal;
 use akort_daemon_updater::updater::control::{
-    UpdaterOverrideGuard, UpdaterRuntimeOverrides, install_runtime_overrides,
-    wait_for_active_stage, wait_for_post_commit,
+    PersistedUpdateState, UpdaterOverrideGuard, UpdaterRuntimeOverrides, install_runtime_overrides,
+    read_persisted_state, wait_for_active_stage, wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
 };
+use akort_daemon_updater::updater::stage::verify_staged_update;
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use base64::Engine;
@@ -361,6 +363,11 @@ impl Host {
         accepted(self.daemon.submit(&Actor::owner(), request)).await;
     }
 
+    pub async fn state(&self) -> PersistedUpdateState {
+        let read = internal::read_sql(&self.daemon, read_persisted_state);
+        within("the saved state", read).await.expect("state")
+    }
+
     pub async fn status(&self) -> v1::UpdateStatus {
         let owner = Actor::owner();
         let read = self
@@ -378,6 +385,30 @@ impl Host {
     pub async fn cleaned_up(&self) {
         within("post-commit work", wait_for_post_commit(&self.dir.0)).await;
     }
+
+    pub fn spawn_stage(&self, version: &str) -> Submitted {
+        let (daemon, request) = (Arc::clone(&self.daemon), self.stage_request(version));
+        tokio::spawn(async move { daemon.submit(&Actor::owner(), request).await })
+    }
+
+    pub fn version_dir(&self, version: &str) -> PathBuf {
+        self.dir.0.join("updates").join(version)
+    }
+
+    /// Asserts that the files in place are exactly those of `release`.
+    pub async fn assert_files_of(&self, release: &Release) {
+        let size = release.payload.len() as u64;
+        let sha256 = release.sha256();
+        let verified = verify_staged_update(&self.dir.0, release.version, &sha256, size);
+        let staged = within("a verification", verified).await.expect("verified");
+        assert_eq!(staged.source_sha, release.source_sha);
+        let artifact = std::fs::read(staged.artifact_path).expect("artifact");
+        assert_eq!(artifact, release.payload);
+    }
+
+    pub async fn phase(&self) -> v1::UpdatePhase {
+        phase_of(&self.state().await)
+    }
 }
 
 impl Drop for Host {
@@ -385,6 +416,12 @@ impl Drop for Host {
         self.daemon.shutdown();
     }
 }
+
+pub fn phase_of(state: &PersistedUpdateState) -> v1::UpdatePhase {
+    v1::UpdatePhase::try_from(state.phase).expect("known phase")
+}
+
+pub type Submitted = tokio::task::JoinHandle<Result<v1::Receipt, tonic::Status>>;
 
 /// The issue of a command that must be refused.
 pub async fn refused(

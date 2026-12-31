@@ -2,8 +2,9 @@ use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL,
     MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, check_expected_revision,
     current_target_for, current_version_for, effective_overrides, read_current_schema_version,
-    read_persisted_state, recheck_candidate_policy, record_runtime_error, runtime_for,
-    stage_policy_for, try_begin_stage, wait_for_post_commit,
+    read_persisted_state, recheck_candidate_policy, record_runtime_error,
+    refuse_download_during_install, refuse_install_during_download, runtime_for, stage_policy_for,
+    try_begin_stage, wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
@@ -305,6 +306,19 @@ pub(crate) async fn admit_stage_update(
         };
 
     let _guard = stage_guard;
+    // In the writer, so an Install either committed first and is seen here, or finds the slot taken.
+    let install_check = daemon.host(|tx| {
+        let state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+        refuse_download_during_install(&state)
+    });
+    let refusal = match install_check.await {
+        Ok(checked) => checked.err(),
+        Err(_) => Some(issue(IssueCode::GateBlocked)),
+    };
+    if let Some(rejection) = refusal {
+        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rejection));
+    }
+
     let verified = candidate.to_verified();
     let stage_policy = stage_policy_for(&overrides, true);
     let now_ms = daemon.clock.now().timestamp_millis();
@@ -425,6 +439,10 @@ pub(crate) async fn admit_apply_update(
         )));
     }
 
+    let stage_mark = match refuse_install_during_download(&state_dir, None) {
+        Ok(mark) => mark,
+        Err(rej) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej)),
+    };
     // Re-verify both the signed manifest and the on-disk staged binary before committing intent.
     let verified_staged: StagedUpdate = match verify_staged_update(
         &state_dir,
@@ -455,6 +473,7 @@ pub(crate) async fn admit_apply_update(
                 state_dir,
                 candidate: staged_candidate,
                 artifact_path: verified_staged.artifact_path,
+                stage_mark,
                 post_commit,
             })
         }
@@ -463,6 +482,7 @@ pub(crate) async fn admit_apply_update(
             candidate: staged_candidate,
             drain_mode,
             grace_secs,
+            stage_mark,
         }),
     }
 }

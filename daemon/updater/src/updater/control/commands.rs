@@ -7,8 +7,9 @@ use super::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DESKTOP_HANDOFF_SCHEMA_VERSION, DesktopHandoffRecord,
     PendingDaemonActivation, PersistedProgress, PostCommitJob, auto_check_allowed,
     check_expected_revision, clear_error_overlay, clear_runtime_stage_state, is_auto_check_request,
-    pending_update_receipt, read_persisted_state, refuse_if_daemon_activation_in_progress,
-    runtime_for, settle_dropped_desktop_receipt, store_update_state, update_in_flight, update_ref,
+    pending_update_receipt, read_persisted_state, refuse_download_during_install,
+    refuse_if_daemon_activation_in_progress, refuse_install_during_download, runtime_for,
+    settle_dropped_desktop_receipt, store_update_state, update_in_flight, update_ref,
 };
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::storage::{Accepted, Decision, Tx};
@@ -143,6 +144,10 @@ pub fn stage_update(
     admitted: AdmittedUpdateOp,
 ) -> Decision {
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    // Before the revision check, which would hide the reason: an Install moves the revision too.
+    if matches!(admitted.0, AdmittedUpdateOpKind::StageCompleted { .. }) {
+        refuse_download_during_install(&state)?;
+    }
     check_expected_revision(request.meta.as_ref(), state.revision)?;
 
     match admitted.0 {
@@ -203,6 +208,7 @@ pub fn apply_update(
             state_dir,
             candidate,
             artifact_path,
+            stage_mark,
             post_commit,
         } => {
             let version_matches = state
@@ -217,6 +223,7 @@ pub fn apply_update(
                 return Err(not_found());
             }
             refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
+            refuse_install_during_download(&state_dir, Some(stage_mark))?;
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let record = DesktopHandoffRecord {
                 schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
@@ -260,6 +267,7 @@ pub fn apply_update(
             candidate,
             drain_mode,
             grace_secs,
+            stage_mark,
         } => {
             let version_matches = state
                 .staged
@@ -273,6 +281,7 @@ pub fn apply_update(
                 return Err(not_found());
             }
             refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
+            refuse_install_during_download(&state_dir, Some(stage_mark))?;
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let pending = PendingDaemonActivation {
                 update_id: update_id.clone(),

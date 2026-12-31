@@ -292,6 +292,14 @@ pub fn try_begin_stage(
     ))
 }
 
+/// The number of downloads begun so far, or `None` while one runs or post-commit work may still touch staged files.
+pub(super) fn idle_stage_mark(state_dir: &Path) -> Option<u64> {
+    let rt = runtime_for(state_dir);
+    let guard = rt.inner.lock();
+    let is_idle = guard.active_stage.is_none() && guard.pending_dispatches.is_empty();
+    is_idle.then_some(guard.next_stage_id)
+}
+
 #[doc(hidden)]
 pub async fn cancel_active_stage(state_dir: &Path, target_version: Option<&str>) -> Option<String> {
     let active = {
@@ -412,6 +420,8 @@ pub enum AdmittedUpdateOpKind {
         state_dir: PathBuf,
         candidate: PersistedCandidate,
         artifact_path: PathBuf,
+        /// How many downloads had begun before the files were verified.
+        stage_mark: u64,
         post_commit: PostCommitArm,
     },
     ApplyDaemonReady {
@@ -419,6 +429,8 @@ pub enum AdmittedUpdateOpKind {
         candidate: PersistedCandidate,
         drain_mode: i32,
         grace_secs: u32,
+        /// How many downloads had begun before the files were verified.
+        stage_mark: u64,
     },
     CancelReady {
         state_dir: PathBuf,

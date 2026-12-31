@@ -303,13 +303,41 @@ pub fn should_run_auto_check(
 
 /// A staging, applying or draining update owns `phase`; a check must not overwrite it.
 fn update_in_flight(state: &PersistedUpdateState) -> bool {
-    [
-        v1::UpdatePhase::Staging,
-        v1::UpdatePhase::Applying,
-        v1::UpdatePhase::Draining,
-    ]
-    .iter()
-    .any(|phase| *phase as i32 == state.phase)
+    state.phase == v1::UpdatePhase::Staging as i32 || is_install_pending(state)
+}
+
+/// Whether an Install owns the state and its files, from its commit until its outcome is saved.
+fn is_install_pending(state: &PersistedUpdateState) -> bool {
+    let phases = [v1::UpdatePhase::Applying, v1::UpdatePhase::Draining];
+    phases.iter().any(|phase| *phase as i32 == state.phase)
+        || state.pending_desktop_handoff.is_some()
+        || state.pending_daemon_activation.is_some()
+}
+
+/// Refuses a manual download while an Install is pending; before touching files, ask in a writer transaction with the slot taken.
+#[doc(hidden)]
+pub fn refuse_download_during_install(state: &PersistedUpdateState) -> Result<(), Rejection> {
+    if is_install_pending(state) {
+        return Err(issue(IssueCode::GateBlocked).with_reason(
+            "Another update is being installed. Try this download again once that has finished.",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses an Install while staged files may change, or if a download began since `verified_at`; returns the current mark.
+#[doc(hidden)]
+pub fn refuse_install_during_download(
+    state_dir: &Path,
+    verified_at: Option<u64>,
+) -> Result<u64, Rejection> {
+    idle_stage_mark(state_dir)
+        .filter(|mark| verified_at.is_none_or(|seen| seen == *mark))
+        .ok_or_else(|| {
+            issue(IssueCode::GateBlocked).with_reason(
+                "A download may have changed the files of this update. Try to install again once it has ended.",
+            )
+        })
 }
 
 fn auto_check_allowed(state: &PersistedUpdateState) -> bool {
@@ -515,4 +543,4 @@ pub use runtime::{
     publish_desktop_handoff, record_handoff_publish_error, record_runtime_error, runtime_for,
     stage_policy_for, try_begin_stage, wait_for_shutdown,
 };
-use runtime::{clear_runtime_stage_state, registry, runtime_for_key, runtime_key};
+use runtime::{clear_runtime_stage_state, idle_stage_mark, registry, runtime_for_key, runtime_key};
