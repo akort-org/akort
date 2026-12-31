@@ -236,7 +236,7 @@ fn role_admission_is_default_deny_and_an_empty_override_denies() {
 }
 
 #[tokio::test]
-async fn https_transport_is_allowed_in_config_storage_and_rejected_at_plain_connect() {
+async fn https_transport_is_allowed_in_config_storage_and_client_attempts_tls() {
     let https = br#"{"transport":{"kind":"streamable_http","url":"https://mcp.example.com/mcp"},"allowed_roles":["lead"]}"#;
     let parsed =
         ExternalMcpServerConfig::parse("remote", https).expect("https config storage is allowed");
@@ -264,16 +264,19 @@ async fn https_transport_is_allowed_in_config_storage_and_rejected_at_plain_conn
         "secret123",
     );
 
-    let err = HyperStreamableHttpClient
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let err = HyperStreamableHttpClient::new()
         .send(ExternalHttpRequest {
             method: Method::POST,
-            url: "https://mcp.example.com/mcp".into(),
+            url: format!("https://{closed_addr}/mcp"),
             headers: BTreeMap::new(),
             body: None,
         })
         .await
-        .expect_err("plain hyper client lacks TLS");
-    assert_eq!(err.code(), "UNSUPPORTED");
+        .expect_err("closed loopback port fails at connect, not UNSUPPORTED");
+    assert_eq!(err.code(), "INTERNAL");
 }
 
 fn secret(id: &str) -> ConfigValue {
@@ -408,14 +411,28 @@ fn transport_policy_names_the_field_and_never_echoes_values() {
     ))
     .expect("allowlisted plain env, plain args and refs pass");
     validate_transport(&http_transport(
-        "http://127.0.0.1:1/docs",
+        "https://127.0.0.1:1/docs",
         &[("authorization", secret("docs"))],
     ))
-    .expect("ref headers pass");
+    .expect("ref headers pass on https");
+    let http_secret = rejects(
+        http_transport(
+            "http://127.0.0.1:1/docs",
+            &[("authorization", secret("docs"))],
+        ),
+        "config.http.headers[authorization]",
+        "docs",
+    );
+    assert!(
+        http_secret
+            .reason
+            .contains("use https, or remove the secret header"),
+        "{http_secret}"
+    );
 }
 
 #[test]
-fn refs_fail_closed_at_registration_until_a_secret_store_exists() {
+fn unrecognized_secret_ref_forms_fail_closed_at_registration() {
     let spec = |transport| ExternalMcpServerSpec::new("docs", transport, "cred", "ws");
     let pool = ExternalMcpPool::new();
     pool.register_server(spec(stdio_transport(
@@ -427,14 +444,17 @@ fn refs_fail_closed_at_registration_until_a_secret_store_exists() {
         stdio_transport(vec![], &[("GITHUB_TOKEN", secret("github"))]),
         stdio_transport(vec![secret("token")], &[]),
         http_transport(
-            "http://127.0.0.1:1/docs",
+            "https://127.0.0.1:1/docs",
             &[("authorization", secret("docs"))],
         ),
     ] {
         let unresolved = pool
             .register_server(spec(transport))
-            .expect_err("refs fail closed without a secret store");
-        assert_eq!(unresolved.code(), "UNSUPPORTED");
+            .expect_err("unrecognized secret_ref forms fail closed");
+        assert_eq!(unresolved.code(), "INVALID_ARGUMENT");
+        let rendered = unresolved.to_string();
+        assert!(rendered.contains("env:NAME"), "{rendered}");
+        assert!(rendered.contains("file:/absolute/path"), "{rendered}");
     }
 }
 

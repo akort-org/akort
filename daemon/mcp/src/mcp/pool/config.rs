@@ -20,6 +20,8 @@ pub struct ExternalPoolConfig {
     pub workspaces: Arc<WorkspaceResolver>,
     /// Never launched from a workspace, where agents could replace it.
     pub(super) protected_executable: Option<protected::ProtectedExecutable>,
+    #[cfg(any(test, feature = "test-support"))]
+    extra_root_der: Vec<Vec<u8>>,
 }
 
 impl Default for ExternalPoolConfig {
@@ -35,9 +37,11 @@ impl ExternalPoolConfig {
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             containment: None,
             state_dir: None,
-            http_client: Arc::new(HyperStreamableHttpClient),
+            http_client: Arc::new(HyperStreamableHttpClient::new()),
             workspaces: Arc::default(),
             protected_executable: None,
+            #[cfg(any(test, feature = "test-support"))]
+            extra_root_der: Vec::new(),
         }
     }
 
@@ -52,9 +56,11 @@ impl ExternalPoolConfig {
                     .with_allow_uncontained_local_workers(daemon.allow_uncontained_local_workers()),
             ),
             state_dir,
-            http_client: Arc::new(HyperStreamableHttpClient),
+            http_client: Arc::new(HyperStreamableHttpClient::new()),
             workspaces: Arc::default(),
             protected_executable: Some(protected::ProtectedExecutable::own()),
+            #[cfg(any(test, feature = "test-support"))]
+            extra_root_der: Vec::new(),
         }
     }
 
@@ -88,5 +94,20 @@ impl ExternalPoolConfig {
     pub fn with_protected_executable(mut self, path: impl AsRef<Path>) -> Self {
         self.protected_executable = Some(protected::ProtectedExecutable::at(path.as_ref()));
         self
+    }
+
+    /// Trusts an additional DER root certificate in the default HTTP client; test-only.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_extra_root_der(mut self, der: Vec<u8>) -> Self {
+        self.extra_root_der.push(der);
+        self.http_client = Arc::new(HyperStreamableHttpClient::with_extra_root_der(
+            &self.extra_root_der,
+        ));
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn extra_root_der(&self) -> &[Vec<u8>] {
+        &self.extra_root_der
     }
 }
