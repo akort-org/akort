@@ -1,0 +1,380 @@
+use super::*;
+
+/// The real quota window a `rate_limit_event` reports, whatever its status; nothing when it carries no utilization, remaining/limit or rejection.
+pub(super) fn parse_rate_limit_telemetry(
+    event: &Value,
+    measured_at: DateTime<Utc>,
+) -> Vec<QuotaWindowSample> {
+    let Some(info) = event.get("rate_limit_info") else {
+        return Vec::new();
+    };
+    let window_key = match info.get("rateLimitType").and_then(Value::as_str) {
+        Some(kind @ ("five_hour" | "seven_day")) => kind,
+        // A per-model sub-window keeps its own key so it never overwrites the overall seven-day window.
+        Some(kind)
+            if kind.strip_prefix("seven_day_").is_some_and(|model| {
+                !model.is_empty()
+                    && model
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+            }) =>
+        {
+            kind
+        }
+        _ => return Vec::new(),
+    };
+    let number = |name: &str| {
+        info.get(name)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite())
+    };
+    let used_fraction = match number("utilization") {
+        Some(utilization) if utilization >= 0.0 => utilization.min(1.0),
+        Some(_) => return Vec::new(),
+        None if str_at(info, "status") == Some("rejected") => 1.0,
+        None => match (number("remaining"), number("limit")) {
+            (Some(remaining), Some(limit)) if limit > 0.0 => {
+                (1.0 - remaining / limit).clamp(0.0, 1.0)
+            }
+            _ => return Vec::new(),
+        },
+    };
+    let resets_at = info
+        .get("resetsAt")
+        .or_else(|| info.get("resets_at"))
+        .and_then(Value::as_i64)
+        .and_then(epoch_to_utc);
+    vec![QuotaWindowSample {
+        window_key: window_key.to_owned(),
+        used_fraction,
+        resets_at,
+        measured_at,
+    }]
+}
+
+/// Input + cache-read + cache-write of a main-loop assistant message; subagent (sidechain) requests have their own context.
+pub(super) fn main_loop_context(event: &Value) -> Option<u64> {
+    if is_sidechain(event) {
+        return None;
+    }
+    let usage = event.pointer("/message/usage")?;
+    let tokens = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+    Some(
+        tokens("input_tokens")
+            + tokens("cache_read_input_tokens")
+            + tokens("cache_creation_input_tokens"),
+    )
+}
+
+fn is_sidechain(event: &Value) -> bool {
+    event
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+        || event.get("isSidechain").and_then(Value::as_bool) == Some(true)
+}
+
+/// Folds one stream event into the running attempt's evidence: failures record it, a healthy main-loop event clears it.
+pub(super) fn note_evidence(evidence: &mut Evidence, event: &Value) {
+    match (str_at(event, "type"), str_at(event, "subtype")) {
+        (Some("system"), Some("api_retry")) => {
+            evidence.retry_status = event
+                .get("error_status")
+                .and_then(Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok());
+            evidence.retry_delay_ms = event.get("retry_delay_ms").and_then(Value::as_u64);
+            if let Some(code) = str_at(event, "error") {
+                evidence.error_code = Some(code.to_owned());
+            }
+        }
+        (Some("rate_limit_event"), _) => {
+            let info = event.get("rate_limit_info");
+            let field = |name: &str| info.and_then(|info| info.get(name));
+            if field("status").and_then(Value::as_str) == Some("rejected") {
+                evidence.rejected_limit = Some(RejectedLimit {
+                    resets_at: field("resetsAt")
+                        .and_then(Value::as_i64)
+                        .and_then(epoch_to_utc),
+                    window: match field("rateLimitType").and_then(Value::as_str) {
+                        Some("five_hour") => Some(QuotaWindowKind::FiveHour),
+                        Some(kind) if kind.starts_with("seven_day") => {
+                            Some(QuotaWindowKind::Weekly)
+                        }
+                        _ => None,
+                    },
+                });
+            } else {
+                *evidence = Evidence::default();
+            }
+        }
+        (Some("assistant"), _) => match str_at(event, "error") {
+            Some(code) => evidence.error_code = Some(code.to_owned()),
+            None if !is_sidechain(event) => *evidence = Evidence::default(),
+            None => {}
+        },
+        _ => {}
+    }
+}
+
+fn note_model(models: &mut Vec<String>, model: Option<&str>) {
+    if let Some(model) = model.filter(|model| !model.is_empty())
+        && !models.iter().any(|seen| seen == model)
+    {
+        models.push(model.to_owned());
+    }
+}
+
+/// Collects the provider-reported model of an `assistant` or `result` event for the running attempt.
+pub(super) fn note_turn_models(models: &mut Vec<String>, event: &Value) {
+    match str_at(event, "type") {
+        Some("assistant") => note_model(
+            models,
+            event.pointer("/message/model").and_then(Value::as_str),
+        ),
+        Some("result") => {
+            note_model(models, str_at(event, "model"));
+            if let Some(usage) = event.get("modelUsage").and_then(Value::as_object) {
+                for model in usage.keys() {
+                    note_model(models, Some(model));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Epoch seconds, or milliseconds when the value is too large to be seconds.
+fn epoch_to_utc(raw: i64) -> Option<DateTime<Utc>> {
+    let seconds = if raw > 100_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    };
+    DateTime::from_timestamp(seconds, 0)
+}
+
+pub(super) async fn settle(
+    session: &Session,
+    event: &Value,
+    subtype: Option<&str>,
+    observer: Option<&dyn TurnObserver>,
+) {
+    let usage = event.get("usage").map(|usage| {
+        let tokens = |pointer: &str| usage.pointer(pointer).and_then(Value::as_u64);
+        let cache_write = tokens("/cache_creation_input_tokens").unwrap_or(0);
+        let call = CallUsage {
+            uncached_input_tokens: tokens("/input_tokens").unwrap_or(0),
+            cached_read_tokens: tokens("/cache_read_input_tokens").unwrap_or(0),
+            // Without claude's per-TTL split every write is the default 5m ephemeral cache.
+            cache_write_5m_tokens: tokens("/cache_creation/ephemeral_5m_input_tokens")
+                .unwrap_or(cache_write),
+            cache_write_1h_tokens: tokens("/cache_creation/ephemeral_1h_input_tokens").unwrap_or(0),
+            output_tokens: tokens("/output_tokens").unwrap_or(0),
+            ..CallUsage::default()
+        };
+        (
+            call.uncached_input_tokens + cache_write + call.cached_read_tokens,
+            call,
+        )
+    });
+    let (settled, next_cancelled, samples, evidence) = {
+        let mut book = session.book.lock();
+        let Some(mut settled) = book.queue.pop_front() else {
+            tracing::warn!(session = %session.external_session_id, "claude result with no delivered turn");
+            return;
+        };
+        let evidence = std::mem::take(&mut settled.evidence);
+        let mut models = std::mem::take(&mut settled.reported_models);
+        let session_model = session.model.lock().clone();
+        if !session_model.is_empty() && !models.iter().any(|seen| seen == &session_model) {
+            models.push(session_model);
+        }
+        let elapsed = Duration::from_millis(
+            event
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        );
+        let samples = if usage.is_some() || !models.is_empty() {
+            if let Some((billed_input, _)) = &usage {
+                book.cumulative_input_tokens += billed_input;
+            }
+            let (context_tokens, cumulative_input_tokens) =
+                (book.context_tokens, book.cumulative_input_tokens);
+            let mut samples: Vec<UsageSample> = models
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(idx, model)| UsageSample {
+                    context_tokens,
+                    cumulative_input_tokens,
+                    elapsed,
+                    session: Some(session.identity.clone()),
+                    call: Some(CallUsage {
+                        call_key: format!("{}#model-{idx}", settled.attempt.intent_key),
+                        model_key: model.clone(),
+                        ..CallUsage::default()
+                    }),
+                })
+                .collect();
+            let call = usage.map(|(_, call)| call).unwrap_or_default();
+            samples.push(UsageSample {
+                context_tokens,
+                cumulative_input_tokens,
+                elapsed,
+                session: Some(session.identity.clone()),
+                call: Some(CallUsage {
+                    call_key: settled.attempt.intent_key.clone(),
+                    model_key: models.first().cloned().unwrap_or_default(),
+                    ..call
+                }),
+            });
+            samples
+        } else {
+            Vec::new()
+        };
+        let next_cancelled = book.queue.front().is_some_and(|next| next.cancel_requested);
+        (settled, next_cancelled, samples, evidence)
+    };
+    if next_cancelled && let Err(error) = send_interrupt(session).await {
+        tracing::warn!(session = %session.external_session_id, %error, "could not interrupt a cancelled turn");
+    }
+    let Some(observer) = observer else {
+        return;
+    };
+    for sample in samples {
+        observer
+            .on_attempt_usage(&session.agent_id, &settled.attempt, sample)
+            .await;
+    }
+    let failed = event.get("is_error").and_then(Value::as_bool) == Some(true)
+        || subtype.is_some_and(|subtype| subtype != "success");
+    if !settled.cancel_requested
+        && let Some(signal) = provider_signal(event, &evidence)
+    {
+        observer
+            .on_provider_error(&session.agent_id, &settled.attempt, signal)
+            .await;
+    }
+    let outcome = match (settled.cancel_requested, failed) {
+        (true, _) => TurnOutcome::Cancelled,
+        (false, true) => TurnOutcome::Failed(
+            failure_text(event)
+                .or_else(|| subtype.map(str::to_owned))
+                .unwrap_or_else(|| "claude turn failed".to_owned()),
+        ),
+        (false, false) => TurnOutcome::Completed,
+    };
+    observer
+        .on_turn_settled(&session.agent_id, &settled.attempt, outcome)
+        .await;
+}
+
+const NETWORK_MARKERS: [&str; 7] = [
+    "econnreset",
+    "econnrefused",
+    "enotfound",
+    "etimedout",
+    "connection error",
+    "unable to connect",
+    "request timed out",
+];
+
+/// The failed `result`'s message: `result`, else the SDK's `errors[]`.
+fn failure_text(event: &Value) -> Option<String> {
+    let text = str_at(event, "result")
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    text.or_else(|| {
+        let errors: Vec<&str> = event
+            .get("errors")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        (!errors.is_empty()).then(|| errors.join("; "))
+    })
+}
+
+/// The HTTP status an SDK assistant error code stands for.
+fn code_status(code: &str) -> Option<u16> {
+    match code {
+        "rate_limit" => Some(429),
+        "authentication_failed" => Some(401),
+        "billing_error" => Some(402),
+        "invalid_request" => Some(400),
+        "server_error" => Some(500),
+        _ => None,
+    }
+}
+
+/// The provider evidence behind a failed `result`, structured fields first and message text last; `None` for failures claude itself reports (turn limits, tool errors).
+fn provider_signal(event: &Value, evidence: &Evidence) -> Option<ProviderSignal> {
+    if event.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let text = failure_text(event).unwrap_or_default();
+    let code = evidence.error_code.as_deref();
+    let status = event
+        .get("api_error_status")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .or_else(|| code.and_then(code_status))
+        .or(evidence.retry_status)
+        .or_else(|| api_error_status(&text));
+    let mut signal = ProviderSignal {
+        http_status: status,
+        retry_after_ms: evidence.retry_delay_ms,
+        credential_rejected: matches!(status, Some(401 | 403)) || code == Some("billing_error"),
+        invalid_route: code == Some("invalid_request"),
+        ..ProviderSignal::default()
+    };
+    if matches!(status, None | Some(429)) {
+        let limit = evidence.rejected_limit.as_ref();
+        let reset = limit
+            .and_then(|limit| limit.resets_at)
+            .map(|at| (at, limit.and_then(|limit| limit.window)))
+            .or_else(|| usage_limit_reset(&text).map(|at| (at, Some(QuotaWindowKind::FiveHour))));
+        if limit.is_some() || reset.is_some() {
+            signal.http_status = Some(429);
+            if let Some((resets_at, window)) = reset {
+                signal.resets_at = Some(resets_at);
+                signal.quota_window = window;
+            }
+            "claude:rate_limit".clone_into(&mut signal.reason_code);
+            return Some(signal);
+        }
+    }
+    match status {
+        Some(status) => signal.reason_code = format!("claude:{status}"),
+        None => {
+            let lowered = text.to_ascii_lowercase();
+            if !NETWORK_MARKERS
+                .iter()
+                .any(|marker| lowered.contains(marker))
+            {
+                return None;
+            }
+            signal.network_failure = true;
+            "claude:network".clone_into(&mut signal.reason_code);
+        }
+    }
+    Some(signal)
+}
+
+/// The status of claude's `API Error: <status> …` result text.
+fn api_error_status(text: &str) -> Option<u16> {
+    let rest = text.strip_prefix("API Error: ")?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
+
+/// The reset instant of claude's `Claude AI usage limit reached|<epoch seconds>` result text.
+fn usage_limit_reset(text: &str) -> Option<DateTime<Utc>> {
+    let (head, epoch) = text.split_once('|')?;
+    head.contains("usage limit reached")
+        .then(|| DateTime::from_timestamp(epoch.trim().parse().ok()?, 0))?
+}
+
+pub(super) fn str_at<'v>(value: &'v Value, field: &str) -> Option<&'v str> {
+    value.get(field).and_then(Value::as_str)
+}
