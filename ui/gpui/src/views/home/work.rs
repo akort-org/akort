@@ -183,8 +183,8 @@ pub(super) fn render_ongoing(
     let project = session.center.project.as_deref();
     let items = ongoing::items(session, project).into_iter();
     let (threads, jobs): (Vec<_>, Vec<_>) = items.partition(is_thread);
-    let memory = ongoing::memory_line_for(session, project)
-        .map(|line| rows::memory_line(&line, bump));
+    let memory =
+        ongoing::memory_line_for(session, project).map(|line| rows::memory_line(&line, bump));
     drop_gone_stop(&threads, cx);
     let mut page = page_column()
         .h_full()

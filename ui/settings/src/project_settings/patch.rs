@@ -80,31 +80,30 @@ pub fn build_settings_patch(
         return Ok(None);
     }
     let plain = |error| plain_error(&error);
-    let (memory_max_mib, memory_high_mib) =
-        if draft.memory_max_dirty || draft.memory_high_dirty {
-            let max_mib = if draft.memory_max_dirty {
-                memory::parse_limit_gb(&draft.memory_max)?
-            } else {
-                draft.stored_memory_max_mib()
-            };
-            let high_mib = if max_mib == 0 {
-                0
-            } else if draft.memory_high_dirty {
-                memory::parse_limit_gb(&draft.memory_high)?
-            } else {
-                draft.stored_memory_high_mib()
-            };
-            akort_proto::validate_memory_limits(max_mib, high_mib).map_err(plain)?;
-            let send_max = draft.memory_max_dirty.then_some(max_mib);
-            let send_high = if max_mib == 0 {
-                None
-            } else {
-                draft.memory_high_dirty.then_some(high_mib)
-            };
-            (send_max, send_high)
+    let (memory_max_mib, memory_high_mib) = if draft.memory_max_dirty || draft.memory_high_dirty {
+        let max_mib = if draft.memory_max_dirty {
+            memory::parse_limit_gb(&draft.memory_max)?
         } else {
-            (None, None)
+            draft.stored_memory_max_mib()
         };
+        let high_mib = if max_mib == 0 {
+            0
+        } else if draft.memory_high_dirty {
+            memory::parse_limit_gb(&draft.memory_high)?
+        } else {
+            draft.stored_memory_high_mib()
+        };
+        akort_proto::validate_memory_limits(max_mib, high_mib).map_err(plain)?;
+        let send_max = draft.memory_max_dirty.then_some(max_mib);
+        let send_high = if max_mib == 0 {
+            None
+        } else {
+            draft.memory_high_dirty.then_some(high_mib)
+        };
+        (send_max, send_high)
+    } else {
+        (None, None)
+    };
     let patch = ProjectSettingsPatch {
         name: draft.name_dirty.then(|| draft.name.trim().to_owned()),
         archived: draft.archived_dirty.then_some(draft.archived),

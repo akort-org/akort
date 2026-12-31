@@ -616,7 +616,9 @@ fn unavailable_host_shows_reason_in_ongoing_only_when_a_limit_is_stored(cx: &mut
         );
         s.set_resource_usage_for_test(
             Some(v1::GetResourceUsageResponse {
-                unavailable_reason: Some("systemd user manager 254 or newer is required".to_owned()),
+                unavailable_reason: Some(
+                    "systemd user manager 254 or newer is required".to_owned(),
+                ),
                 ..Default::default()
             }),
             None,

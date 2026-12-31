@@ -261,9 +261,11 @@ impl DesktopSession {
             return;
         };
         let client = self.store.client();
-        let handle = self
-            .rt
-            .spawn(async move { client.get_resource_usage(v1::GetResourceUsageRequest {}).await });
+        let handle = self.rt.spawn(async move {
+            client
+                .get_resource_usage(v1::GetResourceUsageRequest {})
+                .await
+        });
         cx.spawn(async move |this, cx| {
             let outcome = match handle.await {
                 Ok(Ok(response)) => Ok(response),

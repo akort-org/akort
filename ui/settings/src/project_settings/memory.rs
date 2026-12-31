@@ -1,6 +1,6 @@
 //! The Memory section of a project page: limit inputs, live host state, and GB/MiB conversion.
 
-use gpui::{Context, Div, IntoElement, ParentElement, Styled, px};
+use gpui::{Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, px};
 
 use super::inputs::{InputSlot, field};
 use super::patch::plain_error;
@@ -187,9 +187,7 @@ pub(super) fn is_slot_disabled(
     draft: &ProjectSettingsDraft,
     slot: InputSlot,
 ) -> bool {
-    if draft.saving
-        || session.update_status_unavailable()
-        || unavailable_reason(session).is_some()
+    if draft.saving || session.update_status_unavailable() || unavailable_reason(session).is_some()
     {
         return true;
     }
@@ -346,10 +344,12 @@ pub(super) fn render_memory(
             notice(Tone::Warn, reason, bump)
                 .debug_selector(|| "project-settings-memory-unavailable".to_owned())
         }))
-        .children((non_owner && unavailable_reason(session).is_none()).then(|| {
-            notice(Tone::Neutral, NOTE_READONLY, bump)
-                .debug_selector(|| "project-settings-memory-readonly".to_owned())
-        }))
+        .children(
+            (non_owner && unavailable_reason(session).is_none()).then(|| {
+                notice(Tone::Neutral, NOTE_READONLY, bump)
+                    .debug_selector(|| "project-settings-memory-readonly".to_owned())
+            }),
+        )
         .child(rows_card([max_row, high_row]))
         .child(notes);
 
