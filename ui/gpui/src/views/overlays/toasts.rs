@@ -1,13 +1,15 @@
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, AvailableSpace, ClickEvent, Context, EntityId,
-    FontWeight, Global, HoverListenerMode, InteractiveElement, IntoElement, MouseButton,
-    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, PlatformInput, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px, size,
+    Animation, AnimationExt as _, AnyElement, App, AvailableSpace, ClickEvent, Context, EntityId,
+    FontWeight, Global, HitboxBehavior, InteractiveElement, IntoElement, MouseButton,
+    MouseExitEvent, MouseMoveEvent, ParentElement, Pixels, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px, size,
 };
 
 use crate::views::command_center::rows::{
@@ -63,6 +65,85 @@ struct ToastStack {
 struct ToastStacks(HashMap<EntityId, ToastStack>);
 
 impl Global for ToastStacks {}
+
+/// Whether the pointer is in the window, by the mouse events since the present toasts appeared.
+#[derive(Clone, Default)]
+struct Pointer {
+    is_inside: Rc<Cell<bool>>,
+    newest: u64,
+}
+
+#[derive(Default)]
+struct Pointers(HashMap<EntityId, Pointer>);
+
+impl Global for Pointers {}
+
+type Report = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+
+impl Pointer {
+    /// Until the pointer moves, the first toasts to appear do not count as under it: it may have left before.
+    fn of(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> Self {
+        let id = cx.entity_id();
+        let pointer = cx.default_global::<Pointers>().0.entry(id).or_default();
+        if session.toasts.iter().all(|t| t.id > pointer.newest) {
+            *pointer = Self::default();
+        }
+        let newest = session.toasts.iter().map(|t| t.id).max();
+        pointer.newest = newest.unwrap_or_default();
+        pointer.clone()
+    }
+
+    /// Follows the pointer without a mouse event of its own, which others in the window would take for a real one.
+    fn watch(&self) -> impl IntoElement + use<> {
+        let (moved, scrolled, left) = (
+            Rc::clone(&self.is_inside),
+            Rc::clone(&self.is_inside),
+            Rc::clone(&self.is_inside),
+        );
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |_: &MouseMoveEvent, _, _, _| moved.set(true));
+                window.on_mouse_event(move |_: &ScrollEvent, _, _, _| scrolled.set(true));
+                window.on_mouse_event(move |_: &MouseExitEvent, _, _, _| left.set(false));
+            },
+        )
+        .absolute()
+        .size(px(0.0))
+    }
+
+    /// Reports in each frame and at each move whether the pointer is over the element it fills. Unlike `on_hover`, it
+    /// goes by place alone after a key press, forgets a pointer that left, and finds nothing in an inactive window.
+    fn probe(&self, report: Report) -> impl IntoElement + use<> {
+        let is_inside = Rc::clone(&self.is_inside);
+        canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            move |_, hitbox, window, cx| {
+                let tell = Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let is_over = is_inside.get()
+                        && window.is_window_active()
+                        && !cx.has_active_drag()
+                        && hitbox.is_hovered_at(window.mouse_position(), window);
+                    report(&is_over, window, cx);
+                });
+                let (moved, left) = (Rc::clone(&tell), Rc::clone(&tell));
+                window.defer(cx, move |window, cx| tell(window, cx));
+                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        moved(window, cx);
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
+                    if phase.capture() {
+                        left(window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
 
 /// What changed in a stack under the pointer since it was last drawn.
 struct StackChange {
@@ -135,28 +216,6 @@ impl StackChange {
     }
 }
 
-/// Moves the pointer out when it leaves the window; gpui keeps its last place, where the next frame would find it again.
-fn pointer_exit() -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        |_, _, window, _| {
-            window.on_mouse_event(|event: &MouseExitEvent, phase, window, cx| {
-                if phase.bubble() && event.pressed_button.is_none() {
-                    window.defer(cx, |window, cx| {
-                        let outside = MouseMoveEvent {
-                            position: point(px(-1.0), px(-1.0)),
-                            ..Default::default()
-                        };
-                        window.dispatch_event(PlatformInput::MouseMove(outside), cx);
-                    });
-                }
-            });
-        },
-    )
-    .absolute()
-    .size(px(0.0))
-}
-
 pub(super) fn render_toasts(
     session: &DesktopSession,
     layout: &LayoutRects,
@@ -171,18 +230,15 @@ pub(super) fn render_toasts(
     let mut toasts: Vec<&ToastItem> = session.toasts.iter().collect();
     let mut stack = div()
         .id("toast-stack")
-        .absolute()
-        .right(px(right_inset))
-        .bottom(px(bottom_offset))
         .w(px(width))
         .flex()
         .flex_col()
         .items_end()
-        .gap(px(TOAST_GAP))
-        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-        .on_hover(cx.listener(|s, is_hovered: &bool, _, cx| {
-            s.set_toast_stack_hovered(*is_hovered, cx);
-        }));
+        .gap(px(TOAST_GAP));
+    let pointer = Pointer::of(session, cx);
+    let over_stack = cx.listener(|s, is_over: &bool, _, cx| {
+        s.set_toast_stack_hovered(*is_over, cx);
+    });
     let session_id = cx.entity_id();
     let stacks = &mut cx.default_global::<ToastStacks>().0;
     let mut keep_place = None;
@@ -198,7 +254,8 @@ pub(super) fn render_toasts(
             .track_scroll(&state.scroll);
         keep_place = change.map(|change| {
             let added = toasts.iter().filter(|t| change.added.contains(&t.id));
-            let added = added.map(|t| render_toast_card(t, width, bump, covers, true, cx));
+            let added =
+                added.map(|t| render_toast_card(t, width, bump, covers, &pointer, true, cx));
             let added = added.collect();
             change.keep_place(added)
         });
@@ -207,16 +264,23 @@ pub(super) fn render_toasts(
     }
 
     for toast in toasts {
-        let card = render_toast_card(toast, width, bump, covers, overlaps_drawer, cx);
+        let card = render_toast_card(toast, width, bump, covers, &pointer, overlaps_drawer, cx);
         stack = stack.child(card);
     }
 
     div()
         .absolute()
         .inset_0()
-        .child(pointer_exit())
+        .child(pointer.watch())
         .children(keep_place)
-        .child(stack)
+        .child(
+            div()
+                .absolute()
+                .right(px(right_inset))
+                .bottom(px(bottom_offset))
+                .child(stack)
+                .child(pointer.probe(Rc::new(over_stack))),
+        )
         .into_any_element()
 }
 
@@ -225,6 +289,7 @@ fn render_toast_card(
     width: f32,
     bump: f32,
     covers: &super::Covers,
+    pointer: &Pointer,
     in_scrolled_stack: bool,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -340,9 +405,6 @@ fn render_toast_card(
         .border_color(border_color)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_hover(cx.listener(move |s, is_hovered: &bool, _, cx| {
-            s.set_toast_hovered(id, *is_hovered, cx);
-        }))
         .child(
             div()
                 .flex()
@@ -355,7 +417,12 @@ fn render_toast_card(
                 .child(text_col),
         )
         .child(actions)
-        .child(covers.probe());
+        .child(covers.probe())
+        .child(
+            pointer.probe(Rc::new(cx.listener(move |s, is_over: &bool, _, cx| {
+                s.set_toast_hovered(id, *is_over, cx)
+            }))),
+        );
 
     if cx.reduce_motion() {
         card.into_any_element()

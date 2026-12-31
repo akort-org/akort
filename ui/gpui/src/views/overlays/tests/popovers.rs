@@ -506,9 +506,11 @@ fn toasts_render_and_support_hover_undo_and_dismiss(cx: &mut TestAppContext) {
     });
     vcx.run_until_parked();
 
-    session.update(&mut vcx, |s, cx| {
-        s.set_toast_hovered(info_id, true, cx);
-    });
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    let card: &'static str = Box::leak(format!("toast-card-{info_id}").into_boxed_str());
+    let place = vcx.debug_bounds(card).expect("the toast").center();
+    vcx.simulate_mouse_move(place, None, gpui::Modifiers::default());
     vcx.run_until_parked();
     session.read_with(&vcx, |s, _| {
         assert!(s.toasts.iter().any(|t| t.id == info_id && t.hovered));

@@ -4,9 +4,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use akort_client::shadow::atlas::MISSION_SEARCH;
+use akort_client::shadow::atlas::{AGENT_MAP_VIEW, MISSION_SEARCH, THREAD_MAP_VIEW};
 use akort_gpui::session::{ToastKind, ToastUndoAction};
-use gpui::{MouseExitEvent, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px};
+use akort_gpui::views::agent_chat::selectable_text::active_selection;
+use gpui::{
+    MouseButton, MouseExitEvent, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point, px,
+};
 
 use super::*;
 
@@ -339,6 +342,70 @@ fn an_inactive_window_holds_no_toast(cx: &mut TestAppContext) {
     assert_eq!(held.get(), Some(false));
     wait(&mut app, 9);
     assert!(shown(&app).is_empty());
+}
+
+#[gpui::test]
+fn a_pointer_that_leaves_the_window_changes_no_text_selection(cx: &mut TestAppContext) {
+    let mut app = Center::open(cx);
+    app.act(|s, cx| assert!(s.open_agent_inline_by_id(AGENT_MAP_VIEW, cx)));
+    app.wait(|s| {
+        s.snapshot
+            .transcript
+            .threads()
+            .any(|(id, _)| id == THREAD_MAP_VIEW)
+    });
+    push(&mut app, ToastKind::Error);
+    let chat = app.bounds("agent-chat-transcript");
+    let (left, none) = (MouseButton::Left, Modifiers::default());
+    let selection = |app: &mut Center| app.vcx.update(|_, cx| active_selection(cx));
+    let mut y = chat.top() + px(10.0);
+    // Presses down the thread until one lands in a text.
+    let start = loop {
+        assert!(y < chat.bottom(), "a text in the thread");
+        let place = point(chat.left() + px(60.0), y);
+        app.vcx.simulate_mouse_down(place, left, none);
+        if selection(&mut app).is_some_and(|s| s.dragging) {
+            break place;
+        }
+        app.vcx.simulate_mouse_up(place, left, none);
+        y += px(6.0);
+    };
+    let end = start + point(px(80.0), px(0.0));
+    app.vcx.simulate_mouse_move(end, Some(left), none);
+    let selected = selection(&mut app).expect("a selection");
+    assert!(selected.dragging && selected.head_offset > selected.anchor_offset);
+
+    app.vcx.simulate_event(MouseExitEvent::default());
+    app.vcx.run_until_parked();
+    assert_eq!(selection(&mut app), Some(selected));
+}
+
+#[gpui::test]
+fn an_inactive_window_begins_no_hold_under_a_resting_pointer(cx: &mut TestAppContext) {
+    let mut app = open_smallest(cx);
+    app.vcx.deactivate_window();
+    let toasts: Vec<u64> = (0..3).map(|_| push(&mut app, ToastKind::Error)).collect();
+    let lowest = app.bounds(&format!("toast-card-{}", toasts[0])).center();
+    point_at(&mut app, lowest);
+    wait(&mut app, 3);
+    push(&mut app, ToastKind::Error);
+    wait(&mut app, 6);
+    assert_eq!(shown(&app).len(), 1, "it slid under the pointer");
+    wait(&mut app, 3);
+    assert!(shown(&app).is_empty());
+}
+
+#[gpui::test]
+fn after_a_key_press_a_flood_still_spares_the_toast_under_the_pointer(cx: &mut TestAppContext) {
+    let mut app = open_smallest(cx);
+    let oldest = push(&mut app, ToastKind::Error);
+    let place = app.bounds(&format!("toast-dismiss-{oldest}")).center();
+    point_at(&mut app, place);
+    app.press("j");
+    let newer: Vec<u64> = (0..25).map(|_| push(&mut app, ToastKind::Error)).collect();
+    assert_eq!(shown(&app).len(), 20);
+    assert!(!shown(&app).contains(&newer[0]), "another one was dropped");
+    assert_eq!(dismissed_at(&mut app, place), [oldest]);
 }
 
 #[gpui::test]
