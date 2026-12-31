@@ -64,6 +64,23 @@ fn peer_by_static_returns_only_a_unique_unrevoked_pin() {
     );
 }
 
+#[test]
+fn peer_daemons_are_refused_only_while_held_back_and_clones_share_the_mode() {
+    let runtime =
+        |mode| MeshRuntime::with_peer_daemons(Arc::new(clock::FakeBootClock::new(0)), mode);
+    let held_back = runtime(PeerDaemons::HeldBack);
+    for runtime in [held_back.clone(), held_back] {
+        assert!(matches!(
+            runtime.require_peer_daemons(),
+            Err(DaemonError::PeerDaemonsHeldBack)
+        ));
+    }
+    let enabled = runtime(PeerDaemons::Enabled);
+    for runtime in [enabled.clone(), enabled, MeshRuntime::default()] {
+        assert!(runtime.require_peer_daemons().is_ok());
+    }
+}
+
 #[tokio::test]
 async fn revocable_stream_ends_on_epoch_change() {
     use tokio_stream::StreamExt;

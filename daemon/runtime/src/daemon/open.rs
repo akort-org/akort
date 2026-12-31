@@ -68,7 +68,8 @@ impl AkortDaemon {
         let allow_uncontained = config.allow_uncontained_local_workers;
         let outbox_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = watch::channel(false);
-        let mesh = mesh::MeshHost::new(config.mesh_clock.clone());
+        let mesh =
+            mesh::MeshHost::with_peer_daemons(config.mesh_clock.clone(), config.peer_daemons);
         let mesh_boot = mesh.clone();
         let (state_dir_pin, state_lock) = if !state_dir.as_os_str().is_empty() {
             let pin = akort_daemon_kernel::ipc::open_verified_state_dir(&state_dir)?;
@@ -137,6 +138,9 @@ impl AkortDaemon {
                 Ok(())
             },
         )?;
+        if let Some(hook) = config.writer_failure_hook {
+            store.on_writer_failure(hook);
+        }
         if !state_dir.as_os_str().is_empty() {
             akort_daemon_kernel::ipc::write_private_file(
                 &state_dir,

@@ -27,6 +27,8 @@ pub enum DaemonError {
     InsecureListener(std::net::SocketAddr),
     #[error("writer thread stopped")]
     WriterStopped,
+    #[error("writer thread panicked")]
+    WriterPanicked,
     #[error("the store's read connections are closed")]
     ReadersStopped,
     #[error("mesh handshake failed: {0}")]
@@ -49,6 +51,8 @@ pub enum DaemonError {
     Rejected(Rejection),
     #[error("not implemented yet: {0}")]
     Unsupported(String),
+    #[error("{}", crate::mesh::PEER_DAEMONS_HELD_BACK)]
+    PeerDaemonsHeldBack,
 }
 
 impl From<Rejection> for DaemonError {
@@ -66,10 +70,18 @@ impl From<DaemonError> for tonic::Status {
             DaemonError::MeshHandshake(_) | DaemonError::SpkiPinMismatch => {
                 tonic::Status::unauthenticated(error.to_string())
             }
-            DaemonError::QuarantineRejected(_) | DaemonError::Containment(_) => {
+            DaemonError::QuarantineRejected(_)
+            | DaemonError::Containment(_)
+            | DaemonError::PeerDaemonsHeldBack => {
                 tonic::Status::failed_precondition(error.to_string())
             }
-            DaemonError::VaultUnavailable(_) => tonic::Status::unavailable(error.to_string()),
+            // The job may have committed before its reply was lost.
+            DaemonError::WriterStopped => {
+                tonic::Status::unavailable("the outcome is unknown; retry with the same request id")
+            }
+            DaemonError::VaultUnavailable(_) | DaemonError::WriterPanicked => {
+                tonic::Status::unavailable(error.to_string())
+            }
             other => tonic::Status::internal(other.to_string()),
         }
     }
@@ -219,4 +231,35 @@ pub fn issue_status(rejection: Rejection) -> tonic::Status {
 
 pub fn conflict_with(code: IssueCode, winner: v1::Ref) -> Rejection {
     issue(code).with_winner(winner)
+}
+
+#[cfg(test)]
+mod tests {
+    use tonic::{Code, Status};
+
+    use super::*;
+
+    #[test]
+    fn writer_failures_are_retryable_and_the_peer_hold_back_is_not() {
+        for (error, code, message) in [
+            (
+                DaemonError::PeerDaemonsHeldBack,
+                Code::FailedPrecondition,
+                "Linking computers and moving missions between them is not available in this version. Phone pairing works.",
+            ),
+            (
+                DaemonError::WriterPanicked,
+                Code::Unavailable,
+                "writer thread panicked",
+            ),
+            (
+                DaemonError::WriterStopped,
+                Code::Unavailable,
+                "the outcome is unknown; retry with the same request id",
+            ),
+        ] {
+            let status = Status::from(error);
+            assert_eq!((status.code(), status.message()), (code, message));
+        }
+    }
 }

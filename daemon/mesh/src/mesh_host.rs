@@ -6,8 +6,8 @@ use tonic::Status;
 use crate::error::DaemonError;
 use crate::identity::Actor;
 use crate::{
-    BootClock, ConnCtx, MeshRuntime, Transport, clock, coord_tunnel, credentials, host_keys,
-    pairing, peer_lane, peer_router,
+    BootClock, ConnCtx, MeshRuntime, PeerDaemons, Transport, clock, coord_tunnel, credentials,
+    host_keys, pairing, peer_lane, peer_router,
 };
 
 struct Slots {
@@ -43,8 +43,12 @@ impl std::ops::Deref for MeshHost {
 
 impl MeshHost {
     pub fn new(clock: Arc<dyn BootClock>) -> Self {
+        Self::with_peer_daemons(clock, PeerDaemons::default())
+    }
+
+    pub fn with_peer_daemons(clock: Arc<dyn BootClock>, peer_daemons: PeerDaemons) -> Self {
         Self {
-            runtime: MeshRuntime::new(clock),
+            runtime: MeshRuntime::with_peer_daemons(clock, peer_daemons),
             slots: Arc::new(Slots {
                 host_keys: RwLock::new(None),
                 credentials: RwLock::new(None),

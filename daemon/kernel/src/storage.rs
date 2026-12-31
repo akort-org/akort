@@ -25,6 +25,7 @@ mod store;
 mod tx;
 mod update_resume;
 mod writer;
+mod writer_failure;
 
 pub use events::{EventPage, LogBounds, LoggedEvent, change_identity, log_bounds, read_events};
 pub use flush::CommitBatch;
@@ -52,6 +53,7 @@ pub use update_resume::{
     update_resume_intent_key,
 };
 pub use writer::{Accepted, CommandEnvelope, Decision};
+pub use writer_failure::{WriterFailure, WriterFailureHook, in_writer_context};
 
 #[doc(hidden)]
 pub use events::with_coherent_snapshot;

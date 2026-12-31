@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 
 use super::events::log_bounds;
 use super::flush::CommitBatch;
@@ -20,6 +20,7 @@ use super::readers::Readers;
 use super::staged::Flushed;
 use super::tx::{RollbackHooks, Tx};
 use super::writer::{Job, Writer};
+use super::writer_failure::{FailureReport, WriterContext, WriterFailure, WriterFailureHook};
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 
@@ -46,6 +47,7 @@ pub struct Store {
     pub(super) mailbox: Arc<WriterMailbox>,
     pub(super) readers: Readers,
     pub(super) thread: Mutex<Option<JoinHandle<()>>>,
+    pub(super) failure: Arc<FailureReport>,
 }
 
 impl Store {
@@ -139,7 +141,10 @@ impl Store {
             clock: options.clock,
             mesh: options.mesh,
         };
-        prepare(&mut writer)?;
+        {
+            let _context = WriterContext::enter();
+            prepare(&mut writer)?;
+        }
 
         let readers = Readers::open(&path)?;
 
@@ -152,6 +157,9 @@ impl Store {
         let thread = std::thread::Builder::new()
             .name(format!("akortd-writer-{env}"))
             .spawn(move || {
+                let _context = WriterContext::enter();
+                // Rebound so that the writer also drops inside the context.
+                let mut writer = writer;
                 loop {
                     let next = {
                         let mut state = worker_mailbox
@@ -185,7 +193,21 @@ impl Store {
             mailbox,
             readers,
             thread: Mutex::new(Some(thread)),
+            failure: Arc::new(FailureReport::new()),
         })
+    }
+
+    /// Runs `hook` on the writer thread, once, if the writer fails. Set it before any job is submitted.
+    ///
+    /// # Panics
+    /// If a hook is already set, or the writer already failed: that hook would never run.
+    pub fn on_writer_failure(&self, hook: WriterFailureHook) {
+        self.failure.set_hook(hook);
+    }
+
+    /// `None` until the writer fails, then why.
+    pub fn writer_failure(&self) -> watch::Receiver<Option<Arc<WriterFailure>>> {
+        self.failure.subscribe()
     }
 
     pub fn head(&self) -> u64 {

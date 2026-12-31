@@ -12,6 +12,7 @@ pub mod interlock;
 pub mod memory_vault;
 #[doc(hidden)]
 pub mod pairable;
+mod peer_daemons;
 #[doc(hidden)]
 pub mod push;
 
@@ -30,6 +31,8 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::WatchStream;
 use tonic::Status;
 use zeroize::Zeroizing;
+
+pub use peer_daemons::{PEER_DAEMONS_HELD_BACK, PeerDaemons};
 
 use crate::error::{DaemonError, Rejection, issue};
 use crate::identity::PeerTransport;
@@ -433,6 +436,7 @@ struct RuntimeInner {
     registry: RwLock<Registry>,
     epochs: Mutex<HashMap<String, watch::Sender<u64>>>,
     clock: Arc<dyn BootClock>,
+    peer_daemons: PeerDaemons,
     /// The running Mode 2 tunnel's push worker inbox; weak, so it never outlives its `CoordTunnel`.
     coord_push: RwLock<Option<std::sync::Weak<push::CoordPushBridge>>>,
     #[cfg(any(test, feature = "mesh-test-hooks"))]
@@ -453,11 +457,16 @@ impl Default for MeshRuntime {
 
 impl MeshRuntime {
     pub fn new(clock: Arc<dyn BootClock>) -> Self {
+        Self::with_peer_daemons(clock, PeerDaemons::default())
+    }
+
+    pub fn with_peer_daemons(clock: Arc<dyn BootClock>, peer_daemons: PeerDaemons) -> Self {
         Self {
             inner: Arc::new(RuntimeInner {
                 registry: RwLock::new(Registry::default()),
                 epochs: Mutex::new(HashMap::new()),
                 clock,
+                peer_daemons,
                 coord_push: RwLock::new(None),
                 #[cfg(any(test, feature = "mesh-test-hooks"))]
                 failpoints: failpoint::Failpoints::default(),

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_kernel::mesh::PeerDaemons;
 use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::{AccountProviders, NoAccountProviders};
 
@@ -11,6 +12,7 @@ use super::{
 use crate::clock::{Clock, SystemClock};
 use crate::design::preview::DesignPreviewConfig;
 pub use crate::identity::PeerTransport;
+use crate::storage::WriterFailureHook;
 use crate::{fixture, mesh, plan_engine};
 use std::time::Duration;
 
@@ -43,6 +45,9 @@ pub struct DaemonConfig {
     pub mesh_work_root: Option<PathBuf>,
     pub workspaces: Option<Arc<akort_daemon_mission::harness::workspace::WorkspaceResolver>>,
     pub design_preview: DesignPreviewConfig,
+    pub peer_daemons: PeerDaemons,
+    /// Runs on the writer thread, once, if the writer fails while the daemon is open.
+    pub writer_failure_hook: Option<WriterFailureHook>,
 }
 
 impl DaemonConfig {
@@ -73,6 +78,8 @@ impl DaemonConfig {
             mesh_work_root: None,
             workspaces: None,
             design_preview: DesignPreviewConfig::default(),
+            peer_daemons: PeerDaemons::default(),
+            writer_failure_hook: None,
         }
     }
 
@@ -172,6 +179,16 @@ impl DaemonConfig {
 
     pub fn with_design_preview(mut self, config: DesignPreviewConfig) -> Self {
         self.design_preview = config;
+        self
+    }
+
+    pub fn with_peer_daemons(mut self, mode: PeerDaemons) -> Self {
+        self.peer_daemons = mode;
+        self
+    }
+
+    pub fn with_writer_failure_hook(mut self, hook: WriterFailureHook) -> Self {
+        self.writer_failure_hook = Some(hook);
         self
     }
 
