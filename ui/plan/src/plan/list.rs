@@ -19,7 +19,7 @@ use super::ui_state::{
 use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
-use akort_ui_session::session::{DesktopSession, ReceiptOutcome, classify_receipt};
+use akort_ui_session::session::{DesktopSession, Failure, ReceiptOutcome, classify_receipt};
 
 pub(super) fn render_list(
     session: &DesktopSession,
@@ -134,19 +134,16 @@ pub(super) fn render_list(
                                     session.push_info_toast("Folded verified steps", None, cx);
                                 }
                                 ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                                    session.last_error = Some(msg.clone());
-                                    session.push_error_toast(msg, None, cx);
+                                    session.report_failure(Failure::action(msg, None), cx);
                                 }
                             },
                             Ok(Err(err)) => {
                                 let msg = format!("compact plan: {err}");
-                                session.last_error = Some(msg.clone());
-                                session.push_error_toast(msg, None, cx);
+                                session.report_failure(Failure::action(msg, None), cx);
                             }
                             Err(join) => {
                                 let msg = format!("compact plan: {join}");
-                                session.last_error = Some(msg.clone());
-                                session.push_error_toast(msg, None, cx);
+                                session.report_failure(Failure::action(msg, None), cx);
                             }
                         }
                         cx.notify();

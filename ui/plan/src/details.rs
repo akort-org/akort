@@ -41,7 +41,7 @@ use akort_ui_kit::layout::{LayoutRects, PANEL_TOOLBAR_H};
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::{
-    AgentTarget, DesktopSession, DetailsSubView, PanelTab, is_watcher_paused,
+    AgentTarget, DesktopSession, DetailsSubView, Failure, PanelTab, is_watcher_paused,
     resolve_agent_route_view,
 };
 
@@ -169,9 +169,7 @@ pub fn render_details(
 }
 
 fn set_error(session: &mut DesktopSession, message: &str, cx: &mut Context<DesktopSession>) {
-    session.status_notice = None;
-    session.last_error = Some(message.to_owned());
-    cx.notify();
+    session.report_failure(Failure::shown(message), cx);
 }
 
 trait FluentWhen: Sized {

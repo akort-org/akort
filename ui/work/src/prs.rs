@@ -54,9 +54,7 @@ use akort_ui_kit::layout::{self, LayoutRects};
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig};
 use akort_ui_kit::theme::{self, Token};
 use akort_ui_session::pr_summary::quote_location;
-use akort_ui_session::session::{
-    DesktopSession, PrSubTab, ReceiptOutcome, ToastKind, classify_receipt,
-};
+use akort_ui_session::session::{DesktopSession, PrSubTab, ReceiptOutcome, classify_receipt};
 
 /// Window-local PR view state for detached PR pop-outs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

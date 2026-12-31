@@ -1,6 +1,7 @@
 //! PR review thread resolve and reply commands.
 
 use super::*;
+use akort_ui_session::session::Failure;
 
 pub fn build_resolve_thread_command(
     store: &akort_client::AkortStore,
@@ -99,19 +100,16 @@ pub fn resolve_pr_thread(
                         session.push_info_toast(success_msg, None, cx);
                     }
                     ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                        session.last_error = Some(msg.clone());
-                        session.push_error_toast(msg, None, cx);
+                        session.report_failure(Failure::action(msg, None), cx);
                     }
                 },
                 Ok(Err(err)) => {
                     let msg = format!("resolve review thread: {err}");
-                    session.last_error = Some(msg.clone());
-                    session.push_error_toast(msg, None, cx);
+                    session.report_failure(Failure::action(msg, None), cx);
                 }
                 Err(join) => {
                     let msg = format!("resolve review thread: {join}");
-                    session.last_error = Some(msg.clone());
-                    session.push_error_toast(msg, None, cx);
+                    session.report_failure(Failure::action(msg, None), cx);
                 }
             }
             cx.notify();
@@ -129,7 +127,10 @@ pub fn reply_to_pr_thread(
 ) {
     let trimmed = body.trim().to_owned();
     if trimmed.is_empty() {
-        session.push_error_toast("Reply body cannot be empty", None, cx);
+        session.report_failure(
+            Failure::input("Reply body cannot be empty").with_toast(),
+            cx,
+        );
         return;
     }
     let head = head_sha.trim().to_owned();
@@ -235,19 +236,16 @@ pub fn reply_to_pr_thread(
                         session.push_info_toast("Reply posted", None, cx);
                     }
                     ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                        session.last_error = Some(msg.clone());
-                        session.push_error_toast(msg, None, cx);
+                        session.report_failure(Failure::action(msg, None), cx);
                     }
                 },
                 Ok(Err(err)) => {
                     let msg = format!("reply to review thread: {err}");
-                    session.last_error = Some(msg.clone());
-                    session.push_error_toast(msg, None, cx);
+                    session.report_failure(Failure::action(msg, None), cx);
                 }
                 Err(join) => {
                     let msg = format!("reply to review thread: {join}");
-                    session.last_error = Some(msg.clone());
-                    session.push_error_toast(msg, None, cx);
+                    session.report_failure(Failure::action(msg, None), cx);
                 }
             }
             cx.notify();

@@ -15,7 +15,9 @@ pub(super) use panel::{beside_list, over_canvas};
 
 use crate::details::live::slot::{Due, Load, Slot};
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, ReceiptOutcome, WindowKey, classify_receipt};
+use akort_ui_session::session::{
+    DesktopSession, Failure, ReceiptOutcome, WindowKey, classify_receipt,
+};
 
 const PAGE_SIZE: u32 = 200;
 /// Pages read per fetch; rows past them are reported through `Rows::cut`.
@@ -313,10 +315,11 @@ fn reconcile(
         this.update(cx, |session, cx| {
             if let Some(reason) = &refusal {
                 tracing::warn!(%reason, %node_id, "reconcile was not accepted");
-                session.status_notice = None;
+                session.report_failure(Failure::shown(reason.clone()), cx);
+            } else {
+                session.last_error = None;
+                cx.notify();
             }
-            session.last_error = refusal.clone();
-            cx.notify();
             let Some(state) = self::state(&mission_id, cx) else {
                 return;
             };

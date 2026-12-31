@@ -140,10 +140,10 @@ fn report_upload_failure(
     reason: String,
     cx: &mut Context<DesktopSession>,
 ) {
-    session.status_notice = None;
-    session.last_error = Some(format!("upload attachment: {reason}"));
-    session.push_error_toast("Attachment upload failed", Some(reason.into()), cx);
-    cx.notify();
+    session.report_failure(
+        Failure::action("Attachment upload failed", Some(reason)),
+        cx,
+    );
 }
 
 /// Uploads what is not uploaded yet, in order, and records each result on the message itself.

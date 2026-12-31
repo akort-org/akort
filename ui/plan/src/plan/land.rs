@@ -20,7 +20,7 @@ use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::{
-    DesktopSession, PanelTab, PrSubTab, ReceiptOutcome, classify_receipt,
+    DesktopSession, Failure, PanelTab, PrSubTab, ReceiptOutcome, classify_receipt,
 };
 
 pub(super) fn render_land_lane_view(
@@ -263,17 +263,32 @@ pub(super) fn render_verification_failure_card(
                                     session.last_error = None;
                                 }
                                 ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
-                                    session.last_error =
-                                        Some(format!("assign to {owner_name}: {msg}"));
+                                    session.report_failure(
+                                        Failure::action(
+                                            format!("assign to {owner_name}: {msg}"),
+                                            None,
+                                        ),
+                                        cx,
+                                    );
                                 }
                             },
                             Ok(Err(error)) => {
-                                session.last_error =
-                                    Some(format!("assign to {owner_name}: {error}"));
+                                session.report_failure(
+                                    Failure::action(
+                                        format!("assign to {owner_name}: {error}"),
+                                        None,
+                                    ),
+                                    cx,
+                                );
                             }
                             Err(join) => {
-                                session.last_error =
-                                    Some(format!("assign to {owner_name}: {join}"));
+                                session.report_failure(
+                                    Failure::action(
+                                        format!("assign to {owner_name}: {join}"),
+                                        None,
+                                    ),
+                                    cx,
+                                );
                             }
                         }
                         cx.notify();

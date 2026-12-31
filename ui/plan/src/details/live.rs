@@ -18,7 +18,7 @@ use slot::{Due, Slot};
 
 use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::form::notice;
-use akort_ui_session::session::{DesktopSession, ReceiptOutcome, classify_receipt};
+use akort_ui_session::session::{DesktopSession, Failure, ReceiptOutcome, classify_receipt};
 
 /// One tab's data: what to fetch and where it is kept.
 pub(super) trait Feed: Sized + Send + Sync + 'static {
@@ -159,9 +159,10 @@ pub(super) fn act<F: Feed>(
         this.update(cx, |session, cx| {
             if let Some(reason) = &error {
                 tracing::warn!(%reason, action = label, "details action failed");
-                session.status_notice = None;
+                session.report_failure(Failure::shown(reason.clone()), cx);
+            } else {
+                session.last_error = None;
             }
-            session.last_error = error.clone();
             let slot = self::slot::<F>(cx);
             slot.busy = None;
             if slot.mission_id == mission_id {
