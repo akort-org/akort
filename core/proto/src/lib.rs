@@ -44,6 +44,7 @@ pub enum ConversionError {
 }
 
 mod account_login;
+mod account_secret;
 mod activity_limits;
 pub use activity_limits::*;
 mod citations;
