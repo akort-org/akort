@@ -28,17 +28,17 @@ fn enum_of(tool: &ToolDefinition, key: &str) -> Vec<String> {
 #[test]
 fn eleven_role_tool_counts_budgets_and_determinism_match_doc_07() {
     let expected = [
-        (CanonicalRole::Root, 23usize, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Root, 24usize, MAX_COORDINATOR_SCHEMA_TOKENS),
         (
             CanonicalRole::SubCoordinator,
-            22,
+            23,
             MAX_COORDINATOR_SCHEMA_TOKENS,
         ),
-        (CanonicalRole::Lead, 27, MAX_COORDINATOR_SCHEMA_TOKENS),
-        (CanonicalRole::Implementer, 11, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Lead, 28, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Implementer, 12, MAX_WORKER_SCHEMA_TOKENS),
         (
             CanonicalRole::HighReasoningImplementer,
-            11,
+            12,
             MAX_WORKER_SCHEMA_TOKENS,
         ),
         (CanonicalRole::Fanout, 11, MAX_WORKER_SCHEMA_TOKENS),

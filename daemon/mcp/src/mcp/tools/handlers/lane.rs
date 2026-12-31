@@ -298,16 +298,30 @@ pub(super) async fn dispatch_lane_verify(
     }
 }
 
-/// Lists the nodes an accepted `run_ready` left alone for lack of design check budget.
+/// Why an accepted `run_ready` left nodes alone, by blocker kind: the cause, and what each node is told.
+fn not_launched_reason(kind: &str) -> Option<(&'static str, &'static str)> {
+    match kind {
+        plan_engine::DESIGN_VERIFICATION_BUDGET => Some((
+            "design verification budget reached",
+            "design verification budget reached; run these nodes again",
+        )),
+        plan_engine::RUN_READY_OWNER_UNAVAILABLE => Some((
+            "the owners of some nodes cannot take work now",
+            "the owner of this node cannot take the work now; the node stays ready, so run it again once the owner is resumed",
+        )),
+        _ => None,
+    }
+}
+
+/// Lists the nodes an accepted `run_ready` left alone, with the reason.
 pub(super) fn attach_not_launched(receipt: &v1::Receipt, payload: &mut Value) {
     let Some(issue) = receipt.issue.as_ref() else {
         return;
     };
-    let Some(blockers) = issue
-        .blockers
-        .as_ref()
-        .filter(|blockers| blockers.kind == plan_engine::DESIGN_VERIFICATION_BUDGET)
-    else {
+    let Some(blockers) = issue.blockers.as_ref() else {
+        return;
+    };
+    let Some((cause, reason)) = not_launched_reason(&blockers.kind) else {
         return;
     };
     let node_ids = match plan_engine::decode_node_ids(&blockers.id) {
@@ -315,12 +329,13 @@ pub(super) fn attach_not_launched(receipt: &v1::Receipt, payload: &mut Value) {
         Err(error) => {
             tracing::warn!(
                 code = "not_launched_unreadable",
+                kind = %blockers.kind,
                 nodes = %blockers.id,
                 %error,
                 "the nodes that run_ready left alone cannot be read"
             );
             payload["not_launched_error"] = json!(format!(
-                "design verification budget reached, but the node list {:?} is unreadable: {error}",
+                "{cause}, but the node list {:?} is unreadable: {error}",
                 blockers.id
             ));
             return;
@@ -331,7 +346,7 @@ pub(super) fn attach_not_launched(receipt: &v1::Receipt, payload: &mut Value) {
         .map(|node_id| {
             json!({
                 "node_id": node_id,
-                "reason": "design verification budget reached; run these nodes again",
+                "reason": reason,
             })
         })
         .collect();

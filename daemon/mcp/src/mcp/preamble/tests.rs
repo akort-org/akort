@@ -209,6 +209,21 @@ fn v1_cert_behavioral_workflows_are_explicit_in_role_contracts() {
 }
 
 #[test]
+fn questions_are_required_and_coordinators_are_told_not_to_poll() {
+    let implementer = role_contract(CanonicalRole::Implementer);
+    assert!(implementer.contains("question required"), "{implementer}");
+    for role in CanonicalRole::ALL {
+        let text = build_role_instructions(role).render();
+        let coordinates = matches!(
+            role,
+            CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+        );
+        let told = text.contains("arrive as system messages: end your turn instead of polling");
+        assert_eq!(told, coordinates, "{}", role.as_str());
+    }
+}
+
+#[test]
 fn static_role_instructions_place_static_prefix_before_unique_ids_under_3800_bytes() {
     for role in CanonicalRole::ALL {
         let base = build_role_instructions(role);

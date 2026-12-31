@@ -195,7 +195,9 @@ pub(super) fn action_universe(tool: McpTool) -> Option<&'static [&'static str]> 
     }
 }
 
-const TODO_ACTIONS: &[&str] = &["start", "complete", "block", "unblock", "cancel", "reopen"];
+const TODO_ACTIONS: &[&str] = &[
+    "add", "start", "complete", "block", "unblock", "cancel", "reopen",
+];
 
 /// The `action` values `access` exposes on `tool`; the single source for `tools/list` and `tools/call`.
 pub(super) fn allowed_actions(tool: McpTool, access: Access) -> Option<&'static [&'static str]> {
@@ -468,9 +470,11 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
             }),
         ),
         M::TodoUpdate => object(
-            &["todo_id", "action", "expected_revision"],
+            &["action"],
             json!({
                 "todo_id": {},
+                "title": {},
+                "agent_id": {},
                 "expected_revision": integer(),
                 "reason": {},
                 "unblock_when": {}
@@ -479,10 +483,11 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::AskParent => object(
             &[],
             json!({
+                "question": {},
                 "context_ref": ref_schema(),
                 "request_id": {},
                 "option_key": {},
-                "answer_ref": {},
+                "text": {},
                 "expected_revision": {}
             }),
         ),
@@ -492,7 +497,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "request_id": {},
                 "entity_id": {},
                 "option_key": {},
-                "answer_ref": {},
+                "text": {},
                 "expected_revision": {}
             }),
         ),
@@ -699,6 +704,7 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "client_request_id": {}
             }),
         ),
+        M::AttachDesign => object(&["node_id", "path"], json!({ "node_id": {}, "path": {} })),
     };
     if action_universe(tool).is_some() {
         with_action(tool, access, schema)
@@ -711,8 +717,8 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
     use McpTool as M;
     match tool {
         M::StageUpdate => "Stage (evidence_ref|waive_reason)",
-        M::TodoUpdate => "Todo",
-        M::AskParent => "Ask (ask: context_ref, no request_id)",
+        M::TodoUpdate => "Todo (add: title; others: todo_id, expected_revision)",
+        M::AskParent => "Ask (ask: question, no request_id; answer: option_key|text)",
         M::Escalate => "Esc",
         M::SpawnCoordinator => "Sub",
         M::SpawnLead => "Lead (wave_id if wave)",
@@ -756,6 +762,7 @@ const fn description(tool: McpTool, access: Access) -> &'static str {
         M::ScheduleTask => "Create/update scheduled task (interval|fixed_time|cron|once)",
         M::ListScheduledTasks => "List scheduled tasks",
         M::DeleteScheduledTask => "Delete scheduled task",
+        M::AttachDesign => "Attach .akd|.akdesign|.fig",
     }
 }
 

@@ -45,7 +45,11 @@ pub(in crate::mcp::tools) async fn dispatch_ask_parent(
 ) -> Result<(Value, bool), McpError> {
     match opt_str(args, "action")?.unwrap_or("ask") {
         "ask" => {
-            reject_unknown_keys(args, &["action", "context_ref", "client_request_id"])?;
+            reject_unknown_keys(
+                args,
+                &["action", "question", "context_ref", "client_request_id"],
+            )?;
+            let question = req_str(args, "question")?.to_owned();
             let context_ref = opt_ref(args, "context_ref")?;
             let self_agent = match &actor.kind {
                 ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
@@ -59,7 +63,7 @@ pub(in crate::mcp::tools) async fn dispatch_ask_parent(
                     v1::AskParentRequest {
                         meta: build_meta(request_id, actor, target, 0),
                         context_ref,
-                        question: String::new(),
+                        question,
                     },
                 )
                 .await?;
@@ -85,20 +89,24 @@ async fn submit_answer(
             "action",
             "request_id",
             "option_key",
-            "answer_ref",
+            "text",
             "expected_revision",
             "client_request_id",
         ],
     )?;
     let owner_request_id = req_str(args, "request_id")?.to_owned();
-    let answer = match (opt_str(args, "option_key")?, opt_ref(args, "answer_ref")?) {
+    let answer = match (opt_str(args, "option_key")?, opt_str(args, "text")?) {
         (Some(key), None) if !key.is_empty() => {
             v1::request_answer::Answer::OptionKey(key.to_owned())
         }
-        (None, Some(custom)) => v1::request_answer::Answer::CustomRef(custom),
+        (None, Some(text)) if !text.is_empty() => v1::request_answer::Answer::CustomRef(v1::Ref {
+            kind: "custom_answer".to_owned(),
+            id: text.to_owned(),
+            ..Default::default()
+        }),
         _ => {
             return Err(McpError::InvalidArgument(
-                "answer needs exactly one of option_key or answer_ref".into(),
+                "answer needs exactly one of option_key or text".into(),
             ));
         }
     };
@@ -158,6 +166,77 @@ mod tests {
     use super::super::super::*;
     use crate::fixture::ids;
     use crate::mcp::catalog::{Access, McpTool};
+
+    #[tokio::test]
+    async fn a_question_and_an_answer_travel_in_the_callers_own_words() {
+        use super::super::super::test_support::live_agent;
+        let (daemon, dir) = open_daemon("question-and-text");
+        let asker = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        let root = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+        let call = |actor, tool, args: Value| {
+            let daemon = &daemon;
+            async move { dispatch_mcp_tool(daemon, actor, tool, Access::Full, &args).await }
+        };
+        for args in [json!({}), json!({ "question": "" })] {
+            let err = call(&asker, McpTool::AskParent, args)
+                .await
+                .expect_err("no question");
+            assert_eq!(err.code(), "INVALID_ARGUMENT");
+            assert!(err.to_string().contains("question"), "{err}");
+        }
+        let question = "Which region comes first?";
+        let asked = call(&asker, McpTool::AskParent, json!({ "question": question }))
+            .await
+            .expect("ask");
+        assert!(!payload_is_error(&asked), "{asked}");
+        let id = asked["result"]["id"].as_str().expect("request id");
+        let request = || daemon.read(|s| s.get::<v1::OwnerRequest>(id).cloned().expect("request"));
+        assert!(
+            matches!(
+                request().body,
+                Some(v1::owner_request::Body::Escalation(ref body)) if body.question == question
+            ),
+            "{:?}",
+            request()
+        );
+
+        for answer in [
+            json!({}),
+            json!({ "text": "" }),
+            json!({ "text": "EU", "option_key": "eu" }),
+            json!({ "answer_ref": { "kind": "custom_answer", "id": "EU" } }),
+        ] {
+            let mut args = json!({ "action": "answer", "request_id": id });
+            args.as_object_mut()
+                .unwrap()
+                .extend(answer.as_object().unwrap().clone());
+            for tool in [McpTool::AskParent, McpTool::Escalate] {
+                let err = call(&root, tool, args.clone())
+                    .await
+                    .expect_err("not one answer");
+                assert_eq!(err.code(), "INVALID_ARGUMENT", "{} {args}", tool.name());
+            }
+        }
+        let answered = call(
+            &root,
+            McpTool::Escalate,
+            json!({ "action": "answer", "request_id": id, "text": "EU first." }),
+        )
+        .await
+        .expect("answer");
+        assert!(!payload_is_error(&answered), "{answered}");
+        let answer = request().resolution.and_then(|r| r.answer);
+        assert!(
+            matches!(
+                answer.as_ref().and_then(|a| a.answer.as_ref()),
+                Some(v1::request_answer::Answer::CustomRef(text))
+                    if text.kind == "custom_answer" && text.id == "EU first."
+            ),
+            "{answer:?}"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn review_delta_is_served_for_owner_and_root() {
