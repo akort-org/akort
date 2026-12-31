@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::{AgentSockets, Wanted};
+use super::{AgentSockets, Wanted, permits};
 use crate::Io;
 use crate::pool::{
     AccountStamp, CancelOutcome, LaunchContract, LaunchSpec, PoolError, Prepared, ProbeOutcome,
@@ -17,8 +17,8 @@ const ANTIGRAVITY: &str = "antigravity";
 
 /// Every step of a launch finds the agent's sockets ready and sees the same endpoint, proxy access and account numbers.
 pub struct WithAgentSockets {
-    inner: Arc<dyn RuntimeAdapter>,
-    sockets: Arc<AgentSockets>,
+    pub(super) inner: Arc<dyn RuntimeAdapter>,
+    pub(super) sockets: Arc<AgentSockets>,
     /// Bind tokens of sessions reattached without their proxy; they name no account numbers, so the gate relaunches them.
     cut_off: parking_lot::Mutex<BTreeSet<String>>,
 }
@@ -34,8 +34,7 @@ impl WithAgentSockets {
 
     /// Called with the result of a start, so an attempt that falls back from resume to spawn is logged once.
     fn note_full_access(&self, key: &SessionKey, started: &Result<SessionLaunch, PoolError>) {
-        let may_run = matches!(started, Ok(_) | Err(PoolError::MayStillRun(_)));
-        if may_run
+        if permits::may_run(started)
             && self.inner.adapter_key() == ANTIGRAVITY
             && self.sockets.full_access(&key.agent_id)
         {
@@ -77,7 +76,7 @@ impl RuntimeAdapter for WithAgentSockets {
     ) -> Io<'a, Result<Prepared, PoolError>> {
         Box::pin(async move {
             let spec = self.sockets.launch_spec(key, spec, true).await?;
-            self.inner.prepare(key, &spec).await
+            self.permitted(key, || self.inner.prepare(key, &spec)).await
         })
     }
 
@@ -89,7 +88,9 @@ impl RuntimeAdapter for WithAgentSockets {
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             let spec = self.sockets.launch_spec(key, spec, false).await?;
-            let started = self.inner.spawn(key, &spec, binding).await;
+            let started = self
+                .permitted(key, || self.inner.spawn(key, &spec, binding))
+                .await;
             self.note_full_access(key, &started);
             started
         })
@@ -105,8 +106,9 @@ impl RuntimeAdapter for WithAgentSockets {
         Box::pin(async move {
             let spec = self.sockets.launch_spec(key, spec, false).await?;
             let started = self
-                .inner
-                .resume(key, &spec, external_session_id, binding)
+                .permitted(key, || {
+                    self.inner.resume(key, &spec, external_session_id, binding)
+                })
                 .await;
             self.note_full_access(key, &started);
             started
@@ -145,7 +147,11 @@ impl RuntimeAdapter for WithAgentSockets {
                 Ok(_) if !follows => Some("a newer launch uses the agent's network".to_owned()),
                 Ok(_) => None,
             };
-            let reattached = self.inner.reattach(key, binding).await?;
+            let reattached = self.inner.reattach(key, binding).await;
+            if matches!(reattached, Err(ReattachRefused::Absent)) {
+                self.sockets.something_ended();
+            }
+            let reattached = reattached?;
             // Still reattached, or its running turn could be neither followed nor stopped.
             let token = &reattached.launch.session_bind_token;
             if let Some(reason) = cut_off {
@@ -169,7 +175,10 @@ impl RuntimeAdapter for WithAgentSockets {
         launch: &'a SessionLaunch,
     ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
         Box::pin(async move {
-            let ended = self.inner.terminate(launch).await?;
+            let ended = self.inner.terminate(launch).await;
+            // Also after an error, which may have ended a part of it.
+            self.sockets.something_ended();
+            let ended = ended?;
             self.cut_off.lock().remove(&launch.session_bind_token);
             Ok(ended)
         })

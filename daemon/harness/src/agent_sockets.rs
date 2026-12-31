@@ -26,6 +26,7 @@ mod attachments;
 #[cfg(unix)]
 mod egress;
 mod launches;
+mod permits;
 mod wrapper;
 
 use launches::{Access, Launches};
@@ -427,5 +428,7 @@ fn with_mcp_endpoint(
 
 #[cfg(all(test, unix))]
 mod launch_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod permit_tests;
 #[cfg(test)]
 mod tests;
