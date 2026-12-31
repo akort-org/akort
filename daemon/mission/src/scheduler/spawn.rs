@@ -10,8 +10,9 @@ use crate::authz::CanonicalRole;
 use crate::capacity::InFlight;
 use crate::error::{Rejection, invalid, issue, not_found};
 use crate::harness::ROLE_CONFIG_META_PREFIX;
+use crate::mission::checkout_policy::{self, Assignment, NewAgent};
 use crate::mission::{
-    bump, checkout_policy, mission_of_agent, pause_phase, refresh_mission, set_agent_state, target,
+    bump, mission_of_agent, pause_phase, refresh_mission, set_agent_state, target,
 };
 use crate::routing::governance::{ApprovalTuple, GovernanceDecision};
 use crate::spawn_admission::{
@@ -178,12 +179,17 @@ fn spawn_in_tx(
     let author = review
         .as_ref()
         .and_then(|(binding, _)| review_author(tx.state(), binding, &request.parent_id));
+    let assigned = assign_checkout(tx, request, &mission_id)?;
     if let Some((binding, Some(reviewer_id))) = review.clone() {
         let warm_cross_family = tx
             .get::<v1::Pin>(&reviewer_id)
             .and_then(|pin| pin.route.as_ref())
             .is_none_or(|route| cross_family_ok(tx.state(), author.as_deref(), route).is_ok());
-        if warm_cross_family {
+        let same_folder = assigned.is_folder_of(tx.state(), &reviewer_id);
+        if !same_folder {
+            tracing::info!(code = "reviewer_folder_changed", %reviewer_id, lane_id = %request.lane_id, ?assigned, "a new reviewer starts, because the warm one works in another folder");
+        }
+        if warm_cross_family && same_folder {
             return reuse_reviewer(tx, &reviewer_id, binding, task)
                 .map(|accepted| (accepted, mission_id));
         }
@@ -193,7 +199,6 @@ fn spawn_in_tx(
         return Err(issue(IssueCode::GateBlocked).with_count(active_in_mission));
     }
     let review_binding = review.map(|(binding, _)| binding);
-    assign_checkout(tx, request, &mission_id)?;
     let source = SpawnSource {
         mission_id: mission_id.clone(),
         role_key: request.role_key.clone(),
@@ -247,6 +252,7 @@ fn spawn_in_tx(
     let child_target = agent_target(tx.env, &agent_id, &agent.thread_id);
     tx.internal().agent_ordinal += 1;
     let ordinal = tx.internal_ref().agent_ordinal;
+    let (checkout, checkout_from) = assigned.stored();
     tx.internal().agents.insert(
         agent_id.clone(),
         AgentMeta {
@@ -258,9 +264,12 @@ fn spawn_in_tx(
             turn_settled: true,
             owned_files: request.owned_files.clone(),
             spawn_route,
+            checkout,
+            checkout_from,
             ..Default::default()
         },
     );
+    assigned.request(tx);
     tx.put(agent);
     if let Some(w) = &request.wave_id {
         crate::mission::waves::on_member_spawned(tx, w, &agent_id)?;
@@ -337,27 +346,24 @@ fn refuse_ended_parent(tx: &Tx, parent: &v1::Agent, parent_id: &str) -> Result<(
     Err(issue(IssueCode::GateBlocked).with_reason(why))
 }
 
-fn assign_checkout(tx: &Tx, request: &v1::SpawnRequest, mission_id: &str) -> Result<(), Rejection> {
-    let assigned = checkout_policy::assign(
+fn assign_checkout(
+    tx: &Tx,
+    request: &v1::SpawnRequest,
+    mission_id: &str,
+) -> Result<Assignment, Rejection> {
+    // The `lane_id` of a spec review names a plan.
+    let has_lane = request.action != Some(v1::SpawnAction::RequestSpecReview as i32);
+    checkout_policy::assign(
         tx,
-        &checkout_policy::NewAgent {
+        &NewAgent {
             mission_id,
             parent_id: Some(&request.parent_id),
             role_key: &request.role_key,
-            lane_id: Some(request.lane_id.as_str()).filter(|id| !id.is_empty()),
+            lane_id: Some(request.lane_id.as_str()).filter(|id| has_lane && !id.is_empty()),
             worktree_path: Some(request.worktree_path.as_str()).filter(|path| !path.is_empty()),
         },
-    )?;
-    match assigned {
-        checkout_policy::Assignment::ProjectFolder => Ok(()),
-        // I4: until lane N12 records the folder, starting the child anywhere else would be the wrong one.
-        other => {
-            tracing::error!(
-                ?other,
-                "a spawn was assigned a folder that cannot be recorded yet"
-            );
-            Err(issue(IssueCode::Unsupported)
-                .with_reason("a worktree cannot be assigned to a new agent yet"))
-        }
-    }
+    )
 }
+
+#[cfg(test)]
+mod checkout_tests;

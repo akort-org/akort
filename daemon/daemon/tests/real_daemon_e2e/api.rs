@@ -278,7 +278,7 @@ impl Api {
             title: Some(title.into()),
             runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
             interaction_mode: Some(v1::InteractionMode::Default as i32),
-            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+            worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
             ..Default::default()
         };
         let receipt = self.missions.create_mission(request).await;

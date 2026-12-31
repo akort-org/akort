@@ -1,20 +1,36 @@
+use std::sync::Arc;
+
 use akort_proto::v1;
 use akort_proto::v1::AgentState;
 
+use super::checkout_policy::{self, NewAgent};
 use super::{auto_pin, delivery, person_work, title};
-use crate::error::{invalid, not_found};
+use crate::error::{Rejection, invalid, not_found};
+use crate::harness::workspace::WorkspaceResolver;
 use crate::ledger::{bump, enum_field, expect_revision, required, revision, target};
 use crate::scheduler;
 use crate::state::{AgentMeta, MissionMeta};
 use crate::storage::{Accepted, Decision, Tx};
 
+/// What was found out about a new mission before its transaction.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct AdmittedMission {
+    pub workspaces: Option<Arc<WorkspaceResolver>>,
+    /// Why the mission cannot be created, for example isolated in a folder without a repository.
+    pub refusal: Option<Rejection>,
+}
+
 #[doc(hidden)]
 pub fn create_mission_admitted(
     tx: &mut Tx,
     request: &v1::CreateMissionRequest,
-    workspaces: Option<std::sync::Arc<crate::harness::workspace::WorkspaceResolver>>,
+    admitted: AdmittedMission,
 ) -> Decision {
-    create_mission_with_workspaces(tx, request, workspaces.as_deref())
+    match admitted.refusal {
+        Some(refusal) => Err(refusal),
+        None => create_mission_with_workspaces(tx, request, admitted.workspaces.as_deref()),
+    }
 }
 
 #[doc(hidden)]
@@ -45,7 +61,7 @@ fn workflow_stage_title(slug: &str) -> String {
         .join(" ")
 }
 
-fn parse_workflow_slugs(raw: &str) -> Result<Vec<String>, crate::error::Rejection> {
+fn parse_workflow_slugs(raw: &str) -> Result<Vec<String>, Rejection> {
     let mut slugs = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for part in raw.split(',') {
@@ -77,7 +93,7 @@ fn materialize_workflow_stages(
     root_id: &str,
     interaction_mode: v1::InteractionMode,
     requested_ref: Option<v1::Ref>,
-) -> Result<v1::Ref, crate::error::Rejection> {
+) -> Result<v1::Ref, Rejection> {
     let Some(slug_list) = requested_ref
         .as_ref()
         .and_then(|r| r.id.strip_prefix(WORKFLOW_STAGES_PREFIX))
@@ -123,7 +139,7 @@ fn materialize_workflow_stages(
 fn create_mission_with_workspaces(
     tx: &mut Tx,
     request: &v1::CreateMissionRequest,
-    workspaces: Option<&crate::harness::workspace::WorkspaceResolver>,
+    workspaces: Option<&WorkspaceResolver>,
 ) -> Decision {
     let target = target(&request.meta)?;
     let project_id = required(target.project_id.as_ref())?;
@@ -140,7 +156,8 @@ fn create_mission_with_workspaces(
     let runtime_mode: v1::RuntimeMode = enum_field("runtime_mode", request.runtime_mode)?;
     let interaction_mode: v1::InteractionMode =
         enum_field("interaction_mode", request.interaction_mode)?;
-    let _: v1::WorktreePolicy = enum_field("worktree_policy", request.worktree_policy)?;
+    let worktree_policy: v1::WorktreePolicy =
+        enum_field("worktree_policy", request.worktree_policy)?;
     let project = tx
         .get::<v1::Project>(&project_id)
         .cloned()
@@ -186,6 +203,7 @@ fn create_mission_with_workspaces(
             runtime_mode: Some(runtime_mode as i32),
             interaction_mode: Some(interaction_mode as i32),
             target_folders: target_folders.clone(),
+            worktree_policy: Some(worktree_policy as i32),
             ..Default::default()
         },
     );
@@ -219,16 +237,30 @@ fn create_mission_with_workspaces(
         execution_environment_id: tx.env.to_owned(),
         ..Default::default()
     };
+    let assigned = checkout_policy::assign(
+        tx,
+        &NewAgent {
+            mission_id: &mission_id,
+            parent_id: None,
+            role_key: &root.role_key,
+            lane_id: None,
+            worktree_path: None,
+        },
+    )?;
+    let (checkout, checkout_from) = assigned.stored();
     tx.internal().agents.insert(
         root_id.clone(),
         AgentMeta {
             mission_id: mission_id.clone(),
             turn_id: format!("turn-{root_id}-1"),
             turn_settled: true,
+            checkout,
+            checkout_from,
             ..Default::default()
         },
     );
     tx.put(root);
+    assigned.request(tx);
     if !goal.is_empty() {
         delivery::dispatch_goal(tx, &root_id, request, goal)?;
     } else if let Some(route) = &request.initial_route {
@@ -257,3 +289,6 @@ pub fn archive_mission(tx: &mut Tx, request: &v1::ArchiveMissionRequest) -> Deci
     tx.put(mission);
     Ok(Accepted::completed(rev, result))
 }
+
+#[cfg(test)]
+mod tests;

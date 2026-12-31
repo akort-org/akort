@@ -31,7 +31,7 @@ async fn mk_mission(store: &AkortStore, id: &str, goal: &str, fs: Vec<String>) -
             Some(goal.into()),
             v1::RuntimeMode::FullAccess,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             None,
             fs,
         )
@@ -505,7 +505,7 @@ pub async fn run_security_parity_scenario(use_grpc: bool) -> SecurityParityRepor
             target_folders: vec![b_s.clone()],
             runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
             interaction_mode: Some(v1::InteractionMode::Default as i32),
-            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+            worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
             ..Default::default()
         })
         .await

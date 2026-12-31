@@ -17,10 +17,10 @@ use akort_proto::v1::{self, IssueCode};
 use super::super::adopt_gate::{code, host, ui_lane};
 use super::support::{FILES, PATH, Workspace, attach_request};
 
-const LANE: &str = "attach";
-const LEAD: &str = "agent-attach-lead";
-const OTHER_LEAD: &str = "agent-other-lead";
-const WORKER: &str = "agent-attach-worker";
+pub(super) const LANE: &str = "attach";
+pub(super) const LEAD: &str = "agent-attach-lead";
+pub(super) const OTHER_LEAD: &str = "agent-other-lead";
+pub(super) const WORKER: &str = "agent-attach-worker";
 const OTHER_WORKER: &str = "agent-other-worker";
 
 async fn seed_agent(workspace: &Workspace, id: &'static str, parent: &'static str, role: &str) {
@@ -59,7 +59,7 @@ async fn set_owner(workspace: &Workspace, owner: &'static str) {
 }
 
 /// [`LANE`] belongs to [`WORKER`], who works for [`LEAD`].
-async fn workspace(name: &str) -> Workspace {
+pub(super) async fn workspace(name: &str) -> Workspace {
     let workspace = Workspace::new(name, &FILES);
     ui_lane(&workspace.daemon, LANE).await;
     for (id, parent, role) in [
@@ -74,7 +74,7 @@ async fn workspace(name: &str) -> Workspace {
     workspace
 }
 
-async fn admit(
+pub(super) async fn admit(
     workspace: &Workspace,
     agent_id: &str,
     request: &v1::AttachDesignRequest,
@@ -84,7 +84,7 @@ async fn admit(
     daemon.admit_design_attachment(&actor, request).await
 }
 
-async fn commit(
+pub(super) async fn commit(
     workspace: &Workspace,
     request: v1::AttachDesignRequest,
     admitted: AdmittedDesignAttachment,
@@ -179,6 +179,7 @@ async fn an_agent_cannot_attach_an_external_reference() {
 
     let admitted = AdmittedDesignAttachment {
         agent_id: Some(WORKER.into()),
+        fence: None,
         result: Ok(VerifiedDesign::External),
     };
     assert_denied(commit(&workspace, request, admitted).await, "the command");

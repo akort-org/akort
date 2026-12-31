@@ -1526,7 +1526,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
             stages_ref: None,
             runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
             interaction_mode: Some(v1::InteractionMode::Default as i32),
-            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+            worktree_policy: Some(v1::WorktreePolicy::SharedCheckout as i32),
             title: None,
             initial_route: Some(v1::RouteTarget {
                 environment_id: ids::ENV_LOCAL.into(),

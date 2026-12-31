@@ -1,8 +1,9 @@
-use akort_proto::v1::{self, IssueCode};
+use akort_proto::v1::{self, AgentState, IssueCode};
 use rusqlite::{OptionalExtension, params};
 
 use super::auto_pin::has_spawn_route;
 use super::checkout::{ClaimGate, claim_gate};
+use super::close_sends::close_unsettled_sends;
 use super::completion::{self, DeliveryEnd};
 use super::envelope::{
     ClaimRecord, ENVELOPE_CLAIM, ENVELOPE_PRE_RESERVATION, ENVELOPE_SAFE_RESTART,
@@ -10,13 +11,16 @@ use super::envelope::{
 };
 use super::intents::{AgentDispatchAction, ClaimedAgentIntent};
 use super::owner_recovery::{agent_dispatch_held, awaiting_repin};
+use super::restart_end::fail_restart;
 use super::settlement::{claim_held, fail_claim, fail_dispatched, finish_claim, requeue_claim};
-use super::{blockers, waves};
+use super::{blockers, watchers, waves};
 use crate::error::issue;
 use crate::harness::session_store::{
     DispatchAuthorization, DispatchBlock, DispatchCheck, check_dispatch, revalidate_dispatch,
     turn_fence,
 };
+use crate::ledger::bump;
+use crate::restart_keys::release_attempt_in_tx;
 use crate::storage::{Tx, blob_payload};
 
 #[doc(hidden)]
@@ -24,7 +28,7 @@ pub enum IntentClaim {
     Claimed(Box<ClaimedAgentIntent>, DispatchAuthorization),
     Cold,
     Blocked(DispatchBlock),
-    /// Settled failed, never re-authorized: its turn or pin has moved.
+    /// Settled failed, never re-authorized: its turn or pin has moved, or its agent's folder failed.
     Stale,
     /// Another drain claimed or settled it first.
     Gone,
@@ -129,11 +133,7 @@ fn claim_through(
         match folder_gate(tx, &intent.dispatch.agent_id)? {
             ClaimGate::Ready => {}
             ClaimGate::Blocked => return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved)),
-            // Lane N4 ends the agent here.
-            ClaimGate::Failed { reason } => {
-                tracing::error!(agent_id = %intent.dispatch.agent_id, %reason, "the agent's folder failed; its intent stays pending");
-                return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
-            }
+            ClaimGate::Failed { reason } => return fail_without_folder(tx, &intent, reason),
         }
     }
     let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
@@ -190,6 +190,81 @@ fn claim_through(
     }
     intent.dispatch.authorization = Some(auth.clone());
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
+}
+
+/// Settles an intent whose agent has no folder and ends the agent, unless another attempt runs or it is a watcher.
+fn fail_without_folder(
+    tx: &mut Tx,
+    intent: &ClaimedAgentIntent,
+    reason: String,
+) -> Result<IntentClaim, crate::error::Rejection> {
+    let (agent_id, intent_key) = (&intent.dispatch.agent_id, &intent.dispatch.intent_key);
+    let meta = tx.internal_ref().agents.get(agent_id);
+    let attempt = meta.and_then(|meta| meta.active_attempt.as_ref());
+    let running = attempt.is_some_and(|attempt| attempt.intent_key != *intent_key);
+    let restart = matches!(
+        intent.dispatch.action,
+        AgentDispatchAction::RestartAgent { .. }
+    );
+    if running && restart {
+        // Under the restart's new turn nobody would judge how the running one ends; the drain asks again within seconds.
+        tracing::debug!(code = "checkout_failed_restart_waits", %agent_id, %intent_key, %reason, "a restart without a folder waits for the running turn");
+        return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+    }
+    mark_claimed(tx, intent_key, intent.dispatch.claim_generation)?;
+    // The row was pending, so an attempt it reserved never ran.
+    release_attempt_in_tx(tx, agent_id, intent_key);
+    if running || watchers::is_watcher_agent(tx.state(), agent_id) {
+        tracing::warn!(code = "checkout_failed_agent_kept", %agent_id, %intent_key, running, %reason, "only the intent fails; its agent is not ended");
+        fail_restart(tx, intent.settlement(), reason, false)?;
+        return Ok(IntentClaim::Stale);
+    }
+    tracing::warn!(code = "checkout_failed_agent_ended", %agent_id, %intent_key, %reason, "an agent without a folder is ended");
+    // Ended first: settling a live agent starts its next queued message, which would ask for the folder again.
+    completion::finish(tx, agent_id, AgentState::Failed, Some(reason.clone()))?;
+    // A failback restarts the agent, which a failed one refuses; it stays for the next settlement.
+    let failback = set_failback(tx, agent_id, false);
+    let settlement = intent.settlement();
+    let queued = settlement.promoted_item_id.clone();
+    fail_restart(tx, settlement, reason, false)?;
+    set_failback(tx, agent_id, failback);
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. }) {
+        release_item(tx, queued);
+    }
+    close_unsettled_sends(tx, agent_id, "checkout_failed")?;
+    Ok(IntentClaim::Stale)
+}
+
+/// A queued message that never reached the agent runs first once a new message brings the agent back.
+fn release_item(tx: &mut Tx, item_id: Option<String>) {
+    let item = item_id.and_then(|id| tx.get::<v1::QueueItem>(&id).cloned());
+    if let Some(mut item) = item.filter(|item| item.held && item.claim_id.is_none()) {
+        item.held = false;
+        bump(&mut item.r#ref);
+        tx.put(item);
+    }
+}
+
+/// Sets whether a failback is pending and answers whether one was.
+fn set_failback(tx: &mut Tx, agent_id: &str, pending: bool) -> bool {
+    let meta = tx.internal().agents.get_mut(agent_id);
+    meta.is_some_and(|meta| std::mem::replace(&mut meta.failback_pending, pending))
+}
+
+/// `pending -> claimed` for an intent that is settled right after, without a dispatch.
+fn mark_claimed(
+    tx: &Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<(), crate::error::Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = ?2
+             WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key, claim_generation as i64],
+        )
+        .map(drop)
+        .map_err(|_| issue(IssueCode::Unsupported))
 }
 
 /// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.
@@ -261,13 +336,7 @@ pub fn refuse_intent(
     };
     let next_gen = (generation.max(0) as u64) + 1;
     let intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload)?;
-    tx.sql
-        .execute(
-            "UPDATE outbox SET state = 'claimed', claim_generation = ?2
-             WHERE intent_key = ?1 AND state = 'pending'",
-            params![intent_key, next_gen as i64],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
+    mark_claimed(tx, intent_key, next_gen)?;
     fail_dispatched(
         tx,
         intent.settlement(),

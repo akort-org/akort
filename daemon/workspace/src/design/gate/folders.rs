@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use akort_daemon_kernel::clock::fnv64;
+use akort_daemon_kernel::fsutil::strip_windows_verbatim;
 use akort_proto::v1;
 use rusqlite::Connection;
 
 use super::native::Runner;
 use super::roots::configured_folders;
-use crate::harness::workspace::{ConfiguredFolders, launch_folder};
+use crate::harness::workspace::{ConfiguredFolders, launch_folder, mission_checkout_roots};
 use crate::state::DaemonState;
 
 #[cfg(test)]
@@ -88,7 +89,10 @@ impl FolderView {
             bound_root,
             configured: configured_folders(sql)?,
             launch: BTreeMap::new(),
-            checkouts: Vec::new(),
+            checkouts: mission_checkout_roots(state, node_mission_id)
+                .into_iter()
+                .map(|fence| (fence.cwd, fence.generation))
+                .collect(),
         };
         let Some(configured) = &view.configured else {
             return Ok(view);
@@ -124,6 +128,15 @@ impl FolderView {
             return None;
         };
         folder.as_deref()
+    }
+
+    /// Whether `root` matches a ready checkout `cwd` of the node's mission; false if `configured` is unknown.
+    pub(super) fn has_checkout(&self, root: &Path) -> bool {
+        self.configured.is_some()
+            && self
+                .checkouts
+                .iter()
+                .any(|(cwd, _)| strip_windows_verbatim(cwd).as_path() == root)
     }
 
     /// Adds every field; the pattern names them all, so a new one cannot be left out.

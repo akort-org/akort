@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
 pub use akort_provider_types::launch_env::{
-    ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS, ENV_TRACKED_FOLDERS, MAX_LAUNCH_FOLDERS_ENV_BYTES,
-    launch_folder_env,
+    ENV_CHECKOUT_FENCE, ENV_CHECKOUT_RW_DIRS, ENV_FOLDERS_MANIFEST, ENV_TARGET_FOLDERS,
+    ENV_TRACKED_FOLDERS, MAX_LAUNCH_FOLDERS_ENV_BYTES, launch_folder_env,
 };
 
 use super::pool::{LaunchSpec, SessionKey};
@@ -14,7 +14,12 @@ use crate::authz::CanonicalRole;
 pub use crate::containment::LAUNCH_CONTEXT_DIR;
 use crate::state::DaemonState;
 
+mod checkout;
 mod selection;
+
+pub use self::checkout::{
+    CheckoutFence, agent_checkout_dir, agent_checkout_fence, mission_checkout_roots,
+};
 
 pub use self::selection::{ConfiguredFolders, launch_folder};
 use self::selection::{SelectedFolder, ineligible_target, select_folder};
@@ -139,10 +144,20 @@ impl WorkspaceResolver {
         state: &DaemonState,
         agent_id: &str,
     ) -> Result<ResolvedWorkspace, WorkspaceError> {
+        self.resolve_agent_folders_with_checkout(state, agent_id)
+            .map(|(resolved, _)| resolved)
+    }
+
+    fn resolve_agent_folders_with_checkout(
+        &self,
+        state: &DaemonState,
+        agent_id: &str,
+    ) -> Result<(ResolvedWorkspace, Option<checkout::VerifiedCheckout>), WorkspaceError> {
+        let verified = checkout::resolve_verified_checkout(state, agent_id)?;
         let Some((mission_id, project_id)) = agent_mission_project(state, agent_id) else {
             return Err(WorkspaceError::NoWorkspace(agent_id.to_owned()));
         };
-        resolve_mission_or_project_workspace(
+        let mut resolved = resolve_mission_or_project_workspace(
             state,
             None,
             Some(self),
@@ -153,7 +168,12 @@ impl WorkspaceResolver {
         .map_err(|err| match err {
             WorkspaceError::NoWorkspace(_) => WorkspaceError::NoWorkspace(agent_id.to_owned()),
             other => other,
-        })
+        })?;
+        if let Some(checkout) = verified.as_ref() {
+            resolved.cwd = checkout.cwd.clone();
+            checkout::strip_bound_root_folders(&mut resolved, &checkout.bound_root);
+        }
+        Ok((resolved, verified))
     }
 }
 
@@ -533,17 +553,27 @@ impl LaunchSpecSource for WorkspaceResolver {
         state: &DaemonState,
         key: &SessionKey,
     ) -> Result<LaunchSpec, WorkspaceError> {
-        let model = state
+        let route = state
             .get::<v1::Pin>(&key.agent_id)
-            .and_then(|pin| pin.route.as_ref())
+            .and_then(|pin| pin.route.as_ref());
+        let model = route
             .map(|route| route.model_key.clone())
             .filter(|model| !model.trim().is_empty());
-        let resolved = self.resolve_agent_folders(state, &key.agent_id)?;
+        let effort = route
+            .and_then(|route| route.effort_key.as_deref())
+            .filter(|effort| !effort.trim().is_empty())
+            .map(str::to_owned);
+        let (resolved, verified) =
+            self.resolve_agent_folders_with_checkout(state, &key.agent_id)?;
         let mut spec = LaunchSpec {
             cwd: resolved.cwd,
             model,
+            effort,
             ..LaunchSpec::default()
         };
+        if let Some(checkout) = verified.as_ref() {
+            checkout::apply_launch_env(&mut spec.env, checkout)?;
+        }
         let target_json = (!resolved.target_folders.is_empty())
             .then(|| encode_folders_json(ENV_TARGET_FOLDERS, &spec.cwd, &resolved.target_folders))
             .transpose()?;
@@ -624,6 +654,8 @@ fn agent_workspace<'s>(state: &'s DaemonState, agent_id: &str) -> Option<(&'s st
     Some((project_id, workspace))
 }
 
+#[cfg(test)]
+mod checkout_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

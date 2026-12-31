@@ -3272,7 +3272,7 @@ async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadOb
             None,
             v1::RuntimeMode::ApprovalRequired,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             None,
         )
         .await
@@ -3285,7 +3285,7 @@ async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadOb
             None,
             v1::RuntimeMode::ApprovalRequired,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             None,
         )
         .await
@@ -3300,7 +3300,7 @@ async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadOb
             Some("Wave 2 Parity".into()),
             v1::RuntimeMode::FullAccess,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             Some(route.clone()),
         )
         .await
@@ -4909,7 +4909,7 @@ async fn empty_mission_and_host_validation_scenario(
             Some("  ".into()),
             v1::RuntimeMode::ApprovalRequired,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             None,
         )
         .await
@@ -4923,7 +4923,7 @@ async fn empty_mission_and_host_validation_scenario(
             Some("Empty scratchpad".into()),
             v1::RuntimeMode::ApprovalRequired,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             None,
         )
         .await
@@ -5064,7 +5064,7 @@ async fn empty_mission_and_host_validation_scenario(
             None,
             v1::RuntimeMode::ApprovalRequired,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             Some(bad_local_on_remote.clone()),
         )
         .await
@@ -5077,7 +5077,7 @@ async fn empty_mission_and_host_validation_scenario(
             None,
             v1::RuntimeMode::ApprovalRequired,
             v1::InteractionMode::Default,
-            v1::WorktreePolicy::IsolatedPerLane,
+            v1::WorktreePolicy::SharedCheckout,
             Some(bad_remote_on_local.clone()),
         )
         .await
