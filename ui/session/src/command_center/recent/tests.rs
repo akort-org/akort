@@ -8,6 +8,8 @@ use crate::command_center::{Action, EventClass, EventKey, Jump, Severity};
 use crate::session::DeviceLogEntry;
 use crate::test_support::test_session;
 
+mod order;
+
 fn activity_row(
     cursor: u64,
     kind: v1::ActivityKind,

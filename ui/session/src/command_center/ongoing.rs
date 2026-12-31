@@ -83,7 +83,7 @@ pub(super) fn running_thread_count(session: &DesktopSession) -> usize {
 
 enum ThreadPause {
     Known(v1::PausePhase),
-    Unknown(i32),
+    Unknown,
 }
 
 fn mission_pause_phase(mission_id: &str, mission: &v1::Mission) -> ThreadPause {
@@ -93,7 +93,7 @@ fn mission_pause_phase(mission_id: &str, mission: &v1::Mission) -> ThreadPause {
             Ok(phase) => ThreadPause::Known(phase),
             Err(_) => {
                 warn_unknown_pause_phase_once(mission_id, raw);
-                ThreadPause::Unknown(raw)
+                ThreadPause::Unknown
             }
         },
     }
@@ -102,7 +102,10 @@ fn mission_pause_phase(mission_id: &str, mission: &v1::Mission) -> ThreadPause {
 fn warn_unknown_pause_phase_once(mission_id: &str, raw: i32) {
     static SEEN: OnceLock<Mutex<HashSet<(String, i32)>>> = OnceLock::new();
     let mut seen = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock();
-    if seen.len() < 1024 && seen.insert((mission_id.to_owned(), raw)) {
+    if seen.len() == 1024 {
+        seen.clear();
+    }
+    if seen.insert((mission_id.to_owned(), raw)) {
         tracing::warn!(
             mission_id,
             raw_phase = raw,
@@ -114,7 +117,7 @@ fn warn_unknown_pause_phase_once(mission_id: &str, raw: i32) {
 fn mission_is_running(mission_id: &str, mission: &v1::Mission) -> bool {
     let counts = mission.counts.unwrap_or_default();
     match mission_pause_phase(mission_id, mission) {
-        ThreadPause::Known(v1::PausePhase::Live) | ThreadPause::Unknown(_) => {
+        ThreadPause::Known(v1::PausePhase::Live) | ThreadPause::Unknown => {
             counts.running > 0 || counts.queued > 0
         }
         ThreadPause::Known(v1::PausePhase::PausePending | v1::PausePhase::Resuming) => true,
@@ -276,7 +279,7 @@ fn thread_item(
             append_attention_counts(&mut text, &counts);
             text
         }
-        ThreadPause::Unknown(_) => {
+        ThreadPause::Unknown => {
             let mut text = if counts.running > 0 {
                 live_running_summary(&counts)
             } else if counts.queued > 0 {
@@ -317,7 +320,7 @@ fn thread_item(
         ThreadPause::Known(v1::PausePhase::Resuming) => {
             (false, Progress::Busy, vec![Action::Stop(id.clone())])
         }
-        ThreadPause::Unknown(_) => (
+        ThreadPause::Unknown => (
             false,
             if counts.running > 0 || counts.queued > 0 {
                 Progress::Busy

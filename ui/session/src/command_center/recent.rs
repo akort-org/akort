@@ -171,7 +171,10 @@ fn row_timestamp_ms(row: &v1::ActivityEvent) -> Option<i64> {
 fn warn_missing_timestamp_once(id: &str) {
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut seen = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock();
-    if seen.len() < 1024 && seen.insert(id.to_owned()) {
+    if seen.len() == 1024 {
+        seen.clear();
+    }
+    if seen.insert(id.to_owned()) {
         tracing::warn!(row_id = id, "activity row is missing occurred_at");
     }
 }
@@ -180,7 +183,8 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
     let project_filter = session.center.project.as_deref();
     let marks = &session.center.marks;
     let mut entries = Vec::new();
-    // Anchor untimestamped rows to their cursor neighbours so they stay in journal cursor order.
+    // An undated row takes the latest time before it, so undated rows keep their cursor order
+    // even if the host's clock went back.
     let first_ts = session
         .snapshot
         .activity
@@ -193,7 +197,7 @@ fn collect_entries(session: &DesktopSession, filter: RecentFilter) -> Vec<RawEnt
     for (id, row) in session.snapshot.activity.rows.iter() {
         let parsed_ts = row_timestamp_ms(row);
         if let Some(ms) = parsed_ts {
-            last_ts = ms;
+            last_ts = last_ts.max(ms);
         }
         if marks.is_dismissed(id) {
             continue;
