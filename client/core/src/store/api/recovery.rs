@@ -6,6 +6,13 @@ use crate::store::listing::{MAX_LIST_PAGES, collect_pages, with_page};
 use crate::store::{AkortStore, PagedList, RESUME_GROUP};
 use crate::{ClientError, v1};
 
+/// What a Retry did: the answer to each group, and whether the confirmed batches could be read afterwards.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumedRecovery {
+    pub groups: Vec<v1::ResumeAllResponse>,
+    pub refresh: Result<(), ClientError>,
+}
+
 impl AkortStore {
     /// Merges attempt outcomes per lead only; never touches the confirmed `RecoveryBatch` or banner count.
     pub fn merge_resume_outcomes(&self, response: &v1::ResumeAllResponse) {
@@ -46,15 +53,22 @@ impl AkortStore {
         recovery_id: &str,
         lead_ids: Vec<String>,
     ) -> Rpc<v1::ResumeAllResponse> {
-        let request = v1::ResumeAllRequest {
-            recovery_id: recovery_id.to_owned(),
-            lead_ids,
-            idempotency_key: akort_proto::new_request_id(),
-        };
-        self.resume_all_with(request)
+        self.resume_all_with(group_request(recovery_id, lead_ids))
     }
 
+    /// A failed refresh is only logged: the leads were resumed, and events bring the confirmed batch too.
     pub fn resume_all_with(&self, request: v1::ResumeAllRequest) -> Rpc<v1::ResumeAllResponse> {
+        let store = self.clone();
+        Box::pin(async move {
+            let response = store.submit_group(request).await?;
+            if let Err(error) = store.refresh_recovery().await {
+                tracing::warn!(%error, "recovery batches could not be read after a resume");
+            }
+            Ok(response)
+        })
+    }
+
+    fn submit_group(&self, request: v1::ResumeAllRequest) -> Rpc<v1::ResumeAllResponse> {
         let store = self.clone();
         Box::pin(async move {
             let intent = PendingIntent {
@@ -75,7 +89,6 @@ impl AkortStore {
             batch.remove_intents.push(request.idempotency_key.clone());
             store.inner.storage.commit(batch).await?;
             store.merge_resume_outcomes(&response);
-            store.refresh_recovery().await?;
             Ok(response)
         })
     }
@@ -93,7 +106,7 @@ impl AkortStore {
     }
 
     /// Explicit Retry: refresh membership and resume only unresolved leads with fresh keys.
-    pub fn retry_unresolved(&self, recovery_id: &str) -> Rpc<Vec<v1::ResumeAllResponse>> {
+    pub fn retry_unresolved(&self, recovery_id: &str) -> Rpc<ResumedRecovery> {
         let store = self.clone();
         let recovery_id = recovery_id.to_owned();
         Box::pin(async move {
@@ -129,11 +142,30 @@ impl AkortStore {
                 }
                 token = info.next_page_token;
             }
-            let mut out = Vec::new();
-            for group in unresolved.chunks(RESUME_GROUP) {
-                out.push(store.resume_all(&recovery_id, group.to_vec()).await?);
+            let mut groups = Vec::new();
+            let mut refused = None;
+            for leads in unresolved.chunks(RESUME_GROUP) {
+                let request = group_request(&recovery_id, leads.to_vec());
+                match store.submit_group(request).await {
+                    Ok(response) => groups.push(response),
+                    Err(error) => {
+                        refused = Some(error);
+                        break;
+                    }
+                }
             }
-            Ok(out)
+            let refresh = if unresolved.is_empty() {
+                Ok(())
+            } else {
+                store.refresh_recovery().await
+            };
+            if let Err(error) = &refresh {
+                tracing::warn!(%error, "recovery batches could not be read after a resume");
+            }
+            match refused {
+                Some(error) => Err(error),
+                None => Ok(ResumedRecovery { groups, refresh }),
+            }
         })
     }
 
@@ -176,5 +208,13 @@ impl AkortStore {
             store.inner.publish(&mut state);
             Ok(())
         })
+    }
+}
+
+fn group_request(recovery_id: &str, lead_ids: Vec<String>) -> v1::ResumeAllRequest {
+    v1::ResumeAllRequest {
+        recovery_id: recovery_id.to_owned(),
+        lead_ids,
+        idempotency_key: akort_proto::new_request_id(),
     }
 }

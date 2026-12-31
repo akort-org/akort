@@ -59,7 +59,9 @@ fn load_journal(next: &mut StoreSnapshot, rows: impl IntoIterator<Item = v1::Act
 
 fn set_caught_up(next: &mut StoreSnapshot, caught_up: bool) {
     let interests = Arc::make_mut(&mut next.interests);
-    let environment = interests.iter_mut().find(|i| i.interest_id == "environment");
+    let environment = interests
+        .iter_mut()
+        .find(|i| i.interest_id == "environment");
     environment.unwrap().caught_up = caught_up;
 }
 
@@ -119,7 +121,10 @@ fn a_link_comes_back_when_its_target_arrives_after_all(cx: &mut TestAppContext) 
 
         let gone = Arc::clone(&s.center.gone_targets);
         s.publish_edit_for_test(|_| {}, cx);
-        assert!(Arc::ptr_eq(&gone, &s.center.gone_targets), "nothing changed");
+        assert!(
+            Arc::ptr_eq(&gone, &s.center.gone_targets),
+            "nothing changed"
+        );
         s.publish_edit_for_test(|next| add_schedule(next, "a"), cx);
         assert!(!Arc::ptr_eq(&gone, &s.center.gone_targets));
         assert_eq!(links(s), [schedule("a")]);

@@ -19,4 +19,5 @@ mod updates;
 
 pub use marks::ActivityMarks;
 pub(super) use marks::MarksState;
+pub use recovery::ResumedRecovery;
 pub(super) use setup::SetupChoice;

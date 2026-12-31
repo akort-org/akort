@@ -44,7 +44,7 @@ mod types;
 mod validate;
 
 pub use activity::ActivityFeed;
-pub use api::ActivityMarks;
+pub use api::{ActivityMarks, ResumedRecovery};
 pub use hot_tail::ThreadPin;
 pub use limits::*;
 pub use named_login::{NamedLoginOutcome, named_login_outcome};

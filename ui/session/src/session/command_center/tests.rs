@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE, MISSION_SEARCH, PR_248};
+use akort_client::shadow::atlas::{AGENT_CLIENT, ENV_LOCAL, MISSION_LIVE, MISSION_SEARCH, PR_248};
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, Rpc, StoreSnapshot,
-    connect,
+    AkortClient, AkortStore, BackendMode, ClientError, DeviceScope, Inbound, Rpc, ScenarioInput,
+    StoreSnapshot, connect,
 };
 use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use akort_ui_kit::shortcuts::DismissTarget;
@@ -26,6 +26,8 @@ mod jumps;
 struct RecordedRpc {
     mission_calls: Mutex<Vec<(&'static str, String)>>,
     empty_leads_on_missing: bool,
+    /// Lists of recovery batches the host still answers; `None` answers all.
+    batch_lists_left: Mutex<Option<usize>>,
 }
 
 struct RecordingClient {
@@ -103,6 +105,17 @@ macro_rules! forward_unary {
             let id = request.scope_ref.as_ref().map(|scope| scope.id.clone()).unwrap_or_default();
             self.rec.mission_calls.lock().push(("stop_all", id));
             self.inner.stop_all(request)
+        }
+    };
+    (@one list_recovery_batches, $req:ident, $resp:ident) => {
+        fn list_recovery_batches(&self, request: v1::$req) -> Rpc<v1::$resp> {
+            if let Some(left) = &mut *self.rec.batch_lists_left.lock() {
+                if *left == 0 {
+                    return Box::pin(async { Err(ClientError::InvalidPageCut("expired".into())) });
+                }
+                *left -= 1;
+            }
+            self.inner.list_recovery_batches(request)
         }
     };
     (@one list_recovery_leads, $req:ident, $resp:ident) => {
@@ -401,6 +414,33 @@ fn noop_import_actions_and_missing_recovery_retry_report_failures(cx: &mut TestA
         .block_on(store.retry_unresolved("missing-batch"))
         .expect_err("missing recovery batch must fail");
     assert!(matches!(err, ClientError::NotFound(_)), "got {err:?}");
+    store.close();
+}
+
+#[gpui::test]
+fn a_resume_whose_refresh_fails_keeps_its_result_and_reports_the_refresh(cx: &mut TestAppContext) {
+    let (rt, session, rec, store) = setup_recording(cx, false);
+    session.update(cx, |s, cx| {
+        let recovery_paused = vec![AGENT_CLIENT.to_owned()];
+        s.inject_scenario(ScenarioInput::LinkUp { recovery_paused }, cx);
+    });
+    settle(cx, &rt);
+    let recovery_id = session.read_with(cx, |s, _| {
+        assert_eq!(total_failures(s), 0);
+        s.snapshot.recovery_batches.keys().next().cloned()
+    });
+
+    *rec.batch_lists_left.lock() = Some(1);
+    session.update(cx, |s, cx| {
+        s.run_action(Action::ResumeRecovery(recovery_id.unwrap()), cx);
+    });
+    settle(cx, &rt);
+    session.read_with(cx, |s, _| {
+        assert_eq!(s.snapshot.recovery_outcomes.len(), 1);
+        assert_eq!(total_failures(s), 1);
+        let shown = s.last_error.as_deref().unwrap();
+        assert!(shown.starts_with("refresh recovery"), "{shown}");
+    });
     store.close();
 }
 

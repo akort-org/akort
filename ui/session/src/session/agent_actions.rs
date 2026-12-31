@@ -260,7 +260,12 @@ impl DesktopSession {
     /// Resume all: resolves the full unresolved set by cursor and submits bounded groups with fresh keys.
     pub fn resume_all_recovery(&mut self, recovery_id: &str, cx: &mut Context<Self>) {
         let rpc = self.store.retry_unresolved(recovery_id);
-        self.run("resume all", rpc, cx, |_, _, _| {});
+        self.run("resume all", rpc, cx, |session, resumed, cx| {
+            if let Err(error) = resumed.refresh {
+                let text = format!("refresh recovery after resuming: {error}");
+                session.report_failure(Failure::read(text), cx);
+            }
+        });
     }
 
     /// Shadow demo controls only; a gRPC session has no fault driver.

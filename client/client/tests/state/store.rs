@@ -440,9 +440,10 @@ async fn resume_all_pages_all_four_outcomes_and_retries_only_unresolved() {
     .await;
     store.resume_tree(MISSION_SEARCH).await.unwrap();
     let retried = store.retry_unresolved(&rid).await.unwrap();
-    assert_eq!(retried.len(), 1);
+    assert_eq!(retried.refresh, Ok(()));
+    assert_eq!(retried.groups.len(), 1);
     assert_eq!(
-        retried[0].outcomes.len(),
+        retried.groups[0].outcomes.len(),
         2,
         "only unresolved leads, under a fresh key"
     );
