@@ -492,3 +492,36 @@ fn filters_hidden_unread_failures_and_status_notes(cx: &mut TestAppContext) {
         assert_eq!(failures[0].keys, vec![EventKey::Host(id_sched)]);
     });
 }
+
+#[test]
+fn rollover_without_agent_title_names_the_new_provider_when_known() {
+    use super::text::{folded_title, single_title};
+
+    let mut row = v1::ActivityEvent {
+        subject_title: "Codex".to_owned(),
+        mission_title: "Atlas".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        single_title(v1::ActivityKind::RouteRollover, &row),
+        "Route moved to Codex in Atlas"
+    );
+
+    row.mission_title.clear();
+    assert_eq!(
+        single_title(v1::ActivityKind::RouteRollover, &row),
+        "Route moved to Codex"
+    );
+
+    row.subject_title.clear();
+    row.mission_title = "Atlas".to_owned();
+    assert_eq!(
+        single_title(v1::ActivityKind::RouteRollover, &row),
+        "Route rolled over in Atlas"
+    );
+
+    assert_eq!(
+        folded_title(v1::ActivityKind::RouteRollover, 2, "Atlas", "Codex"),
+        "2 route rollovers in Atlas"
+    );
+}

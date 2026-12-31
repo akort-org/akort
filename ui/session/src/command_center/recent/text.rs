@@ -77,8 +77,10 @@ pub(super) fn single_title(kind: v1::ActivityKind, row: &v1::ActivityEvent) -> S
         K::RouteRollover => match (agent, subject, mission) {
             (Some(a), Some(to), _) => format!("{a} moved to {to}"),
             (Some(a), None, _) => format!("{a} rolled over"),
-            (None, _, Some(m)) => format!("Route rolled over in {m}"),
-            (None, _, None) => "Route rolled over".to_owned(),
+            (None, Some(to), Some(m)) => format!("Route moved to {to} in {m}"),
+            (None, Some(to), None) => format!("Route moved to {to}"),
+            (None, None, Some(m)) => format!("Route rolled over in {m}"),
+            (None, None, None) => "Route rolled over".to_owned(),
         },
         K::RouteStopped => match (agent, mission) {
             (Some(a), _) => format!("{a} route stopped"),
