@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use akort_client::{
-    AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, PendingIntent,
-    Rpc,
+    ActivityMarks, AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState,
+    PendingIntent, Rpc,
 };
 
 use crate::handoff::fsutil::{
@@ -223,6 +223,11 @@ impl FileDeviceStorage {
     }
 
     fn commit_sync(&self, batch: LocalBatch) -> Result<(), ClientError> {
+        if let Some(marks) = &batch.activity_marks
+            && let Err(reason) = marks.validate()
+        {
+            return Err(ClientError::DeviceStorage(reason));
+        }
         let mut guard = self
             .state
             .lock()
@@ -299,6 +304,11 @@ fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
         changed |= entry.setup_skipped != skipped;
         entry.setup_skipped = skipped;
     }
+    if let Some(marks) = batch.activity_marks {
+        changed |= entry.activity_marks != marks || entry.activity_marks_refused.is_some();
+        entry.activity_marks = marks;
+        entry.activity_marks_refused = None;
+    }
     if *entry == LocalState::default() {
         scopes.remove(&scope);
     }
@@ -374,6 +384,23 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
         if state.setup_skipped {
             out.push_str(",\"setup_skipped\":true");
         }
+        if !state.activity_marks.is_empty() {
+            out.push_str(",\"activity_marks\":{\"read\":[");
+            for (idx, id) in state.activity_marks.read.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&escape_string(id));
+            }
+            out.push_str("],\"dismissed\":[");
+            for (idx, id) in state.activity_marks.dismissed.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&escape_string(id));
+            }
+            out.push_str("]}");
+        }
         out.push('}');
     }
     out.push_str("]}\n");
@@ -395,8 +422,11 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
             principal_id: take_string(&mut obj, "principal_id")?,
             device_id: take_string(&mut obj, "device_id")?,
         };
+        let (activity_marks, activity_marks_refused) = take_optional_activity_marks(&mut obj);
         let mut state = LocalState {
             setup_skipped: take_optional_bool(&mut obj, "setup_skipped")?,
+            activity_marks,
+            activity_marks_refused,
             ..LocalState::default()
         };
         for cursor_val in take_array(&mut obj, "cursors")? {
@@ -505,6 +535,48 @@ fn take_optional_bool(fields: &mut Vec<(String, Value)>, key: &str) -> Result<bo
         Value::Bool(value) => Ok(value),
         _ => Err(format!("field `{key}` is not a boolean")),
     }
+}
+
+/// Absent marks load empty; malformed or oversized marks are refused without failing the rest of the scope.
+fn take_optional_activity_marks(
+    fields: &mut Vec<(String, Value)>,
+) -> (ActivityMarks, Option<String>) {
+    let Some(at) = fields.iter().position(|(k, _)| k == "activity_marks") else {
+        return (ActivityMarks::default(), None);
+    };
+    match decode_activity_marks(fields.remove(at).1) {
+        Ok(marks) => (marks, None),
+        Err(reason) => (ActivityMarks::default(), Some(reason)),
+    }
+}
+
+fn decode_activity_marks(value: Value) -> Result<ActivityMarks, String> {
+    let mut obj = take_object(value, "activity_marks")?;
+    let read = decode_mark_set(&mut obj, "read")?;
+    let dismissed = decode_mark_set(&mut obj, "dismissed")?;
+    let marks = ActivityMarks { read, dismissed };
+    marks.validate()?;
+    Ok(marks)
+}
+
+fn decode_mark_set(
+    fields: &mut Vec<(String, Value)>,
+    key: &str,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let items = take_array(fields, key)?;
+    let mut set = std::collections::BTreeSet::new();
+    for item in items {
+        let Value::String(id) = item else {
+            return Err(format!("activity_marks.{key} entry is not a string"));
+        };
+        if id.is_empty() {
+            return Err(format!("activity_marks.{key} contains an empty id"));
+        }
+        if !set.insert(id.clone()) {
+            return Err(format!("activity_marks.{key} contains duplicate id `{id}`"));
+        }
+    }
+    Ok(set)
 }
 
 fn take_u32(fields: &mut Vec<(String, Value)>, key: &str) -> Result<u32, String> {

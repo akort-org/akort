@@ -10,6 +10,9 @@ use crate::client::Rpc;
 use crate::outbox::LocalBatch;
 use crate::store::AkortStore;
 
+#[cfg(test)]
+mod tests;
+
 /// Journal row ids. An id is never used twice, so a mark can never apply to another event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivityMarks {

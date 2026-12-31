@@ -181,6 +181,121 @@ fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
 }
 
 #[test]
+fn activity_marks_round_trip_per_environment_and_clear_cleanly() {
+    let dir = TempDir::new("storage-activity-marks");
+    let open = |env: &str| {
+        let connected = block_on(connect(BackendMode::Shadow)).unwrap();
+        let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
+        AkortStore::with_storage(connected.client, scope(env, "desktop-1"), storage)
+    };
+    let read_file = || std::fs::read_to_string(dir.path().join(DEVICE_STORAGE_FILE)).unwrap();
+
+    let local = open("env-local");
+    block_on(local.load_activity_marks()).unwrap();
+    assert!(local.activity_marks().is_empty());
+    assert_eq!(local.activity_marks_refused(), None);
+
+    let mut marks = ActivityMarks::default();
+    marks.read.insert("00000000000000000011-a".to_owned());
+    marks.dismissed.insert("00000000000000000012-b".to_owned());
+    block_on(local.save_activity_marks(&marks)).unwrap();
+    assert!(read_file().contains("\"activity_marks\""));
+
+    let other = open("env-studio");
+    block_on(other.load_activity_marks()).unwrap();
+    assert!(other.activity_marks().is_empty());
+
+    let reopened = open("env-local");
+    block_on(reopened.restore_outbox()).unwrap();
+    assert_eq!(reopened.activity_marks(), marks);
+    assert_eq!(reopened.activity_marks_refused(), None);
+
+    block_on(reopened.save_activity_marks(&ActivityMarks::default())).unwrap();
+    assert!(!read_file().contains("activity_marks"));
+
+    let cleared = open("env-local");
+    block_on(cleared.load_activity_marks()).unwrap();
+    assert!(cleared.activity_marks().is_empty());
+}
+
+#[test]
+fn malformed_or_oversized_activity_marks_are_refused_without_losing_scope_state() {
+    let oversized_ids = (0..1001)
+        .map(|i| format!("\"0000000000000000{i:04}-u\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let oversized_read = format!(
+        "{{\"schema_version\":2,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[],\"identities\":[],\"setup_skipped\":true,\"activity_marks\":{{\"read\":[{oversized_ids}],\"dismissed\":[]}}}}]}}"
+    );
+    let oversized_dismissed = format!(
+        "{{\"schema_version\":2,\"scopes\":[{{\"environment_id\":\"e\",\"principal_id\":\"owner\",\"device_id\":\"d\",\"cursors\":[{{\"interest_id\":\"env\",\"stream_epoch\":\"ep\",\"cursor\":9}}],\"intents\":[],\"identities\":[],\"setup_skipped\":true,\"activity_marks\":{{\"read\":[],\"dismissed\":[{oversized_ids}]}}}}]}}"
+    );
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "wrong_type",
+            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":42}]}"#.to_vec(),
+        ),
+        (
+            "missing_dismissed",
+            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":["a"]}}]}"#.to_vec(),
+        ),
+        (
+            "non_string_id",
+            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":[123],"dismissed":[]}}]}"#.to_vec(),
+        ),
+        (
+            "empty_id",
+            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":[""],"dismissed":[]}}]}"#.to_vec(),
+        ),
+        (
+            "duplicate_id",
+            br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":9}],"intents":[],"identities":[],"setup_skipped":true,"activity_marks":{"read":["dup","dup"],"dismissed":[]}}]}"#.to_vec(),
+        ),
+        ("oversized_read", oversized_read.into_bytes()),
+        ("oversized_dismissed", oversized_dismissed.into_bytes()),
+    ];
+
+    for (name, raw) in cases {
+        let dir = TempDir::new(&format!("storage-bad-marks-{name}"));
+        std::fs::write(dir.path().join(DEVICE_STORAGE_FILE), &raw).unwrap();
+        let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
+        let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
+        assert_eq!(loaded.cursors["env"].cursor, 9, "{name}: cursor preserved");
+        assert!(loaded.setup_skipped, "{name}: setup_skipped preserved");
+        assert!(
+            loaded.activity_marks.is_empty(),
+            "{name}: refused marks load empty"
+        );
+        assert!(
+            loaded.activity_marks_refused.is_some(),
+            "{name}: refusal reason recorded"
+        );
+
+        let connected = block_on(connect(BackendMode::Shadow)).unwrap();
+        let store = AkortStore::with_storage(connected.client, scope("e", "d"), storage.clone());
+        block_on(store.load_activity_marks()).unwrap();
+        assert!(store.activity_marks().is_empty(), "{name}");
+        assert!(
+            store.activity_marks_refused().is_some(),
+            "{name}: refusal visible on store"
+        );
+
+        let mut replacement = ActivityMarks::default();
+        replacement
+            .read
+            .insert("00000000000000000001-ok".to_owned());
+        block_on(store.save_activity_marks(&replacement)).unwrap();
+        assert_eq!(store.activity_marks_refused(), None, "{name}: save clears");
+
+        let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
+        let after = block_on(reopened.load(scope("e", "d"))).unwrap();
+        assert_eq!(after.activity_marks, replacement, "{name}");
+        assert_eq!(after.activity_marks_refused, None, "{name}");
+        assert_eq!(after.cursors["env"].cursor, 9, "{name}");
+    }
+}
+
+#[test]
 fn atomic_write_enforces_0600_perms_and_leaves_no_temp_files() {
     let dir = TempDir::new("storage-perms");
     let nested = dir.path().join("private-state");
