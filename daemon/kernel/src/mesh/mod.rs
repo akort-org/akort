@@ -573,6 +573,9 @@ impl MeshRuntime {
                         Some(format!("{PEER_DEVICE_PREFIX}{env_id}"))
                     }
                     MeshEffect::Reconcile(rows) => {
+                        self.warn_of_held_back_pins(
+                            rows.pins.values().filter(|pin| !pin.revoked).count(),
+                        );
                         *registry = rows;
                         None
                     }

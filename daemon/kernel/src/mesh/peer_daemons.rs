@@ -25,4 +25,19 @@ impl MeshRuntime {
             PeerDaemons::Enabled => Ok(()),
         }
     }
+
+    /// Boot's one warning that `pins` linked computers cannot connect.
+    pub(super) fn warn_of_held_back_pins(&self, pins: usize) {
+        if pins == 0 {
+            return;
+        }
+        if let Err(error) = self.require_peer_daemons() {
+            tracing::warn!(
+                code = "peer_daemons_held_back",
+                pins,
+                %error,
+                "linked computers stay disconnected"
+            );
+        }
+    }
 }

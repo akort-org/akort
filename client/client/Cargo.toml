@@ -33,8 +33,8 @@ akort-daemon-kernel.workspace = true
 akort-daemon-mesh.workspace = true
 akort-daemon-mission.workspace = true
 akort-daemon-routing.workspace = true
-# `test-support` holds the daemon methods these tests drive.
-akort-daemon-runtime = { workspace = true, features = ["test-support"] }
+# `test-support` holds the daemon methods these tests drive; `mesh-test-hooks` lets them link computers.
+akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-daemon-workspace.workspace = true
 akort-design-host.workspace = true
 akort-mesh.workspace = true

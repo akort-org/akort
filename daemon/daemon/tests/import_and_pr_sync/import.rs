@@ -860,7 +860,7 @@ async fn only_the_creating_actor_can_advance_an_import() {
     let (_dir, daemon) = seeded("import-actor");
     let source = TestDir::new("import-actor-src");
     let path = repo(&source);
-    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let phone = Actor::owner_with("principal-owner", ids::DEVICE_PHONE);
 
     let hidden = IssueCode::NotFound;
     let id = import_id(&preview(&daemon, &path).await);
@@ -887,7 +887,7 @@ async fn another_actors_import_is_indistinguishable_from_a_missing_one() {
     let (_dir, daemon) = seeded("import-hidden");
     let source = TestDir::new("import-hidden-src");
     let path = repo(&source);
-    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let phone = Actor::owner_with("principal-owner", ids::DEVICE_PHONE);
     let (id, copy) = import_repo(&daemon, &path).await;
     let missing_copy = v1::Ref {
         id: format!("{}-missing", copy.id),
@@ -1016,7 +1016,7 @@ async fn list_imports_and_items_are_scoped_to_the_creating_actor_or_the_owner() 
     let (_dir, daemon) = seeded("import-list");
     let source = TestDir::new("import-list-src");
     let path = repo(&source);
-    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let phone = Actor::owner_with("principal-owner", ids::DEVICE_PHONE);
     let service = AkortService::new(daemon.clone());
 
     let mine = import_id(&preview(&daemon, &path).await);
@@ -1269,7 +1269,7 @@ async fn imported_session_stays_out_of_host_wide_visibility_until_scrubbed_and_s
     )
     .expect("write session");
     let session_path = canonical(&transcript);
-    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let phone = Actor::owner_with("principal-owner", ids::DEVICE_PHONE);
     let service = AkortService::new(daemon.clone());
 
     // 1. Owner imports an unscoped session (creator="owner", mission=None).
@@ -1538,7 +1538,15 @@ async fn import_list_with_cut_returns_rows_and_coherent_sqlite_read_cut() {
     let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
 
     let mine = import_id(&preview(&daemon, &path).await);
-    let theirs = import_id(&preview_as(&daemon, &phone, "repo", &path).await);
+    let theirs = import_id(
+        &preview_as(
+            &daemon,
+            &Actor::owner_with("principal-owner", ids::DEVICE_PHONE),
+            "repo",
+            &path,
+        )
+        .await,
+    );
     let expected_head = daemon.head();
     let expected_env = daemon.environment_id().to_owned();
     let expected_epoch = daemon.stream_epoch().to_owned();
@@ -4299,7 +4307,7 @@ async fn snapshot_cancel_remove_and_visibility_stay_scoped() {
     let (_dir, daemon) = seeded("import-snap-lifecycle");
     let source = TestDir::new("import-snap-lifecycle-src");
     let root = t3_snapshot(source.path(), false);
-    let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let phone = Actor::owner_with("principal-owner", ids::DEVICE_PHONE);
     let projects_before = project_count(&daemon);
     let missions_before = daemon.read(|s| s.rows::<v1::Mission>().len());
 

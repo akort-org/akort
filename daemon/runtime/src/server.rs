@@ -67,13 +67,16 @@ impl AkortService {
             .await
     }
 
-    /// S3 policy for an authenticated caller; runs before every handler.
+    /// The peer hold-back, then S3 policy, for an authenticated caller; runs before every handler.
     pub(crate) fn gate<T>(
         &self,
         request: &Request<T>,
         actor: &Actor,
         rpc: Rpc,
     ) -> Result<Verdict, Status> {
+        if rpc.needs_peer_daemon() {
+            self.daemon.mesh().require_peer_daemons()?;
+        }
         let ctx = conn_ctx(request);
         let grant = self.daemon.mesh().device_grant(&actor.device);
         policy::check(rpc, actor, &ctx, grant.as_deref()).into_result()
@@ -107,6 +110,9 @@ impl AkortService {
         request: Request<C>,
     ) -> Result<Response<v1::Receipt>, Status> {
         let actor = self.authenticate(&request).await?;
+        if C::PEER_ONLY {
+            self.daemon.mesh().require_peer_daemons()?;
+        }
         self.gate(&request, &actor, Rpc::command(C::METHOD))?;
         let ctx = conn_ctx(&request);
         Ok(Response::new(

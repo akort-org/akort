@@ -80,6 +80,45 @@ impl Rpc {
         )
     }
 
+    /// Serves only links between daemons, so it is refused while they are held back. No wildcard: classify every new RPC.
+    pub const fn needs_peer_daemon(self) -> bool {
+        match self {
+            Rpc::DeliverPeerMessage
+            | Rpc::SetCredentialShare
+            | Rpc::TransferCredentialOwner
+            | Rpc::ForceFenceDispatch
+            | Rpc::ForwardSignedCommand
+            | Rpc::ForwardSignedRead
+            | Rpc::NegotiateBundleRefs
+            | Rpc::StreamGitBundle
+            | Rpc::StartRemoteLane
+            | Rpc::RenewDispatchLease
+            | Rpc::ReturnLaneBundle
+            | Rpc::CancelDispatch
+            | Rpc::RunRemoteCommand
+            | Rpc::StreamRemoteCommandLogs
+            | Rpc::PushCredentialLease
+            | Rpc::RevokeTokenLease
+            | Rpc::RequestAccessToken
+            | Rpc::ActivateCredentialOwner
+            | Rpc::ListCredentialGrants => true,
+            Rpc::ExistingRead
+            | Rpc::ExistingCommand
+            | Rpc::BrowserRead
+            | Rpc::BrowserCommand
+            | Rpc::AnswerRequest
+            | Rpc::AcquireLease
+            | Rpc::ReleaseLease
+            | Rpc::SyncEvents
+            | Rpc::CreatePairingOffer
+            | Rpc::PairStart
+            | Rpc::PairFinish
+            | Rpc::GetHostPins
+            | Rpc::IssueReadChallenge
+            | Rpc::AttachDesktop => false,
+        }
+    }
+
     pub const fn is_pre_auth(self) -> bool {
         matches!(self, Rpc::PairStart | Rpc::PairFinish | Rpc::GetHostPins)
     }

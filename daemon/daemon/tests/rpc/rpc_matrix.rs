@@ -39,6 +39,7 @@ use tonic::Code;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 mod access;
+mod command_access;
 mod devices;
 mod drivers;
 mod live;

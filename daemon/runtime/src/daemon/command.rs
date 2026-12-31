@@ -16,11 +16,12 @@ pub struct CommandIdentity {
 
 pub trait Command: Message + Clone + Send + Sync + 'static {
     const METHOD: &'static str;
+    /// Serves links between daemons only; refused while the daemon holds peers back.
+    const PEER_ONLY: bool = false;
     fn identity(&self, env: &str) -> Result<CommandIdentity, Status>;
     fn decide(tx: &mut Tx, request: &Self) -> Decision;
-    fn auth_action(&self, _identity: &CommandIdentity) -> CommandAction {
-        CommandAction::OwnerOrDeviceOnly(Self::METHOD)
-    }
+    /// Who may call this; no default, so a command without a declared level does not compile.
+    fn auth_action(&self, identity: &CommandIdentity) -> CommandAction;
     /// Vets a fresh mutation after idempotent replay, so pre-upgrade retries still return their receipt; refusals are not recorded.
     fn validate(&self) -> Result<(), Status> {
         Ok(())

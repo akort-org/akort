@@ -21,6 +21,9 @@ pub async fn create_pairing_offer(
     ctx: &ConnCtx,
     request: v1::CreatePairingOfferRequest,
 ) -> Result<v1::CreatePairingOfferResponse, Status> {
+    if request.joiner_kind() == v1::PairingJoinerKind::Daemon {
+        daemon.mesh().require_peer_daemons()?;
+    }
     pairing::create_offer(daemon, actor, ctx, request).await
 }
 

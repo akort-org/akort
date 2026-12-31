@@ -542,15 +542,19 @@ async fn fence_keys_on_mission_and_lane() {
         .expect("the dispatched mission's lane carries its fence");
 }
 
-fn preview_envelope(request_id: &str, source: &str) -> v1::ForwardedCommandEnvelope {
-    let request = v1::PreviewImportRequest {
+fn preview(request_id: &str, source: &str) -> v1::PreviewImportRequest {
+    v1::PreviewImportRequest {
         meta: archive("dest", request_id).meta,
         source_ref: Some(v1::Ref {
             kind: "repo".into(),
             id: source.into(),
             ..Default::default()
         }),
-    };
+    }
+}
+
+fn preview_envelope(request_id: &str, source: &str) -> v1::ForwardedCommandEnvelope {
+    let request = preview(request_id, source);
     let payload = request.encode_to_vec();
     let mut unsigned = envelope("dest", &archive("dest", request_id));
     unsigned.canonical_command_sha256 = canon::sha256(&payload).to_vec();
@@ -563,6 +567,10 @@ fn preview_envelope(request_id: &str, source: &str) -> v1::ForwardedCommandEnvel
 async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
     let dir = TempDir::new("forward");
     let dest = open(&dir, "dest", &[Scope::Write], pin("gw", GW_NOISE)).await;
+    let refused_before_its_level = |result: Result<v1::Receipt, Status>| {
+        let err = result.unwrap_err();
+        assert!(!err.message().contains("owner-only"), "{err}");
+    };
     let probe = |label: &str| {
         format!(
             "/nonexistent/akort-forward-{label}-{}",
@@ -575,7 +583,7 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
         preview_envelope(R1, &forged),
         &SigningKey::from_bytes(&[4; 32]),
     );
-    assert!(relay(&dest, bad_sig).await.is_err());
+    refused_before_its_level(relay(&dest, bad_sig).await);
     assert!(
         !akort_daemon_import::import::hooks::scanned(&forged),
         "scan before signature check"
@@ -584,11 +592,7 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
     let unscoped = probe("unscoped");
     let mut wrong_scope = preview_envelope(R1, &unscoped);
     wrong_scope.operation_scope = "answer".into();
-    assert!(
-        relay(&dest, sign_with(wrong_scope, &device_key()))
-            .await
-            .is_err()
-    );
+    refused_before_its_level(relay(&dest, sign_with(wrong_scope, &device_key())).await);
     assert!(
         !akort_daemon_import::import::hooks::scanned(&unscoped),
         "scan before scope check"
@@ -599,7 +603,7 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
         .await
         .expect("host")
         .expect("revoke");
-    assert!(relay(&dest, preview_envelope(R2, &revoked)).await.is_err());
+    refused_before_its_level(relay(&dest, preview_envelope(R2, &revoked)).await);
     assert!(
         !akort_daemon_import::import::hooks::scanned(&revoked),
         "scan for a revoked device"
@@ -607,11 +611,39 @@ async fn an_unauthorized_forwarded_preview_never_touches_the_host_filesystem() {
 }
 
 #[tokio::test]
-async fn an_authorized_forwarded_preview_is_admitted() {
+async fn a_forwarded_phone_preview_is_refused_and_scans_nothing() {
+    let dir = TempDir::new("forward");
+    let dest = open(&dir, "dest", &Scope::ALL, pin("gw", GW_NOISE)).await;
+    let source = format!("/nonexistent/akort-forward-phone-{}", uuid::Uuid::now_v7());
+    let err = relay(&dest, preview_envelope(R1, &source))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err}");
+    assert!(
+        err.message()
+            .contains("owner-only command PreviewImportRequest"),
+        "{err}"
+    );
+    assert!(
+        !akort_daemon_import::import::hooks::scanned(&source),
+        "scan for a phone"
+    );
+    relay(&dest, envelope("dest", &archive("dest", R1)))
+        .await
+        .expect("the refusal left no receipt under this request id");
+}
+
+#[tokio::test]
+async fn the_owners_own_preview_scans() {
     let dir = TempDir::new("forward");
     let dest = open(&dir, "dest", &[Scope::Write], pin("gw", GW_NOISE)).await;
-    let source = format!("/nonexistent/akort-forward-ok-{}", uuid::Uuid::now_v7());
-    let _ = relay(&dest, preview_envelope(R1, &source)).await;
+    let source = format!("/nonexistent/akort-forward-owner-{}", uuid::Uuid::now_v7());
+    let owner = Actor::owner();
+    let mut request = preview(R1, &source);
+    request.meta.as_mut().expect("meta").device_id = owner.device.clone();
+    dest.submit(&owner, request)
+        .await
+        .expect("the Owner is not refused");
     assert!(
         akort_daemon_import::import::hooks::scanned(&source),
         "the probe can observe a scan"

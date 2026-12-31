@@ -310,10 +310,21 @@ fn ik_ctx(
     })
 }
 
-/// Subscribes to the identity's authz epoch, then requires it to be live; accept and dial paths share this.
+/// The peer hold-back, then the identity's authz epoch subscription, then its liveness; accept and dial paths share this.
 pub fn admit(runtime: &MeshRuntime, ctx: ConnCtx) -> Result<IkAdmission, DaemonError> {
     let device_id = match (&ctx.mesh_peer, ctx.device_static) {
-        (Some(peer), None) => peer.device_id(),
+        (Some(peer), None) => {
+            runtime.require_peer_daemons().inspect_err(|error| {
+                tracing::warn!(
+                    code = "peer_daemons_held_back",
+                    env = %peer.env_id,
+                    transport = ?ctx.transport,
+                    %error,
+                    "refused a session with a linked computer"
+                );
+            })?;
+            peer.device_id()
+        }
         (None, Some(device_static)) => runtime
             .device_by_static(&device_static)
             .ok_or_else(unpinned)?
@@ -670,6 +681,31 @@ mod tests {
             .expect("noise transport")
             .expect("live peer");
         assert_eq!(actor.device, peer.device_id());
+    }
+
+    #[tokio::test]
+    async fn held_back_peers_are_refused_and_phones_are_not() {
+        let runtime = MeshHost::with_peer_daemons(
+            Arc::new(clock::FakeBootClock::new(0)),
+            crate::PeerDaemons::HeldBack,
+        );
+        pin(&runtime, "env-b", [5; 32]);
+        for transport in [Transport::MeshNoise, Transport::CoordNoise] {
+            let refused = precheck_ik(&runtime, &[5; 32], transport).expect_err("a peer");
+            assert!(
+                matches!(refused, DaemonError::PeerDaemonsHeldBack),
+                "{transport:?}: {refused}"
+            );
+        }
+        runtime.apply_for_test(MeshEffect::Grant(crate::DeviceGrant {
+            device_id: "phone".into(),
+            principal_id: "owner".into(),
+            ed25519_pub: [1; 32],
+            x25519_pub: [2; 32],
+            scopes: crate::ScopeSet::of(&[crate::Scope::Read]),
+            revoked: false,
+        }));
+        precheck_ik(&runtime, &[2; 32], Transport::CoordNoise).expect("a phone");
     }
 
     #[tokio::test]
