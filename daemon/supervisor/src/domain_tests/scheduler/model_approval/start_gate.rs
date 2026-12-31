@@ -3,7 +3,7 @@ use akort_daemon_mission::scheduler::test_support::on_route_landed;
 
 use super::held_route::set_paused;
 use super::parked_switch::park_gated_route_switch;
-use super::queued_work::{owner_meta, park_on_card, queue, request_round, steer, target_of};
+use super::queued_work::{open_round, owner_meta, park_on_card, queue, steer, target_of};
 use super::second_blocker::{
     ASK, answer, answer_card, assert_ran_once, close, env_target, is_parked, open_question, parked,
 };
@@ -61,7 +61,7 @@ pub(super) async fn host<T: Send + 'static>(
 
 /// An idle pinned reviewer whose one queued task is held, so nothing may start yet.
 pub(super) async fn idle_with_task(daemon: &AkortDaemon) -> String {
-    let agent = request_round(daemon, "sha-1").await;
+    let agent = open_round(daemon).await;
     let target = agent.clone();
     let id = queue(daemon, &agent)[0].0.id.clone();
     host(daemon, move |tx| {
@@ -312,6 +312,8 @@ async fn no_entry_starts_work_until(reason: Reason) {
     for entry in ENTRIES {
         if joins && matches!(entry, Entry::SteerNow | Entry::SafeRestart)
             || (reason, entry) == (Reason::OpenTurn, Entry::TurnBoundary)
+            // A Stop withdraws the agent's questions, so none of them can close afterwards.
+            || (reason, entry) == (Reason::Stopped, Entry::OtherRequestClosed)
         {
             continue;
         }

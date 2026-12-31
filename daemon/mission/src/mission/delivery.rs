@@ -3,16 +3,17 @@ use akort_proto::v1::{AgentState, IssueCode, SendDeliveryMode};
 use prost::Message;
 
 use super::attachments::resolve_attachments;
-use super::auto_pin::{SendRoute, ensure_send_route, missing_reason, no_route};
+use super::auto_pin::{SendRoute, ensure_send_route, has_spawn_route, missing_reason, no_route};
 use super::citations::{
     UNREADABLE_ATTACHMENT_REASON, decode_queued_attachments, encode_queued_attachments,
     format_turn_payload, from_queued_citations, next_ordinal, put_owner_item, to_queued_citations,
     validate_send_request_in_tx,
 };
-use super::completion::{self, Cause};
 use super::person_work;
-use super::queueing::{claim_item, put_item, read_queued, read_sealed_text, send_meta};
-use super::start_gate::{Start, StartWait, start_waits, waits_for_wave};
+use super::queueing::{
+    claim_item, put_item, read_queued, read_sealed_text, reopen_for_message, send_meta,
+};
+use super::start_gate::{Start, StartWait, fenced, start_waits, waits_for_wave};
 use super::{
     AgentOutboxPayload, ENVELOPE_DRAFT, ENVELOPE_DRAFT_META, ENVELOPE_DRAFT_PREVIEW,
     ENVELOPE_FRESH_CONTEXT, ENVELOPE_PROMOTED_ITEM, MAX_QUEUE_PREVIEW, OUTBOX_KIND_SEND,
@@ -26,6 +27,8 @@ use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::scheduler::{self, credential};
 use crate::state::{QueuedSendMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
+
+mod waiter;
 
 /// Refuses a Send aimed at an owner epoch or agent revision that has passed; 0 is no fence.
 fn check_send_fences(
@@ -66,11 +69,7 @@ fn is_blocked(tx: &Tx, agent: &v1::Agent, agent_id: &str) -> Result<bool, Reject
         Some(AgentState::Waiting) => barrier,
         _ => false,
     };
-    let backlog = tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .any(|i| i.thread_id == agent.thread_id && i.claim_id.is_none());
-    Ok(busy || backlog || unsettled_send_or_restart(tx, agent_id)?)
+    Ok(busy || has_waiting_items(tx, agent_id) || unsettled_send_or_restart(tx, agent_id)?)
 }
 
 /// The agent's current turn has not ended, whatever its state label says.
@@ -178,8 +177,11 @@ fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let message = request.message_ref.clone().ok_or_else(invalid)?;
     let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     check_send_fences(tx, request, &agent)?;
-    let attachments = resolve_attachments(tx, &request.attachment_refs)?;
     let agent_id = ref_id(&agent.r#ref);
+    if has_spawn_route(tx, &agent_id) {
+        return waiter::send(tx, &agent, &stored_target, request, message, mode);
+    }
+    let attachments = resolve_attachments(tx, &request.attachment_refs)?;
     // A queued message is written before anything asks for a route: having none is a reason to wait, not to refuse it.
     // Auto queues only where it could not start at once anyway; to an idle agent it needs a route, like a plain Send.
     let queues = match mode {
@@ -197,7 +199,7 @@ fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
         match route_unless_held(tx, &agent_id)? {
             SendRoute::Pinned | SendRoute::Pending => {}
             SendRoute::Installed => scheduler::on_route_landed(tx, &agent_id)?,
-            SendRoute::Missing(reason) => return Err(no_route(reason)),
+            SendRoute::Missing(reason) => return Err(no_route(&reason)),
         }
     }
     let agent = tx.get::<v1::Agent>(&agent_id).cloned().unwrap_or(agent);
@@ -295,13 +297,31 @@ fn promote_into(tx: &mut Tx, agent_id: &str, mut accepted: Accepted) -> Decision
         }
         accepted.issue = Some(wait.refusal().into_issue());
     }
-    if let Some(ref_id_str) = accepted.result.as_ref().map(|r| r.id.clone())
-        && let Some(updated) = tx.get::<v1::QueueItem>(&ref_id_str)
+    Ok(with_current_item(tx, accepted))
+}
+
+/// `accepted` with the queue item it names as that item is now: starting work may have claimed it.
+fn with_current_item(tx: &Tx, mut accepted: Accepted) -> Accepted {
+    if let Some(item_id) = accepted.result.as_ref().map(|r| r.id.clone())
+        && let Some(updated) = tx.get::<v1::QueueItem>(&item_id)
     {
         accepted.revision = revision(&updated.r#ref);
         accepted.result = updated.r#ref.clone();
     }
-    Ok(accepted)
+    accepted
+}
+
+/// Finds a route for an agent that is about to get plan work, as a message to it would; the text says why there is none.
+#[doc(hidden)]
+pub fn route_for_work(tx: &mut Tx, agent_id: &str) -> Result<Option<String>, Rejection> {
+    if has_spawn_route(tx, agent_id) {
+        return Ok(None);
+    }
+    match route_unless_held(tx, agent_id)? {
+        SendRoute::Pinned | SendRoute::Pending => Ok(None),
+        SendRoute::Installed => scheduler::on_route_landed(tx, agent_id).map(|()| None),
+        SendRoute::Missing(reason) => Ok(Some(reason)),
+    }
 }
 
 fn enqueue_queued_send(
@@ -343,7 +363,7 @@ pub(super) fn dispatch_goal(
         scheduler::pin_initial_route(tx, agent_id, route)
             .map_err(|rejection| explain_blocked(tx, agent_id, rejection))?;
     } else if let SendRoute::Missing(reason) = ensure_send_route(tx, agent_id)? {
-        return Err(no_route(reason));
+        return Err(no_route(&reason));
     }
     let agent = tx
         .get::<v1::Agent>(agent_id)
@@ -387,7 +407,7 @@ fn dispatch_send_body(
     origin: SendOrigin,
 ) -> Decision {
     let agent_id = ref_id(&agent.r#ref);
-    completion::reopen(tx, &agent_id, Cause::Message)?;
+    reopen_for_message(tx, &agent_id)?;
     let owner_id = |tx: &mut Tx| {
         tx.request_id
             .map(str::to_owned)
@@ -627,7 +647,7 @@ fn mark_queue_held(
     }
 }
 
-fn current_turn(tx: &Tx, agent_id: &str) -> String {
+pub(crate) fn current_turn(tx: &Tx, agent_id: &str) -> String {
     tx.internal_ref()
         .agents
         .get(agent_id)
@@ -726,7 +746,8 @@ const MAX_UNDELIVERED_REASON: usize = 512;
 const STALE_SEND_REASON: &str =
     "The thread moved on to another turn or account before this message started. Send it again.";
 
-fn put_marker(
+/// Writes one marker row into the agent's thread.
+pub(crate) fn put_marker(
     tx: &mut Tx,
     agent: &v1::Agent,
     turn_id: String,
@@ -794,12 +815,25 @@ fn promote_one_queued_item(
     Ok(true)
 }
 
+/// Unheld and unclaimed. A held item waits for a person and never delays a wake, another message or completion.
+fn is_waiting(item: &v1::QueueItem) -> bool {
+    item.claim_id.is_none() && !item.held
+}
+
+/// Whether the agent has a queued message that will still start by itself.
+pub(crate) fn has_waiting_items(tx: &Tx, agent_id: &str) -> bool {
+    tx.get::<v1::Agent>(agent_id).is_some_and(|agent| {
+        let mut items = tx.rows::<v1::QueueItem>().values();
+        items.any(|item| item.thread_id == agent.thread_id && is_waiting(item))
+    })
+}
+
 /// The thread's unclaimed, unheld queue items in order.
 fn waiting_items(tx: &Tx, thread_id: &str) -> Vec<v1::QueueItem> {
     let mut items: Vec<v1::QueueItem> = tx
         .rows::<v1::QueueItem>()
         .values()
-        .filter(|item| item.thread_id == thread_id && item.claim_id.is_none() && !item.held)
+        .filter(|item| item.thread_id == thread_id && is_waiting(item))
         .cloned()
         .collect();
     items.sort_by(|a, b| a.order_key.cmp(&b.order_key));
@@ -813,8 +847,11 @@ pub(super) fn hold_unroutable(tx: &mut Tx, agent_id: &str) -> Result<(), Rejecti
         return Ok(());
     };
     let items = waiting_items(tx, &agent.thread_id);
-    // The scheduler routes a Queued agent itself.
-    if items.is_empty() || agent_state(&agent) == Some(AgentState::Queued) {
+    // The scheduler routes a Queued agent, and a child that waits for its spawn's route, itself.
+    if items.is_empty()
+        || agent_state(&agent) == Some(AgentState::Queued)
+        || has_spawn_route(tx, agent_id)
+    {
         return Ok(());
     }
     let Some(wait @ StartWait::NoRoute { .. }) = start_waits(tx, agent_id, Start::NextTurn)? else {
@@ -850,7 +887,7 @@ pub(crate) fn agents_with_waiting_items(tx: &Tx) -> std::collections::BTreeSet<S
     let items = tx.rows::<v1::QueueItem>().values();
     let agents = &tx.state().tables.agents;
     items
-        .filter(|item| item.claim_id.is_none() && !item.held)
+        .filter(|item| is_waiting(item))
         .filter_map(|item| agents.on_thread(&item.thread_id).map(str::to_owned))
         .collect()
 }
@@ -858,6 +895,17 @@ pub(crate) fn agents_with_waiting_items(tx: &Tx) -> std::collections::BTreeSet<S
 /// Starts the agent's oldest queued message if the start gate lets it; `false` when nothing started. An error is
 /// internal and fails the caller's transaction; everything else is a reason to wait.
 pub(crate) fn start_queued_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    if fenced(tx, agent_id) {
+        return Ok(false);
+    }
+    // Before the queue is read: a child without a task has no item, and still gets its account.
+    if has_spawn_route(tx, agent_id) {
+        return waiter::start(tx, agent_id).map(|outcome| outcome == waiter::Outcome::Started);
+    }
+    start_from_queue(tx, agent_id)
+}
+
+fn start_from_queue(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
@@ -873,9 +921,12 @@ pub(crate) fn start_queued_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rej
         // A resumed agent's re-pin is pending; its Send waits for that pin in the outbox.
         SendRoute::Pinned | SendRoute::Installed | SendRoute::Pending => {}
         SendRoute::Missing(reason) => {
-            tracing::error!(%agent_id, reason, "the start gate admitted an agent without a route");
+            tracing::error!(%agent_id, %reason, "the start gate admitted an agent without a route");
             return Err(issue(IssueCode::Unsupported));
         }
     }
     promote_first(tx, &agent, candidates)
 }
+
+#[cfg(test)]
+mod tests;

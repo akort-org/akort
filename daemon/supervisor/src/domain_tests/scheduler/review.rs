@@ -199,16 +199,16 @@ async fn replaced_reviewer_cannot_submit_for_its_slot() {
         )
     };
     let old = submit_spawn(&daemon, spawn()).await.result.expect("old").id;
-    let done = old.clone();
+    let failed = old.clone();
     daemon
         .host(move |tx| {
-            akort_daemon_mission::mission::completion::finish(tx, &done, AgentState::Done, None)
+            akort_daemon_mission::mission::completion::finish(tx, &failed, AgentState::Failed, None)
         })
         .await
         .expect("host")
-        .expect("mark done");
+        .expect("fail the reviewer");
     let new = submit_spawn(&daemon, spawn()).await.result.expect("new").id;
-    assert_ne!(new, old, "a done holder must be replaced, not reused");
+    assert_ne!(new, old, "a failed holder must be replaced, not reused");
     assert_eq!(
         submit_review_as(&daemon, &old, 1),
         Err(tonic::Code::PermissionDenied)
@@ -277,6 +277,69 @@ async fn task_ref_review_spawn_queues_body_then_binding_notice() {
             ),
         ]
     );
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// T4: a reviewer that finished round one takes round two in the same thread and on the same pin.
+#[tokio::test]
+async fn a_done_reviewer_takes_the_next_round() {
+    let (daemon, dir) = seeded_daemon("spawn-review-done");
+    let review = |head_sha: &str, text: &str| {
+        let mut request = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
+        request.lane_id = ids::NODE_MAP_VIEW.into();
+        request.head_sha = head_sha.into();
+        request.task_text = Some(text.into());
+        request
+    };
+    let first = submit_spawn(&daemon, review("sha-1", "round one")).await;
+    let reviewer = first.result.expect("reviewer").id;
+    let pin = daemon.read(|s| s.get::<v1::Pin>(&reviewer).cloned());
+    assert!(pin.is_some());
+    let id = reviewer.clone();
+    daemon
+        .host(move |tx| {
+            // Round one was delivered and its turn has ended.
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'done' WHERE kind = 'send_agent' AND target_id = ?1",
+                    [&id],
+                )
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            let thread = tx.get::<v1::Agent>(&id).expect("agent").thread_id.clone();
+            let items = tx.rows::<v1::QueueItem>().values();
+            let delivered: Vec<String> = items
+                .filter(|item| item.thread_id == thread)
+                .map(|item| ref_id(&item.r#ref))
+                .collect();
+            for item in delivered {
+                tx.internal().queued_send_meta.remove(&item);
+                tx.remove::<v1::QueueItem>(&item);
+            }
+            akort_daemon_mission::mission::completion::finish(tx, &id, AgentState::Done, None)
+        })
+        .await
+        .expect("host")
+        .expect("finish round one");
+
+    let second = submit_spawn(&daemon, review("sha-2", "round two")).await;
+    assert_eq!(rejected_with(&second), None, "{second:?}");
+    assert_eq!(second.result.expect("reviewer").id, reviewer);
+    let (state, round, claimed, pin_now) = daemon.read(|s| {
+        let agent = &s.tables.agents[&reviewer];
+        let items = s.tables.queue_items.values();
+        let claimed: Vec<bool> = items
+            .filter(|item| item.thread_id == agent.thread_id)
+            .map(|item| item.claim_id.is_some())
+            .collect();
+        let binding = s.internal.agents[&reviewer].review_binding.as_ref();
+        let round = binding.map(|binding| binding.round);
+        let pin = s.get::<v1::Pin>(&reviewer).cloned();
+        (agent_state(agent), round, claimed, pin)
+    });
+    assert_eq!(state, Some(AgentState::Running));
+    assert_eq!((round, claimed), (Some(2), vec![true]), "round two starts");
+    assert_eq!(pin_now, pin);
     drop(daemon);
     let _ = std::fs::remove_dir_all(&dir);
 }

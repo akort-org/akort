@@ -7,6 +7,8 @@ use crate::routing::accounts::usable;
 use crate::storage::run_detached;
 use crate::test_support::two_made_up_providers;
 
+mod efforts;
+
 /// "quill-1" is an installed CLI provider and "sable-1" an installed local endpoint.
 struct Host(DaemonState);
 

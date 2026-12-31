@@ -3,16 +3,19 @@ use akort_proto::v1::{
     AccountDrainPolicy, AccountLifecycleStatus as Status, AgentState, IssueCode, RouteEventKind,
 };
 
+use super::credential;
 use super::pin::{complete_pending_disconnect, in_flight_reservations, release_pin, turn_safe};
 use super::reconnect;
 use super::reconnect::ReconnectEvidence;
 use super::rollover::rollover;
 use crate::capacity::account_health_admits;
-use crate::error::{invalid, issue, not_found};
+use crate::error::{DaemonError, Rejection, invalid, issue, not_found};
+use crate::harness::session_store::turn_fence;
 use crate::mission::{
-    blockers, bump, completion, enum_field, mission_of_agent, refresh_mission, revision,
+    blockers, bump, completion, continue_pending_sends, enum_field, mission_of_agent,
+    refresh_mission, revision,
 };
-use crate::state::account_status;
+use crate::state::{account_status, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
 fn ensure_pins_turn_safe(tx: &Tx, pins: &[String]) -> Result<(), crate::error::Rejection> {
@@ -38,17 +41,51 @@ fn ensure_pins_turn_safe(tx: &Tx, pins: &[String]) -> Result<(), crate::error::R
 
 const NO_ACCOUNT_REASON: &str = "no account can run it";
 
+fn unmovable(agent_id: &str, error: &DaemonError) -> Rejection {
+    tracing::error!(%agent_id, %error, "a forced migration failed");
+    issue(IssueCode::Unsupported)
+}
+
+fn finished(tx: &Tx, agent_id: &str) -> bool {
+    let state = tx.get::<v1::Agent>(agent_id).and_then(agent_state);
+    matches!(state, Some(AgentState::Done | AgentState::Failed))
+}
+
+/// Moves the agent with its pending Sends, and ends a hold for the login of the account it leaves.
+fn migrate(tx: &mut Tx, agent_id: &str, reason: &str) -> Result<bool, Rejection> {
+    let from = turn_fence(tx, agent_id);
+    if rollover(tx, agent_id, None, reason)?.is_none() {
+        return Ok(false);
+    }
+    continue_pending_sends(tx, agent_id, from)?;
+    credential::retry_held(tx, agent_id)?;
+    Ok(true)
+}
+
 fn force_migrate_pins(
     tx: &mut Tx,
     pins: Vec<String>,
     reason: &str,
 ) -> Result<(), crate::error::Rejection> {
     for agent_id in pins {
-        if rollover(tx, &agent_id, None, reason)
-            .ok()
-            .flatten()
-            .is_none()
-        {
+        // A finished agent only loses its pin: it has ended already, and its next message finds a new route.
+        if finished(tx, &agent_id) {
+            release_pin(tx, &agent_id, RouteEventKind::Stopped, reason)?;
+            continue;
+        }
+        // A refusal can come after the new pin was written; the savepoint takes that pin back.
+        let moved = tx
+            .savepoint(|tx| migrate(tx, &agent_id, reason).map_err(DaemonError::from))
+            .map_err(|error| unmovable(&agent_id, &error))?;
+        let moved = match moved {
+            Ok(moved) => moved,
+            Err(DaemonError::Rejected(refusal)) => {
+                tracing::warn!(%agent_id, ?refusal, "a forced migration could not move the agent");
+                false
+            }
+            Err(error) => return Err(unmovable(&agent_id, &error)),
+        };
+        if !moved {
             let why = Some(NO_ACCOUNT_REASON.to_owned());
             completion::finish(tx, &agent_id, AgentState::Stopped, why)?;
             release_pin(tx, &agent_id, RouteEventKind::Stopped, reason)?;
@@ -75,6 +112,18 @@ pub fn set_account_status(
         .filter(|account| account.harness_key == request.harness_id)
         .ok_or_else(not_found)?;
     let current = account_status(&account).ok_or_else(invalid)?;
+    if wanted == Status::AccountStatusActive && account.sign_in_required.is_some() {
+        match current {
+            Status::AccountStatusActive
+            | Status::AccountStatusCooldown
+            | Status::AccountStatusDisconnected => {
+                return reconnect::activate_rejected(tx, &entity, account, current, evidence);
+            }
+            Status::AccountStatusDraining | Status::AccountStatusDisabled => {
+                account = reconnect::lift_if_confirmed(tx, &entity, evidence.as_ref())?;
+            }
+        }
+    }
     let pins: Vec<String> = tx
         .rows::<v1::Pin>()
         .values()
@@ -161,10 +210,12 @@ pub fn set_account_status(
         },
         (_, Status::AccountStatusCooldown) | (_, _) => return Err(issue(IssueCode::GateBlocked)),
     }
+    // A login that is still rejected gives nobody a place to run.
+    let opened = wanted == Status::AccountStatusActive && account.sign_in_required.is_none();
     let rev = bump(&mut account.r#ref);
     let result = account.r#ref.clone();
     tx.put(account);
-    if wanted == Status::AccountStatusActive {
+    if opened {
         blockers::account_freed(tx, &entity, None);
     }
     Ok(Accepted::completed(rev, result))

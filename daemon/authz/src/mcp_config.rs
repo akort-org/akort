@@ -320,6 +320,16 @@ pub fn validate_transport(transport: &ExternalMcpTransport) -> Result<(), Config
                     ));
                 }
             }
+            if uri.scheme_str() == Some("http")
+                && let Some((key, _)) = headers
+                    .iter()
+                    .find(|(_, value)| matches!(value, ConfigValue::SecretRef(_)))
+            {
+                return Err(ConfigFieldError::invalid(
+                    format!("config.http.headers[{key}]"),
+                    "secret headers cannot be sent over plain http; use https, or remove the secret header",
+                ));
+            }
         }
     }
     Ok(())

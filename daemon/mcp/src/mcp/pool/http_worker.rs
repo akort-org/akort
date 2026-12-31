@@ -8,7 +8,7 @@ use http::Method;
 use serde_json::{Value, json};
 
 use super::config::ExternalPoolConfig;
-use super::transport::{ExternalHttpClient, ExternalHttpRequest};
+use super::transport::{ExternalHttpClient, ExternalHttpRequest, is_plain_http_url};
 use super::{MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER};
 use crate::mcp::McpError;
 
@@ -26,6 +26,13 @@ impl StreamableHttpWorker {
         headers: &BTreeMap<String, String>,
         config: &ExternalPoolConfig,
     ) -> Result<Self, McpError> {
+        if is_plain_http_url(url)
+            && let Some((header, _)) = headers.iter().next()
+        {
+            return Err(McpError::InvalidArgument(format!(
+                "header {header:?} cannot carry a secret over plain http; use https, or remove the secret header"
+            )));
+        }
         let mut worker = Self {
             url: url.to_owned(),
             headers: headers.clone(),
@@ -78,6 +85,12 @@ impl StreamableHttpWorker {
         let resp = tokio::time::timeout(timeout, self.http_client.send(req))
             .await
             .map_err(|_| McpError::Internal(format!("remote MCP timed out on {method}")))??;
+        if resp.status.is_redirection() {
+            return Err(McpError::Internal(format!(
+                "remote MCP {method} returned redirect HTTP {}; redirects are not followed",
+                resp.status
+            )));
+        }
         if !resp.status.is_success() {
             return Err(McpError::Internal(format!(
                 "remote MCP {method} returned HTTP {}",
@@ -113,6 +126,12 @@ impl StreamableHttpWorker {
             && !sid.is_empty()
         {
             self.session_id = Some(sid.clone());
+        }
+        if resp.status.is_redirection() {
+            return Err(McpError::Internal(format!(
+                "remote MCP {method} returned redirect HTTP {}; redirects are not followed",
+                resp.status
+            )));
         }
         if resp.status == http::StatusCode::UNAUTHORIZED {
             return Err(McpError::Unauthenticated(

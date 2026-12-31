@@ -63,7 +63,8 @@ pub(crate) use grants::release_files;
 #[doc(hidden)]
 pub use launch::run_ready;
 pub use launch::{
-    DESIGN_LEDGER, DESIGN_VERIFICATION_BUDGET, decode_node_ids, launch_ready, node_launchable,
+    DESIGN_LEDGER, DESIGN_VERIFICATION_BUDGET, RUN_READY_OWNER_UNAVAILABLE, decode_node_ids,
+    launch_ready, node_launchable,
 };
 #[cfg(test)]
 use launch::{encode_node_ids, name_over_budget};

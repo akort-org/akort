@@ -100,3 +100,21 @@ fn every_domain_test_opens_a_checked_daemon() {
     assert!(files > 20, "found {files} files");
     assert_eq!(unchecked, Vec::<std::path::PathBuf>::new());
 }
+
+/// Takes the agent's task out of its queue and the outbox, as if its first turn had delivered it.
+fn forget_delivered_task(tx: &mut crate::storage::Tx, agent_id: &str) {
+    use crate::v1;
+    let agent = tx.get::<v1::Agent>(agent_id).cloned().expect("agent");
+    let sql = "DELETE FROM outbox WHERE kind = 'send_agent' AND target_id = ?1";
+    tx.sql.execute(sql, [agent_id]).expect("delete the Send");
+    let items: Vec<String> = tx
+        .rows::<v1::QueueItem>()
+        .iter()
+        .filter(|(_, item)| item.thread_id == agent.thread_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in items {
+        tx.internal().queued_send_meta.remove(&id);
+        tx.remove::<v1::QueueItem>(&id);
+    }
+}

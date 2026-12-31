@@ -11,6 +11,7 @@ use super::completion;
 use super::threads::non_empty;
 use super::waves::{enqueue_system_wake, inbox_holds, withdraw_system_wake};
 use super::{bump, mission_of_agent, watchers};
+use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::error::{Rejection, issue, not_found};
 use crate::ledger::{enum_field, revision, target};
@@ -31,6 +32,13 @@ pub fn run_intent_key(run_id: &str) -> String {
 /// The parent wake for one notified run.
 pub fn notify_intent_key(run_id: &str) -> String {
     format!("watcher_notify:{run_id}")
+}
+
+/// Whether the agent only runs a watcher; read from its role, which outlives the `Watcher` row a removal deletes.
+pub(super) fn is_watcher_agent(state: &DaemonState, agent_id: &str) -> bool {
+    state
+        .get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| CanonicalRole::parse(&agent.role_key) == Some(CanonicalRole::Watcher))
 }
 
 fn sql_err(_: rusqlite::Error) -> Rejection {
@@ -665,6 +673,9 @@ pub fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decision {
     }
     Ok(Accepted::completed(rev, result))
 }
+
+#[cfg(test)]
+mod ending_tests;
 
 #[cfg(test)]
 mod tests {

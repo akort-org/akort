@@ -188,6 +188,13 @@ async fn inline_task_text_is_staged_and_queued_to_the_child() {
     assert_eq!(staged_batch_count(&daemon).await, before + 1);
     let queued = daemon.read(|s| thread_queue(s, &child));
     assert_eq!(queued, vec!["inline task body".to_owned()]);
+    let (state, claimed) = daemon.read(|s| {
+        let agent = &s.tables.agents[&child];
+        let mut items = s.tables.queue_items.values();
+        let item = items.find(|item| item.thread_id == agent.thread_id);
+        (agent_state(agent), item.expect("task").claim_id.is_some())
+    });
+    assert_eq!((state, claimed), (Some(AgentState::Running), true));
     drop(daemon);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -330,34 +337,12 @@ async fn spawn_task_ref_queues_one_initial_message_and_never_orphans() {
     let child_target = v1::Target {
         environment_id: ids::ENV_LOCAL.into(),
         thread_id: Some(thread),
-        entity_id: Some(child.clone()),
+        entity_id: Some(child),
         ..Default::default()
     };
-    assert_eq!(snapshot(task.id.clone()).2, Some(target_key(&child_target)));
+    assert_eq!(snapshot(task.id).2, Some(target_key(&child_target)));
 
-    let promoted = daemon
-        .submit(
-            &owner,
-            v1::SteerRequest {
-                meta: Some(v1::CommandMeta {
-                    client_request_id: uuid::Uuid::now_v7().to_string(),
-                    target: Some(child_target),
-                    device_id: "desktop-local".into(),
-                    ..Default::default()
-                }),
-                turn_id: format!("turn-{child}-1"),
-                method: Some(v1::SteerMethod::SendNow as i32),
-                message_ref: None,
-                promote_item_id: Some(ref_id(&queued[0].r#ref)),
-            },
-        )
-        .await
-        .expect("steer");
-    assert_ne!(
-        phase(&promoted),
-        Some(v1::ReceiptPhase::Rejected),
-        "{promoted:?}"
-    );
+    assert!(queued[0].claim_id.is_some(), "the spawn starts its task");
     drop(daemon);
     let _ = std::fs::remove_dir_all(&dir);
 }

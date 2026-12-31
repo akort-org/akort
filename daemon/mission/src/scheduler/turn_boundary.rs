@@ -11,7 +11,7 @@ use super::pending_route::{
     settle_pending_route_blocked, settle_pending_route_completed, settle_pending_route_rejected,
 };
 use super::pin::turn_reconciled;
-use super::policy::{resolve_policy, validate_route};
+use super::policy::{refuse_remote_inference, resolve_policy, validate_route};
 use super::review_family::{cross_family_ok, reviewer_author};
 use crate::error::{issue, not_found};
 use crate::mission::{blockers, mission_of_agent, refresh_mission};
@@ -176,12 +176,12 @@ pub(super) fn land_requested_switch(
     let route = v1::RouteTarget::decode(pending.route_bytes.as_slice())
         .map_err(|_| issue(IssueCode::Unsupported))?;
     let exec_env = initial_route::execution_env(tx, agent_id);
-    let resolved = validate_route(&route, &exec_env).and_then(|mode| {
+    let resolved = validate_route(&route, &exec_env).and_then(|_| {
         let wanted = pending.account_key.as_deref();
-        resolve_route_account(tx, agent_id, &route, wanted).map(|account_key| (mode, account_key))
+        resolve_route_account(tx, agent_id, &route, wanted)
     });
-    let (mode, account_key) = match resolved {
-        Ok(resolved) => resolved,
+    let account_key = match resolved {
+        Ok(account_key) => account_key,
         Err(rejection) if rejection.code() == Some(IssueCode::Unsupported) => {
             return Err(rejection);
         }
@@ -248,7 +248,6 @@ pub(super) fn land_requested_switch(
                 route,
                 &account_key,
                 context_policy,
-                mode,
                 existing_pin.as_ref(),
                 "manual_switch_next_turn",
             )?;
@@ -292,15 +291,25 @@ fn settle_turn_boundary(
     }
     let primary = policy_primary(tx.state(), agent_id);
     let author = reviewer_author(tx.state(), agent_id);
-    if primary.is_some_and(|route| cross_family_ok(tx.state(), author.as_deref(), &route).is_err())
-    {
-        // A reviewer never fails back onto its author's family; it stays on the cross-family fallback.
+    if primary.is_some_and(|route| {
+        refuse_remote_inference(&route).is_err()
+            || cross_family_ok(tx.state(), author.as_deref(), &route).is_err()
+    }) {
+        // Never onto a linked host, and a reviewer never onto its author's family; it stays on the fallback.
         if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
             meta.failback_pending = false;
         }
         return Ok(None);
     }
-    let plan = plan_primary(tx, agent_id)?;
+    let plan = match plan_primary(tx, agent_id) {
+        Ok(plan) => plan,
+        Err(refusal) if refusal.code() == Some(IssueCode::Unsupported) => return Err(refusal),
+        Err(refusal) => {
+            // The turn has ended either way; `failback_pending` stays for the next settlement.
+            tracing::warn!(%agent_id, ?refusal, "a failback has no account to land on; it stays pending");
+            return Ok(None);
+        }
+    };
     if plan.gate(tx).is_err() {
         // The restart cannot be enqueued now; `failback_pending` stays for the next settlement.
         return Ok(None);

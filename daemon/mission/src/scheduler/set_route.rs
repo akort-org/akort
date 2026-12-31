@@ -1,7 +1,5 @@
 use akort_proto::v1;
-use akort_proto::v1::{
-    AgentState, ContextPolicy, IssueCode, RouteApplyTiming, RouteEventKind, RouteExecutionMode,
-};
+use akort_proto::v1::{AgentState, ContextPolicy, IssueCode, RouteApplyTiming, RouteEventKind};
 
 use super::accounts::resolve_route_account;
 use super::dispatch_governance::{emit_model_approval_request, evaluate_dispatch_governance};
@@ -11,7 +9,7 @@ use super::pending_route::{
     set_route_pending, store_pending_route, supersede_pending_route,
 };
 use super::pin::{install_pin, turn_reconciled};
-use super::policy::{resolve_policy, validate_route};
+use super::policy::{refuse_remote_inference, resolve_policy, validate_route};
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{blockers, enum_field, mission_of_agent, refresh_mission, set_agent_state};
 use crate::routing::governance::{ChainEntry, DispatchKind, GovernanceDecision};
@@ -34,7 +32,8 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
     if target_route.model_key.is_empty() {
         return Err(invalid());
     }
-    let mode = validate_route(&target_route, &exec_env)?;
+    validate_route(&target_route, &exec_env)?;
+    refuse_remote_inference(&target_route)?;
     let context_policy: ContextPolicy = enum_field("context_policy", request.context_policy)?;
     let apply_timing: RouteApplyTiming = enum_field("apply_timing", request.apply_timing)?;
     let existing_pin = tx.get::<v1::Pin>(&request.agent_id).cloned();
@@ -52,6 +51,10 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
         &target_route,
         request.target_account_key.as_deref(),
     )?;
+    // An explicit choice replaces the one a waiting spawn still had to make.
+    if let Some(meta) = tx.internal().agents.get_mut(&request.agent_id) {
+        meta.spawn_route = None;
+    }
     let turn_settled = tx
         .internal_ref()
         .agents
@@ -201,9 +204,6 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
                     None,
                     "manual_switch",
                 )?;
-                if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
-                    crate::remote::enqueue_slot_reservation(tx, &request.agent_id, &next);
-                }
                 supersede_pending_route(tx, &request.agent_id, &next)?;
                 on_route_landed(tx, &request.agent_id)?;
                 tx.wake_outbox();
@@ -228,7 +228,6 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
                 target_route,
                 &account_key,
                 context_policy,
-                mode,
                 existing_pin.as_ref(),
                 "manual_switch",
             )?;

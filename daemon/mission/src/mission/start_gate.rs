@@ -45,7 +45,9 @@ pub(crate) enum StartWait {
     /// Retried when that Send's turn ends or its claim fails.
     UnsettledSend,
     /// No route can run it; retried when one lands or an account recovers.
-    NoRoute { why: &'static str },
+    NoRoute { why: String },
+    /// Spawned while no account was free; retried by `blockers::account_freed`.
+    Capacity,
 }
 
 impl StartWait {
@@ -76,7 +78,10 @@ impl StartWait {
             Self::UnsettledSend => {
                 "an earlier message is still being delivered. It starts after that message.".into()
             }
-            Self::NoRoute { why } => (*why).into(),
+            Self::NoRoute { why } => why.clone(),
+            Self::Capacity => {
+                "every account that can run this agent is busy or rate limited. It starts when one is free.".into()
+            }
         }
     }
 
@@ -144,10 +149,11 @@ pub(crate) fn start_waits(
     let queued = state == Some(AgentState::Queued);
     let why = match tx.get::<v1::Pin>(agent_id) {
         Some(pin) => {
-            (queued && !account_usable(tx, &pin.account_key)).then_some(ROUTES_BUSY_REASON)
+            (queued && !account_usable(tx, &pin.account_key)).then(|| ROUTES_BUSY_REASON.to_owned())
         }
+        None if meta.spawn_route.is_some() => return Ok(Some(StartWait::Capacity)),
         // Only the owner routes an agent the scheduler left without a route: a denied model is never swapped silently.
-        None if queued => Some(PICK_ROUTE_REASON),
+        None if queued => Some(PICK_ROUTE_REASON.to_owned()),
         None => missing_route(tx, agent_id)?,
     };
     Ok(why.map(|why| StartWait::NoRoute { why }))
@@ -155,13 +161,16 @@ pub(crate) fn start_waits(
 
 /// Whether no retry may change this agent: it is unknown, stopped, stopping or finished, or its mission is not live.
 pub(crate) fn fenced(tx: &Tx, agent_id: &str) -> bool {
-    let (Some(agent), Some(meta)) = (
-        tx.get::<v1::Agent>(agent_id),
-        tx.internal_ref().agents.get(agent_id),
-    ) else {
-        return true;
-    };
-    ended(agent, meta) || mission_paused(tx, agent_id)
+    has_ended(tx, agent_id) || mission_paused(tx, agent_id)
+}
+
+/// Stopped, stopping, finished or unknown.
+pub(crate) fn has_ended(tx: &Tx, agent_id: &str) -> bool {
+    let agent = tx.get::<v1::Agent>(agent_id);
+    let meta = tx.internal_ref().agents.get(agent_id);
+    agent
+        .zip(meta)
+        .is_none_or(|(agent, meta)| ended(agent, meta))
 }
 
 /// Stopped, stopping or finished.
@@ -177,6 +186,20 @@ fn mission_paused(tx: &Tx, agent_id: &str) -> bool {
 
 pub(crate) fn has_open_request(tx: &Tx, agent_id: &str) -> bool {
     open_request(tx, agent_id, None).is_some()
+}
+
+/// The agent's open blocking request other than a model card: its answer belongs to the turn that asked. A model card
+/// decides a route, and one that was replaced stays open, so neither holds back a notice or another route.
+pub(crate) fn open_question(tx: &Tx, agent_id: &str) -> Option<String> {
+    use v1::owner_request::Body::ModelApproval;
+    let mut open = tx.rows::<v1::OwnerRequest>().values();
+    let question = open.find(|request| {
+        request.source_id == agent_id
+            && request.blocking
+            && request.resolution.is_none()
+            && !matches!(request.body, Some(ModelApproval(_)))
+    })?;
+    Some(ref_id(&question.r#ref))
 }
 
 /// The open request that blocks the agent, its parked route's own card first.
@@ -203,11 +226,18 @@ fn open_request(tx: &Tx, agent_id: &str, card: Option<&str>) -> Option<StartWait
     })
 }
 
-/// A parent whose wave has not woken it yet.
+/// A parent whose wave has not woken it yet. A wave without members never fires, so it holds nobody back.
 pub(super) fn waits_for_wave(tx: &Tx, agent_id: &str) -> bool {
-    tx.rows::<v1::Wave>()
-        .values()
-        .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none())
+    let has_members = |wave_id: String| {
+        tx.rows::<v1::Agent>()
+            .values()
+            .any(|agent| agent.wave_id.as_deref() == Some(wave_id.as_str()))
+    };
+    tx.rows::<v1::Wave>().values().any(|wave| {
+        wave.parent_id == agent_id
+            && wave.wake_receipt.is_none()
+            && has_members(ref_id(&wave.r#ref))
+    })
 }
 
 pub(super) fn terminal(state: Option<AgentState>) -> bool {

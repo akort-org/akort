@@ -256,6 +256,14 @@ pub fn process_group_token(pgid: u32) -> String {
 
 /// `OwnedProcess` ids for harness session processes; other agent processes are background commands.
 pub const SESSION_PROCESS_PREFIX: &str = "harness-session:";
+
+pub fn session_process_id(key: &SessionKey) -> String {
+    format!(
+        "{SESSION_PROCESS_PREFIX}{}:{}:{}:{}",
+        key.agent_id, key.harness_key, key.provider_key, key.account_key
+    )
+}
+
 pub const MIGRATED_THREAD_META_PREFIX: &str = "migrated_thread:";
 #[doc(hidden)]
 pub const RETRY_ATTEMPT_PREFIX: &str = "retry:";

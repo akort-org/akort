@@ -2655,15 +2655,7 @@ impl Hibernator {
             if store::settle_interrupted_effects(tx, &target, &observation_id)?.is_none() {
                 return Ok(false);
             }
-            crate::mission::settle_turn(
-                tx,
-                &target.agent_id,
-                &attempt.turn_id,
-                attempt.turn_generation,
-                attempt.pin_generation,
-            )
-            .map_err(|rejection| StoreError::Effect(format!("seed settle: {rejection:?}")))?;
-            store::release_warm(tx, &target, fence, via_handoff)?;
+            // The proof names the open attempt, so it is taken before the turn's end clears that.
             if runtime_class == RuntimeClass::InProcess
                 && !store::take_boot_absence(tx, &target.agent_id, &attempt, &instance)
             {
@@ -2671,9 +2663,15 @@ impl Hibernator {
                     "seed boot absence proof vanished before commit".into(),
                 ));
             }
-            crate::turns::clear_attempt_in_tx(tx, &target.agent_id, |open| {
-                open.intent_key == attempt.intent_key
-            });
+            crate::mission::settle_interrupted_turn(
+                tx,
+                &target.agent_id,
+                &turn_of(&attempt),
+                attempt.pin_generation,
+                crate::mission::RUNTIME_GONE_REASON,
+            )
+            .map_err(|rejection| StoreError::Effect(format!("seed settle: {rejection:?}")))?;
+            store::release_warm(tx, &target, fence, via_handoff)?;
             Ok(true)
         })
         .await;
@@ -3000,12 +2998,12 @@ impl Hibernator {
             if let Some(attempt) = settles.attempt {
                 store::take_boot_absence(tx, &target.agent_id, &attempt, &instance);
                 if settles.held_cancels.is_empty() {
-                    crate::mission::settle_turn(
+                    crate::mission::settle_interrupted_turn(
                         tx,
                         &target.agent_id,
-                        &attempt.turn_id,
-                        attempt.turn_generation,
+                        &turn_of(&attempt),
                         attempt.pin_generation,
+                        crate::mission::RUNTIME_GONE_REASON,
                     )
                     .map_err(|rejection| {
                         StoreError::Effect(format!("turn settle: {rejection:?}"))

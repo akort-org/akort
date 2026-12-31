@@ -11,6 +11,8 @@ use crate::state::{QueuedSendMeta, ref_id};
 use crate::storage::Tx;
 
 const NO_SEND_META_REASON: &str = "The queued message has no send record.";
+const NOT_REOPENED_REASON: &str =
+    "The agent has ended and could not take the message. The message was not accepted.";
 
 /// The body of a sealed `MessageBody` batch this principal staged for `consumer`.
 pub(super) fn read_sealed_text(
@@ -23,6 +25,15 @@ pub(super) fn read_sealed_text(
     String::from_utf8(bytes).map_err(|_| invalid())
 }
 
+/// Brings an ended agent back for a message, which always may; a refusal is a broken rule, so nothing is written.
+pub(super) fn reopen_for_message(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    if completion::reopen(tx, agent_id, Cause::Message)? {
+        return Ok(());
+    }
+    tracing::error!(%agent_id, "a message did not reopen its agent");
+    Err(issue(IssueCode::Unsupported).with_reason(NOT_REOPENED_REASON))
+}
+
 /// Writes a queue item together with its send options; no other code creates one for a new message.
 pub(super) fn put_item(
     tx: &mut Tx,
@@ -31,7 +42,7 @@ pub(super) fn put_item(
     full_text: &str,
     send_meta: QueuedSendMeta,
 ) -> Result<Option<v1::Ref>, Rejection> {
-    completion::reopen(tx, &ref_id(&agent.r#ref), Cause::Message)?;
+    reopen_for_message(tx, &ref_id(&agent.r#ref))?;
     let id = tx.next_id("queue");
     let item = v1::QueueItem {
         r#ref: Some(tx.make_ref("queue", &id, 1)),

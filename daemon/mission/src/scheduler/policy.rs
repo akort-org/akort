@@ -1,7 +1,7 @@
 use akort_proto::v1;
-use akort_proto::v1::{FailbackPolicy, RouteExecutionMode};
+use akort_proto::v1::{FailbackPolicy, IssueCode, RouteExecutionMode};
 
-use crate::error::{invalid, not_found};
+use crate::error::{Rejection, invalid, issue, not_found};
 use crate::mission::{bump, enum_field, expect_revision, revision, target};
 use crate::state::{DaemonState, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
@@ -21,6 +21,24 @@ pub fn validate_route(
         (RouteExecutionMode::RemoteInferenceLocalExecution, false) => Ok(mode),
         _ => Err(invalid()),
     }
+}
+
+/// Why no agent may take a route whose models run on another host.
+pub(super) const REMOTE_INFERENCE_REASON: &str = "models on a linked host cannot be used yet";
+
+/// Refuses a remote inference route before anything is written: nothing would ever take its slot reservation.
+pub(crate) fn refuse_remote_inference(route: &v1::RouteTarget) -> Result<(), Rejection> {
+    if route.execution_mode != Some(RouteExecutionMode::RemoteInferenceLocalExecution as i32) {
+        return Ok(());
+    }
+    tracing::warn!(
+        code = "remote_inference_refused",
+        environment_id = %route.environment_id,
+        harness_key = %route.harness_key,
+        model_key = %route.model_key,
+        "a route to a linked host is refused"
+    );
+    Err(issue(IssueCode::GateBlocked).with_reason(REMOTE_INFERENCE_REASON))
 }
 
 pub fn resolve_policy(
@@ -258,3 +276,6 @@ pub fn set_fallback_chain(
     tx.put(policy);
     Ok(chain)
 }
+
+#[cfg(test)]
+mod tests;

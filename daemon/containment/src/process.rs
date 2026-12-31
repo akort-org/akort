@@ -11,7 +11,9 @@ use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry::{GuardrailEvent, GuardrailKind};
 
 pub mod cgroup;
+pub mod holders;
 pub mod revocation;
+pub mod session_proof;
 
 #[doc(hidden)]
 pub use cgroup::lane_adopted;
@@ -118,15 +120,22 @@ pub fn require_phase_lease(
     }))
 }
 
-/// Wakes waiters in FIFO order while capacity allows; a waiter that does not fit blocks those behind it.
-fn promote_waiters(tx: &mut Tx, key: &str) {
-    let mut waiting: Vec<v1::Waiter> = tx
+/// Removes the waiters that may no longer wait, then wakes the others in FIFO order while capacity allows; one that
+/// does not fit blocks those behind it.
+fn promote_waiters(tx: &mut Tx, key: &str) -> Result<(), crate::error::Rejection> {
+    let mut queued: Vec<v1::Waiter> = tx
         .rows::<v1::Waiter>()
         .values()
         .filter(|waiter| waiter.resource_key == key && waiter.environment_id == tx.env)
         .cloned()
         .collect();
-    waiting.sort_by_key(|waiter| waiter.position);
+    queued.sort_by_key(|waiter| waiter.position);
+    let mut waiting = Vec::with_capacity(queued.len());
+    for waiter in queued {
+        if !holders::remove_refused(tx, &waiter)? {
+            waiting.push(waiter);
+        }
+    }
     let capacity = tx
         .internal_ref()
         .resources
@@ -147,6 +156,7 @@ fn promote_waiters(tx: &mut Tx, key: &str) {
             &waiter.plan_node_id,
         );
     }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -154,8 +164,8 @@ pub fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> Decision
     if request.resource_key.is_empty() || request.holder_id.is_empty() || request.slots == 0 {
         return Err(invalid());
     }
-    if akort_daemon_kernel::ledger::is_node_archived(tx.sql, &request.holder_id)? {
-        return Err(issue(IssueCode::GateBlocked));
+    if let Some(why) = holders::holder_refusal(tx, &request.holder_id, request.phase)? {
+        return Err(issue(IssueCode::GateBlocked).with_reason(&why));
     }
     let meta = resource(tx, &request.resource_key)?;
     if request.slots > meta.capacity {
@@ -165,7 +175,9 @@ pub fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> Decision
         lease.resource_key == request.resource_key && lease.holder_id == request.holder_id
     }) {
         if is_revoking(existing) {
-            return Err(issue(IssueCode::GateBlocked));
+            return Err(issue(IssueCode::GateBlocked).with_reason(
+                "this holder's lease is being taken back; try again once that is done",
+            ));
         }
         return Ok(Accepted::completed(existing.fence, existing.r#ref.clone()));
     }
@@ -248,9 +260,15 @@ pub(crate) fn fenced_lease(
 }
 
 /// Removes a lease and promotes the waiters its capacity was blocking.
-pub(crate) fn drop_lease(tx: &mut Tx, lease: &v1::Lease) {
+pub(crate) fn drop_lease(tx: &mut Tx, lease: &v1::Lease) -> Result<(), crate::error::Rejection> {
     tx.remove::<v1::Lease>(&ref_id(&lease.r#ref));
-    promote_waiters(tx, &lease.resource_key);
+    promote_waiters(tx, &lease.resource_key)
+}
+
+/// Gives an active lease back: nothing new joins its scope, and what runs there goes on.
+fn give_back(tx: &mut Tx, lease: &v1::Lease) -> Result<(), crate::error::Rejection> {
+    cgroup::withdraw(tx, &ref_id(&lease.r#ref), &lease.holder_id);
+    drop_lease(tx, lease)
 }
 
 #[doc(hidden)]
@@ -259,8 +277,7 @@ pub fn release_lease(tx: &mut Tx, request: &v1::ReleaseLeaseRequest) -> Decision
     if is_revoking(&lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
-    cgroup::withdraw(tx, &request.lease_id, &lease.holder_id);
-    drop_lease(tx, &lease);
+    give_back(tx, &lease)?;
     Ok(Accepted::completed(lease.fence, lease.r#ref))
 }
 
@@ -269,7 +286,7 @@ pub fn cancel_wait(tx: &mut Tx, request: &v1::CancelWaitRequest) -> Decision {
     let waiter = tx
         .remove::<v1::Waiter>(&request.waiter_id)
         .ok_or_else(not_found)?;
-    promote_waiters(tx, &waiter.resource_key);
+    promote_waiters(tx, &waiter.resource_key)?;
     Ok(Accepted::completed(waiter.position, waiter.r#ref))
 }
 
@@ -281,7 +298,7 @@ pub fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision
     if confirmation.id.is_empty() {
         return Err(invalid());
     }
-    let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
+    let lease = fenced_lease(tx, &request.lease_id, request.fence)?;
     // The Owner confirmed this lane as shown: another holder's processes must not be killed in its place.
     if confirmation.kind == "plan_nodes" {
         let current = tx
@@ -308,29 +325,11 @@ pub fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision
         revocation::rearm_revocation(tx, &lease)?;
         return Ok(Accepted::intent(lease.fence, lease.r#ref));
     }
-    lease.fence = {
-        let meta = tx
-            .internal()
-            .resources
-            .entry(lease.resource_key.clone())
-            .or_default();
-        meta.fence = meta.fence.max(lease.fence) + 1;
-        meta.fence
-    };
-    lease.state = Some(v1::LeaseState::Revoking as i32);
-    if let Some(lease_ref) = lease.r#ref.as_mut() {
-        lease_ref.revision = lease.fence;
-    }
-    tx.put(lease.clone());
-    let scope = cgroup::withdraw(tx, &request.lease_id, &lease.holder_id);
-    let fence = revocation::Fence::revocation(
-        &lease,
-        &request.lease_id,
-        &holder_processes(tx.state(), &lease.holder_id),
-        scope,
-    );
-    revocation::enqueue(tx, &fence);
-    Ok(Accepted::intent(lease.fence, lease.r#ref))
+    revocation::begin_revocation(tx, &request.lease_id, "the owner released it")?;
+    let revoking = tx
+        .get::<v1::Lease>(&request.lease_id)
+        .ok_or_else(not_found)?;
+    Ok(Accepted::intent(revoking.fence, revoking.r#ref.clone()))
 }
 
 /// The agents a lease holder binds: the holder agent itself, and the owner agent of a holder lane.
@@ -403,7 +402,7 @@ pub fn declare_resource(tx: &mut Tx, request: &v1::DeclareResourceRequest) -> De
         meta.capacity = request.capacity;
         meta.fence
     };
-    promote_waiters(tx, &request.resource_key);
+    promote_waiters(tx, &request.resource_key)?;
     Ok(Accepted::completed(
         revision,
         Some(tx.make_ref("resources", &request.resource_key, revision)),
@@ -465,6 +464,11 @@ pub trait ProcessHost: Send + Sync {
 
     /// What a live, identity-verified process shows of its tree; `None` when unreadable.
     fn topology(&self, _pid: u32, _start_identity: &str) -> Option<Topology> {
+        None
+    }
+
+    /// The PID-namespace init of the sandbox a registered process started; `None` when it cannot be proven.
+    fn sandbox_init(&self, _pid: u32, _start_identity: &str) -> Option<(u32, String)> {
         None
     }
 
@@ -627,6 +631,10 @@ impl ProcessHost for ProcfsHost {
         let found = Self::start_identity(pid);
         let absent = found.is_none() && Self::pid_absent(pid);
         Self::classify(found, start_identity, absent)
+    }
+
+    fn sandbox_init(&self, pid: u32, start_identity: &str) -> Option<(u32, String)> {
+        session_proof::sandbox_init(pid, start_identity)
     }
 
     #[cfg(target_os = "linux")]

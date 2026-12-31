@@ -1,12 +1,17 @@
 mod after_claim;
+mod cardless_route;
+mod explicit_route;
 mod held_route;
 mod parked_switch;
 mod queue_effects;
 mod queued_work;
+mod restart_refusals;
 mod returned_work;
 mod second_blocker;
 mod start_gate;
 mod start_retries;
+mod stop_contract;
+mod stopped_work;
 mod timed_inbox;
 
 use prost::Message;

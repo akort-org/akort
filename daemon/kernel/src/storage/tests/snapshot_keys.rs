@@ -122,6 +122,7 @@ fn populated() -> InternalState {
             served_models: Some(ServedModels {
                 endpoint: Some(endpoint.clone()),
                 models: one("label".to_owned()),
+                efforts: one(vec!["high".to_owned()]),
                 partial: true,
             }),
             ..Default::default()

@@ -3,6 +3,7 @@ use akort_proto::v1::{IssueCode, RouteEventKind};
 
 use super::accounts::route_accounts;
 use super::pin::{install_pin, turn_safe};
+use super::policy::refuse_remote_inference;
 use super::review_family::{cross_family_ok, no_account, reviewer_author};
 use crate::capacity::InFlight;
 use crate::error::{invalid, issue, not_found, revision_conflict};
@@ -26,6 +27,7 @@ fn failback_primary(
     agent_id: &str,
 ) -> Result<v1::RouteTarget, crate::error::Rejection> {
     let primary = policy_primary(state, agent_id).ok_or_else(invalid)?;
+    refuse_remote_inference(&primary)?;
     cross_family_ok(state, reviewer_author(state, agent_id).as_deref(), &primary)?;
     Ok(primary)
 }
@@ -119,6 +121,8 @@ pub fn failback(tx: &mut Tx, request: &v1::FailbackRequest) -> Decision {
     let plan = plan_primary(tx, &agent_id)?;
     plan.gate(tx)?;
     let next = move_to_primary(tx, &agent_id, plan, "failback_manual")?;
+    // The hold for the rejected login of the account it left would keep it from running.
+    super::credential::retry_held(tx, &agent_id)?;
     if let Some(policy_id) = tx
         .internal_ref()
         .agents

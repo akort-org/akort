@@ -22,7 +22,7 @@ async fn get_receipt_rejects_cross_device_access() {
                     device_id: ids::DEVICE_PHONE.into(),
                 }),
                 resource_key: "compile".into(),
-                holder_id: "holder-phone".into(),
+                holder_id: "agent-w002".into(),
                 slots: 1,
                 phase: None,
                 plan_node_id: String::new(),

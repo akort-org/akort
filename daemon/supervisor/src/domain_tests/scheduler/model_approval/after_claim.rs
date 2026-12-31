@@ -13,7 +13,7 @@ use crate::daemon::Actor;
 
 /// Accepts what the outbox hands over and keeps its keys in order.
 #[derive(Default)]
-struct Provider(Mutex<Vec<String>>);
+pub(super) struct Provider(Mutex<Vec<String>>);
 
 impl AgentRunner for Provider {
     fn dispatch(
@@ -27,7 +27,7 @@ impl AgentRunner for Provider {
 
 impl Provider {
     /// What one drain of the outbox delivers.
-    async fn drain(&self, daemon: &AkortDaemon) -> Vec<String> {
+    pub(super) async fn drain(&self, daemon: &AkortDaemon) -> Vec<String> {
         daemon.drain_agent_outbox(self).await.expect("drain");
         std::mem::take(&mut self.0.lock().expect("keys"))
     }
@@ -44,7 +44,7 @@ async fn open_send(daemon: &AkortDaemon, agent: &str) -> String {
 }
 
 /// An idle agent whose message was promoted and not delivered yet; also returns its intent's key.
-async fn promoted(daemon: &AkortDaemon) -> (String, String) {
+pub(super) async fn promoted(daemon: &AkortDaemon) -> (String, String) {
     let agent = waiting_text(daemon, true).await;
     end(daemon, &agent, Reason::OpenTurn).await;
     assert_eq!(started(daemon, &agent), 1);
@@ -84,27 +84,18 @@ async fn pause_after_the_claim_keeps_the_intent_and_resume_delivers_it_once() {
 }
 
 #[tokio::test]
-async fn stop_after_the_claim_returns_the_message_held_and_a_release_delivers_it() {
+async fn a_message_stopped_before_its_delivery_began_runs_once_after_the_resume() {
     let (daemon, dir) = seeded_daemon("after-claim-stop");
     let (agent, key) = promoted(&daemon).await;
     begin(&daemon, &agent, Reason::Stopped).await;
-    end(&daemon, &agent, Reason::Stopped).await;
     assert!(Provider::default().drain(&daemon).await.is_empty());
-    let (item, held, claimed) = queue(&daemon, &agent)[0].clone();
-    assert_eq!((held, claimed), (true, false));
-
-    let target = v1::Target {
-        entity_id: Some(item.id.clone()),
-        ..target_of(&daemon, &agent)
-    };
-    let release = v1::EditQueueRequest {
-        meta: owner_meta(target, item.revision),
-        item_id: item.id,
-        edit: Some(v1::edit_queue_request::Edit::SetHeld(false)),
-        ..Default::default()
-    };
-    let released = daemon.submit(&Actor::owner(), release).await.expect("edit");
-    assert_eq!(rejected_with(&released), None, "{released:?}");
+    let (_, held, claimed) = queue(&daemon, &agent)[0].clone();
+    assert_eq!(
+        (held, claimed),
+        (false, false),
+        "it never reached a provider"
+    );
+    end(&daemon, &agent, Reason::Stopped).await;
     let provider = Provider::default();
     let delivered = provider.drain(&daemon).await;
     assert_eq!(delivered.len(), 1);

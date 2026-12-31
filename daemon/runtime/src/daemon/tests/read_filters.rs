@@ -26,11 +26,27 @@ async fn fail_closed_reads_filter_leases_waiters_artifacts_and_chunks() {
                 .expect("map view");
             agent.role_key = "fanout".into();
             tx.put(agent);
+            let mut replay = tx
+                .get::<v1::Agent>(ids::AGENT_ROUTE_REPLAY)
+                .cloned()
+                .expect("route replay");
+            replay.state = Some(v1::AgentState::Waiting as i32);
+            tx.put(replay);
+            // A linked host's dispatch may hold a lease, yet names no agent or lane of this daemon.
+            for dispatch in ["dispatch-lease", "dispatch-waiter"] {
+                tx.sql()
+                    .execute(
+                        "INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id, origin_env_id, lease_expires_at, state, last_contact_ms)
+                         VALUES (?1, 'r', 't', 's', 'env-b', 0, 'running', 0)",
+                        [dispatch],
+                    )
+                    .map_err(|_| crate::error::unsupported())?;
+            }
             Ok(())
         })
         .await
         .expect("host")
-        .expect("make map view a fanout");
+        .expect("make map view a fanout and seed live holders");
     let (_fanout, fanout_bearer) = auth_agent(
         &daemon,
         "tok-read-fanout",
@@ -46,9 +62,9 @@ async fn fail_closed_reads_filter_leases_waiters_artifacts_and_chunks() {
         ("compile", ids::AGENT_MAP_VIEW),
         ("compile", ids::AGENT_EVENTS),
         ("compile", "agent-sr-1"),
-        ("compile", "holder-unresolvable"),
+        ("compile", "dispatch-lease"),
         ("gpu", ids::AGENT_ROUTE_REPLAY),
-        ("gpu", "holder-unresolvable-waiter"),
+        ("gpu", "dispatch-waiter"),
         ("gpu", "agent-w001"),
     ] {
         let r = daemon

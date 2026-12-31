@@ -49,7 +49,7 @@ mod review_family;
 mod review_slot;
 mod rollover;
 mod set_route;
-mod spawn;
+pub(crate) mod spawn;
 mod spawn_task;
 mod turn_boundary;
 mod waiting;
@@ -106,7 +106,7 @@ pub use policy::{set_fallback_chain, set_fallback_policy};
 #[doc(hidden)]
 pub use provider_report::{report_green, report_provider_error};
 #[doc(hidden)]
-pub use reconnect::{ReconnectEvidence, SignIn};
+pub use reconnect::{CredentialCheck, ReconnectEvidence, SignIn};
 #[doc(hidden)]
 pub use recovery::{load_attempt_remaining, load_outcomes, recovery_pause, resume_all};
 #[cfg(test)]
@@ -129,7 +129,7 @@ pub use spawn_task::MAX_SPAWN_TASK_TEXT;
 pub use turn_boundary::turn_boundary;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use waiting::held_route_fits;
-pub(crate) use waiting::{parked_decision, waiting_on_account};
+pub(crate) use waiting::{ExhaustedSources, parked_decision, waiting_on_account};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;

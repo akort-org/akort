@@ -1,10 +1,9 @@
-use akort_proto::v1::{self, ContextPolicy, RouteEventKind, RouteExecutionMode};
+use akort_proto::v1::{self, ContextPolicy, RouteEventKind};
 
 use crate::error::Rejection;
 use crate::state::{DaemonState, PendingRouteSwitch};
 use crate::storage::Tx;
 
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub fn apply_manual_route_switch(
     tx: &mut Tx,
@@ -12,7 +11,6 @@ pub fn apply_manual_route_switch(
     target_route: v1::RouteTarget,
     account_key: &str,
     context_policy: ContextPolicy,
-    mode: RouteExecutionMode,
     existing_pin: Option<&v1::Pin>,
     reason: &str,
 ) -> Result<v1::Pin, Rejection> {
@@ -22,7 +20,6 @@ pub fn apply_manual_route_switch(
         target_route,
         account_key,
         context_policy,
-        mode,
         existing_pin,
         reason,
     )

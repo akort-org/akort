@@ -9,6 +9,10 @@ fn only_the_leases_of_the_adopted_lane_count_as_moved() {
     run_detached(&mut DaemonState::default(), "env", now, |tx| {
         let mut held = Vec::new();
         for (resource, holder) in [("gpu", "lane-a"), ("cargo-build", "lane-b")] {
+            tx.put(v1::PlanNode {
+                id: holder.into(),
+                ..Default::default()
+            });
             let request = v1::AcquireLeaseRequest {
                 resource_key: resource.into(),
                 holder_id: holder.into(),

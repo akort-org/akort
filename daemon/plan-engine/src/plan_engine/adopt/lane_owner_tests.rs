@@ -51,6 +51,7 @@ fn moved_after_adoption(owner: &str) -> bool {
             resource_key: "gpu".into(),
             holder_id: "n".into(),
             slots: 1,
+            phase: Some(v1::LeasePhase::Verify as i32),
             ..Default::default()
         };
         process::acquire_lease(tx, &lease)?;

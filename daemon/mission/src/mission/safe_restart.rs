@@ -1,5 +1,6 @@
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
+use akort_provider_types::launch::TurnAttempt;
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
@@ -9,9 +10,9 @@ use super::envelope::{
     envelope, with_envelope,
 };
 use super::intents::AgentOutboxPayload;
+use super::interrupted_turn::settle_interrupted_turn;
 use super::owner_recovery::agent_dispatch_held;
 use super::settlement::claim_held;
-use super::turn_state::settle_turn;
 use super::{citations, delivery};
 use crate::error::issue;
 use crate::ledger::{bump, mission_of_agent};
@@ -240,11 +241,12 @@ pub fn safe_restart_owner(
     Ok(payload.and_then(|payload| envelope::<u64>(&payload, ENVELOPE_SAFE_RESTART)))
 }
 
-/// A begun SafeRestart that proved it never ran: its own turn ends, so the agent is not left Running nothing.
+/// A begun SafeRestart that proved it never ran: its own turn ends for `reason`, so the agent is not left Running nothing.
 pub(super) fn end_unexecuted_safe_restart(
     tx: &mut Tx,
     agent_id: &str,
     intent_key: &str,
+    reason: &str,
 ) -> Result<(), crate::error::Rejection> {
     let Some(generation) = safe_restart_owner(tx, intent_key)? else {
         return Ok(());
@@ -259,13 +261,19 @@ pub(super) fn end_unexecuted_safe_restart(
         .get::<v1::Pin>(agent_id)
         .map(|pin| pin.generation)
         .unwrap_or_default();
-    match settle_turn(tx, agent_id, &meta.turn_id, generation, pin_generation) {
-        Ok(_) => Ok(()),
+    let turn = TurnAttempt {
+        intent_key: intent_key.to_owned(),
+        turn_id: meta.turn_id,
+        turn_generation: generation,
+    };
+    match settle_interrupted_turn(tx, agent_id, &turn, pin_generation, reason) {
+        Ok(()) => Ok(()),
         Err(rejection)
             if [IssueCode::StaleTurn, IssueCode::OwnershipUncertain]
                 .iter()
                 .any(|code| rejection.issue().code == Some(*code as i32)) =>
         {
+            tracing::warn!(%agent_id, %intent_key, ?rejection, "an unexecuted safe restart left its turn open");
             Ok(())
         }
         Err(rejection) => Err(rejection),

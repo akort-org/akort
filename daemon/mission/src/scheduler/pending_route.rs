@@ -1,16 +1,18 @@
 use akort_proto::v1;
-use akort_proto::v1::{
-    AgentState, ContextPolicy, HandoffReason, IssueCode, RouteEventKind, RouteExecutionMode,
-};
+use akort_proto::v1::{AgentState, ContextPolicy, HandoffReason, IssueCode, RouteEventKind};
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use super::parked_route::turn_settled;
 use super::pin::{emit_handoff_transcript, install_pin};
+use super::policy::refuse_remote_inference;
 use crate::error::issue;
+use crate::harness::session_store::turn_fence;
 use crate::mission::start_gate::{Start, has_open_request, start_waits};
-use crate::mission::{bump, mission_of_agent, refresh_mission, set_agent_state};
-use crate::state::{PendingRouteSwitch, agent_state, ref_id};
+use crate::mission::{
+    bump, continue_pending_sends, mission_of_agent, refresh_mission, set_agent_state,
+};
+use crate::state::{HoldReason, PendingRouteSwitch, agent_state, ref_id};
 use crate::storage::Tx;
 
 fn pending_route_target(tx: &Tx, agent_id: &str, pending: &PendingRouteSwitch) -> v1::Target {
@@ -111,20 +113,20 @@ pub(super) fn settle_pending_route_blocked(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_manual_route_switch(
     tx: &mut Tx,
     agent_id: &str,
     target_route: v1::RouteTarget,
     account_key: &str,
     context_policy: ContextPolicy,
-    mode: RouteExecutionMode,
     existing_pin: Option<&v1::Pin>,
     reason: &str,
 ) -> Result<v1::Pin, crate::error::Rejection> {
+    refuse_remote_inference(&target_route)?;
     if let Some(lease) = existing_pin.and_then(|pin| pin.inference_slot_lease_id.clone()) {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
+    let from = turn_fence(tx, agent_id);
     let next = install_pin(
         tx,
         agent_id,
@@ -134,9 +136,6 @@ pub(super) fn apply_manual_route_switch(
         None,
         reason,
     )?;
-    if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
-        crate::remote::enqueue_slot_reservation(tx, agent_id, &next);
-    }
     emit_handoff_transcript(
         tx,
         agent_id,
@@ -146,7 +145,19 @@ pub(super) fn apply_manual_route_switch(
         context_policy,
     )?;
     supersede_pending_route(tx, agent_id, &next)?;
+    // The Send an outage kept pending would be retired as stale when its hold ends.
+    if in_outage(tx, agent_id) {
+        continue_pending_sends(tx, agent_id, from)?;
+    }
+    // A switch without a restart leaves the hold on the old account's rejected login standing.
+    super::credential::retry_held(tx, agent_id)?;
     Ok(next)
+}
+
+fn in_outage(tx: &Tx, agent_id: &str) -> bool {
+    let meta = tx.internal_ref().agents.get(agent_id);
+    meta.and_then(|meta| meta.hold.as_ref())
+        .is_some_and(|hold| matches!(hold.reason, HoldReason::Outage { .. }))
 }
 
 /// A committed manual route decision overrides a queued next-turn one and any pending failback.

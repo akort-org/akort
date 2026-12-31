@@ -16,24 +16,28 @@ use crate::state::{DaemonState, account_status, agent_state};
 use crate::storage::Tx;
 
 /// Whether a Send to an agent may be accepted, as far as its route goes.
-pub(super) enum SendRoute {
+pub(crate) enum SendRoute {
     Pinned,
     /// Pinned by this call.
     Installed,
     /// Something already under way will pin the agent; the Send waits for it.
     Pending,
     /// Nothing can run it; the text tells the Owner why.
-    Missing(&'static str),
+    Missing(String),
 }
 
 pub(super) fn no_route(reason: &str) -> Rejection {
     issue(IssueCode::GateBlocked).with_reason(reason)
 }
 
-/// Pins an unpinned agent for a Send. Every exit but `Installed` leaves the ledger untouched.
+/// Pins an unpinned agent for a Send. An agent with a `spawn_route` gets only that decision, which may also park or
+/// fail it; for any other, every exit but `Installed` leaves the ledger untouched.
 pub(super) fn ensure_send_route(tx: &mut Tx, agent_id: &str) -> Result<SendRoute, Rejection> {
     if tx.get::<v1::Pin>(agent_id).is_some() {
         return Ok(SendRoute::Pinned);
+    }
+    if has_spawn_route(tx, agent_id) {
+        return scheduler::spawn::route_waiting_spawn(tx, agent_id);
     }
     if awaits_repin(tx, agent_id) {
         return retry_repin(tx, agent_id);
@@ -45,7 +49,7 @@ pub(super) fn ensure_send_route(tx: &mut Tx, agent_id: &str) -> Result<SendRoute
     if pin_best_route(tx, agent_id, provider.as_deref(), model.as_deref())? {
         return Ok(SendRoute::Installed);
     }
-    Ok(SendRoute::Missing(missing_reason(tx, agent_id)?))
+    Ok(SendRoute::Missing(missing_reason(tx, agent_id)?.to_owned()))
 }
 
 fn migrated_route(tx: &Tx, agent_id: &str) -> (Option<String>, Option<String>) {
@@ -55,15 +59,27 @@ fn migrated_route(tx: &Tx, agent_id: &str) -> (Option<String>, Option<String>) {
 }
 
 /// Why [`ensure_send_route`] would find no route for an unpinned agent now; `None` when it would.
-pub(super) fn missing_route(tx: &Tx, agent_id: &str) -> Result<Option<&'static str>, Rejection> {
+#[doc(hidden)]
+pub fn missing_route(tx: &Tx, agent_id: &str) -> Result<Option<String>, Rejection> {
+    if has_spawn_route(tx, agent_id) {
+        return scheduler::spawn::missing_spawn_route(tx, agent_id);
+    }
     if awaits_repin(tx, agent_id) || route_pending(tx, agent_id) {
         return Ok(None);
     }
     let (provider, model) = migrated_route(tx, agent_id);
     match best_route(tx, agent_id, provider.as_deref(), model.as_deref())? {
         Some(_) => Ok(None),
-        None => missing_reason(tx, agent_id).map(Some),
+        None => missing_reason(tx, agent_id).map(|why| Some(why.to_owned())),
     }
+}
+
+/// The spawn's own route decision is still open; nothing else may pin the agent.
+pub(super) fn has_spawn_route(tx: &Tx, agent_id: &str) -> bool {
+    let agents = &tx.internal_ref().agents;
+    agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.spawn_route.is_some())
 }
 
 fn awaits_repin(tx: &Tx, agent_id: &str) -> bool {

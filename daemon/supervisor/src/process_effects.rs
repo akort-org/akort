@@ -5,15 +5,16 @@ use rusqlite::params;
 use tokio::time::Instant;
 use tonic::Status;
 
-use akort_daemon_containment::process::cgroup::{KIND_LEASE_SCOPE, ScopeFs, Undelegated};
+use akort_daemon_containment::process::cgroup::{KIND_LEASE_SCOPE, Removal, ScopeFs, Undelegated};
 use akort_daemon_containment::process::revocation::{
-    DrainReport, Effects, Fence, Observed, PendingEffect, Phase, PidfdKill, ProcessSignaler,
-    RETRY_BASE, RETRY_CAP, claim, conclude, decode, persist, removable_scope, settle_effect,
-    superseded,
+    Attempted, DrainReport, Effects, Fence, Observed, PendingEffect, Phase, PidfdKill,
+    ProcessSignaler, RETRY_BASE, RETRY_CAP, ScopeStep, SessionStep, Signals, begin_observation,
+    claim, conclude, decode, scope_step, session_step, settle_effect, write_ahead,
 };
-use akort_daemon_containment::process::{
-    Liveness, ProcessHost, ProcfsHost, SignalOutcome, cgroup, holder_processes, ownership_revision,
+use akort_daemon_containment::process::session_proof::{
+    GrantedScope, ScopeEnd, decide_sandboxes, find_inits,
 };
+use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost, SignalOutcome, cgroup};
 
 use crate::daemon::AkortDaemon;
 use crate::error::Rejection;
@@ -141,7 +142,7 @@ pub async fn drain_effects(
     let mut report = DrainReport::default();
     for effect in pending {
         if effect.kind == KIND_LEASE_SCOPE {
-            make_scope(daemon, effects.scopes, &effect.key, &effect.target_id).await?;
+            make_scope(daemon, effects, &effect.key, &effect.target_id).await?;
             report.processed += 1;
             continue;
         }
@@ -178,22 +179,31 @@ pub async fn drain_effects(
     Ok(report)
 }
 
-/// The post-commit `mkdir` of a granted scope, made inside its settling tx (see `cgroup::make_in_tx`).
+/// The post-commit `mkdir` of a granted scope, made inside its settling tx (see `cgroup::make_in_tx`), and the one
+/// decision which sandboxes the holder's sessions run in: at the grant, because a crashed CLI leaves nothing to find.
 async fn make_scope(
     daemon: &AkortDaemon,
-    scopes: &Arc<dyn ScopeFs>,
+    effects: Effects<'_>,
     key: &str,
     lease_id: &str,
 ) -> Result<(), Status> {
     let Some(payload) = claim_effect(daemon, key, "leases", lease_id).await? else {
         return Ok(());
     };
-    let scope_id = payload
-        .and_then(|body| String::from_utf8(body).ok())
-        .unwrap_or_default();
-    let (fs, key, lease) = (scopes.clone(), key.to_owned(), lease_id.to_owned());
+    let (key, lease) = (key.to_owned(), lease_id.to_owned());
+    let granted: Option<GrantedScope> = payload.and_then(|body| serde_json::from_slice(&body).ok());
+    let Some(granted) = granted else {
+        tracing::error!(%key, %lease_id, "undecodable lease scope intent: no scope is made and no sandbox recorded");
+        return host_tx(daemon, move |tx| {
+            settle_effect(tx, &key, "leases", &lease, "undecodable")
+        })
+        .await;
+    };
+    let inits = (granted.held.as_deref()).and_then(|held| find_inits(effects.host, held));
+    let fs = effects.scopes.clone();
     host_tx(daemon, move |tx| {
-        let outcome = cgroup::make_in_tx(tx, fs.as_ref(), &lease, &scope_id);
+        let outcome = cgroup::make_in_tx(tx, fs.as_ref(), &lease, &granted.scope_id);
+        decide_sandboxes(tx, &lease, &granted, inits);
         settle_effect(tx, &key, "leases", &lease, outcome)
     })
     .await
@@ -219,7 +229,8 @@ async fn claim_effect(
     host_tx(daemon, move |tx| claim(tx, &key, target_kind, &target)).await
 }
 
-/// One attempt over a claimed intent: observe every local identity, best-effort kill the live ones, conclude.
+/// One attempt over a claimed intent: close the scope, observe every local identity, best-effort kill the live ones,
+/// ask the session scopes if nothing else can prove the lease free, conclude. A moved lease is only observed.
 /// `true` when the intent is pending again for a retry.
 async fn run(
     daemon: &AkortDaemon,
@@ -229,30 +240,19 @@ async fn run(
     env: &str,
 ) -> Result<bool, Status> {
     let (host, signaler) = (effects.host, effects.signaler);
-    let mut removal = None;
-    if let Some(parent) = daemon.read(|state| removable_scope(state, &fence)) {
-        let scope_id = fence
-            .scope
-            .as_ref()
-            .map(|pin| pin.scope_id.clone())
-            .unwrap_or_default();
-        removal = Some(effects.scopes.remove(&parent, &scope_id).await);
-    }
-    let mut revision = 0;
+    let mut attempted = Attempted::default();
     if fence.is_lease() {
-        let holder = fence.holder_id.clone();
-        let (current, observed_revision) = daemon.read(|state| {
-            (
-                holder_processes(state, &holder),
-                ownership_revision(state, &holder),
-            )
-        });
-        fence.overflow |= !fence.roster.bind_registered(&current);
-        revision = observed_revision;
+        attempted.removal = close_scope(daemon, effects.scopes, &fence).await?;
+        let removal = attempted.removal.clone();
+        (fence, attempted.observed_revision) = host_tx(daemon, move |tx| {
+            let revision = begin_observation(tx, &mut fence, removal.as_ref());
+            Ok((fence, revision))
+        })
+        .await?;
     }
     let attempt = fence.attempt;
     let stamp = Observed {
-        ownership_revision: revision,
+        ownership_revision: attempted.observed_revision,
         fence: fence.fence,
         attempt,
     };
@@ -279,28 +279,69 @@ async fn run(
     }
     if !alive.is_empty() {
         let (ahead, ahead_key) = (fence.clone(), key.clone());
-        let proceed = host_tx(daemon, move |tx| {
-            if superseded(tx, &ahead_key, &ahead)? {
-                return Ok(false);
+        match host_tx(daemon, move |tx| write_ahead(tx, &ahead_key, &ahead)).await? {
+            Signals::Superseded => return Ok(false),
+            Signals::Withheld => {}
+            Signals::Allowed => {
+                for (index, pid, start) in &alive {
+                    outcomes[*index] = match signaler.kill(*pid, start) {
+                        SignalOutcome::Signaled => "signalled",
+                        SignalOutcome::NotRunning => "not_running",
+                        SignalOutcome::Failed(_) => "failed",
+                    };
+                }
             }
-            persist(tx, &ahead_key, &ahead)?;
-            Ok(true)
+        }
+    } else if fence.is_lease()
+        && !matches!(attempted.removal, Some(Removal::Busy | Removal::Failed(_)))
+    {
+        attempted.sessions =
+            end_sessions(daemon, effects.scopes, &fence, attempted.observed_revision).await?;
+    }
+    attempted.kill_outcome = outcomes.join(",");
+    host_tx(daemon, move |tx| conclude(tx, &key, fence, &attempted)).await
+}
+
+/// Ends and removes the lease's scope, or for a moved lease removes it only when it is already empty.
+async fn close_scope(
+    daemon: &AkortDaemon,
+    scopes: &Arc<dyn ScopeFs>,
+    fence: &Fence,
+) -> Result<Option<Removal>, Status> {
+    let checked = fence.clone();
+    let step = host_tx(daemon, move |tx| Ok(scope_step(tx.state(), &checked))).await?;
+    Ok(match step {
+        None => None,
+        Some(ScopeStep::Remove(parent, scope_id)) => Some(scopes.remove(&parent, &scope_id).await),
+        Some(ScopeStep::RemoveIfEmpty(parent, scope_id)) => {
+            Some(scopes.remove_if_empty(&parent, &scope_id))
+        }
+    })
+}
+
+/// Asks the session scopes about each agent of the grant, checking the lease in its own tx before every one.
+async fn end_sessions(
+    daemon: &AkortDaemon,
+    scopes: &Arc<dyn ScopeFs>,
+    fence: &Fence,
+    revision: u64,
+) -> Result<Option<ScopeEnd>, Status> {
+    let mut answered = 0;
+    loop {
+        let checked = fence.clone();
+        let step = host_tx(daemon, move |tx| {
+            session_step(tx, &checked, revision, answered)
         })
         .await?;
-        if !proceed {
-            return Ok(false);
-        }
-        for (index, pid, start) in &alive {
-            outcomes[*index] = match signaler.kill(*pid, start) {
-                SignalOutcome::Signaled => "signalled",
-                SignalOutcome::NotRunning => "not_running",
-                SignalOutcome::Failed(_) => "failed",
-            };
+        match step {
+            SessionStep::Skip => return Ok(None),
+            SessionStep::AllEmpty => return Ok(Some(ScopeEnd::Empty)),
+            SessionStep::End(agent, since) => {
+                match scopes.sessions().end_all(&agent, since).await {
+                    ScopeEnd::Empty => answered += 1,
+                    unfinished => return Ok(Some(unfinished)),
+                }
+            }
         }
     }
-    let (env, outcome) = (env.to_owned(), outcomes.join(","));
-    host_tx(daemon, move |tx| {
-        conclude(tx, &key, fence, revision, &env, &outcome, removal)
-    })
-    .await
 }

@@ -74,7 +74,6 @@ fn pin(tx: &mut Tx, account: &str) {
 
 fn stopped(tx: &mut Tx, hold: Option<HoldReason>) {
     seed(tx, AgentState::Stopped, hold);
-    free_account(tx);
     tx.internal()
         .agents
         .get_mut(AGENT)
@@ -139,8 +138,14 @@ fn a_queue_item_is_left_alone_on_every_way_to_it() {
     for (name, entry) in entries {
         for reason in [Some(credential()), None] {
             held(AgentState::Queued, reason.clone(), |tx| {
-                free_account(tx);
-                pin(tx, HEALTHY);
+                match reason {
+                    // Another account that is free would take the agent and end the hold.
+                    Some(_) => pin(tx, ACCOUNT),
+                    None => {
+                        free_account(tx);
+                        pin(tx, HEALTHY);
+                    }
+                }
                 let item = v1::QueueItem {
                     r#ref: Some(tx.make_ref("queue", "q1", 1)),
                     thread_id: "thread-1".into(),
@@ -188,7 +193,6 @@ fn a_direct_message_is_refused_or_queued() {
         assert!(!send_staged(tx));
     });
     held(AgentState::Running, Some(credential()), |tx| {
-        free_account(tx);
         send(tx, Some(v1::SendDeliveryMode::Auto)).expect("queued");
         let mut items = tx.rows::<v1::QueueItem>().values();
         assert_eq!(items.next().expect("item").claim_id, None);
@@ -282,7 +286,6 @@ fn a_refused_resume_of_a_stopped_agent_changes_nothing() {
     .expect("seed");
     let before = state.clone();
     let refused = run_detached(&mut state, "env", now, |tx| {
-        free_account(tx);
         let refused = resume(tx);
         assert_eq!(
             tx.get::<v1::Pin>(AGENT),
@@ -303,6 +306,7 @@ fn a_refused_resume_of_a_stopped_agent_changes_nothing() {
 
     held(AgentState::Stopped, None, |tx| {
         stopped(tx, None);
+        free_account(tx);
         resume(tx).expect("resumed");
         let pin = tx.get::<v1::Pin>(AGENT).expect("the ordinary re-pin");
         assert_eq!(pin.account_key, HEALTHY);

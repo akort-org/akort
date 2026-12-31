@@ -7,14 +7,14 @@ use crate::pool::{FakeAdapter, RuntimeClass, SessionKey, SessionLaunch};
 use crate::process::{Liveness, ProcessHost};
 use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
 
-struct ExitedHost;
+pub(super) struct ExitedHost;
 impl ProcessHost for ExitedHost {
     fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
         Liveness::Exited
     }
 }
 
-fn open_attempt_seed(session_gen: i64, bind_token: String) -> ActiveAttempt {
+pub(super) fn open_attempt_seed(session_gen: i64, bind_token: String) -> ActiveAttempt {
     ActiveAttempt {
         intent_key: "seed:root:boot".into(),
         turn_id: "turn-boot".into(),

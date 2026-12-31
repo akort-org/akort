@@ -1,6 +1,7 @@
 //! Journal tests for "Thread finished" across outcomes, holds, rollbacks, waves, and boot settlement.
 
 mod boot;
+mod endings;
 
 use std::sync::Arc;
 

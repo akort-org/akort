@@ -4,7 +4,7 @@ use akort_daemon_mcp::mcp::{McpTokenAuthority, MintTokenSpec};
 use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_daemon_runtime::fixture::ids;
 use akort_proto::v1;
-use common::{TestDir, assert_accepted, assert_rejected, entity, meta, open_seeded, owner};
+use common::{TestDir, assert_accepted, entity, meta, open_seeded, owner};
 
 const AGENT: &str = "agent-w001";
 
@@ -47,28 +47,13 @@ async fn stop_agent_revokes_bearers_and_a_repin_never_revives_them() {
         .await
         .expect("fresh bearer verifies");
 
-    let stale = daemon
-        .submit(
-            &owner(),
-            v1::StopAgentRequest {
-                meta: meta(entity(AGENT), 0),
-                turn_id: "stale-turn".into(),
-            },
-        )
-        .await
-        .expect("stale stop receipt");
-    assert_rejected(&stale, v1::IssueCode::StaleTurn);
-    authority
-        .verify_agent_token(&daemon, old.bearer())
-        .await
-        .expect("rejected stop leaves bearer live");
-
+    // The turn a person was looking at never refuses their stop.
     let stopped = daemon
         .submit(
             &owner(),
             v1::StopAgentRequest {
                 meta: meta(entity(AGENT), 0),
-                turn_id: String::new(),
+                turn_id: "stale-turn".into(),
             },
         )
         .await

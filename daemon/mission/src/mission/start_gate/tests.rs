@@ -50,3 +50,26 @@ fn each_condition_fences_on_its_own() {
         assert!(fenced_when(state, false, Live), "{state:?}");
     }
 }
+
+#[test]
+fn a_wave_holds_its_parent_back_only_once_it_has_a_member() {
+    let now = Utc.timestamp_opt(0, 0).unwrap();
+    run_detached(&mut DaemonState::default(), "env", now, |tx| {
+        tx.put(v1::Wave {
+            r#ref: Some(tx.make_ref("waves", "w1", 1)),
+            parent_id: "a1".into(),
+            ..Default::default()
+        });
+        assert!(!waits_for_wave(tx, "a1"));
+        tx.put(v1::Agent {
+            r#ref: Some(tx.make_ref("agents", "a2", 1)),
+            wave_id: Some("w1".into()),
+            ..Default::default()
+        });
+        assert!(waits_for_wave(tx, "a1"));
+        assert!(!waits_for_wave(tx, "a2"));
+        Ok(())
+    })
+    .expect("ledger")
+    .expect("accepted");
+}

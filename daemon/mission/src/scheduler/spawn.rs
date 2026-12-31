@@ -1,27 +1,33 @@
 use akort_daemon_authz::mcp::catalog::SLICE_CAP_MAX_FILES;
 use akort_proto::v1;
-use akort_proto::v1::{AgentState, IssueCode, RouteEventKind, RouteExecutionMode};
+use akort_proto::v1::{AgentState, IssueCode, RouteEventKind};
 
-use super::accounts::route_accounts;
-use super::dispatch_governance::{emit_model_approval_request, evaluate_dispatch_governance};
-use super::pending_route::{parked_dispatch_pending, store_pending_route};
 use super::pin::install_pin;
-use super::policy::{policy_id, policy_routes, resolve_policy, validate_route};
-use super::provider_report::outage_threshold_secs;
-use super::review_family::{cross_family_ok, cross_family_wait, review_author};
+use super::review_family::{cross_family_ok, review_author};
 use super::review_slot::{bind_review_slot, resolve_review, reuse_reviewer};
 use super::spawn_task::{agent_target, deliver_task, spawn_task};
 use crate::authz::CanonicalRole;
 use crate::capacity::InFlight;
-use crate::error::{invalid, issue, not_found};
+use crate::error::{Rejection, invalid, issue, not_found};
 use crate::harness::ROLE_CONFIG_META_PREFIX;
-use crate::mission::{bump, mission_of_agent, pause_phase, refresh_mission, target};
-use crate::routing::governance::{self, ChainEntry, DispatchKind, GovernanceDecision};
+use crate::mission::{
+    bump, checkout_policy, mission_of_agent, pause_phase, refresh_mission, set_agent_state, target,
+};
+use crate::routing::governance::{ApprovalTuple, GovernanceDecision};
 use crate::spawn_admission::{
     admit_route_ref, advertised_pools_for_spawn, reject_reason_rejection,
 };
-use crate::state::{AgentMeta, DaemonState};
+use crate::state::{AgentMeta, DaemonState, SpawnRoute, agent_state};
 use crate::storage::{Accepted, Decision, Tx, read_meta};
+
+mod route_choice;
+mod waiting_route;
+
+use route_choice::{
+    ChosenRoute, Outcome, SpawnSource, choose_spawn_route, govern, park_on_model_card,
+};
+pub(super) use waiting_route::{RouteSource, lacks_account, route_source};
+pub(crate) use waiting_route::{missing_spawn_route, route_waiting_spawn};
 
 /// `akort.implement` slice cap: 1..=4 owned files; larger work goes to `akort.fanout` or split lanes.
 pub fn implement_slice_fits(owned_files: usize) -> bool {
@@ -90,7 +96,7 @@ fn spawn_in_tx(
         require_configured_custom_role(tx.sql, &request.role_key)?;
     }
     let task = spawn_task(tx, request, &target)?;
-    let mut parent = tx
+    let parent = tx
         .get::<v1::Agent>(&request.parent_id)
         .cloned()
         .ok_or_else(not_found)?;
@@ -123,6 +129,7 @@ fn spawn_in_tx(
     if owner != tx.env {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
+    refuse_ended_parent(tx, &parent, &request.parent_id)?;
     if request.role_key.is_empty() {
         return Err(invalid());
     }
@@ -186,150 +193,42 @@ fn spawn_in_tx(
         return Err(issue(IssueCode::GateBlocked).with_count(active_in_mission));
     }
     let review_binding = review.map(|(binding, _)| binding);
-    let mut family_blocked: Option<crate::error::Rejection> = None;
-    let mut cross_family = |state: &DaemonState, route: &v1::RouteTarget| {
-        cross_family_ok(state, author.as_deref(), route)
-            .map_err(|rejection| family_blocked.get_or_insert(rejection).clone())
-            .is_ok()
+    assign_checkout(tx, request, &mission_id)?;
+    let source = SpawnSource {
+        mission_id: mission_id.clone(),
+        role_key: request.role_key.clone(),
+        parent_id: request.parent_id.clone(),
+        pool_hint,
+        author,
+        exec_env: tx.env.to_owned(),
     };
-    let policy = resolve_policy(tx.state(), &mission_id, &request.role_key, &pool_hint);
-    let exec_env = tx.env.to_owned();
     let in_flight = InFlight::read(tx, "")?;
-    let mut chosen: Option<(u64, bool, v1::RouteTarget, String)> = None;
-    if let Some(policy) = &policy {
-        let active = tx
-            .internal_ref()
-            .policy_active_ordinal
-            .get(&policy_id(policy))
-            .copied()
-            .unwrap_or(0);
-        let mut earlier_unavailable = false;
-        for candidate in policy_routes(tx.state(), policy) {
-            if candidate.ordinal < active || validate_route(&candidate.route, &exec_env).is_err() {
-                continue;
-            }
-            let triggered = candidate.trigger.on_macro_quota
-                || outage_threshold_secs(policy, &candidate.trigger).is_some();
-            let switch_allowed = candidate.ordinal == 0 || candidate.ordinal == active || triggered;
-            // F533: a configured trigger alone is not a failover; an earlier entry must have had no account.
-            let failover_eligible = candidate.ordinal > 0
-                && (candidate.ordinal == active || (triggered && earlier_unavailable));
-            if !switch_allowed {
-                continue;
-            }
-            if !cross_family(tx.state(), &candidate.route) {
-                earlier_unavailable = true;
-                continue;
-            }
-            let ranked = route_accounts(tx, &in_flight, &candidate.route, None, None)?;
-            earlier_unavailable |= ranked.is_empty();
-            if let Some(account) = ranked.first() {
-                chosen = Some((
-                    candidate.ordinal,
-                    failover_eligible,
-                    candidate.route.clone(),
-                    account.clone(),
-                ));
-                break;
-            }
-        }
-    } else if !pool_hint.is_empty() {
-        let pool = tx
-            .get::<v1::Pool>(&pool_hint)
-            .cloned()
-            .ok_or_else(not_found)?;
-        let model_key = tx
-            .rows::<v1::Model>()
-            .values()
-            .find(|m| m.harness_key == pool.harness_key)
-            .map(|m| m.model_key.clone())
-            .unwrap_or_default();
-        let route = v1::RouteTarget {
-            environment_id: exec_env.clone(),
-            harness_key: pool.harness_key.clone(),
-            model_key,
-            pool_key: pool_hint.clone(),
-            effort_key: None,
-            execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
-        };
-        if cross_family(tx.state(), &route)
-            && let Some(account) = route_accounts(tx, &in_flight, &route, None, None)?
-                .into_iter()
-                .next()
-        {
-            chosen = Some((0, false, route, account));
-        }
-    } else if let Some(parent_route) = tx
-        .get::<v1::Pin>(&request.parent_id)
-        .and_then(|pin| pin.route.clone())
-    {
-        validate_route(&parent_route, &exec_env)?;
-        if cross_family(tx.state(), &parent_route)
-            && let Some(account) = route_accounts(tx, &in_flight, &parent_route, None, None)?
-                .into_iter()
-                .next()
-        {
-            chosen = Some((0, false, parent_route, account));
-        }
-    } else {
-        return Err(invalid());
-    }
-    if chosen.is_none()
-        && let Some(rejection) =
-            family_blocked.or_else(|| cross_family_wait(tx.state(), author.as_deref()))
-    {
-        return Err(rejection);
-    }
+    let choice = choose_spawn_route(tx, &in_flight, &source)?;
+    let chosen = match &choice.outcome {
+        Outcome::Route(chosen) => Some(chosen),
+        Outcome::NoAccount => None,
+        Outcome::FamilyWait(rejection) => return Err(rejection.clone()),
+    };
 
     let agent_id = tx.next_id("agent");
-    let primary_model = policy
-        .as_ref()
-        .and_then(|policy| policy.primary.as_ref())
-        .map(|route| route.model_key.as_str());
-    let dispatch_kind = if policy.is_some() {
-        DispatchKind::FreshLaunch
-    } else if !pool_hint.is_empty() {
-        DispatchKind::CallerPool
-    } else {
-        DispatchKind::InheritedParent
-    };
-    let mut needs_owner: Option<(String, governance::ApprovalTuple)> = None;
-    if let Some((ordinal, failover_eligible, route, account)) = &chosen {
-        let chain_entry = if *ordinal == 0 {
-            ChainEntry::Standard
-        } else {
-            ChainEntry::FallbackOnly {
-                failover_eligible: *failover_eligible,
-            }
-        };
-        match evaluate_dispatch_governance(
-            tx,
-            dispatch_kind,
-            &mission_id,
-            &agent_id,
-            &request.role_key,
-            route,
-            account,
-            chain_entry,
-            primary_model,
-            false,
-        )? {
-            GovernanceDecision::Admit { .. } => {}
+    let start = match chosen {
+        None => FirstRoute::Waits,
+        Some(chosen) => match govern(tx, &agent_id, &source, &choice, chosen)? {
+            GovernanceDecision::Admit { .. } => FirstRoute::Pin(chosen),
             GovernanceDecision::Reject(reason) => return Err(reject_reason_rejection(reason)),
             GovernanceDecision::NeedsOwnerApproval {
                 approval_id, tuple, ..
-            } => {
-                needs_owner = Some((approval_id, tuple));
-            }
-        }
-    }
-    let state = if needs_owner.is_some() {
-        AgentState::NeedsYou
-    } else if chosen.is_some() {
-        AgentState::Running
-    } else {
-        AgentState::Queued
+            } => FirstRoute::AsksOwner(chosen, approval_id, tuple),
+        },
     };
+    let state = match start {
+        FirstRoute::Pin(_) => AgentState::Waiting,
+        FirstRoute::AsksOwner(..) => AgentState::NeedsYou,
+        FirstRoute::Waits => AgentState::Queued,
+    };
+    let spawn_route = matches!(start, FirstRoute::Waits).then(|| SpawnRoute {
+        pool_hint: Some(source.pool_hint.clone()).filter(|hint| !hint.is_empty()),
+    });
     let agent = v1::Agent {
         r#ref: Some(tx.make_ref("agents", &agent_id, 1)),
         parent_id: Some(request.parent_id.clone()),
@@ -342,7 +241,7 @@ fn spawn_in_tx(
         stage_ref: Some(stages),
         child_count: 0,
         wave_id: request.wave_id.clone(),
-        execution_environment_id: exec_env,
+        execution_environment_id: source.exec_env.clone(),
     };
     let result = agent.r#ref.clone();
     let child_target = agent_target(tx.env, &agent_id, &agent.thread_id);
@@ -353,11 +252,12 @@ fn spawn_in_tx(
         AgentMeta {
             mission_id: mission_id.clone(),
             turn_id: format!("turn-{agent_id}-1"),
-            policy_id: policy.as_ref().map(policy_id),
-            route_ordinal: chosen.as_ref().map(|c| c.0).unwrap_or_default(),
+            policy_id: choice.policy_id(),
+            route_ordinal: chosen.map(|chosen| chosen.ordinal).unwrap_or_default(),
             ordinal,
-            turn_settled: chosen.is_none() || needs_owner.is_some(),
+            turn_settled: true,
             owned_files: request.owned_files.clone(),
+            spawn_route,
             ..Default::default()
         },
     );
@@ -369,37 +269,95 @@ fn spawn_in_tx(
     if let Some(binding) = review_binding {
         bind_review_slot(tx, &agent_id, binding)?;
     }
-    parent.child_count += 1;
-    bump(&mut parent.r#ref);
-    tx.put(parent);
-    if let Some((approval_id, tuple)) = needs_owner {
-        if let Some((_, _, route, account)) = &chosen {
-            store_pending_route(tx, &agent_id, parked_dispatch_pending(route, account, 0))?;
-        }
-        emit_model_approval_request(
-            tx,
-            &agent_id,
-            &mission_id,
-            &request.role_key,
-            &approval_id,
-            &tuple,
-            primary_model.unwrap_or_default(),
-        );
-        deliver_task(tx, &agent_id, &child_target, round, task)?;
-    } else {
-        if let Some((_, _, route, account)) = chosen {
+    // Read again: the wave this child filled may have fired and brought its parent back.
+    if let Some(mut parent) = tx.get::<v1::Agent>(&request.parent_id).cloned() {
+        parent.child_count += 1;
+        bump(&mut parent.r#ref);
+        tx.put(parent);
+    }
+    match start {
+        FirstRoute::Pin(chosen) => {
             install_pin(
                 tx,
                 &agent_id,
-                route,
-                &account,
+                chosen.route.clone(),
+                &chosen.account_key,
                 RouteEventKind::Pinned,
                 None,
                 "launch",
             )?;
+            deliver_task(tx, &agent_id, &child_target, round, task)?;
+            if crate::mission::delivery::start_queued_work(tx, &agent_id)? {
+                set_agent_state(tx, &agent_id, AgentState::Running)?;
+            }
         }
-        deliver_task(tx, &agent_id, &child_target, round, task)?;
+        FirstRoute::AsksOwner(chosen, approval_id, tuple) => {
+            park_on_model_card(
+                tx,
+                &agent_id,
+                &source,
+                &choice,
+                chosen,
+                &approval_id,
+                &tuple,
+            )?;
+            deliver_task(tx, &agent_id, &child_target, round, task)?;
+        }
+        FirstRoute::Waits => deliver_task(tx, &agent_id, &child_target, round, task)?,
     }
     refresh_mission(tx, &mission_id);
     Ok((Accepted::intent(1, result), mission_id))
+}
+
+/// What the spawn's route decision lets the child do first.
+enum FirstRoute<'a> {
+    Pin(&'a ChosenRoute),
+    AsksOwner(&'a ChosenRoute, String, ApprovalTuple),
+    /// No account is free: the child keeps its `spawn_route`.
+    Waits,
+}
+
+/// An ended or stopping parent would never hear from its child.
+fn refuse_ended_parent(tx: &Tx, parent: &v1::Agent, parent_id: &str) -> Result<(), Rejection> {
+    let stopping = tx
+        .internal_ref()
+        .agents
+        .get(parent_id)
+        .is_some_and(|meta| meta.explicit_stop);
+    let why = match agent_state(parent) {
+        Some(AgentState::Failed) => {
+            "the parent agent has failed. Send it a message or restart it before it starts other agents."
+        }
+        Some(AgentState::Stopped) => {
+            "the parent agent is stopped. Resume it before it starts other agents."
+        }
+        _ if stopping => "the parent agent is being stopped, so it cannot start other agents.",
+        _ => return Ok(()),
+    };
+    Err(issue(IssueCode::GateBlocked).with_reason(why))
+}
+
+fn assign_checkout(tx: &Tx, request: &v1::SpawnRequest, mission_id: &str) -> Result<(), Rejection> {
+    let assigned = checkout_policy::assign(
+        tx,
+        &checkout_policy::NewAgent {
+            mission_id,
+            parent_id: Some(&request.parent_id),
+            role_key: &request.role_key,
+            lane_id: Some(request.lane_id.as_str()).filter(|id| !id.is_empty()),
+            worktree_path: Some(request.worktree_path.as_str()).filter(|path| !path.is_empty()),
+        },
+    )?;
+    match assigned {
+        checkout_policy::Assignment::ProjectFolder => Ok(()),
+        // I4: until lane N12 records the folder, starting the child anywhere else would be the wrong one.
+        other => {
+            tracing::error!(
+                ?other,
+                "a spawn was assigned a folder that cannot be recorded yet"
+            );
+            Err(issue(IssueCode::Unsupported)
+                .with_reason("a worktree cannot be assigned to a new agent yet"))
+        }
+    }
 }

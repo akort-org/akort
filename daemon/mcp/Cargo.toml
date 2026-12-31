@@ -36,6 +36,7 @@ hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
@@ -62,4 +63,6 @@ akort-daemon-plan-engine = { workspace = true, features = ["test-support"] }
 # These features also keep tests off the OS keyring.
 akort-daemon-runtime = { workspace = true, features = ["mesh-test-hooks", "test-support"] }
 akort-rpc.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
 tower.workspace = true

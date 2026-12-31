@@ -182,7 +182,6 @@ async fn pin_generations_never_repeat_after_the_pin_is_recreated() {
                         route,
                         &prior.account_key,
                         ContextPolicy::default(),
-                        RouteExecutionMode::LocalExecution,
                         None,
                         "test",
                     )

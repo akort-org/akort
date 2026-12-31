@@ -1,3 +1,5 @@
+mod open_turn;
+
 use std::sync::atomic::Ordering;
 
 use akort_proto::v1;

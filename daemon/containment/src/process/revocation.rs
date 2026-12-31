@@ -1,9 +1,8 @@
 //! Process-effects worker: sole consumer of `lease_revocation`, `kill_process` and `lease_scope`, woken by
 //! `process_effects_notify`. It makes lease scopes, removes a revoked lease's scope (`cgroup.kill` → unpopulated →
-//! `rmdir`), observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead. A fence auto-releases
-//! only when its covered scope is proven removed (hook H7); any other fence whose local identities are all proven gone
-//! parks in REVOKING for the Owner's `ForceRelease{confirm_quiesced}` at the current fence: without a covering scope no
-//! `/proc` observation rules out a fork race.
+//! `rmdir`), observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead. A fence
+//! auto-releases only by a proof (`attempt`); any other whose local identities are all proven gone parks in REVOKING
+//! for the Owner's `ForceRelease{confirm_quiesced}`. A lease that moved to another owner is only observed, never ended.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,14 +13,25 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::cgroup::{self, Removal, ScopeFence, ScopeFs};
+use super::session_proof::{ScopeEnd, granted_processes, unmoved};
 use super::{
-    ProcessHost, SignalOutcome, drop_lease, fenced_lease, holder_processes, is_revoking,
-    ownership_revision,
+    ProcessHost, SignalOutcome, drop_lease, fenced_lease, is_revoking, ownership_revision,
 };
-use crate::error::{Rejection, issue};
+use crate::error::{Rejection, issue, not_found};
 pub use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION, is_process_effect_kind};
-use crate::state::{DaemonState, LeaseScopeState, ref_id};
+use crate::state::{DaemonState, ref_id};
 use crate::storage::{Tx, blob_payload};
+
+mod attempt;
+mod notice;
+
+pub use attempt::{
+    Attempted, ScopeStep, SessionStep, Signals, begin_observation, scope_step, session_step,
+    write_ahead,
+};
+
+/// Why a lease that changed hands is never ended or released by the daemon.
+pub(crate) const MOVED_REASON: &str = "the lane was changed or given to another agent";
 
 /// Tags an Owner confirm of a fence rearmed beside unreadable rows, on its receipt and its ledger outcome.
 pub const DEGRADED_UNREADABLE_ROSTER: &str = "degraded:unreadable_roster";
@@ -159,6 +169,9 @@ pub struct Fence {
     /// The lease's scope as the bump tx withdrew it; `None` (unscoped) never auto-releases.
     #[serde(deserialize_with = "Option::deserialize")]
     pub scope: Option<ScopeFence>,
+    /// Why a person must release this lease, once they were told; carried over a rearm so they are told once.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub needs_owner: Option<String>,
     pub roster: Roster,
 }
 
@@ -421,17 +434,6 @@ fn revoking_at(state: &DaemonState, fence: &Fence) -> bool {
         .is_some_and(|lease| lease.fence == fence.fence && is_revoking(lease))
 }
 
-/// The recorded parent of the fence's still-present scope, while the lease is REVOKING at this fence.
-#[doc(hidden)]
-pub fn removable_scope(state: &DaemonState, fence: &Fence) -> Option<crate::state::ScopeParent> {
-    let pin = fence.scope.as_ref()?;
-    let scope = state.internal.lease_scopes.get(&fence.lease_id)?;
-    let live = scope.scope_id == pin.scope_id && scope.state == LeaseScopeState::Withdrawn;
-    (live && revoking_at(state, fence))
-        .then(|| scope.parent.clone())
-        .flatten()
-}
-
 /// Settles `key` as superseded when its lease fence moved on; `true` if it did.
 #[doc(hidden)]
 pub fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> {
@@ -443,18 +445,13 @@ pub fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejecti
     Ok(true)
 }
 
-/// Records the attempt. A direct kill retires after this one attempt with `kill_outcome`; a lease fence records a
-/// proven scope removal, retries while unproven, auto-releases when [`auto_releasable`], and otherwise parks for the
-/// Owner.
-#[doc(hidden)]
+/// Records the attempt. A direct kill retires after this one attempt with its outcome; a lease fence retries while
+/// something is unproven, auto-releases by a proof, and otherwise parks and tells the Owner why.
 pub fn conclude(
     tx: &mut Tx,
     key: &str,
     mut fence: Fence,
-    observed_revision: u64,
-    env: &str,
-    kill_outcome: &str,
-    removal: Option<Removal>,
+    attempted: &Attempted,
 ) -> Result<bool, Rejection> {
     if superseded(tx, key, &fence)? {
         return Ok(false);
@@ -462,20 +459,19 @@ pub fn conclude(
     if !fence.is_lease() {
         persist(tx, key, &fence)?;
         let (target_kind, target_id) = fence.target();
-        settle_effect(tx, key, target_kind, &target_id, kill_outcome)?;
+        settle_effect(tx, key, target_kind, &target_id, &attempted.kill_outcome)?;
         return Ok(false);
     }
-    if removal == Some(Removal::Gone)
-        && let Some(pin) = &fence.scope
-        && let Some(scope) = tx.internal().lease_scopes.get_mut(&fence.lease_id)
-        && scope.scope_id == pin.scope_id
-    {
-        scope.state = LeaseScopeState::Removed;
-    }
+    let observed_revision = attempted.observed_revision;
     // Registrations committed since this attempt's read join as Bound, so they force another attempt.
     fence.overflow |= !fence
         .roster
-        .bind_registered(&holder_processes(tx.state(), &fence.holder_id));
+        .bind_registered(&granted_processes(tx.state(), &fence.lease_id));
+    let moved = !unmoved(tx.state(), &fence.lease_id);
+    if moved {
+        // Told before the old owner's session ends: ending it is how a person frees the lease sooner.
+        tell_owner(tx, &mut fence, MOVED_REASON);
+    }
     if ownership_revision(tx.state(), &fence.holder_id) != observed_revision {
         // The lane was reassigned mid-attempt: discard every phase and re-observe.
         for member in &mut fence.roster.0 {
@@ -484,15 +480,26 @@ pub fn conclude(
         }
         return requeue(tx, key, fence, false);
     }
-    if unproven(&fence, env) || matches!(removal, Some(Removal::Failed(_))) {
+    // A moved lease parks only once its scope is gone, or cannot be checked from this delegation.
+    let still_open = moved
+        && attempted.removal != Some(Removal::ForeignParent)
+        && scope_step(tx.state(), &fence).is_some();
+    let retry = unproven(&fence, tx.env)
+        || still_open
+        || matches!(attempted.removal, Some(Removal::Busy | Removal::Failed(_)))
+        || matches!(attempted.sessions, Some(ScopeEnd::Busy(_)));
+    if retry {
         return requeue(tx, key, fence, true);
     }
-    if auto_releasable(tx, &fence, observed_revision, env)? {
-        persist(tx, key, &fence)?;
-        settle_revocation(tx, &fence.lease_id, fence.fence)?;
-        retire_rows(tx, &fence.lease_id)?;
-        settle_effect(tx, key, "leases", &fence.lease_id, "auto_released")?;
-        return Ok(false);
+    match attempt::proof(tx, &fence, attempted)? {
+        Ok(()) => {
+            persist(tx, key, &fence)?;
+            settle_revocation(tx, &fence.lease_id, fence.fence)?;
+            retire_rows(tx, &fence.lease_id)?;
+            settle_effect(tx, key, "leases", &fence.lease_id, "auto_released")?;
+            return Ok(false);
+        }
+        Err(reason) => tell_owner(tx, &mut fence, &reason),
     }
     fence.parked = Some(Observed {
         ownership_revision: observed_revision,
@@ -500,53 +507,52 @@ pub fn conclude(
         attempt: fence.attempt,
     });
     persist(tx, key, &fence)?;
-    // The claimed ledger row awaits the Owner's ForceRelease{confirm_quiesced} (hook H7 automates it).
+    // The claimed ledger row awaits the Owner's ForceRelease{confirm_quiesced}.
     set_state(tx, key, "done")?;
     Ok(false)
 }
 
-/// Auto-release (H7): the scope was Delegated (made under a recorded parent), covered, and is proven Removed; the
-/// grant's coverage proof still holds (`cgroup::coverage_holds`); the payload pins it at the lease's current fence and
-/// ownership revision; every roster identity, current registrations included, is local, proven gone by this attempt
-/// and was admitted into the scope as that exact identity; no launch authorization is unresolved (each reservation
-/// was admitted or proven reverted); and no row of the lease is unreadable.
-fn auto_releasable(
-    tx: &Tx,
-    fence: &Fence,
-    observed_revision: u64,
-    env: &str,
-) -> Result<bool, Rejection> {
-    let Some(pin) = &fence.scope else {
-        return Ok(false);
-    };
-    let Some(scope) = tx.internal_ref().lease_scopes.get(&fence.lease_id) else {
-        return Ok(false);
-    };
-    let scoped = scope.scope_id == pin.scope_id
-        && scope.parent.is_some()
-        && cgroup::coverage_holds(tx.state(), &fence.lease_id)
-        && scope.state == LeaseScopeState::Removed
-        && scope.reservations.is_empty()
-        && pin.ownership_revision == observed_revision
-        && still_revoking(tx, fence);
-    let proven = !fence.overflow
-        && !fence.degraded
-        && fence.roster.0.iter().all(|member| {
-            let id = &member.identity;
-            id.environment_id == env
-                && scope
-                    .members
-                    .contains(&cgroup::member_key(id.pid, &id.start_identity))
-                && member.phase == Phase::Exited(fence.attempt)
-                && member.observed.as_ref().is_some_and(|seen| {
-                    seen.fence == fence.fence && seen.ownership_revision == observed_revision
-                })
-        });
-    if !(scoped && proven) {
-        return Ok(false);
+fn tell_owner(tx: &mut Tx, fence: &mut Fence, reason: &str) {
+    if fence.needs_owner.as_deref() != Some(reason) {
+        fence.needs_owner = Some(reason.to_owned());
+        notice::lease_needs_owner(tx, &fence.lease_id, reason);
     }
-    let (_, unreadable) = revocation_attempts(tx, &fence.lease_id, fence.fence)?;
-    Ok(!unreadable)
+}
+
+/// Two-phase revocation: REVOKING, fence bump, scope Withdrawn and an observation intent, never a promotion. Only a
+/// proof or the Owner's `confirm_quiesced` (D-11) releases. A lease already revoking is only re-armed.
+pub(crate) fn begin_revocation(tx: &mut Tx, lease_id: &str, reason: &str) -> Result<(), Rejection> {
+    let mut lease = tx
+        .get::<v1::Lease>(lease_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if is_revoking(&lease) {
+        rearm_revocation(tx, &lease)?;
+        return Ok(());
+    }
+    lease.fence = {
+        let resources = &mut tx.internal().resources;
+        let meta = resources.entry(lease.resource_key.clone()).or_default();
+        meta.fence = meta.fence.max(lease.fence) + 1;
+        meta.fence
+    };
+    lease.state = Some(v1::LeaseState::Revoking as i32);
+    if let Some(lease_ref) = lease.r#ref.as_mut() {
+        lease_ref.revision = lease.fence;
+    }
+    tx.put(lease.clone());
+    let scope = cgroup::withdraw(tx, lease_id, &lease.holder_id);
+    let processes = granted_processes(tx.state(), lease_id);
+    enqueue(tx, &Fence::revocation(&lease, lease_id, &processes, scope));
+    tracing::info!(
+        %lease_id,
+        holder_id = %lease.holder_id,
+        resource_key = %lease.resource_key,
+        fence = lease.fence,
+        %reason,
+        "revoking a lease"
+    );
+    Ok(())
 }
 
 /// Retires every open revocation row of the lease once it is released.
@@ -561,13 +567,13 @@ fn retire_rows(tx: &mut Tx, lease_id: &str) -> Result<(), Rejection> {
 }
 
 /// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node; reached from the Owner's
-/// confirm or a proven scope removal.
+/// confirm or a proof.
 pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), Rejection> {
     let lease = fenced_lease(tx, lease_id, fence)?;
     if !is_revoking(&lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
-    drop_lease(tx, &lease);
+    drop_lease(tx, &lease)?;
     cgroup::settle(tx, lease_id);
     Ok(())
 }
@@ -660,7 +666,7 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
     // A registration the roster could not bind is unobservable here, like a remote one.
     fence
         .roster
-        .bind_registered(&holder_processes(tx.state(), &lease.holder_id));
+        .bind_registered(&granted_processes(tx.state(), &lease_id));
     let proven = |member: &Member| {
         matches!(member.phase, Phase::Exited(_)) && member.observed.as_ref() == Some(&current)
     };
@@ -705,7 +711,7 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
     Ok(fence.degraded)
 }
 
-/// Re-arms a parked revocation (no attempt pending or claimed) so it re-observes under the current owner: the Owner's
+/// Re-arms a parked revocation (no attempt pending or claimed) so it re-observes the grant's processes: the Owner's
 /// way out after a rejected confirm. It also recovers a fence whose rows are missing or unreadable: every identity a
 /// readable row at this fence captured carries over with the current registrations. Unreadable bytes are kept, never
 /// overwritten, and mark the fence degraded: whatever they captured is unknown, so the Owner's confirm says so.
@@ -729,10 +735,11 @@ pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
     let mut fence = Fence::revocation(
         lease,
         &lease_id,
-        &holder_processes(tx.state(), &lease.holder_id),
+        &granted_processes(tx.state(), &lease_id),
         latest(&readable).and_then(|latest| latest.fence.scope.clone()),
     );
     fence.attempt = latest(&readable).map_or(0, |latest| latest.fence.attempt);
+    fence.needs_owner = latest(&readable).and_then(|latest| latest.fence.needs_owner.clone());
     for attempt in &readable {
         fence.overflow |= attempt.fence.overflow;
         for member in &attempt.fence.roster.0 {
@@ -758,152 +765,4 @@ pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ENV: &str = "env-local";
-
-    fn id(process_ref: &str, pid: u32, start: u64) -> Identity {
-        Identity {
-            process_ref: process_ref.into(),
-            environment_id: ENV.into(),
-            pid,
-            start_identity: format!("procfs:{start}"),
-        }
-    }
-
-    fn member(identity: Identity, phase: Phase) -> Member {
-        Member {
-            identity,
-            phase,
-            observed: None,
-        }
-    }
-
-    fn fence(members: Vec<Member>) -> Fence {
-        Fence {
-            roster: Roster(members),
-            ..Fence::default()
-        }
-    }
-
-    #[test]
-    fn only_a_local_identity_not_proven_gone_retries() {
-        let gone = member(id("p", 1, 1), Phase::Exited(1));
-        assert!(!unproven(&fence(vec![gone.clone()]), ENV));
-        for phase in [Phase::Bound, Phase::Alive(1), Phase::Unknown(1)] {
-            let local = fence(vec![gone.clone(), member(id("p", 2, 2), phase)]);
-            assert!(unproven(&local, ENV), "{phase:?}");
-            let mut remote = member(id("p", 2, 2), phase);
-            remote.identity.environment_id = "env-studio".into();
-            assert!(!unproven(&fence(vec![gone.clone(), remote]), ENV));
-        }
-        let mut overflow = fence(vec![gone]);
-        overflow.overflow = true;
-        assert!(!unproven(&overflow, ENV), "overflow parks for the Owner");
-        assert!(!unproven(&fence(Vec::new()), ENV));
-    }
-
-    #[test]
-    fn the_roster_cap_counts_only_new_identities() {
-        let mut roster = Roster::default();
-        for pid in 0..u32::try_from(MAX_ROSTER).expect("cap fits") {
-            assert!(roster.bind(id("p", pid, 1)));
-        }
-        assert!(
-            roster.bind(id("p", 0, 1)),
-            "a known identity binds at the cap"
-        );
-        assert!(!roster.bind(id("p", 0, 2)), "a new one does not");
-        assert_eq!(roster.0.len(), MAX_ROSTER);
-    }
-
-    #[test]
-    fn the_latest_attempt_is_numeric_not_lexical() {
-        let attempt = |n: u64| Attempt {
-            key: format!("lease_revocation:l:3:{n}"),
-            live: false,
-            fence: Fence {
-                lease_id: "l".into(),
-                fence: 3,
-                attempt: n,
-                ..Fence::default()
-            },
-        };
-        let attempts = vec![attempt(10), attempt(9), attempt(2)];
-        assert_eq!(latest(&attempts).map(|a| a.fence.attempt), Some(10));
-    }
-
-    #[test]
-    fn fence_payloads_round_trip_and_an_incomplete_or_foreign_one_is_refused() {
-        let observed = Observed {
-            ownership_revision: 2,
-            fence: 4,
-            attempt: 10,
-        };
-        let revocation = Fence {
-            lease_id: "l".into(),
-            fence: 4,
-            holder_id: "h".into(),
-            attempt: 10,
-            backoff: true,
-            parked: Some(observed.clone()),
-            roster: Roster(vec![Member {
-                observed: Some(observed),
-                ..member(id("p", 7, 70), Phase::Exited(10))
-            }]),
-            ..Fence::default()
-        };
-        let kill = Fence {
-            kind: Kind::Kill,
-            command_id: "c".into(),
-            ..fence(vec![member(id("p", 5, 50), Phase::Bound)])
-        };
-        for current in [revocation.clone(), kill.clone()] {
-            let kind = kind_name(&current);
-            let encoded = serde_json::to_value(&current).expect("encode");
-            let read = |body: &serde_json::Value| decode(kind, body.to_string().as_bytes());
-            assert_eq!(read(&encoded), Some(current));
-            let missing = |pointer: &str| {
-                let target = encoded.pointer(pointer).and_then(|v| v.as_object());
-                for key in target.expect("object").keys() {
-                    let mut body = encoded.clone();
-                    let object = body.pointer_mut(pointer).and_then(|v| v.as_object_mut());
-                    object.expect("object").remove(key);
-                    assert!(read(&body).is_none(), "{kind} without {pointer}/{key}");
-                }
-            };
-            missing("");
-            missing("/roster/0");
-            missing("/roster/0/identity");
-            for phase in ["Signaling", "Signaled", "Quiescent", "Orphaned"] {
-                let mut body = encoded.clone();
-                body["roster"][0]["phase"] = serde_json::json!({ phase: 2 });
-                assert!(read(&body).is_none(), "{kind} in phase {phase}");
-            }
-            assert!(decode(kind, b"\x00garbage").is_none());
-            assert!(decode(kind, b"{}").is_none());
-            assert!(decode(kind, &903_000u32.to_le_bytes()).is_none());
-        }
-        let refused = |fence: Fence| {
-            let body = serde_json::to_vec(&fence).expect("encode");
-            assert!(decode(kind_name(&fence), &body).is_none(), "{fence:?}");
-        };
-        refused(Fence {
-            lease_id: String::new(),
-            ..revocation
-        });
-        refused(Fence {
-            command_id: String::new(),
-            ..kill.clone()
-        });
-        refused(Fence {
-            lease_id: "l".into(),
-            ..kill.clone()
-        });
-        refused(Fence {
-            roster: Roster::default(),
-            ..kill
-        });
-    }
-}
+mod tests;

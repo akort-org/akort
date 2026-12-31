@@ -13,7 +13,8 @@ pub use crate::session::{
     HoldReason, LaunchMarker, MIGRATED_THREAD_META_PREFIX, MigratedThreadMeta,
     RETIRE_CHECKPOINT_PREFIX, SESSION_PROCESS_PREFIX, SessionHandle, StoreError, StrayProcess,
     TurnFence, admission, admission_for, delete_migrated_thread_meta, list, list_for_agent, load,
-    migrated_thread_meta_key, read_migrated_thread_meta, write_migrated_thread_meta,
+    migrated_thread_meta_key, read_migrated_thread_meta, session_process_id,
+    write_migrated_thread_meta,
 };
 pub(crate) use crate::session::{
     COLUMNS, FRESH_ATTEMPT_PREFIX, HandoffProof, KEY_FILTER, RETIRE_CARRIED_PREFIX,
@@ -53,13 +54,6 @@ fn check_turn_fence(tx: &Tx, agent_id: &str, expected: TurnFence) -> Result<(), 
     } else {
         Err(StoreError::TurnMoved { expected, found })
     }
-}
-
-pub fn session_process_id(key: &SessionKey) -> String {
-    format!(
-        "{SESSION_PROCESS_PREFIX}{}:{}:{}:{}",
-        key.agent_id, key.harness_key, key.provider_key, key.account_key
-    )
 }
 
 /// The verified process identity recorded for the session, if it has a child process.

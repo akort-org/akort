@@ -1,6 +1,7 @@
 use akort_proto::v1::{self, IssueCode};
 use rusqlite::{OptionalExtension, params};
 
+use super::auto_pin::has_spawn_route;
 use super::checkout::{ClaimGate, claim_gate};
 use super::completion::{self, DeliveryEnd};
 use super::envelope::{
@@ -119,7 +120,7 @@ fn claim_through(
     );
     // An agent whose first route, or re-pin after a resume, was not admitted has no pin: its Send waits for one.
     if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
-        && (awaits_spawn_route(tx, &intent.dispatch.agent_id)
+        && (has_spawn_route(tx, &intent.dispatch.agent_id)
             || awaiting_repin(tx, &intent.dispatch.agent_id))
     {
         return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
@@ -189,12 +190,6 @@ fn claim_through(
     }
     intent.dispatch.authorization = Some(auth.clone());
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
-}
-
-/// Whether the agent still waits for the route its spawn asked for; lane N2 sets and clears it.
-fn awaits_spawn_route(tx: &Tx, agent_id: &str) -> bool {
-    let meta = tx.internal_ref().agents.get(agent_id);
-    meta.is_some_and(|meta| meta.spawn_route.is_some())
 }
 
 /// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.

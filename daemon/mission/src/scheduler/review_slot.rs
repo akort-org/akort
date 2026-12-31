@@ -12,7 +12,7 @@ use crate::spawn_admission::reject_reason_rejection;
 use crate::state::{ReviewBinding, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
-/// Review spawns bind `(lane|plan, head_sha, slot, round)`; `Some(agent_id)` names a live same-slot reviewer to reuse.
+/// Review spawns bind `(lane|plan, head_sha, slot, round)`; `Some(agent_id)` names a same-slot reviewer to reuse, a finished one too.
 pub(super) fn resolve_review(
     tx: &Tx,
     request: &v1::SpawnRequest,
@@ -61,7 +61,7 @@ pub(super) fn resolve_review(
                 agent.role_key == request.role_key
                     && !matches!(
                         agent_state(agent),
-                        Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
+                        Some(AgentState::Failed | AgentState::Stopped)
                     )
             })
         })
@@ -85,7 +85,7 @@ pub(super) fn resolve_review(
     Ok(Some((binding, live_holder)))
 }
 
-/// Re-dispatches a review round to the slot's live reviewer instead of spawning a second one.
+/// Re-dispatches a review round to the slot's reviewer instead of spawning a second one.
 pub(super) fn reuse_reviewer(
     tx: &mut Tx,
     reviewer_id: &str,
@@ -156,6 +156,12 @@ pub(super) fn reuse_reviewer(
     bind_review_slot(tx, reviewer_id, binding)?;
     let child = agent_target(tx.env, reviewer_id, &reviewer.thread_id);
     deliver_task(tx, reviewer_id, &child, round, task)?;
+    if crate::mission::delivery::start_queued_work(tx, reviewer_id)? {
+        set_agent_state(tx, reviewer_id, AgentState::Running)?;
+    }
+    if let Some(mission_id) = mission_of_agent(tx.state(), reviewer_id) {
+        refresh_mission(tx, &mission_id);
+    }
     Ok(Accepted::intent(1, reviewer.r#ref))
 }
 

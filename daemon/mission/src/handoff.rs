@@ -16,6 +16,9 @@ pub use crate::session::FRESH_CHECKPOINT_PREFIX;
 use crate::storage::Tx;
 use crate::transcript::{saturated_range, unreadable};
 
+mod restart_gate;
+pub(crate) use restart_gate::refuse_open_request;
+
 /// The exact Compact seed a restart delivers, persisted in its outbox payload at enqueue so every retry reads the same one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "origin", rename_all = "snake_case")]
@@ -295,7 +298,7 @@ pub fn gate(
     if paused || queued_work(tx, agent_id)? {
         return Err(issue(IssueCode::GateBlocked));
     }
-    Ok(())
+    refuse_open_request(tx, agent_id)
 }
 
 /// What a committed switch left behind.
@@ -394,17 +397,24 @@ pub fn commit(
             artifact_id: artifact_ref.as_ref().map(|r| r.id.clone()),
             covered_to: committed,
         });
-        restart_seeded_in_tx(
-            tx,
-            agent_id.to_owned(),
-            policy,
-            None,
-            None,
-            seed,
-            Cause::System,
-        )?;
+        let cause = restart_cause(tx, to);
+        restart_seeded_in_tx(tx, agent_id.to_owned(), policy, None, None, seed, cause)?;
     }
     Ok(Committed { artifact_ref })
+}
+
+/// Who asked for the route `to` pins, read from the event its install wrote: a deferred switch lands in a host write.
+fn restart_cause(tx: &Tx, to: &v1::Pin) -> Cause {
+    let manual = Some(v1::RouteEventKind::ManualSwitch as i32);
+    let asked = tx.rows::<v1::RouteEvent>().values().any(|event| {
+        event.agent_id == to.agent_id
+            && event.pin_generation == to.generation
+            && event.kind == manual
+    });
+    match asked {
+        true => Cause::Message,
+        false => Cause::System,
+    }
 }
 
 fn ordinal(raw: u64) -> i64 {

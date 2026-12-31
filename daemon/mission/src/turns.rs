@@ -47,6 +47,8 @@ pub fn clear_attempt_in_tx(
     };
     // A turn settles before its attempt is cleared, so its account has room only now.
     if cleared.is_some() {
+        // First, because freed capacity starts other agents in this same transaction.
+        akort_daemon_kernel::tool_outputs::finalize_attempt(tx, &cleared);
         crate::mission::blockers::capacity_freed(tx, agent_id);
     }
     cleared

@@ -1,3 +1,4 @@
+mod capacity_waiter;
 mod model_approval;
 mod review;
 mod rollover;

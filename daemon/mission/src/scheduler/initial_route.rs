@@ -1,7 +1,8 @@
 //! The route of an agent without a pin: assessed read-only first, then installed.
 
-use akort_proto::v1::{self, RouteEventKind, RouteExecutionMode};
+use akort_proto::v1::{self, RouteEventKind};
 
+use super::policy::{REMOTE_INFERENCE_REASON, refuse_remote_inference};
 use super::{
     InFlight, admitted_account, cross_family_ok, dispatch_endpoint_fingerprint,
     governance_rejection, install_pin, policy_id, resolve_policy, resolve_route_account,
@@ -18,7 +19,6 @@ use crate::storage::Tx;
 pub(crate) struct InitialPin {
     route: v1::RouteTarget,
     account_key: String,
-    mode: RouteExecutionMode,
 }
 
 pub(crate) enum Assessed {
@@ -142,9 +142,12 @@ pub(crate) fn assess(
 ) -> Result<Assessed, Rejection> {
     let refused = |why: &str| Ok(Assessed::Refused(why.to_owned()));
     let exec_env = execution_env(tx, agent_id);
-    let Ok(mode) = validate_route(route, &exec_env) else {
+    if validate_route(route, &exec_env).is_err() {
         return refused("the route is not valid on this host");
-    };
+    }
+    if refuse_remote_inference(route).is_err() {
+        return refused(REMOTE_INFERENCE_REASON);
+    }
     if let Some(why) = governance::effort_refusal(tx.state(), route, &exec_env) {
         return refused(why);
     }
@@ -173,7 +176,6 @@ pub(crate) fn assess(
                 return Ok(Assessed::Ready(InitialPin {
                     route: route.clone(),
                     account_key,
-                    mode,
                 }));
             }
             refused => why = refused,
@@ -188,11 +190,7 @@ pub(crate) fn install(
     agent_id: &str,
     initial: InitialPin,
 ) -> Result<v1::Pin, Rejection> {
-    let InitialPin {
-        route,
-        account_key,
-        mode,
-    } = initial;
+    let InitialPin { route, account_key } = initial;
     let pin = install_pin(
         tx,
         agent_id,
@@ -202,9 +200,6 @@ pub(crate) fn install(
         None,
         "initial_route",
     )?;
-    if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
-        crate::remote::enqueue_slot_reservation(tx, agent_id, &pin);
-    }
     let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
     let role_key = tx
         .get::<v1::Agent>(agent_id)
@@ -227,12 +222,12 @@ pub(crate) fn pin_initial_route(
     if route.model_key.is_empty() {
         return Err(invalid());
     }
-    let mode = validate_route(route, &execution_env(tx, agent_id))?;
+    validate_route(route, &execution_env(tx, agent_id))?;
+    refuse_remote_inference(route)?;
     let account_key = resolve_route_account(tx, agent_id, route, None)?;
     let initial = InitialPin {
         route: route.clone(),
         account_key,
-        mode,
     };
     install(tx, agent_id, initial)
 }

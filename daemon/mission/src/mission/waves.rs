@@ -7,11 +7,12 @@ use sha2::Digest;
 
 use super::completion::{self, Cause};
 use super::{
-    AgentOutboxPayload, OUTBOX_KIND_SEND, bump, child_results, encode_intent, pause_phase,
+    AgentOutboxPayload, OUTBOX_KIND_SEND, bump, child_results, delivery, encode_intent,
+    pause_phase, start_gate,
 };
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
-use crate::state::{SystemWake, WaveMeta, agent_state, ref_id};
+use crate::state::{SystemWake, TerminalResult, WaveMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 const RESULTS_CHUNK_BYTES: usize = 64 * 1024;
@@ -153,6 +154,43 @@ pub fn on_member_terminal(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> 
     evaluate_barrier(tx, &wave_id)
 }
 
+/// `completion::reopen` hook: an unfired wave counts the member as unfinished again.
+pub(super) fn on_member_reopened(tx: &mut Tx, agent_id: &str) {
+    let wave_id = tx
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| agent.wave_id.clone());
+    let wave = wave_id.and_then(|wave_id| tx.get::<v1::Wave>(&wave_id).cloned());
+    if let Some(mut wave) = wave.filter(|wave| wave.wake_receipt.is_none()) {
+        let members = wave_members(tx, &ref_id(&wave.r#ref));
+        recount_finished(tx, &mut wave, &members);
+    }
+}
+
+/// Whether the agent's results still wait for its wave to fire.
+pub(super) fn awaits_barrier(tx: &Tx, agent_id: &str) -> bool {
+    tx.get::<v1::Agent>(agent_id)
+        .and_then(|agent| tx.get::<v1::Wave>(agent.wave_id.as_ref()?))
+        .is_some_and(|wave| wave.wake_receipt.is_none())
+}
+
+/// Turn-end hook: seals every open wave of `parent` at its real size, since nobody else could. An empty one blocks
+/// nobody and stays open.
+pub(super) fn seal_own_waves(tx: &mut Tx, parent: &str) -> Result<(), Rejection> {
+    for wave_id in parent_waves(tx, parent) {
+        let meta = tx.internal_ref().wave_meta.get(&wave_id);
+        let member_count = meta.map_or(0, |meta| meta.member_count);
+        let open = |wave: &v1::Wave| !wave.sealed && wave.wake_receipt.is_none();
+        let wave = tx.get::<v1::Wave>(&wave_id).cloned().filter(open);
+        let Some(wave) = wave.filter(|_| member_count > 0) else {
+            continue;
+        };
+        tracing::warn!(%parent, %wave_id, member_count, expected = wave.required_count, "a turn ended with its wave unsealed; sealed at its real size");
+        seal(tx, wave, member_count);
+        evaluate_barrier(tx, &wave_id)?;
+    }
+    Ok(())
+}
+
 /// Resume hook: re-evaluates a parent's sealed waves, then wakes it for any held inbox.
 pub fn on_parent_resumed(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     if !wake_deliverable(tx, agent_id) {
@@ -205,11 +243,17 @@ pub fn on_member_spawned(tx: &mut Tx, wave_id: &str, _agent_id: &str) -> Result<
 }
 
 struct MemberResult {
-    agent_id: String,
     state: Option<AgentState>,
     excused: bool,
-    thread_id: String,
-    turn_id: String,
+}
+
+fn recount_finished(tx: &mut Tx, wave: &mut v1::Wave, members: &[MemberResult]) {
+    let finished = members.iter().filter(|m| is_terminal(m.state)).count() as u64;
+    if finished != wave.finished_count {
+        wave.finished_count = finished;
+        bump(&mut wave.r#ref);
+        tx.put(wave.clone());
+    }
 }
 
 /// Fires a sealed wave's barrier at most once per `(parent, wave, generation)` under its failure policy.
@@ -218,12 +262,7 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
         return Ok(());
     };
     let members = wave_members(tx, wave_id);
-    let finished = members.iter().filter(|m| is_terminal(m.state)).count() as u64;
-    if finished != wave.finished_count {
-        wave.finished_count = finished;
-        bump(&mut wave.r#ref);
-        tx.put(wave.clone());
-    }
+    recount_finished(tx, &mut wave, &members);
     if !wave.sealed || wave.wake_receipt.is_some() {
         return Ok(());
     }
@@ -232,8 +271,8 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
     };
     // Agents are never deleted, so a missing parent is corrupt state, not a parked wake.
     tx.get::<v1::Agent>(&wave.parent_id).ok_or_else(not_found)?;
-    child_results::consume_for_barrier(tx, wave_id)?;
-    let results_ref = write_child_results(tx, &wave, outcome, &members);
+    let results = child_results::consume_for_barrier(tx, wave_id)?;
+    let results_ref = write_child_results(tx, &wave, outcome, &results);
     let receipt = v1::Receipt {
         client_request_id: format!("wave-wake:{wave_id}:{}", wave.generation),
         phase: Some(v1::ReceiptPhase::Completed as i32),
@@ -250,17 +289,19 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
         .entry(wave_id.to_owned())
         .or_default()
         .retired = true;
-    enqueue_system_wake(
-        tx,
-        &parent,
-        &format!("wave_wake:{wave_id}:{}", wave.generation),
-        format!(
-            "Wave {wave_id} finished (generation {}). Child results: artifact {}.",
+    if results.is_empty() {
+        // The parent stopped every member itself: nothing to tell it, but its queue may have waited for the wave.
+        wake_if_idle(tx, &parent)?;
+    } else {
+        let headline = format!(
+            "Wave {wave_id} finished (generation {}): {outcome}. Its results follow (artifact {}).",
             wave.generation, results_ref.id
-        ),
-        Some(results_ref),
-    )?;
-    super::control::nudge_unmet(tx, &parent)?;
+        );
+        let text = child_results::notice::of_wave(tx, &parent, &headline, &results)?;
+        let key = format!("wave_wake:{wave_id}:{}", wave.generation);
+        enqueue_system_wake(tx, &parent, &key, text, Some(results_ref))?;
+        super::control::nudge_unmet(tx, &parent)?;
+    }
     let severity = if outcome == "satisfied" {
         v1::ActivitySeverity::Success
     } else {
@@ -317,7 +358,7 @@ fn barrier_outcome(wave: &v1::Wave, members: &[MemberResult]) -> Option<&'static
     }
 }
 
-/// Members with their thread and last turn as the result pointer; an explicit stop counts as an excuse.
+/// The state of every member; an explicit stop counts as an excuse.
 fn wave_members(tx: &Tx, wave_id: &str) -> Vec<MemberResult> {
     tx.rows::<v1::Agent>()
         .iter()
@@ -325,44 +366,72 @@ fn wave_members(tx: &Tx, wave_id: &str) -> Vec<MemberResult> {
         .map(|(id, agent)| {
             let meta = tx.internal_ref().agents.get(id);
             MemberResult {
-                agent_id: id.clone(),
                 state: agent_state(agent),
                 excused: agent_state(agent) == Some(AgentState::Stopped)
                     && meta.is_some_and(|m| m.explicit_stop),
-                thread_id: agent.thread_id.clone(),
-                turn_id: meta.map(|m| m.turn_id.clone()).unwrap_or_default(),
             }
         })
         .collect()
 }
 
+/// Keeps every consumed result, text included, as one JSON artifact.
 fn write_child_results(
     tx: &mut Tx,
     wave: &v1::Wave,
     outcome: &str,
-    members: &[MemberResult],
+    results: &[(String, TerminalResult)],
 ) -> v1::Ref {
     let wave_id = ref_id(&wave.r#ref);
+    let entry = |(agent_id, result): &(String, TerminalResult)| {
+        let agent = tx.get::<v1::Agent>(agent_id);
+        serde_json::json!({
+            "agent_id": agent_id,
+            "seq": result.seq,
+            "state": AgentState::try_from(result.state).ok().map(|s| s.as_str_name()),
+            "reason": result.reason,
+            "text": child_results::stored_text(tx, result),
+            "result_ref": {
+                "thread_id": agent.map(|agent| agent.thread_id.as_str()),
+                "turn_id": result.turn_id,
+            },
+        })
+    };
     let body = serde_json::json!({
         "wave_id": wave_id,
         "generation": wave.generation,
         "outcome": outcome,
-        "members": members.iter().map(|m| serde_json::json!({
-            "agent_id": m.agent_id,
-            "state": m.state.map(|s| s.as_str_name()),
-            "result_ref": { "thread_id": m.thread_id, "turn_id": m.turn_id },
-        })).collect::<Vec<_>>(),
+        "members": results.iter().map(entry).collect::<Vec<_>>(),
     });
     let bytes = body.to_string().into_bytes();
     let artifact_id = format!("wave-results-{wave_id}-{}", wave.generation);
-    let artifact_ref = tx.make_ref("artifacts", &artifact_id, 1);
+    let source = format!("wave:{wave_id}:{}", wave.generation);
+    put_artifact(
+        tx,
+        &artifact_id,
+        source,
+        "application/json",
+        &wave.parent_id,
+        &bytes,
+    )
+}
+
+/// Stores `bytes` as an artifact with its chunks.
+pub(super) fn put_artifact(
+    tx: &mut Tx,
+    artifact_id: &str,
+    source_revision: String,
+    media_type: &str,
+    author_id: &str,
+    bytes: &[u8],
+) -> v1::Ref {
+    let artifact_ref = tx.make_ref("artifacts", artifact_id, 1);
     tx.put(v1::Artifact {
         r#ref: Some(artifact_ref.clone()),
-        source_revision: format!("wave:{wave_id}:{}", wave.generation),
-        digest: sha256_prefixed(&bytes),
-        media_type: "application/json".to_owned(),
+        source_revision,
+        digest: sha256_prefixed(bytes),
+        media_type: media_type.to_owned(),
         size_bytes: bytes.len() as u64,
-        author_id: wave.parent_id.clone(),
+        author_id: author_id.to_owned(),
     });
     for (ordinal, slice) in bytes.chunks(RESULTS_CHUNK_BYTES).enumerate() {
         tx.put(v1::Chunk {
@@ -491,7 +560,7 @@ pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
 /// Turn-boundary hook: continues the agent, then whoever waits for the account its turn may have freed.
 pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     wake_if_idle(tx, agent_id)?;
-    super::delivery::hold_unroutable(tx, agent_id)?;
+    delivery::hold_unroutable(tx, agent_id)?;
     let account = tx
         .get::<v1::Pin>(agent_id)
         .map(|pin| pin.account_key.clone());
@@ -507,7 +576,7 @@ pub const WAKE_TEXT: &str = "[system wake]";
 /// Intent-key prefix of wake Sends; owner Sends are keyed `send:` and can never produce it.
 pub const WAKE_KEY_PREFIX: &str = "wake:";
 
-fn is_wake_send(intent_key: &str) -> bool {
+pub(super) fn is_wake_send(intent_key: &str) -> bool {
     intent_key.starts_with(WAKE_KEY_PREFIX)
 }
 
@@ -525,7 +594,7 @@ fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> 
 /// Goes on after a delivery that ended without a turn. The inbox keeps its backoff: a failure never wakes at once.
 pub(super) fn continue_after_failure(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     retry_waiting_work(tx, agent_id)?;
-    super::delivery::hold_unroutable(tx, agent_id)
+    delivery::hold_unroutable(tx, agent_id)
 }
 
 /// Retries the parked route and the queue; the inbox only behind a parked route, see [`continue_on_route`].
@@ -535,14 +604,14 @@ pub(super) fn retry_waiting_work(tx: &mut Tx, agent_id: &str) -> Result<(), Reje
     }
     match super::blockers::retry_parked_route(tx, agent_id)? {
         true => continue_on_route(tx, agent_id),
-        false => super::delivery::start_queued_work(tx, agent_id).map(drop),
+        false => delivery::start_queued_work(tx, agent_id).map(drop),
     }
 }
 
 /// Goes on once the agent's route is settled: its queue starts now, but an inbox with a retry time keeps it, and an
 /// open request keeps every inbox back. One without a retry time had only waited for the route.
 pub(crate) fn continue_on_route(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    if start_next_work(tx, agent_id)? || super::start_gate::has_open_request(tx, agent_id) {
+    if start_next_work(tx, agent_id)? || start_gate::has_open_request(tx, agent_id) {
         return Ok(());
     }
     let meta = tx.internal_ref().agents.get(agent_id);
@@ -559,7 +628,7 @@ fn start_next_work(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
         return Ok(true);
     }
     super::blockers::retry_parked_route(tx, agent_id)?;
-    super::delivery::start_queued_work(tx, agent_id)
+    delivery::start_queued_work(tx, agent_id)
 }
 
 /// The one retry of everything an agent waits with: its parked route, then its queue, then its inbox. A queued or
@@ -571,6 +640,10 @@ pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     }
     // A wake Send now would be the open work that keeps a decided route from landing; its landing wakes the agent.
     if crate::scheduler::parked_decision(tx, agent_id)?.is_some() {
+        return Ok(());
+    }
+    // Answers wait in the inbox and arrive together; closing the last request wakes the agent.
+    if start_gate::open_question(tx, agent_id).is_some() {
         return Ok(());
     }
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
@@ -592,18 +665,10 @@ pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     {
         return Ok(());
     }
-    let backlog = tx
-        .rows::<v1::QueueItem>()
-        .values()
-        .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none());
-    if backlog || super::unsettled_send_or_restart(tx, agent_id)? {
+    if delivery::has_waiting_items(tx, agent_id) || super::unsettled_send_or_restart(tx, agent_id)?
+    {
         // If that Send fails, maintenance still owes this inbox a wake.
-        if meta.wake_retry_at_ms.is_none() {
-            let at = tx.now.timestamp_millis() + retry_backoff_ms(meta.wake_attempts + 1);
-            if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
-                meta.wake_retry_at_ms = Some(at);
-            }
-        }
+        arm_wake_retry(tx, agent_id);
         return Ok(());
     }
     let mut hasher = sha2::Sha256::new();
@@ -643,6 +708,26 @@ pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         meta.wake_attempts = attempt;
         // Stamped per attempt, never on the failure path: a released wake waits this long for the maintenance re-arm.
         meta.wake_retry_at_ms = Some(now_ms + retry_backoff_ms(attempt));
+    }
+    Ok(())
+}
+
+/// Gives the inbox a retry time unless it has one.
+fn arm_wake_retry(tx: &mut Tx, agent_id: &str) {
+    let now_ms = tx.now.timestamp_millis();
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+        && meta.wake_retry_at_ms.is_none()
+    {
+        meta.wake_retry_at_ms = Some(now_ms + retry_backoff_ms(meta.wake_attempts + 1));
+    }
+}
+
+/// After a delivery that started no turn: a notice left in the inbox with nothing to carry it gets a retry time.
+pub(super) fn owe_inbox_a_retry(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    let meta = tx.internal_ref().agents.get(agent_id);
+    let waits = meta.is_some_and(|meta| !meta.system_inbox.is_empty());
+    if waits && !super::unsettled_send_or_restart(tx, agent_id)? {
+        arm_wake_retry(tx, agent_id);
     }
     Ok(())
 }

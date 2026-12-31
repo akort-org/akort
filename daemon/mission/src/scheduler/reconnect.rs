@@ -1,4 +1,4 @@
-//! Reconnect: `SetAccountStatus(ACTIVE)` on a Disconnected account.
+//! Reconnect: `SetAccountStatus(ACTIVE)` on a Disconnected account, or on one whose login was rejected.
 
 use akort_proto::v1::{self, AccountHealth, AccountLifecycleStatus as Status, IssueCode};
 
@@ -9,7 +9,11 @@ use crate::routing::accounts;
 use crate::routing::cliproxy::cache_dir_key;
 use crate::storage::{Accepted, Decision, Tx};
 
-/// What the host found about the login of a Disconnected account before the transaction.
+mod rejected;
+
+pub(super) use rejected::{activate_rejected, lift_if_confirmed};
+
+/// What the host found about the login of a Disconnected or rejected account before the transaction.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReconnectEvidence {
@@ -22,6 +26,20 @@ pub enum ReconnectEvidence {
         generation: u64,
         sign_ins: u64,
         sign_in: SignIn,
+        credential: CredentialCheck,
+    },
+}
+
+/// What the host found about a login that the provider may have rejected.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialCheck {
+    /// Nothing was rejected when the host looked, so nothing was proven either.
+    NotRejected,
+    Rejected,
+    /// The provider accepted the login of this credential epoch just now.
+    Confirmed {
+        epoch: u64,
     },
 }
 
@@ -45,6 +63,38 @@ pub(super) fn reconnect(
     mut account: v1::Account,
     evidence: Option<ReconnectEvidence>,
 ) -> Decision {
+    let source = usable_source(tx, account_id, &account)?;
+    let evidence = sign_ins_since(tx, &source, evidence);
+    let (sign_in, _) = current_read(account_id, source.generation, evidence)?;
+    check_sign_in(sign_in)?;
+    match tx.internal().accounts.get_mut(account_id) {
+        Some(meta) => {
+            meta.outage_since_ms = None;
+            meta.retry_after_until_ms = None;
+        }
+        None => tracing::warn!(
+            code = "account_without_meta",
+            account_id,
+            "a reconnected account has no scheduler record; no outage or retry time to clear"
+        ),
+    }
+    account.status = Some(Status::AccountStatusActive as i32);
+    account.pending_status = None;
+    account.health = Some(AccountHealth::Unknown as i32);
+    account.measured_at = None;
+    let rev = bump(&mut account.r#ref);
+    let result = account.r#ref.clone();
+    tx.put(account);
+    blockers::account_freed(tx, account_id, None);
+    Ok(Accepted::completed(rev, result))
+}
+
+/// The account's source, refused unless it is enabled and of the account's harness.
+fn usable_source(
+    tx: &Tx,
+    account_id: &str,
+    account: &v1::Account,
+) -> Result<accounts::AccountSource, Rejection> {
     let Some(source) = accounts::get(tx.sql, account_id).map_err(pool_error)? else {
         report_missing_source(account_id);
         return Err(not_found());
@@ -67,31 +117,7 @@ pub(super) fn reconnect(
         );
         return Err(issue(IssueCode::GateBlocked).with_reason(SOURCE_OFF_REASON));
     }
-    check_evidence(
-        account_id,
-        source.generation,
-        sign_ins_since(tx, &source, evidence),
-    )?;
-    match tx.internal().accounts.get_mut(account_id) {
-        Some(meta) => {
-            meta.outage_since_ms = None;
-            meta.retry_after_until_ms = None;
-        }
-        None => tracing::warn!(
-            code = "account_without_meta",
-            account_id,
-            "a reconnected account has no scheduler record; no outage or retry time to clear"
-        ),
-    }
-    account.status = Some(Status::AccountStatusActive as i32);
-    account.pending_status = None;
-    account.health = Some(AccountHealth::Unknown as i32);
-    account.measured_at = None;
-    let rev = bump(&mut account.r#ref);
-    let result = account.r#ref.clone();
-    tx.put(account);
-    blockers::account_freed(tx, account_id, None);
-    Ok(Accepted::completed(rev, result))
+    Ok(source)
 }
 
 /// Replaces evidence about a login folder that a sign-in of the provider, still running or already over, may have outdated.
@@ -118,20 +144,20 @@ fn sign_ins_since(
     }
 }
 
-/// Refuses unless `evidence` found a login for the account source at `current` generation.
-fn check_evidence(
+/// What `evidence` read of the account source at `current` generation; refused when it read nothing or another one.
+fn current_read(
     account_id: &str,
     current: u64,
     evidence: Option<ReconnectEvidence>,
-) -> Result<(), Rejection> {
-    let sign_in = match evidence {
+) -> Result<(SignIn, CredentialCheck), Rejection> {
+    match evidence {
         Some(ReconnectEvidence::Unreadable) => {
             tracing::error!(
                 code = "reconnect_evidence_unreadable",
                 account_id,
                 "a reconnect is refused: its login could not be read"
             );
-            return Err(issue(IssueCode::Unsupported));
+            Err(issue(IssueCode::Unsupported))
         }
         Some(ReconnectEvidence::SigningIn { account }) => {
             tracing::warn!(
@@ -140,25 +166,29 @@ fn check_evidence(
                 signing_in = account.as_deref(),
                 "a reconnect is refused: a sign-in of its provider ran at the same time"
             );
-            return Err(match account {
+            Err(match account {
                 Some(account) => gate_blocked(source_ref(account), 1),
                 None => issue(IssueCode::GateBlocked).with_count(1),
-            });
+            })
         }
         Some(ReconnectEvidence::Read {
             generation,
             sign_in,
+            credential,
             ..
-        }) if generation == current => sign_in,
+        }) if generation == current => Ok((sign_in, credential)),
         _ => {
             tracing::warn!(
                 code = "reconnect_evidence_stale",
                 account_id,
                 "a reconnect is refused: the account changed after its login was looked for"
             );
-            return Err(issue(IssueCode::RevisionConflict));
+            Err(issue(IssueCode::RevisionConflict))
         }
-    };
+    }
+}
+
+fn check_sign_in(sign_in: SignIn) -> Result<(), Rejection> {
     let sign_in_again = issue(IssueCode::GateBlocked).with_reason(SIGN_IN_AGAIN_REASON);
     match sign_in {
         SignIn::Found => Ok(()),
@@ -246,6 +276,7 @@ mod tests {
             generation: 1,
             sign_ins: 0,
             sign_in: SignIn::Found,
+            credential: CredentialCheck::NotRejected,
         };
         set_with(state, source, status, Some(found))
     }
@@ -323,6 +354,7 @@ mod tests {
                 generation,
                 sign_ins: 0,
                 sign_in,
+                credential: CredentialCheck::NotRejected,
             })
         };
         let again = Some("sign in to this account again");
@@ -365,6 +397,7 @@ mod tests {
                     generation: 1,
                     sign_ins: 1,
                     sign_in: SignIn::Found,
+                    credential: CredentialCheck::NotRejected,
                 }),
                 IssueCode::GateBlocked,
                 None,

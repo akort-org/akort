@@ -523,6 +523,8 @@ impl AccountMeta {
 pub struct ServedModels {
     pub endpoint: Option<AccountEndpoint>,
     pub models: BTreeMap<String, String>,
+    /// Model key to the reasoning efforts it advertises; a model without any has no entry.
+    pub efforts: BTreeMap<String, Vec<String>>,
     /// The list was cut short, so a model missing from it may still be served.
     pub partial: bool,
 }

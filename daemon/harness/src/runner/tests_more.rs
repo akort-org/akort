@@ -395,8 +395,11 @@ async fn a_strict_executed_model_mismatch_fails_the_agent_without_settling() {
     );
 }
 
+/// What the agent wrote: a daemon marker, such as the one for a root that failed, is no output.
 fn transcript_rows(daemon: &AkortDaemon) -> usize {
-    ts::agent_rows(daemon).len()
+    let rows = ts::agent_rows(daemon).into_iter();
+    rows.filter(|row| !matches!(row.body, Some(v1::transcript_item::Body::Marker(_))))
+        .count()
 }
 
 #[tokio::test]

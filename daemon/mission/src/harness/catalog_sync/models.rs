@@ -13,12 +13,19 @@ use crate::routing::accounts::usable::usable_accounts;
 use crate::state::{CapabilityRow, DaemonState, ServedModels};
 use crate::storage::Tx;
 
+/// What a listing said of one model.
+#[derive(Clone, Copy)]
+pub(super) struct Offered<'a> {
+    pub(super) label: &'a str,
+    pub(super) efforts: &'a [String],
+}
+
 /// Keeps each account's own answer beside it, so one that fails later still counts with what it said before.
 pub(super) fn remember_accounts(
     tx: &mut Tx,
     harness_key: &str,
     answers: Option<&BTreeMap<String, AccountModels>>,
-    named: &BTreeMap<&str, &str>,
+    named: &BTreeMap<&str, Offered<'_>>,
 ) {
     let mut changed: Vec<(String, Option<ServedModels>)> = Vec::new();
     for key in usable_accounts(tx.state(), harness_key) {
@@ -29,7 +36,8 @@ pub(super) fn remember_accounts(
             );
             continue;
         };
-        let (keys, mut models, partial) = match answers.map(|answers| answers.get(key)) {
+        let answer = answers.map(|answers| answers.get(key));
+        let (keys, mut models, mut efforts, partial) = match answer {
             Some(None | Some(AccountModels::Failed)) => continue,
             None | Some(Some(AccountModels::Unknown)) => {
                 if meta.served_models.is_some() {
@@ -37,20 +45,32 @@ pub(super) fn remember_accounts(
                 }
                 continue;
             }
-            Some(Some(AccountModels::Exactly(keys))) => (keys, BTreeMap::new(), false),
+            Some(Some(AccountModels::Exactly(keys))) => {
+                (keys, BTreeMap::new(), BTreeMap::new(), false)
+            }
             Some(Some(AccountModels::AtLeast(keys))) => {
-                (keys, meta.known_models().cloned().unwrap_or_default(), true)
+                let models = meta.known_models().cloned().unwrap_or_default();
+                let known = meta.served_models.as_ref().map(|served| &served.efforts);
+                let mut efforts = known.cloned().unwrap_or_default();
+                efforts.retain(|key, _| models.contains_key(key));
+                (keys, models, efforts, true)
             }
         };
-        let label = |key: &String| named.get(key.as_str()).map(|label| (*label).to_owned());
-        models.extend(
-            keys.iter()
-                .filter_map(|key| Some((key.clone(), label(key)?))),
-        );
+        for key in keys {
+            let Some(offered) = named.get(key.as_str()) else {
+                continue;
+            };
+            models.insert(key.clone(), offered.label.to_owned());
+            match offered.efforts {
+                [] => efforts.remove(key),
+                advertised => efforts.insert(key.clone(), advertised.to_vec()),
+            };
+        }
         let endpoint = meta.endpoint.clone();
         let served = Some(ServedModels {
             endpoint,
             models,
+            efforts,
             partial,
         });
         if meta.served_models != served {
@@ -93,7 +113,7 @@ impl ModelEdit {
                     label: model.label,
                     host_environment_id: host,
                     discovered_at: Some(ts(tx.now)),
-                    effort_keys: Vec::new(),
+                    effort_keys: model.efforts,
                 });
             }
             Self::Retire(id) => {
@@ -137,15 +157,17 @@ pub(super) fn account_model_edits(
     if !asked_apart {
         return Vec::new();
     }
-    let mut offered: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut offered: BTreeMap<&str, Offered<'_>> = BTreeMap::new();
     for key in usable_accounts(state, harness_key) {
-        let meta = state.internal.accounts.get(key);
-        for (model, label) in meta
-            .and_then(|meta| meta.known_models())
-            .into_iter()
-            .flatten()
-        {
-            offered.entry(model).or_insert(label);
+        let Some(meta) = state.internal.accounts.get(key) else {
+            continue;
+        };
+        let (Some(models), Some(served)) = (meta.known_models(), &meta.served_models) else {
+            continue;
+        };
+        for (model, label) in models {
+            let efforts = served.efforts.get(model).map_or(&[][..], Vec::as_slice);
+            offered.entry(model).or_insert(Offered { label, efforts });
         }
     }
     model_edits(state, env, harness_key, &offered, true)
@@ -155,15 +177,18 @@ pub(super) fn model_edits(
     state: &DaemonState,
     host: &str,
     harness_key: &str,
-    offered: &BTreeMap<&str, &str>,
+    offered: &BTreeMap<&str, Offered<'_>>,
     prune: bool,
 ) -> Vec<ModelEdit> {
     let rows = state.rows::<v1::Model>();
     let mut edits: Vec<ModelEdit> = Vec::new();
-    for (model_key, label) in offered {
+    for (model_key, Offered { label, efforts }) in offered {
         let id = row_id(rows, host, harness_key, model_key);
         let right = rows.get(&id).is_some_and(|row| {
-            row.label == *label && row.host_environment_id == host && is_offered(row)
+            row.label == *label
+                && row.effort_keys == *efforts
+                && row.host_environment_id == host
+                && is_offered(row)
         });
         if !right {
             edits.push(ModelEdit::Put {
@@ -171,8 +196,7 @@ pub(super) fn model_edits(
                 model: DiscoveredModel {
                     model_key: (*model_key).to_owned(),
                     label: (*label).to_owned(),
-                    // The catalog does not store efforts yet.
-                    efforts: Vec::new(),
+                    efforts: efforts.to_vec(),
                 },
                 host: host.to_owned(),
             });
