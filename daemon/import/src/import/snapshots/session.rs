@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Session files, their newest messages, and candidate helpers shared by Claude Code and Codex.
+//! Session files and their newest messages, shared by Claude Code and Codex.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -146,21 +146,6 @@ impl SessionFile {
         file.seek(SeekFrom::Start(start)).map_err(|_| invalid())?;
         Ok(file.take(max_bytes.min(self.len.saturating_sub(start))))
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct SessionCandidate {
-    pub(super) rel_path: String,
-    pub(super) mtime_ns: i64,
-}
-
-pub(super) fn sort_and_cap_candidates(candidates: &mut Vec<SessionCandidate>, cap: usize) {
-    candidates.sort_by(|a, b| {
-        b.mtime_ns
-            .cmp(&a.mtime_ns)
-            .then_with(|| a.rel_path.cmp(&b.rel_path))
-    });
-    candidates.truncate(cap);
 }
 
 pub(super) fn file_stem_of(rel_path: &str) -> String {
