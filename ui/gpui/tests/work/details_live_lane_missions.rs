@@ -150,10 +150,12 @@ fn a_cut_node_list_says_so_in_both_tabs() {
 
 #[test]
 fn details_action_retry_clears_last_error_after_visiting_another_mission() {
+    const CONFIRM: &str = "details-files-confirm-grant-fresh";
     let mut h = open(true);
     show(&mut h, "details-tab-Ownership");
     h.scripts.release_files.fail("blocked");
     h.click(RELEASE);
+    h.click(CONFIRM);
     h.redraw();
     let error = h.session.read_with(&h.vcx, |s, _| s.last_error.clone());
     assert!(error.as_deref().is_some_and(|e| e.contains("blocked")));
@@ -169,6 +171,7 @@ fn details_action_retry_clears_last_error_after_visiting_another_mission() {
         ..Default::default()
     });
     h.click(RELEASE);
+    h.click(CONFIRM);
     h.redraw();
     h.session.read_with(&h.vcx, |s, _| {
         assert_eq!(s.last_error, None);
