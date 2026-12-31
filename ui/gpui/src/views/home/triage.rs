@@ -21,9 +21,7 @@ use akort_ui_session::command_center::{
 use akort_ui_session::project_index::ProjectIndex;
 use akort_ui_session::request_text::request_question;
 use akort_ui_session::session::{CommandCenterView, DesktopSession};
-use akort_ui_work::needs_you::{
-    self, InboxFilter, NeedsYouUiState, build_decision_answer, request_id,
-};
+use akort_ui_work::needs_you::{self, InboxFilter, build_decision_answer, request_id};
 
 use super::pulse::now_unix_secs;
 use super::{GAP, HomePage, col, row, work};
@@ -126,7 +124,7 @@ pub(super) fn render_triage(
                 .debug_selector(|| "home-needs-you-all".to_owned())
                 .h(px(24.0))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    cx.default_global::<NeedsYouUiState>().filter = InboxFilter::All;
+                    s.set_inbox_filter(InboxFilter::All, cx);
                     s.open_command_center(CommandCenterView::NeedsYou, cx);
                 })),
         );
