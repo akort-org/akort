@@ -152,7 +152,7 @@ fn a_step_cut_off_by_a_disconnect_runs_again_after_the_reconnect(cx: &mut TestAp
         let loss = Loss {
             is_done,
             breaks_link: true,
-            held: None,
+            ..Default::default()
         };
         setup.lose(step, loss);
         release.send(()).expect("the commit waits");

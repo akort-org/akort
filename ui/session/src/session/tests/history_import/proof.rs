@@ -83,10 +83,12 @@ fn an_import_removed_elsewhere_does_not_come_back(cx: &mut TestAppContext) {
     setup.finish(cx);
     check(&setup, cx);
     setup.session.update(cx, |s, cx| {
-        assert!(s.retry_history_import(CODEX, cx));
+        assert_eq!(recent::items(s, &RecentQuery::default())[0].action, None);
+        assert!(
+            !s.retry_history_import(CODEX, cx),
+            "it could only say so again"
+        );
     });
-    setup.finish(cx);
-    check(&setup, cx);
 }
 
 #[gpui::test]

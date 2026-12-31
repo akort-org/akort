@@ -1,7 +1,7 @@
 //! The in-memory host with import commits a test can hold or refuse.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,8 @@ struct Script {
 pub(super) struct Loss {
     /// The host did what was asked.
     pub(super) is_done: bool,
+    /// The host's own receipt comes after all, once `held` ends.
+    pub(super) is_only_late: bool,
     /// The connection breaks with it, until `Setup::reconnect`.
     pub(super) breaks_link: bool,
     /// The call ends only when the sender is used or dropped.
@@ -190,6 +192,13 @@ impl ScriptedClient {
                 return Ok(as_answer(refusal).expect("a receipt"));
             }
             if let Some(loss) = verdict.loss {
+                if loss.is_only_late {
+                    let answer = ask(inner.as_ref(), request).await;
+                    if let Some(held) = loss.held {
+                        held.await.ok();
+                    }
+                    return answer;
+                }
                 if loss.is_done {
                     ask(inner.as_ref(), request).await?;
                 }
@@ -436,6 +445,26 @@ impl Setup {
         self.until(cx, |s| s.snapshot.activity.rows.contains_key(&id));
     }
 
+    /// How often the host has copied each item, over all imports.
+    pub(super) fn copies(&self) -> BTreeMap<String, usize> {
+        let ids: Vec<String> = self
+            .store
+            .snapshot()
+            .import_manifests
+            .keys()
+            .cloned()
+            .collect();
+        let mut copies = BTreeMap::new();
+        for id in ids {
+            for item in self.read_import(&id) {
+                if item.disposition == Some(v1::ImportItemDisposition::Imported as i32) {
+                    *copies.entry(item.source_path).or_default() += 1;
+                }
+            }
+        }
+        copies
+    }
+
     /// Commits the host really made.
     pub(super) fn commits_made(&self) -> u64 {
         self.controls.dispatch_count("commit_import")
@@ -487,10 +516,13 @@ impl Setup {
 
     /// Stages a manifest behind the session's back; no `ids` means every item.
     pub(super) fn stage_on_host(&self, id: &str, ids: Vec<String>) {
-        let skip = v1::DuplicatePolicy::Skip;
+        self.stage_with(id, v1::DuplicatePolicy::Skip, ids);
+    }
+
+    pub(super) fn stage_with(&self, id: &str, policy: v1::DuplicatePolicy, ids: Vec<String>) {
         let stage = self
             .store
-            .stage_import_selected(self.manifest_ref(id), skip, ids);
+            .stage_import_selected(self.manifest_ref(id), policy, ids);
         self.rt.block_on(stage).expect("the host answers");
         self.read_import(id);
     }

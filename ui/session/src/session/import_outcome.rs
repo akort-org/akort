@@ -1,17 +1,22 @@
 //! What proves the outcome of a command about an import, and what follows. Every path that sends or looks up one goes through here.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use akort_client::{ActivityFeed, AkortStore, ClientError, PagedList, Rpc, StoreSnapshot};
-use gpui::{BackgroundExecutor, Context, FutureExt as _};
+use gpui::{BackgroundExecutor, FutureExt as _};
 use parking_lot::Mutex;
 
-use super::failures::inline_text;
 use super::receipts::BACKGROUND_RPC_TIMEOUT;
-use super::{DesktopSession, DeviceLogEntry, ReceiptOutcome, classify_receipt};
 use crate::v1;
+
+mod proofs;
+mod sent;
+
+pub(super) use proofs::CommitProofs;
+pub(super) use sent::{Earlier, Origin, SentCommits};
 
 /// A commit copies at most 250 threads of 8 MB, which takes this long only below about 1 MB/s.
 pub(super) const COMMAND_LIMIT: Duration = Duration::from_secs(30 * 60);
@@ -24,11 +29,16 @@ fn lost(reason: String) -> ClientError {
 
 /// Whether the host's journal tells that it committed this manifest.
 pub(super) fn is_commit_recorded(journal: &ActivityFeed, manifest_id: &str) -> bool {
+    recorded_commits(journal).any(|id| id == manifest_id)
+}
+
+fn recorded_commits(journal: &ActivityFeed) -> impl Iterator<Item = &str> {
     let committed = Some(v1::ActivityKind::ImportCommitted as i32);
-    journal.rows.values().any(|row| {
-        let subject = row.subject.as_ref();
-        row.kind == committed && subject.is_some_and(|subject| subject.id == manifest_id)
-    })
+    let rows = journal
+        .rows
+        .values()
+        .filter(move |row| row.kind == committed);
+    rows.filter_map(|row| Some(row.subject.as_ref()?.id.as_str()))
 }
 
 /// Tells once for each new journal; holding the last one keeps its address from being reused.
@@ -75,6 +85,83 @@ pub(super) fn commit_state(manifest: Option<&v1::ImportManifest>, is_proven: boo
     }
 }
 
+/// How a command ended, as far as anybody can tell.
+#[derive(Debug, Clone)]
+pub(super) enum Settled {
+    /// The host's own receipt, whatever it says.
+    Answered(Box<v1::Receipt>),
+    /// No receipt says so, but the journal or the manifest itself shows that it is done.
+    Proven,
+}
+
+impl Settled {
+    pub(super) fn is_done(&self) -> bool {
+        match self {
+            Self::Answered(receipt) => receipt.phase == Some(v1::ReceiptPhase::Completed as i32),
+            Self::Proven => true,
+        }
+    }
+
+    fn is_accepted(&self) -> bool {
+        matches!(self, Self::Answered(receipt) if receipt.phase == Some(v1::ReceiptPhase::Accepted as i32))
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum CommandError {
+    Call(ClientError),
+    /// Nothing was sent, because of an earlier commit from the same source.
+    Earlier(Earlier),
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Call(error) => error.fmt(f),
+            Self::Earlier(earlier) => earlier.fmt(f),
+        }
+    }
+}
+
+pub(super) type CommandEnd = Result<Settled, CommandError>;
+pub(super) type Command = Pin<Box<dyn Future<Output = CommandEnd> + Send>>;
+
+/// True when the outcome of a command is still unknown.
+pub(super) fn is_open(end: &CommandEnd) -> bool {
+    match end {
+        Ok(settled) => settled.is_accepted(),
+        Err(CommandError::Call(error)) => error.is_transport(),
+        Err(CommandError::Earlier(earlier)) => *earlier == Earlier::Open,
+    }
+}
+
+/// What a command wants its manifest to become.
+#[derive(Clone, Copy)]
+enum Goal {
+    Commit,
+    Cancel,
+}
+
+impl Goal {
+    fn is_reached(self, sent: &v1::Ref, found: Option<&v1::ImportManifest>) -> bool {
+        let state = commit_state(found, false);
+        let revision = found.and_then(|m| m.r#ref.as_ref()).map(|r| r.revision);
+        match self {
+            // The commit is the one step after the stage, so any other revision is not of this selection.
+            Self::Commit => {
+                state == CommitState::Committed && revision == Some(sent.revision.saturating_add(1))
+            }
+            Self::Cancel => match found.map(status_of) {
+                None => true,
+                Some(status) => matches!(
+                    status,
+                    Some(v1::ImportStatus::Cancelled | v1::ImportStatus::Removed)
+                ),
+            },
+        }
+    }
+}
+
 /// The manifests one listing showed; rows the store had before prove nothing.
 pub(super) struct Manifests {
     rows: HashMap<String, v1::ImportManifest>,
@@ -107,11 +194,16 @@ impl Manifests {
 pub(super) struct ImportHost {
     store: AkortStore,
     clock: BackgroundExecutor,
+    sent: SentCommits,
 }
 
 impl ImportHost {
-    pub(super) fn new(store: AkortStore, clock: BackgroundExecutor) -> Self {
-        Self { store, clock }
+    pub(super) fn new(store: AkortStore, clock: BackgroundExecutor, sent: SentCommits) -> Self {
+        Self { store, clock, sent }
+    }
+
+    pub(super) fn sent(&self) -> &SentCommits {
+        &self.sent
     }
 
     pub(super) fn snapshot(&self) -> Arc<StoreSnapshot> {
@@ -176,202 +268,107 @@ impl ImportHost {
         self.command(COMMAND_LIMIT, rpc).await
     }
 
-    pub(super) async fn cancel_import(
-        &self,
-        manifest_ref: v1::Ref,
-    ) -> Result<v1::Receipt, ClientError> {
-        self.command(COMMAND_LIMIT, self.store.cancel_import(manifest_ref))
-            .await
+    pub(super) fn cancel_import(&self, manifest_ref: v1::Ref) -> Command {
+        self.cancel_within(COMMAND_LIMIT, manifest_ref)
     }
 
-    /// Cancels what a failed import leaves behind; nothing depends on it, so it does not hold up the queue for long.
-    pub(super) async fn discard_leftover(
-        &self,
-        manifest_ref: v1::Ref,
-    ) -> Result<v1::Receipt, ClientError> {
-        self.command(
-            BACKGROUND_RPC_TIMEOUT,
-            self.store.cancel_import(manifest_ref),
-        )
-        .await
+    /// Cancels what a failed import leaves behind; it does not hold up the queue for long.
+    pub(super) fn discard(&self, manifest_ref: v1::Ref) -> Command {
+        self.cancel_within(BACKGROUND_RPC_TIMEOUT, manifest_ref)
     }
 
-    /// Commits a staged manifest. The receipt proves it, and so do the journal's row and the manifest itself, whichever comes first. The request is shown as pending when this returns.
-    pub(super) fn commit_import(&self, staged: v1::Ref) -> Rpc<v1::Receipt> {
-        let (host, rpc) = (self.clone(), self.store.commit_import(staged.clone()));
+    fn cancel_within(&self, limit: Duration, manifest_ref: v1::Ref) -> Command {
+        let (host, rpc) = (self.clone(), self.store.cancel_import(manifest_ref.clone()));
         Box::pin(async move {
-            let (id, seen) = (staged.id.clone(), Mutex::new(JournalWatch::default()));
-            let recorded = host.store.wait_for(move |snapshot| {
-                let journal = &snapshot.activity;
-                seen.lock().has_changed(journal) && is_commit_recorded(journal, &id)
-            });
-            let answer = tokio::select! {
-                biased;
-                answer = host.command(COMMAND_LIMIT, rpc) => answer,
-                Ok(_) = recorded => {
-                    tracing::info!(manifest_id = %staged.id, "the journal proves a commit without an answer");
-                    return Ok(completed(&staged));
-                }
-            };
-            if let Ok(receipt) = &answer
-                && matches!(
-                    classify_receipt(COMMIT_LABEL, receipt),
-                    ReceiptOutcome::Completed
-                )
-            {
-                return answer;
+            let answer = host.command(limit, rpc).await;
+            let end = host.judge(Goal::Cancel, &manifest_ref, answer).await;
+            if end.as_ref().is_ok_and(Settled::is_done) {
+                host.sent.note_cancelled(&manifest_ref.id);
             }
-            if is_commit_recorded(&host.snapshot().activity, &staged.id) {
-                return Ok(completed(&staged));
-            }
-            match answer {
-                Ok(receipt) if is_conflict(&receipt) => {
-                    host.explain_conflict(staged, receipt).await
-                }
-                answer => answer,
-            }
+            end
         })
     }
 
-    /// An earlier attempt whose answer was lost can be what a commit conflicts with.
-    async fn explain_conflict(
-        &self,
-        staged: v1::Ref,
-        refusal: v1::Receipt,
-    ) -> Result<v1::Receipt, ClientError> {
-        let listed = self.manifests().await?;
-        let found = listed.get(&staged.id)?;
-        let revision = found.and_then(|m| m.r#ref.as_ref()).map(|r| r.revision);
-        // The commit is the one step after the stage, so any other revision is not of this selection.
-        let is_next = revision == Some(staged.revision.saturating_add(1));
-        match commit_state(found, false) {
-            CommitState::Committed if is_next => Ok(completed(&staged)),
-            _ => Ok(refusal),
+    /// Commits a staged manifest, once every earlier commit from its source has an outcome. The receipt proves it, and so do the journal's row and the manifest itself, whichever comes first. The request is shown as pending when this returns.
+    pub(super) fn commit_import(&self, staged: v1::Ref, origin: Origin) -> Command {
+        let (host, rpc) = (self.clone(), self.store.commit_import(staged.clone()));
+        Box::pin(async move {
+            let id = staged.id.clone();
+            let turn = host
+                .sent
+                .begin(&staged, &origin)
+                .map_err(CommandError::Earlier)?;
+            let source = origin.source.as_ref();
+            let earlier = host.settle_earlier(source, Some(&id), &[&id]).await;
+            let held_back = match earlier {
+                Ok(earlier) if earlier.committed.is_empty() => None,
+                Ok(earlier) => {
+                    for known in &earlier.committed {
+                        host.sent.acknowledge(known);
+                    }
+                    Some(Earlier::Committed)
+                }
+                Err(earlier) => Some(earlier),
+            };
+            if let Some(earlier) = held_back {
+                turn.withdraw();
+                return Err(CommandError::Earlier(earlier));
+            }
+            let end = host.send_commit(&staged, rpc).await;
+            if end.as_ref().is_ok_and(Settled::is_done) {
+                host.sent.note_committed(&id);
+            } else if !is_open(&end) {
+                turn.withdraw();
+            }
+            end
+        })
+    }
+
+    async fn send_commit(&self, staged: &v1::Ref, rpc: Rpc<v1::Receipt>) -> CommandEnd {
+        let (id, seen) = (staged.id.clone(), Mutex::new(JournalWatch::default()));
+        let recorded = self.store.wait_for(move |snapshot| {
+            let journal = &snapshot.activity;
+            seen.lock().has_changed(journal) && is_commit_recorded(journal, &id)
+        });
+        let answer = tokio::select! {
+            biased;
+            answer = self.command(COMMAND_LIMIT, rpc) => answer,
+            Ok(_) = recorded => {
+                tracing::info!(manifest_id = %staged.id, "the journal proves a commit without an answer");
+                return Ok(Settled::Proven);
+            }
+        };
+        let end = self.judge(Goal::Commit, staged, answer).await;
+        let is_done = end.as_ref().is_ok_and(Settled::is_done);
+        if !is_done && is_commit_recorded(&self.snapshot().activity, &staged.id) {
+            return Ok(Settled::Proven);
         }
+        end
+    }
+
+    /// A conflict only says that the manifest has moved: an earlier attempt without an answer can have done just what this one asks for.
+    async fn judge(
+        &self,
+        goal: Goal,
+        sent: &v1::Ref,
+        answer: Result<v1::Receipt, ClientError>,
+    ) -> CommandEnd {
+        let receipt = answer.map_err(CommandError::Call)?;
+        if !is_conflict(&receipt) {
+            return Ok(Settled::Answered(Box::new(receipt)));
+        }
+        let listed = self.manifests().await.map_err(CommandError::Call)?;
+        let found = listed.get(&sent.id).map_err(CommandError::Call)?;
+        Ok(match goal.is_reached(sent, found) {
+            true => Settled::Proven,
+            false => Settled::Answered(Box::new(receipt)),
+        })
     }
 }
 
 fn is_conflict(receipt: &v1::Receipt) -> bool {
     let code = receipt.issue.as_ref().and_then(|issue| issue.code);
     code == Some(v1::IssueCode::RevisionConflict as i32)
-}
-
-/// The receipt of a commit that something else has proven.
-fn completed(staged: &v1::Ref) -> v1::Receipt {
-    let revision = staged.revision.saturating_add(1);
-    v1::Receipt {
-        phase: Some(v1::ReceiptPhase::Completed as i32),
-        revision,
-        result: Some(v1::Ref {
-            kind: "imports".to_owned(),
-            revision,
-            ..staged.clone()
-        }),
-        ..Default::default()
-    }
-}
-
-/// A single commit from the wizard that ended here without proof of success.
-struct OpenCommit {
-    manifest_ref: v1::Ref,
-    inline_error: Option<String>,
-}
-
-/// What this device still wants to learn from the journal about commits.
-#[derive(Default)]
-pub(super) struct CommitProofs {
-    journal: JournalWatch,
-    open: Vec<OpenCommit>,
-}
-
-/// The manifest of a single commit that failed; a history import has Retry and stays until its source succeeds.
-fn failed_commit(entry: &DeviceLogEntry) -> Option<&str> {
-    let is_history = entry.action.is_some();
-    entry.manifest_id.as_deref().filter(|_| !is_history)
-}
-
-impl DesktopSession {
-    pub(super) fn import_host(&self, cx: &Context<Self>) -> ImportHost {
-        ImportHost::new(self.store.clone(), cx.background_executor().clone())
-    }
-
-    /// Runs with every applied snapshot; does nothing while the journal is the same.
-    pub(super) fn follow_import_journal(&mut self, cx: &mut Context<Self>) {
-        if self
-            .commit_proofs
-            .journal
-            .has_changed(&self.snapshot.activity)
-        {
-            self.settle_recorded_commits(cx);
-            self.finish_open_imports(cx);
-        }
-    }
-
-    /// Keeps a wizard commit without proof of success in mind; `told` is the inline error that says so.
-    pub(super) fn note_open_commit(
-        &mut self,
-        manifest_ref: v1::Ref,
-        told: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let open = &mut self.commit_proofs.open;
-        open.retain(|known| known.manifest_ref.id != manifest_ref.id);
-        open.push(OpenCommit {
-            manifest_ref,
-            inline_error: told,
-        });
-        // The row can be there before the failure.
-        self.settle_recorded_commits(cx);
-    }
-
-    fn settle_recorded_commits(&mut self, cx: &mut Context<Self>) {
-        let journal = &self.snapshot.activity;
-        let failed = self.commit_proofs.open.iter().map(|f| &f.manifest_ref);
-        let proven: Vec<v1::Ref> = failed
-            .filter(|manifest| is_commit_recorded(journal, &manifest.id))
-            .cloned()
-            .collect();
-        for manifest_ref in proven {
-            self.finish_commit(manifest_ref, cx);
-        }
-    }
-
-    /// What follows a completed wizard commit, whatever proved it.
-    pub(super) fn finish_commit(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
-        let id = manifest_ref.id.as_str();
-        let open = &mut self.commit_proofs.open;
-        let known = open.iter().position(|known| known.manifest_ref.id == id);
-        let told = known.and_then(|at| open.remove(at).inline_error);
-        self.retract_failures(|entry| failed_commit(entry) == Some(id), told, cx);
-        self.read_back_import(COMMIT_LABEL, Some(manifest_ref), cx);
-    }
-
-    /// Removes log entries with their toasts, and the inline error if it is one of theirs or `told`.
-    pub(super) fn retract_failures(
-        &mut self,
-        is_settled: impl Fn(&DeviceLogEntry) -> bool,
-        told: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let text = |entry: &DeviceLogEntry| inline_text(&entry.title, entry.detail.as_deref());
-        let shown = self.last_error.clone();
-        let settled = self.center.log.iter().filter(|entry| is_settled(entry));
-        let is_own =
-            shown.is_some() && (told == shown || settled.map(text).any(|t| Some(t) == shown));
-        self.remove_log_entries(&is_settled, cx);
-        let mut open = self.commit_proofs.open.iter();
-        // Another failure can have the same words.
-        let is_shared = open.any(|failed| failed.inline_error == shown)
-            || self
-                .center
-                .log
-                .iter()
-                .any(|entry| Some(text(entry)) == shown);
-        if is_own && !is_shared {
-            self.last_error = None;
-            cx.notify();
-        }
-    }
 }
 
 #[cfg(test)]

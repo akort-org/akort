@@ -128,11 +128,13 @@ impl HistoryImportSource {
         })
     }
 
+    /// Not when its manifest is gone for good, because a retry could only say so again.
     pub fn can_retry(&self) -> bool {
-        matches!(
+        let has_stopped = matches!(
             self.phase,
             HistoryImportPhase::Failed | HistoryImportPhase::Cancelled
-        )
+        );
+        has_stopped && !self.progress.is_over
     }
 
     /// Only while it waits: a running commit cannot be aborted.
@@ -362,7 +364,10 @@ pub(super) struct AcceptedHistory {
 }
 
 /// Which items an op asks for, by source path, as far as the snapshot tells.
-fn wanted_paths(op: &WorkspaceImportOp, items: &[&v1::ImportItem]) -> Option<BTreeSet<String>> {
+pub(super) fn wanted_paths(
+    op: &WorkspaceImportOp,
+    items: &[&v1::ImportItem],
+) -> Option<BTreeSet<String>> {
     let skipped = Some(v1::ImportItemDisposition::Skipped as i32);
     let path = |item: &&v1::ImportItem| item.source_path.clone();
     let paths = match op {
@@ -524,7 +529,14 @@ impl DesktopSession {
         if runner.live.is_none() && ended_run == Some(runner.seq) {
             earlier = std::mem::take(&mut self.history_import);
         }
+        let named: BTreeSet<String> = ops.iter().map(|op| op.id.clone()).collect();
         for accepted in ops {
+            // Its original is imported in this plan too, and that import settles it.
+            let original = self.commit_proofs.sent.original_of(&accepted.id);
+            if !accepted.op.is_cleanup() && original.is_some_and(|id| named.contains(&id)) {
+                tracing::info!(manifest_id = %accepted.id, "left a replacement to the import of its original");
+                continue;
+            }
             let Some(accepted) = self.settle_with_known(accepted, cx) else {
                 continue;
             };
@@ -542,7 +554,7 @@ impl DesktopSession {
                     .chain(earlier.sources.iter());
                 // Asking again for the same goes on from where that import stopped, like a retry.
                 if let Some(known) = ended.find(|known| known.id == source.id)
-                    && !known.progress.is_removed
+                    && !known.progress.is_over
                     && asks_same(&known.op, &source.op, &self.import_items(&source.id))
                 {
                     source.instance = known.instance;

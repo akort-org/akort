@@ -111,6 +111,12 @@ pub fn history_import_status_copy(history: &HistoryImportState) -> Option<String
     }
 }
 
+/// The failed history imports a retry can help.
+pub fn retryable_history(history: &HistoryImportState) -> Vec<String> {
+    let failed = history.failures().filter(|source| source.can_retry());
+    failed.map(|source| source.id.clone()).collect()
+}
+
 pub fn history_failure_messages(history: &HistoryImportState) -> Vec<(String, String)> {
     history
         .failures()
@@ -163,6 +169,7 @@ pub fn build_workspace_import_plan(
             let Some(manifest) = session.import_manifest(&binding.manifest_id) else {
                 continue;
             };
+            let manifest = &*session.proven_manifest(manifest);
             let Some(m_ref) = manifest.r#ref.clone() else {
                 continue;
             };
@@ -199,6 +206,7 @@ pub fn build_workspace_import_plan(
         let Some(manifest) = session.import_manifest(manifest_id) else {
             continue;
         };
+        let manifest = &*session.proven_manifest(manifest);
         let label = manifest_label(manifest, manifest_id);
         match manifest
             .status

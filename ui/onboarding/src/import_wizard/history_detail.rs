@@ -299,6 +299,7 @@ pub(super) fn render_manifest_detail(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let manifest = &*session.proven_manifest(manifest);
     let manifest_ref = manifest.r#ref.clone().unwrap_or_default();
     let manifest_id = manifest_ref.id.clone();
     let items = session.import_items(&manifest_id);

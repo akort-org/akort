@@ -7,7 +7,7 @@ use gpui::{
 
 use crate::import_wizard::{
     WorkspacePickerSummary, drive_discovery, history_failure_messages, history_import_status_copy,
-    opening_workspaces_copy, workspace_picker_summary,
+    opening_workspaces_copy, retryable_history, workspace_picker_summary,
 };
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
@@ -255,8 +255,7 @@ pub(super) fn render_step_start(
     let ws_summary = workspace_picker_summary(session, cx);
     let workspaces_value = workspaces_summary_value(session, &ws_summary);
     let history_failures = history_failure_messages(&session.history_import);
-    let history_failed_ids: Vec<String> =
-        history_failures.iter().map(|(id, _)| id.clone()).collect();
+    let history_failed_ids = retryable_history(&session.history_import);
     let history_active = session.history_import.is_active();
 
     let any_failed = accounts.has_failed()

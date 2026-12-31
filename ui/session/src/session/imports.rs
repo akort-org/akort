@@ -3,7 +3,9 @@
 use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
-use super::import_outcome::COMMIT_LABEL;
+use super::import_outcome::{
+    COMMIT_LABEL, Command as ImportCommand, CommandError, Origin, Settled,
+};
 use super::receipts::BackgroundCall;
 use super::{DesktopSession, Failure, ReceiptOutcome, classify_receipt, sorted_import_manifests};
 use crate::v1;
@@ -273,7 +275,15 @@ impl DesktopSession {
                 s.report_failure(Failure::read(error), cx);
             }
         }
-        self.refresh_imports_then(cx, tell);
+        self.refresh_imports_then(cx, move |s, listed, cx| {
+            if matches!(listed, Ok(false)) {
+                tracing::warn!(
+                    label,
+                    "the list of imports ended early, so some may show an old state"
+                );
+            }
+            tell(s, listed, cx);
+        });
         if let Some(manifest_ref) = manifest_ref {
             self.refresh_import_items_then(manifest_ref, cx, tell);
         }
@@ -316,19 +326,23 @@ impl DesktopSession {
     }
 
     pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
-        let rpc = self.import_host(cx).commit_import(manifest_ref.clone());
+        let source = self.import_manifest(&manifest_ref.id);
+        let origin = Origin {
+            source: source.and_then(|manifest| manifest.source_ref.clone()),
+            replaces: self.commit_proofs.sent.original_of(&manifest_ref.id),
+        };
+        let command = self
+            .import_host(cx)
+            .commit_import(manifest_ref.clone(), origin);
         let id = manifest_ref.id.clone();
         let make_failure = |message| Failure::action(message, None).with_manifest(id);
-        self.run_receipt_with_result(COMMIT_LABEL, rpc, make_failure, cx, move |s, result, cx| {
-            match result {
-                Ok(receipt)
-                    if matches!(
-                        classify_receipt(COMMIT_LABEL, &receipt),
-                        ReceiptOutcome::Completed
-                    ) =>
-                {
-                    s.finish_commit(manifest_ref, cx);
-                }
+        self.run_import_command(
+            COMMIT_LABEL,
+            command,
+            make_failure,
+            cx,
+            move |s, end, cx| match end {
+                Ok(settled) if settled.is_done() => s.finish_commit(manifest_ref, cx),
                 Ok(_) => {
                     s.read_back_import(COMMIT_LABEL, Some(manifest_ref.clone()), cx);
                     s.note_open_commit(manifest_ref, None, cx);
@@ -337,13 +351,60 @@ impl DesktopSession {
                     let told = s.last_error.clone();
                     s.note_open_commit(manifest_ref, told, cx);
                 }
+            },
+        );
+    }
+
+    pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let label = "cancel import";
+        let command = self.import_host(cx).cancel_import(manifest_ref.clone());
+        let make_failure = |message| Failure::action(message, None);
+        self.run_import_command(label, command, make_failure, cx, move |s, end, cx| {
+            if end.is_ok() {
+                s.read_back_import(label, Some(manifest_ref), cx);
             }
         });
     }
 
-    pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
-        let rpc = self.store.cancel_import(manifest_ref.clone());
-        self.run_import_receipt("cancel import", Some(manifest_ref), rpc, cx);
+    /// Runs a command whose outcome can be proven without a receipt; only a receipt of the host is treated as one.
+    fn run_import_command(
+        &mut self,
+        label: &'static str,
+        command: ImportCommand,
+        make_failure: impl FnOnce(String) -> Failure + 'static,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Settled, String>, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.rt.spawn(command);
+        cx.spawn(async move |this, cx| {
+            let ended = handle.await;
+            this.update(cx, |s, cx| {
+                let answer = match ended {
+                    Ok(Ok(Settled::Proven)) => {
+                        on_done(s, Ok(Settled::Proven), cx);
+                        return;
+                    }
+                    Ok(Err(CommandError::Earlier(earlier))) => {
+                        let message = format!("{label}: {earlier}");
+                        s.report_failure(make_failure(message.clone()), cx);
+                        on_done(s, Err(message), cx);
+                        return;
+                    }
+                    Ok(Ok(Settled::Answered(receipt))) => Ok(Ok(*receipt)),
+                    Ok(Err(CommandError::Call(error))) => Ok(Err(error)),
+                    Err(join) => Err(join),
+                };
+                let end = s.settle_receipt_outcome(label, answer, make_failure, cx);
+                on_done(
+                    s,
+                    end.map(|receipt| Settled::Answered(Box::new(receipt))),
+                    cx,
+                );
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn remove_import(
