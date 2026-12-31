@@ -111,7 +111,9 @@ impl<'a> RowContext<'a> {
             ),
             Body::Tool(tool) => rows::render_tool_item(tool, &time, bump),
             Body::Spawn(notice) => match self.surface {
-                RowSurface::Agent(_) => rows::render_spawn_item(session, notice, key, bump, cx),
+                RowSurface::Agent(_) => {
+                    rows::render_spawn_item(session, notice, key, bump, self.window_id, cx)
+                }
                 RowSurface::Coordinator(_) => return None,
             },
             Body::Approval(notice) => {

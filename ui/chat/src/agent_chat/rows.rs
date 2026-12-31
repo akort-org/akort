@@ -128,6 +128,7 @@ pub(crate) fn render_spawn_item(
     notice: &v1::SpawnNotice,
     item_key: &str,
     bump: f32,
+    _window_id: Option<WindowId>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let child_id = notice.child_agent_id.clone();
