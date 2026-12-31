@@ -1,8 +1,12 @@
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use akort_daemon_mission::remote;
+use akort_daemon_workspace::artifacts::canonical_sha256;
+use akort_daemon_workspace::artifacts::staged::{ClaimReport, settle_claims};
 use akort_design_host::DesignJobs;
 use akort_proto::v1;
 use tokio::sync::{Notify, watch};
@@ -18,6 +22,9 @@ use crate::design::preview::DesignPreviewer;
 use crate::error::DaemonError;
 use crate::storage::{self, OpenOptions, Store};
 use crate::{fixture, mesh};
+
+#[cfg(test)]
+mod tests;
 
 /// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
 fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
@@ -41,6 +48,29 @@ fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
         .try_fill_bytes(bytes.as_mut())
         .map_err(|error| DaemonError::Invalid(format!("os csprng failed: {error}")))?;
     Ok(Zeroizing::new(hex::encode(*bytes)))
+}
+
+/// Decides, by the committed rows, about blobs whose transaction ended unseen; nothing may stage before this.
+fn settle_artifact_claims(state_dir: &Path, store: &Store) {
+    let digests: OnceCell<HashSet<String>> = OnceCell::new();
+    let has_row = |digest: &str| {
+        let named = digests.get_or_init(|| {
+            let state = store.state.read();
+            let rows = state.tables.artifacts.values();
+            rows.filter_map(|row| canonical_sha256(&row.digest))
+                .collect()
+        });
+        named.contains(digest)
+    };
+    match settle_claims(state_dir, has_row) {
+        Ok(report) if report == ClaimReport::default() => {}
+        Ok(report) => tracing::info!(?report, "settled what an earlier run left of its blobs"),
+        Err(error) => tracing::warn!(
+            code = "artifact_claims_unsettled",
+            %error,
+            "could not settle the blob claims; the next start tries again"
+        ),
+    }
 }
 
 impl AkortDaemon {
@@ -138,6 +168,7 @@ impl AkortDaemon {
                 Ok(())
             },
         )?;
+        settle_artifact_claims(&state_dir, &store);
         if let Some(hook) = config.writer_failure_hook {
             store.on_writer_failure(hook);
         }

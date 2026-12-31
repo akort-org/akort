@@ -10,6 +10,11 @@ use sha2::{Digest, Sha256};
 use tokio_stream::Stream;
 use tonic::Status;
 
+use self::store_dir::open_store_dir;
+
+pub mod staged;
+mod store_dir;
+
 /// Maximum artifact payload size served by `FetchArtifact`.
 pub const MAX_FETCH_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -117,6 +122,13 @@ fn is_valid_sha256_hex(digest: &str) -> bool {
 /// Durably writes an immutable content-addressed `$STATE_DIR/artifacts/sha256/<hex>` blob and returns the
 /// lowercase SHA-256 `<hex>`. Symlinks, reparse points and non-directories in the store path are refused.
 pub fn write_artifact_blob(state_dir: &Path, bytes: &[u8]) -> std::io::Result<String> {
+    let hex = storable_digest(state_dir, bytes)?;
+    write_blob_to_store(state_dir, bytes, &hex)?;
+    Ok(hex)
+}
+
+/// The digest `bytes` are stored under, or why the store cannot take them.
+fn storable_digest(state_dir: &Path, bytes: &[u8]) -> std::io::Result<String> {
     if state_dir.as_os_str().is_empty() {
         return Err(std::io::Error::new(
             ErrorKind::NotFound,
@@ -129,9 +141,7 @@ pub fn write_artifact_blob(state_dir: &Path, bytes: &[u8]) -> std::io::Result<St
             TOO_LARGE_MESSAGE,
         ));
     }
-    let hex = hex::encode(Sha256::digest(bytes));
-    write_blob_to_store(state_dir, bytes, &hex)?;
-    Ok(hex)
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 /// Reads `$STATE_DIR/artifacts/sha256/<digest_hex>`, refusing symlinks, reparse points, non-regular
@@ -184,74 +194,25 @@ fn read_capped(file: std::fs::File, size: u64) -> Result<Vec<u8>, StoreBlobError
     Ok(bytes)
 }
 
-#[cfg(unix)]
 fn write_blob_to_store(state_dir: &Path, bytes: &[u8], hex: &str) -> std::io::Result<()> {
-    use std::io::Write;
-
-    use rustix::fs::{Mode, OFlags, fsync, mkdirat, openat, renameat, unlinkat};
-
-    let mut dir = open_root_nofollow_from(rustix::fs::CWD, state_dir)?;
-    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    for segment in ["artifacts", "sha256"] {
-        match mkdirat(&dir, segment, Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(err) => return Err(err.into()),
-        }
-        dir = openat(&dir, segment, dir_flags, Mode::empty()).map_err(|err| match err {
-            rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "artifact store symlink or non-directory refused",
-            ),
-            other => other.into(),
-        })?;
+    let store = open_store_dir(state_dir)?;
+    let temp = format!("{TEMP_PREFIX}{}-{}", std::process::id(), random_nonce()?);
+    store.write_new(&temp, bytes)?;
+    if let Err(error) = store.rename(&temp, hex) {
+        store.discard(&temp);
+        return Err(error);
     }
-    let temp = temp_blob_name()?;
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = openat(&dir, temp.as_str(), flags, Mode::from_raw_mode(0o600))?;
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::from(fd);
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        renameat(&dir, temp.as_str(), &dir, hex)?;
-        Ok(fsync(&dir)?)
-    })();
-    if written.is_err() {
-        let _ = unlinkat(&dir, temp.as_str(), rustix::fs::AtFlags::empty());
-    }
-    written
+    store.sync()
 }
 
-#[cfg(windows)]
-fn write_blob_to_store(state_dir: &Path, bytes: &[u8], hex: &str) -> std::io::Result<()> {
-    let (mut current, mut held_dirs) = win_fs::open_root_chain(state_dir)?;
-    let root_index = held_dirs.len() - 1;
-    for segment in ["artifacts", "sha256"] {
-        current = win_fs::ensure_pinned_child_dir(&mut held_dirs, root_index, &current, segment)?;
-    }
-    let temp = temp_blob_name()?;
-    Ok(win_fs::atomic_write_in_pinned_dir(
-        &held_dirs, root_index, &current, &temp, hex, bytes,
-    )?)
-}
+/// Starts the name of an unfinished blob of [`write_artifact_blob`].
+const TEMP_PREFIX: &str = ".tmp-";
 
-#[cfg(not(any(unix, windows)))]
-fn write_blob_to_store(_state_dir: &Path, _bytes: &[u8], _hex: &str) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        ErrorKind::Unsupported,
-        "disk-backed artifact writes require OS handle containment on this platform",
-    ))
-}
-
-#[cfg(any(unix, windows))]
-fn temp_blob_name() -> std::io::Result<String> {
+fn random_nonce() -> std::io::Result<String> {
     let mut nonce = [0u8; 16];
     rand::TryRngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
         .map_err(|err| std::io::Error::other(format!("os csprng failed: {err}")))?;
-    Ok(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        hex::encode(nonce)
-    ))
+    Ok(hex::encode(nonce))
 }
 
 /// Walks `store_root` component-by-component using `O_NOFOLLOW | O_DIRECTORY` without any
@@ -773,52 +734,97 @@ pub(crate) mod win_fs {
         final_name: &str,
         bytes: &[u8],
     ) -> Result<(), WinFsError> {
+        validate_single_segment(final_name)?;
+        write_new_in_pinned_dir(held_dirs, root_index, dir_path, temp_name, bytes)?;
+        let renamed = rename_in_pinned_dir(held_dirs, root_index, dir_path, temp_name, final_name);
+        if renamed.is_err() {
+            remove_unfinished(&verbatim_child(dir_path, temp_name.as_ref()));
+        }
+        renamed
+    }
+
+    fn remove_unfinished(path: &Path) {
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!(
+                code = "artifact_file_not_deleted",
+                path = %path.display(),
+                %error,
+                "could not delete an unfinished file"
+            );
+        }
+    }
+
+    /// Writes and syncs the new file `name` in the pinned `dir_path`; a file it could not finish is removed.
+    pub(crate) fn write_new_in_pinned_dir(
+        held_dirs: &[File],
+        root_index: usize,
+        dir_path: &Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(), WinFsError> {
         use std::io::Write;
         use std::os::windows::fs::OpenOptionsExt;
 
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
-        validate_single_segment(temp_name)?;
-        validate_single_segment(final_name)?;
-        let temp_path = verbatim_child(dir_path, temp_name.as_ref());
-        let final_path = verbatim_child(dir_path, final_name.as_ref());
+        validate_single_segment(name)?;
+        let path = verbatim_child(dir_path, name.as_ref());
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&temp_path)
+            .open(&path)
             .map_err(io)?;
-        let replaced = (|| -> Result<(), WinFsError> {
+        let written = (|| -> Result<(), WinFsError> {
             if is_reparse_point(&file)? {
                 return Err(WinFsError::Symlink);
             }
             verify_contained(held_dirs, root_index, &file)?;
             file.write_all(bytes).map_err(io)?;
-            file.sync_all().map_err(io)?;
-            match open_pinned(&final_path, FILE_READ_ATTRIBUTES) {
-                Ok(existing) => {
-                    if is_reparse_point(&existing)? {
-                        return Err(WinFsError::Symlink);
-                    }
-                    if !existing.metadata().map_err(io)?.is_file() {
-                        return Err(WinFsError::NotFile);
-                    }
-                    drop(existing);
-                }
-                Err(WinFsError::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-            drop(file);
-            crate::ipc::move_replace(&temp_path, &final_path).map_err(io)
+            file.sync_all().map_err(io)
         })();
-        if replaced.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
+        drop(file);
+        if written.is_err() {
+            remove_unfinished(&path);
         }
-        replaced
+        written
+    }
+
+    /// Replaces `final_name` with the file `temp_name` of the same pinned directory; neither may be a link.
+    pub(crate) fn rename_in_pinned_dir(
+        held_dirs: &[File],
+        root_index: usize,
+        dir_path: &Path,
+        temp_name: &str,
+        final_name: &str,
+    ) -> Result<(), WinFsError> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+        validate_single_segment(temp_name)?;
+        validate_single_segment(final_name)?;
+        let temp_path = verbatim_child(dir_path, temp_name.as_ref());
+        let final_path = verbatim_child(dir_path, final_name.as_ref());
+        let require_file = |file: &File| -> Result<(), WinFsError> {
+            if is_reparse_point(file)? {
+                return Err(WinFsError::Symlink);
+            }
+            if !file.metadata().map_err(io)?.is_file() {
+                return Err(WinFsError::NotFile);
+            }
+            Ok(())
+        };
+        let temp = open_pinned(&temp_path, FILE_READ_ATTRIBUTES)?;
+        require_file(&temp)?;
+        verify_contained(held_dirs, root_index, &temp)?;
+        match open_pinned(&final_path, FILE_READ_ATTRIBUTES) {
+            Ok(existing) => require_file(&existing)?,
+            Err(WinFsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        drop(temp);
+        crate::ipc::move_replace(&temp_path, &final_path).map_err(io)
     }
 }
 
