@@ -3,14 +3,15 @@
 use std::sync::Arc;
 
 use akort_client::{
-    ActivityFeed, ActivityMarks, InterestStatus, ProviderListing, RequestRows, StoreSnapshot,
-    ThreadSummaries, ThreadWindow, Transcripts,
+    InterestStatus, ProviderListing, RequestRows, StoreSnapshot, ThreadSummaries, ThreadWindow,
+    Transcripts,
 };
 
 use akort_ui_kit::shortcuts::DismissTarget;
+use akort_ui_session::command_center::recent::{self, RecentInputs};
 use akort_ui_session::command_center::{Pulse, pulse};
 use akort_ui_session::session::{
-    AgentTarget, CommandCenterView, DesktopSession, DeviceLogEntry, ManagementView, PanelTab,
+    AgentTarget, CommandCenterView, DesktopSession, ManagementView, PanelTab,
 };
 use akort_ui_work::tree::{ThreadFacts, thread_facts_below};
 
@@ -345,9 +346,8 @@ impl ChatKey {
 /// What the Command Center page reads beside the snapshot.
 #[derive(Clone, PartialEq)]
 struct CenterPageKey {
-    activity: SameArc<ActivityFeed>,
-    marks: SameArc<ActivityMarks>,
-    log: SameArc<Vec<DeviceLogEntry>>,
+    /// Also has the imports, which Ongoing lists.
+    recent: RecentInputs,
     view: CommandCenterView,
     project: Option<String>,
 }
@@ -356,9 +356,7 @@ impl CenterPageKey {
     fn of(session: &DesktopSession) -> Self {
         let center = &session.center;
         Self {
-            activity: SameArc(Arc::clone(&session.snapshot.activity)),
-            marks: SameArc(Arc::clone(&center.marks)),
-            log: SameArc(Arc::clone(&center.log)),
+            recent: recent::inputs(session),
             view: center.view,
             project: center.project.clone(),
         }

@@ -1,17 +1,13 @@
 //! Recent on the page: the column beside Overview, and the view of its own.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
 
-use akort_client::{ActivityFeed, ActivityMarks};
 use gpui::{
     AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement,
     ScrollStrategy, StatefulInteractiveElement, Styled, UniformListScrollHandle, div, px,
     uniform_list,
 };
 
-use crate::v1;
 use crate::views::command_center::arming::Armed;
 use crate::views::command_center::exposure::{ExposureFrame, ExposureReport};
 use crate::views::command_center::rows::{
@@ -19,13 +15,18 @@ use crate::views::command_center::rows::{
 };
 use akort_ui_kit::components;
 use akort_ui_kit::theme;
+use akort_ui_session::command_center::recent::RecentInputs;
 use akort_ui_session::command_center::{RecentFilter, RecentItem, RecentQuery, RecentView, recent};
-use akort_ui_session::session::{DesktopSession, DeviceLogEntry, RecentOnScreen, RecentSurface};
+use akort_ui_session::session::{DesktopSession, RecentOnScreen, RecentSurface};
 
 use super::exposure::Part;
 use super::pulse::now_unix_secs;
 use super::work::{action_callback, hoverable, is_hovered};
 use super::{col, row, state};
+
+#[cfg(test)]
+#[path = "recent_tests.rs"]
+mod tests;
 
 const ROW_GAP: f32 = 4.0;
 /// From the top of one event to the top of the next.
@@ -57,29 +58,19 @@ pub(super) struct RecentState {
 
 /// The last projection and everything it was made from.
 struct Latest {
-    activity: Arc<ActivityFeed>,
-    marks: Arc<ActivityMarks>,
-    log: Arc<Vec<DeviceLogEntry>>,
-    projects: Arc<BTreeMap<String, v1::Project>>,
+    inputs: RecentInputs,
     query: RecentQuery,
     view: Rc<RecentView>,
 }
 
 impl Latest {
     fn is_of(&self, session: &DesktopSession, query: &RecentQuery) -> bool {
-        Arc::ptr_eq(&self.activity, &session.snapshot.activity)
-            && Arc::ptr_eq(&self.marks, &session.center.marks)
-            && Arc::ptr_eq(&self.log, &session.center.log)
-            && Arc::ptr_eq(&self.projects, &session.snapshot.projects)
-            && self.query == *query
+        self.query == *query && self.inputs == recent::inputs(session)
     }
 
     fn of(session: &DesktopSession, query: RecentQuery) -> Self {
         Self {
-            activity: Arc::clone(&session.snapshot.activity),
-            marks: Arc::clone(&session.center.marks),
-            log: Arc::clone(&session.center.log),
-            projects: Arc::clone(&session.snapshot.projects),
+            inputs: recent::inputs(session),
             view: Rc::new(recent::view(session, &query)),
             query,
         }

@@ -11,10 +11,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use akort_client::{ActivityFeed, ActivityMarks};
+use akort_ui_session::command_center::ongoing::imports::{self, ImportInputs};
 use akort_ui_session::command_center::{
     Pulse, PulseCache, ongoing, page_needs_count, pulse_cached, tab_needs_count,
 };
-use akort_ui_session::session::{DesktopSession, DeviceLogEntry, HistoryImportSummary};
+use akort_ui_session::session::{DesktopSession, DeviceLogEntry};
 
 use crate::v1;
 
@@ -71,7 +72,7 @@ struct PageOngoingCache {
     missions: Arc<BTreeMap<String, v1::Mission>>,
     update_status: Option<Arc<v1::UpdateStatus>>,
     project: Option<String>,
-    imports: HistoryImportSummary,
+    imports: ImportInputs,
     value: usize,
 }
 
@@ -179,7 +180,7 @@ impl OpenRequests {
     }
 
     fn page_ongoing(&self, session: &DesktopSession) -> usize {
-        let imports = session.history_import.summary();
+        let imports = imports::inputs(session);
         let mut kept = self.page_ongoing.borrow_mut();
         if let Some(cached) = &*kept
             && Arc::ptr_eq(&cached.missions, &session.snapshot.missions)

@@ -1,22 +1,19 @@
 //! What the drawer shows, compared to decide whether it repaints, and the order of its lines.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
-
-use akort_client::{ActivityFeed, ActivityMarks};
 
 use super::super::rows::{
     DRAWER_MAX_EVENTS, DRAWER_MAX_JOBS, DRAWER_MAX_REQUESTS, DRAWER_MAX_THREADS,
 };
 use crate::v1;
+use akort_ui_session::command_center::recent::RecentInputs;
 use akort_ui_session::command_center::{
     EventKey, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentFilter, RecentQuery, RecentView,
     RequestPrimaryAction, SECTION_ORDER, Section, needs_items, ongoing, recent,
     safe_primary_action,
 };
-use akort_ui_session::session::{AnswerNotice, DesktopSession, DeviceLogEntry};
+use akort_ui_session::session::{AnswerNotice, DesktopSession};
 
 #[cfg(test)]
 mod tests;
@@ -118,22 +115,16 @@ pub(crate) fn drawer_query() -> RecentQuery {
     }
 }
 
-/// The last events shown and everything they were made from.
+/// The last events shown and what they were made from.
 struct LatestEvents {
-    activity: Arc<ActivityFeed>,
-    marks: Arc<ActivityMarks>,
-    log: Arc<Vec<DeviceLogEntry>>,
-    projects: Arc<BTreeMap<String, v1::Project>>,
+    inputs: RecentInputs,
     view: Rc<RecentView>,
     clearable: usize,
 }
 
 impl LatestEvents {
     fn is_of(&self, session: &DesktopSession) -> bool {
-        Arc::ptr_eq(&self.activity, &session.snapshot.activity)
-            && Arc::ptr_eq(&self.marks, &session.center.marks)
-            && Arc::ptr_eq(&self.log, &session.center.log)
-            && Arc::ptr_eq(&self.projects, &session.snapshot.projects)
+        self.inputs == recent::inputs(session)
     }
 
     fn of(session: &DesktopSession) -> Self {
@@ -142,10 +133,7 @@ impl LatestEvents {
         Self {
             clearable: rows.count() + session.center.log.len(),
             view: Rc::new(recent::view(session, &drawer_query())),
-            activity: Arc::clone(feed),
-            marks: Arc::clone(marks),
-            log: Arc::clone(&session.center.log),
-            projects: Arc::clone(&session.snapshot.projects),
+            inputs: recent::inputs(session),
         }
     }
 }
