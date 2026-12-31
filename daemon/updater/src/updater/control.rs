@@ -315,19 +315,24 @@ fn update_in_flight(
     sql: &Connection,
     state: &PersistedUpdateState,
 ) -> Result<bool, DaemonError> {
-    if state.phase == v1::UpdatePhase::Staging as i32 {
-        let attempt = read_stage_attempt(sql)?;
-        let rt = runtime_for(state_dir);
-        let inner = rt.inner.lock();
-        return Ok(attempt.is_none_or(|attempt| inner.is_live(&attempt)));
+    if is_install_pending(state) {
+        return Ok(true);
     }
-    Ok(is_install_pending(state))
+    if state.phase != v1::UpdatePhase::Staging as i32 {
+        return Ok(false);
+    }
+    let attempt = read_stage_attempt(sql)?;
+    let rt = runtime_for(state_dir);
+    let inner = rt.inner.lock();
+    Ok(attempt.is_none_or(|attempt| inner.is_live(&attempt)))
 }
 
-/// Whether an Install owns `phase`, from its commit until its outcome is saved.
+/// Whether an Install owns the state and its files, from its commit until its outcome is saved.
 fn is_install_pending(state: &PersistedUpdateState) -> bool {
     let phases = [v1::UpdatePhase::Applying, v1::UpdatePhase::Draining];
     phases.iter().any(|phase| *phase as i32 == state.phase)
+        || state.pending_desktop_handoff.is_some()
+        || state.pending_daemon_activation.is_some()
 }
 
 fn auto_check_allowed(

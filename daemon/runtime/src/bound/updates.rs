@@ -302,9 +302,9 @@ pub(crate) async fn admit_stage_update(
 
     // The saved state lets go of files before this download may replace them.
     let begun = {
-        let candidate = candidate.clone();
+        let (state_dir, candidate) = (state_dir.clone(), candidate.clone());
         daemon
-            .host(move |tx| begin_manual_stage(tx, &candidate, cancel_epoch))
+            .host(move |tx| begin_manual_stage(tx, &state_dir, &candidate, cancel_epoch))
             .await
     };
     let begun_revision = match begun {

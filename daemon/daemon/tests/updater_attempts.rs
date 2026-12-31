@@ -8,6 +8,8 @@ mod updater_host;
 mod cancel;
 #[path = "updater_attempts/files.rs"]
 mod files;
+#[path = "updater_attempts/install.rs"]
+mod install;
 #[path = "updater_attempts/left_behind.rs"]
 mod left_behind;
 #[path = "updater_attempts/slot.rs"]

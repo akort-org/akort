@@ -4,7 +4,9 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
 use super::attempt::arm_stage_attempt;
-use super::staged_files::{files_changed, let_go_of_replaced, settle_interrupted_stage};
+use super::staged_files::{
+    files_changed, let_go_of_replaced, refuse_during_install, settle_interrupted_stage,
+};
 use super::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, CancelledDownload, DESKTOP_HANDOFF_SCHEMA_VERSION,
     DesktopHandoffRecord, PendingDaemonActivation, PersistedProgress, PostCommitJob,
@@ -129,6 +131,10 @@ pub fn stage_update(
     admitted: AdmittedUpdateOp,
 ) -> Decision {
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    // First, because an Install committed during the download also moved the revision, which would hide the reason.
+    if let AdmittedUpdateOpKind::StageCompleted { state_dir, .. } = &admitted.0 {
+        refuse_during_install(state_dir, &state)?;
+    }
     // The download may have saved the state itself before this commit, which is no conflict with its own command.
     let seen_revision = match &admitted.0 {
         AdmittedUpdateOpKind::StageCompleted {

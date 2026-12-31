@@ -7,7 +7,8 @@ use akort_proto::v1::IssueCode;
 
 use super::{
     CandidateIdentity, PersistedCandidate, PersistedProgress, PersistedUpdateState, StageAttempt,
-    read_persisted_state, read_stage_attempt, runtime_for,
+    is_install_pending, read_persisted_state, read_stage_attempt, record_runtime_error,
+    runtime_for,
 };
 use crate::error::{DaemonError, Rejection, issue, not_found};
 use crate::storage::Tx;
@@ -82,8 +83,26 @@ fn files_match(state_dir: &Path, identity: &CandidateIdentity) -> Result<bool, D
 pub(super) fn files_changed(state_dir: &Path, revision: u64) -> Rejection {
     const REASON: &str =
         "the downloaded files of this update have changed; check for updates and try again";
-    super::record_runtime_error(state_dir, revision, REASON);
-    issue(IssueCode::GateBlocked).with_reason(REASON)
+    refuse_visibly(state_dir, revision, REASON)
+}
+
+/// Refuses a manual download while an Install is pending, whose files, phase and candidate it must leave alone.
+pub(super) fn refuse_during_install(
+    state_dir: &Path,
+    state: &PersistedUpdateState,
+) -> Result<(), Rejection> {
+    const REASON: &str =
+        "another update is being installed; try this download again once that has finished";
+    if is_install_pending(state) {
+        return Err(refuse_visibly(state_dir, state.revision, REASON));
+    }
+    Ok(())
+}
+
+/// Gives the reason to whoever sent the command, and to every reader of the status until the state changes.
+fn refuse_visibly(state_dir: &Path, revision: u64, reason: &str) -> Rejection {
+    record_runtime_error(state_dir, revision, reason);
+    issue(IssueCode::GateBlocked).with_reason(reason)
 }
 
 /// Settles a `Staging` that no task will end: `Staged` if the files are there, else `Available`; this is no failure.
@@ -173,14 +192,16 @@ pub(super) fn let_go_of_replaced(
     true
 }
 
-/// Lets a manual download that has the slot touch its files; returns the revision it leaves behind.
+/// Lets a manual download that has the slot touch its files, unless an Install is pending; returns the revision it leaves.
 #[doc(hidden)]
 pub fn begin_manual_stage(
     tx: &mut Tx,
+    state_dir: &Path,
     candidate: &PersistedCandidate,
     cancel_epoch: u64,
 ) -> Result<u64, Rejection> {
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
+    refuse_during_install(state_dir, &state)?;
     let identity = candidate.identity();
     if !is_still_wanted(&state, &identity, cancel_epoch) {
         return Err(not_found());

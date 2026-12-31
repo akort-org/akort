@@ -11,7 +11,7 @@ use super::updater_host::*;
 const VERSION: &str = "2.0.0";
 
 /// Another candidate of the same version and size: another digest, or only another source commit.
-fn others(a: &Release) -> [Release; 2] {
+pub fn others(a: &Release) -> [Release; 2] {
     let other_digest = Release::new("b", VERSION);
     assert_eq!(other_digest.payload.len(), a.payload.len());
     let other_source = Release {
@@ -23,7 +23,7 @@ fn others(a: &Release) -> [Release; 2] {
 }
 
 /// Holds the next admitted command after it verified its files; commands after `release_others` are not held.
-fn hold_verified(host: &mut Host) -> Arc<UpdaterGate> {
+pub fn hold_verified(host: &mut Host) -> Arc<UpdaterGate> {
     let gate = UpdaterGate::closed();
     host.set_overrides(UpdaterRuntimeOverrides {
         files_verified_gate: Some(Arc::clone(&gate)),
@@ -32,7 +32,7 @@ fn hold_verified(host: &mut Host) -> Arc<UpdaterGate> {
     gate
 }
 
-fn release_others(host: &mut Host) {
+pub fn release_others(host: &mut Host) {
     host.set_overrides(UpdaterRuntimeOverrides::default());
 }
 
