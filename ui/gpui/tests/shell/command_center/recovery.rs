@@ -128,7 +128,7 @@ fn a_late_click_on_the_last_batch_leaves_nothing_behind(cx: &mut TestAppContext)
     app.edit(|snapshot| remove(snapshot, &older));
     click_after_it_left(&mut app, &newer);
     assert_eq!(shown(&app), None);
-    assert_eq!(dismissed(&app), [newer.clone()], "the click was handled");
+    assert_eq!(dismissed(&app), std::slice::from_ref(&newer), "handled");
     assert!(app.read(|s| s.toasts.is_empty() && s.center.log.is_empty()));
     app.edit(|_| {});
     let seen = app.read(|s| s.center.seen_recoveries.clone());
