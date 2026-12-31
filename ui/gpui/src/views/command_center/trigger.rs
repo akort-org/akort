@@ -376,7 +376,7 @@ mod tests {
 
     fn job(label: &str) -> Option<Headline> {
         Some(Headline {
-            label: label.to_owned(),
+            label: label.to_owned().into(),
             animating: true,
         })
     }

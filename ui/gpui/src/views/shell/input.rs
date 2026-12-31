@@ -429,12 +429,14 @@ impl RootView {
                         Some(ManagementView::Onboarding(_))
                     );
                     if !onboarding {
-                        self.shell_ui.update(cx, |ui, cx| {
-                            if ui.close_menus() {
-                                cx.notify();
-                            }
-                        });
-                        self.session.update(cx, |s, cx| s.toggle_command_center(cx));
+                        if !event.is_held {
+                            self.shell_ui.update(cx, |ui, cx| {
+                                if ui.close_menus() {
+                                    cx.notify();
+                                }
+                            });
+                            self.session.update(cx, |s, cx| s.toggle_command_center(cx));
+                        }
                         cx.stop_propagation();
                     }
                 }

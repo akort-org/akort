@@ -1,5 +1,7 @@
 //! Pure Command Center projection types shared by trigger, drawer, page, and session.
 
+use gpui::SharedString;
+
 mod needs;
 pub mod ongoing;
 pub mod pulse;
@@ -135,7 +137,7 @@ pub enum Action {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Headline {
-    pub label: String,
+    pub label: SharedString,
     pub animating: bool,
 }
 

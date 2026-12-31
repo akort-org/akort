@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use akort_client::v1;
+use gpui::SharedString;
 use parking_lot::Mutex;
 
 use crate::command_center::{Action, Headline, Jump, OngoingItem, OngoingKey, Progress};
@@ -66,7 +67,7 @@ pub(super) fn active_update_headline(session: &DesktopSession) -> Option<Headlin
         | v1::UpdatePhase::Failed => return None,
     };
     Some(Headline {
-        label: label.to_owned(),
+        label: SharedString::new_static(label),
         animating: true,
     })
 }

@@ -128,7 +128,7 @@ fn pulse_counts_requests_recovery_failures_running_and_job(cx: &mut TestAppConte
         assert_eq!(
             fresh.job,
             Some(Headline {
-                label: "Downloading update".to_owned(),
+                label: "Downloading update".into(),
                 animating: true,
             })
         );

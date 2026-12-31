@@ -55,21 +55,32 @@ struct TabCountCache {
     value: usize,
 }
 
-struct PageCountsCache {
+struct PageNeedsCache {
     requests: Arc<Requests>,
     agents: Arc<BTreeMap<String, v1::Agent>>,
     missions: Arc<BTreeMap<String, v1::Mission>>,
     recovery_batches: Arc<BTreeMap<String, v1::RecoveryBatch>>,
     dismissed_recoveries: Arc<BTreeSet<String>>,
-    update_status: Option<Arc<v1::UpdateStatus>>,
-    activity: Arc<ActivityFeed>,
-    marks: Arc<ActivityMarks>,
-    log: Arc<Vec<DeviceLogEntry>>,
     settled: usize,
     capture_home_zero: bool,
     project: Option<String>,
+    value: usize,
+}
+
+struct PageOngoingCache {
+    missions: Arc<BTreeMap<String, v1::Mission>>,
+    update_status: Option<Arc<v1::UpdateStatus>>,
+    project: Option<String>,
     imports: HistoryImportSummary,
-    value: (usize, usize, usize),
+    value: usize,
+}
+
+struct PageRecentCache {
+    activity: Arc<ActivityFeed>,
+    marks: Arc<ActivityMarks>,
+    log: Arc<Vec<DeviceLogEntry>>,
+    project: Option<String>,
+    value: usize,
 }
 
 /// Cached header and sidebar counts, avoiding scans when snapshot Arcs did not change.
@@ -78,7 +89,9 @@ pub(crate) struct OpenRequests {
     all: ArcMemo<Requests, usize>,
     pulse: RefCell<PulseCache>,
     tab: RefCell<Option<TabCountCache>>,
-    page: RefCell<Option<PageCountsCache>>,
+    page_needs: RefCell<Option<PageNeedsCache>>,
+    page_ongoing: RefCell<Option<PageOngoingCache>>,
+    page_recent: RefCell<Option<PageRecentCache>>,
 }
 
 impl OpenRequests {
@@ -136,9 +149,16 @@ impl OpenRequests {
         session: &DesktopSession,
         pulse: &Pulse,
     ) -> (usize, usize, usize) {
+        (
+            self.page_needs(session),
+            self.page_ongoing(session),
+            self.page_recent(session, pulse),
+        )
+    }
+
+    fn page_needs(&self, session: &DesktopSession) -> usize {
         let settled = session.requests_settled_at_host();
-        let imports = session.history_import.summary();
-        let mut kept = self.page.borrow_mut();
+        let mut kept = self.page_needs.borrow_mut();
         if let Some(cached) = &*kept
             && Arc::ptr_eq(&cached.requests, &session.snapshot.requests)
             && Arc::ptr_eq(&cached.agents, &session.snapshot.agents)
@@ -148,35 +168,74 @@ impl OpenRequests {
                 &cached.dismissed_recoveries,
                 &session.snapshot.dismissed_recoveries,
             )
-            && opt_arc_ptr_eq(&cached.update_status, &session.snapshot.update_status)
-            && Arc::ptr_eq(&cached.activity, &session.snapshot.activity)
-            && Arc::ptr_eq(&cached.marks, &session.center.marks)
-            && Arc::ptr_eq(&cached.log, &session.center.log)
             && cached.settled == settled
             && cached.capture_home_zero == session.capture_home_zero
             && cached.project == session.center.project
-            && cached.imports == imports
         {
             return cached.value;
         }
-        let needs = page_needs_count(session);
-        let ongoing_count = ongoing::items(session, session.center.project.as_deref()).len();
-        let recent_unread = page_recent_unread(session, pulse);
-        let value = (needs, ongoing_count, recent_unread);
-        *kept = Some(PageCountsCache {
+        let value = page_needs_count(session);
+        *kept = Some(PageNeedsCache {
             requests: Arc::clone(&session.snapshot.requests),
             agents: Arc::clone(&session.snapshot.agents),
             missions: Arc::clone(&session.snapshot.missions),
             recovery_batches: Arc::clone(&session.snapshot.recovery_batches),
             dismissed_recoveries: Arc::clone(&session.snapshot.dismissed_recoveries),
-            update_status: session.snapshot.update_status.as_ref().map(Arc::clone),
-            activity: Arc::clone(&session.snapshot.activity),
-            marks: Arc::clone(&session.center.marks),
-            log: Arc::clone(&session.center.log),
             settled,
             capture_home_zero: session.capture_home_zero,
             project: session.center.project.clone(),
+            value,
+        });
+        value
+    }
+
+    fn page_ongoing(&self, session: &DesktopSession) -> usize {
+        let imports = session.history_import.summary();
+        let mut kept = self.page_ongoing.borrow_mut();
+        if let Some(cached) = &*kept
+            && Arc::ptr_eq(&cached.missions, &session.snapshot.missions)
+            && opt_arc_ptr_eq(&cached.update_status, &session.snapshot.update_status)
+            && cached.project == session.center.project
+            && cached.imports == imports
+        {
+            return cached.value;
+        }
+        let value = ongoing::items(session, session.center.project.as_deref()).len();
+        *kept = Some(PageOngoingCache {
+            missions: Arc::clone(&session.snapshot.missions),
+            update_status: session.snapshot.update_status.as_ref().map(Arc::clone),
+            project: session.center.project.clone(),
             imports,
+            value,
+        });
+        value
+    }
+
+    fn page_recent(&self, session: &DesktopSession, pulse: &Pulse) -> usize {
+        let project = session
+            .center
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let Some(project_id) = project else {
+            return pulse.unread_failures;
+        };
+        let mut kept = self.page_recent.borrow_mut();
+        if let Some(cached) = &*kept
+            && Arc::ptr_eq(&cached.activity, &session.snapshot.activity)
+            && Arc::ptr_eq(&cached.marks, &session.center.marks)
+            && Arc::ptr_eq(&cached.log, &session.center.log)
+            && cached.project.as_deref() == Some(project_id)
+        {
+            return cached.value;
+        }
+        let value = project_recent_unread(session, project_id);
+        *kept = Some(PageRecentCache {
+            activity: Arc::clone(&session.snapshot.activity),
+            marks: Arc::clone(&session.center.marks),
+            log: Arc::clone(&session.center.log),
+            project: Some(project_id.to_owned()),
             value,
         });
         value
@@ -191,16 +250,7 @@ fn opt_arc_ptr_eq<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     }
 }
 
-fn page_recent_unread(session: &DesktopSession, pulse: &Pulse) -> usize {
-    let Some(project_id) = session
-        .center
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-    else {
-        return pulse.unread_failures;
-    };
+fn project_recent_unread(session: &DesktopSession, project_id: &str) -> usize {
     let marks = &session.center.marks;
     session
         .snapshot
