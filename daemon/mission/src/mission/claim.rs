@@ -19,6 +19,7 @@ use crate::harness::session_store::{
     DispatchAuthorization, DispatchBlock, DispatchCheck, check_dispatch, revalidate_dispatch,
     turn_fence,
 };
+use crate::ledger::bump;
 use crate::restart_keys::release_attempt_in_tx;
 use crate::storage::{Tx, blob_payload};
 
@@ -223,10 +224,25 @@ fn fail_without_folder(
     completion::finish(tx, agent_id, AgentState::Failed, Some(reason.clone()))?;
     // A failback restarts the agent, which a failed one refuses; it stays for the next settlement.
     let failback = set_failback(tx, agent_id, false);
-    fail_restart(tx, intent.settlement(), reason, false)?;
+    let settlement = intent.settlement();
+    let queued = settlement.promoted_item_id.clone();
+    fail_restart(tx, settlement, reason, false)?;
     set_failback(tx, agent_id, failback);
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. }) {
+        release_item(tx, queued);
+    }
     close_unsettled_sends(tx, agent_id, "checkout_failed")?;
     Ok(IntentClaim::Stale)
+}
+
+/// A queued message that never reached the agent runs first once a new message brings the agent back.
+fn release_item(tx: &mut Tx, item_id: Option<String>) {
+    let item = item_id.and_then(|id| tx.get::<v1::QueueItem>(&id).cloned());
+    if let Some(mut item) = item.filter(|item| item.held && item.claim_id.is_none()) {
+        item.held = false;
+        bump(&mut item.r#ref);
+        tx.put(item);
+    }
 }
 
 /// Sets whether a failback is pending and answers whether one was.

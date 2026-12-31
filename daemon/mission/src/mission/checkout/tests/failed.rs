@@ -4,6 +4,7 @@ use akort_daemon_kernel::test_support::TempDir;
 
 use super::*;
 use crate::harness::session_store::DispatchBlock;
+use crate::mission::envelope::{ENVELOPE_PROMOTED_ITEM, with_envelope};
 use crate::mission::interrupted_turn::tests::{
     CHILD, LEAD, TURN, assert_failed_once, assert_goes_on, child_state, in_ledger, notices,
     put_family, restart_of, steer_of,
@@ -167,6 +168,36 @@ fn the_next_queued_message_is_not_started_by_the_failure() {
         assert!(item.claim_id.is_none() && !item.held);
         assert!(!tx.has_staged_outbox_for(("agents", CHILD), &[OUTBOX_KIND_SEND]));
         assert_eq!(stored(tx, CHILD).generation, 4);
+        Ok(())
+    });
+}
+
+/// Its first task, for example: "try again" would otherwise bring the child back without it.
+#[test]
+fn a_queued_message_that_never_started_goes_back_unheld() {
+    in_ledger(|tx| {
+        put_family(tx, "implementer", 1, true);
+        failed_checkout(tx, CHILD);
+        let key = intent(tx, CHILD, "send")?;
+        tx.put(v1::QueueItem {
+            r#ref: Some(tx.make_ref("queue", "task", 1)),
+            thread_id: format!("thread-{CHILD}"),
+            claim_id: Some(key.clone()),
+            ..Default::default()
+        });
+        let bytes = encode_intent(tx, CHILD, &send_to(CHILD))?;
+        let bytes = with_envelope(&bytes, ENVELOPE_PROMOTED_ITEM, &"task".to_owned())?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+                params![key, bytes],
+            )
+            .expect("promoted");
+        assert!(matches!(claim_intent(tx, &key, true)?, IntentClaim::Stale));
+        assert_failed_once(tx, ERROR, "promoted");
+        let item = tx.get::<v1::QueueItem>("task").expect("item");
+        assert!(item.claim_id.is_none() && !item.held);
+        assert!(!tx.has_staged_outbox_for(("agents", CHILD), &[OUTBOX_KIND_SEND]));
         Ok(())
     });
 }

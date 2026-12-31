@@ -189,6 +189,8 @@ fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let queues = match mode {
         Some(SendDeliveryMode::Queue) => true,
         Some(SendDeliveryMode::Auto) => is_blocked(tx, &agent, &agent_id)?,
+        // Nothing but a message starts a failed agent's queue again, so the queue must not refuse that message.
+        None => agent_state(&agent) == Some(AgentState::Failed) && has_waiting_items(tx, &agent_id),
         _ => false,
     };
     if queues {

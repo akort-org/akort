@@ -55,6 +55,20 @@ fn with_item(held: bool, claimed: bool, body: impl FnOnce(&mut Tx)) {
     .expect("seed");
 }
 
+/// Without this the message that brings the agent back is refused because of what already waits.
+#[test]
+fn a_plain_message_to_a_failed_agent_joins_its_queue() {
+    with_item(false, false, |tx| {
+        let mut agent = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+        agent.state = Some(AgentState::Failed as i32);
+        tx.put(agent);
+        plain_send(tx).expect("accepted");
+        assert_eq!(tx.rows::<v1::QueueItem>().len(), 2);
+        let agent = tx.get::<v1::Agent>(AGENT).expect("agent");
+        assert_ne!(agent_state(agent), Some(AgentState::Failed));
+    });
+}
+
 fn send_staged(tx: &Tx) -> bool {
     tx.has_staged_outbox_for(("agents", AGENT), &[OUTBOX_KIND_SEND])
 }
