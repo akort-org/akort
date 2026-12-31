@@ -56,6 +56,7 @@ mod prs;
 mod receipts;
 mod reply_notice;
 mod request_answers;
+mod resource_usage;
 mod route_handoffs;
 mod schedules;
 mod send;
@@ -130,6 +131,7 @@ pub use named_sign_in::{NamedSignIn, NamedSignInPhase, RefusedAt, turned_off};
 pub use pr_guides::GuideLoad;
 #[doc(hidden)]
 pub use request_answers::AnswerNotice;
+pub use resource_usage::{RESOURCE_USAGE_POLL_INTERVAL, ResourceUsageView};
 pub use schedules::SchedulesUi;
 pub use settings_nav::{SettingsAnchor, SettingsPage};
 pub use stop::{STOP_WAITS, StopRefused, StopTarget};
@@ -283,6 +285,7 @@ pub struct DesktopSession {
     pub route_picker_open: bool,
     pub context_menu: Option<ContextMenuState>,
     pub center: CommandCenter,
+    resource_usage: resource_usage::ResourceUsageState,
     pub tree_zoom: f32,
     pub tree_pan: (f32, f32),
     pub tree_camera_custom: bool,

@@ -9,6 +9,7 @@ use akort_proto::MAX_ICON_MONOGRAM_CHARS;
 
 use super::draft::{self, ProjectSettingsDraft, draft_for_session, mutate_draft};
 use super::folders;
+use super::memory;
 use akort_ui_kit::form::row;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme;
@@ -22,19 +23,23 @@ pub(super) enum InputSlot {
     FolderName = 3,
     FolderPath = 4,
     Name = 5,
+    MemoryMax = 6,
+    MemoryHigh = 7,
 }
 
-const INPUT_SLOTS: [InputSlot; 6] = [
+const INPUT_SLOTS: [InputSlot; 8] = [
     InputSlot::FaviconPath,
     InputSlot::Emoji,
     InputSlot::Monogram,
     InputSlot::FolderName,
     InputSlot::FolderPath,
     InputSlot::Name,
+    InputSlot::MemoryMax,
+    InputSlot::MemoryHigh,
 ];
 
 /// Field id, placeholder, and whether Enter submits, in slot order.
-const INPUT_SPECS: [(&str, &str, bool); 6] = [
+const INPUT_SPECS: [(&str, &str, bool); 8] = [
     ("project-settings-favicon-path", "public/favicon.svg", false),
     ("project-settings-emoji-input", "🚀", false),
     ("project-settings-monogram-input", "AK", false),
@@ -45,6 +50,8 @@ const INPUT_SPECS: [(&str, &str, bool); 6] = [
     ),
     ("project-settings-folder-path-input", "Folder path", true),
     ("project-settings-name-input", "Project name", false),
+    ("project-settings-memory-max-input", "No limit", false),
+    ("project-settings-memory-high-input", "Optional", false),
 ];
 
 fn page_input(slot: InputSlot, cx: &mut App) -> Entity<TextInput> {
@@ -99,6 +106,8 @@ fn text_of(draft: &ProjectSettingsDraft, slot: InputSlot) -> &str {
         InputSlot::FolderName => &draft.new_folder_name,
         InputSlot::FolderPath => &draft.new_folder_path,
         InputSlot::Name => &draft.name,
+        InputSlot::MemoryMax => &draft.memory_max,
+        InputSlot::MemoryHigh => &draft.memory_high,
     }
 }
 
@@ -118,14 +127,15 @@ pub(super) fn bind(session_id: EntityId, cx: &mut Context<DesktopSession>) {
         if draft::is_bound(session_id, slot, input_id, cx) {
             continue;
         }
-        let subscription = cx.subscribe(&input, move |_, input, event, cx| {
-            on_input(session_id, slot, &input, event, cx);
+        let subscription = cx.subscribe(&input, move |session, input, event, cx| {
+            on_input(session, session_id, slot, &input, event, cx);
         });
         draft::keep_subscription(session_id, slot, input_id, subscription, cx);
     }
 }
 
 fn on_input(
+    session: &DesktopSession,
     session_id: EntityId,
     slot: InputSlot,
     input: &Entity<TextInput>,
@@ -135,7 +145,10 @@ fn on_input(
     match event {
         TextInputEvent::Change(text) => {
             let current = draft_for_session(session_id, cx);
-            if current.saving {
+            let locked = current.saving
+                || (matches!(slot, InputSlot::MemoryMax | InputSlot::MemoryHigh)
+                    && memory::is_slot_disabled(session, &current, slot));
+            if locked {
                 input.update(cx, |i, cx| i.sync_external(text_of(&current, slot), cx));
                 return;
             }
@@ -154,6 +167,8 @@ fn on_input(
                     InputSlot::FolderName => d.new_folder_name = next,
                     InputSlot::FolderPath => d.new_folder_path = next,
                     InputSlot::Name => d.name = next,
+                    InputSlot::MemoryMax => d.memory_max = next,
+                    InputSlot::MemoryHigh => d.memory_high = next,
                 }
                 d.error = None;
                 d.folder_error = None;

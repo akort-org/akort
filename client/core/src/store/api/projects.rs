@@ -126,12 +126,42 @@ impl AkortStore {
         tracked_folders: Vec<v1::TrackedFolder>,
         expected_revision: Option<u64>,
     ) -> Rpc<v1::Receipt> {
+        self.update_project_with_memory_limits(
+            project_id,
+            name,
+            archived,
+            set_icon,
+            icon,
+            favicon_path,
+            set_tracked_folders,
+            tracked_folders,
+            None,
+            None,
+            expected_revision,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project_with_memory_limits(
+        &self,
+        project_id: &str,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+        memory_max_mib: Option<u32>,
+        memory_high_mib: Option<u32>,
+        expected_revision: Option<u64>,
+    ) -> Rpc<v1::Receipt> {
         let built = require_text("project_id", project_id).and_then(|()| {
             let meta = self.meta(
                 self.project_target(project_id),
                 expected_revision.unwrap_or(0),
             );
-            Command::update_project(
+            let cmd = Command::update_project(
                 meta,
                 name,
                 archived,
@@ -140,7 +170,12 @@ impl AkortStore {
                 favicon_path,
                 set_tracked_folders,
                 tracked_folders,
-            )
+            )?;
+            if memory_max_mib.is_some() || memory_high_mib.is_some() {
+                cmd.with_memory_limits(memory_max_mib, memory_high_mib)
+            } else {
+                Ok(cmd)
+            }
         });
         self.submit_built(built)
     }

@@ -9,6 +9,7 @@ use super::super::super::rows::{DRAWER_MAX_JOBS, DRAWER_MAX_REQUESTS, DRAWER_MAX
 use super::{Need, drawer_query, is_thread};
 use crate::v1;
 use akort_ui_session::command_center::ongoing::imports::{self, ImportInputs};
+use akort_ui_session::command_center::ongoing::MemoryLine;
 use akort_ui_session::command_center::recent::RecentInputs;
 use akort_ui_session::command_center::{
     NeedsScope, OngoingItem, RecentView, needs_items, ongoing, recent,
@@ -63,8 +64,10 @@ pub(super) struct OngoingInputs {
     missions: Rows<v1::Mission>,
     waves: Rows<v1::Wave>,
     agents: Rows<v1::Agent>,
+    projects: Rows<v1::Project>,
     update: Option<Arc<v1::UpdateStatus>>,
     imports: ImportInputs,
+    resource_usage_rev: u64,
 }
 
 impl OngoingInputs {
@@ -74,8 +77,10 @@ impl OngoingInputs {
             missions: Arc::clone(&snapshot.missions),
             waves: Arc::clone(&snapshot.waves),
             agents: Arc::clone(&snapshot.agents),
+            projects: Arc::clone(&snapshot.projects),
             update: snapshot.update_status.clone(),
             imports: imports::inputs(session),
+            resource_usage_rev: session.resource_usage_revision(),
         }
     }
 
@@ -90,7 +95,9 @@ impl OngoingInputs {
             && Arc::ptr_eq(&self.missions, &snapshot.missions)
             && Arc::ptr_eq(&self.waves, &snapshot.waves)
             && Arc::ptr_eq(&self.agents, &snapshot.agents)
+            && Arc::ptr_eq(&self.projects, &snapshot.projects)
             && self.imports == imports::inputs(session)
+            && self.resource_usage_rev == session.resource_usage_revision()
     }
 }
 
@@ -116,6 +123,7 @@ pub(crate) struct OngoingSection {
     /// Jobs, then threads, each cut to its own limit.
     pub(crate) items: Vec<OngoingItem>,
     pub(crate) total: usize,
+    pub(crate) memory_line: Option<MemoryLine>,
 }
 
 impl OngoingSection {
@@ -124,6 +132,7 @@ impl OngoingSection {
         Self {
             total: items.len(),
             items: cut_ongoing(items),
+            memory_line: ongoing::memory_line(session),
         }
     }
 }

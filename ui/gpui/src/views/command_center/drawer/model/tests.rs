@@ -79,6 +79,7 @@ fn sections_keep_their_order_and_name_what_they_leave_out() {
         ongoing: Rc::new(OngoingSection {
             items: vec![ongoing(OngoingKey::Update)],
             total: 1,
+            memory_line: None,
         }),
         recent: recent(2, 9, 3),
         ..Default::default()

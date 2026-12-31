@@ -25,6 +25,11 @@ const ARCHIVE: &str = "project-settings-archive-toggle";
 const FOLDER_PATH: &str = "project-settings-folder-path-input";
 const FOLDER_ADD: &str = "project-settings-folder-add";
 const FOLDER_ERROR: &str = "project-settings-folder-error";
+const MEMORY_MAX: &str = "project-settings-memory-max-input";
+const MEMORY_HIGH: &str = "project-settings-memory-high-input";
+const MEMORY_MAX_ERROR: &str = "project-settings-memory-max-error";
+const MEMORY_HIGH_ERROR: &str = "project-settings-memory-high-error";
+const MEMORY_UNAVAILABLE: &str = "project-settings-memory-unavailable";
 
 struct Page {
     rt: Arc<tokio::runtime::Runtime>,
@@ -74,7 +79,7 @@ impl Page {
             session,
             vcx,
         };
-        page.resize(1512.0, 1400.0);
+        page.resize(1512.0, 1800.0);
         page.pump_until("the project list", |page| {
             page.session
                 .read_with(&page.vcx, |s, _| s.snapshot.projects_hydrated)
@@ -458,6 +463,7 @@ fn deep_links_mark_their_section(cx: &mut TestAppContext) {
     for (section, inside) in [
         ("icon", "project-settings-mode-auto"),
         ("folders", FOLDER_ADD),
+        ("memory", MEMORY_MAX),
         ("archive", ARCHIVE),
     ] {
         page.act(|s, cx| {
@@ -487,7 +493,7 @@ fn a_project_that_is_gone_has_no_form(cx: &mut TestAppContext) {
 fn nothing_is_clipped_in_a_narrow_window(cx: &mut TestAppContext) {
     let mut page = Page::open(cx);
     page.click("project-settings-mode-monogram");
-    page.resize(620.0, 1600.0);
+    page.resize(620.0, 2200.0);
     let frame = page.bounds("project-settings-page");
     assert!(frame.right() <= px(620.0));
     for id in [
@@ -498,6 +504,8 @@ fn nothing_is_clipped_in_a_narrow_window(cx: &mut TestAppContext) {
         "project-settings-color-rose",
         FOLDER_PATH,
         FOLDER_ADD,
+        MEMORY_MAX,
+        MEMORY_HIGH,
         "project-settings-open-accounts",
         "project-settings-open-models",
         ARCHIVE,
@@ -510,4 +518,63 @@ fn nothing_is_clipped_in_a_narrow_window(cx: &mut TestAppContext) {
             "{id}: {bounds:?} in {frame:?}"
         );
     }
+}
+
+#[gpui::test]
+fn a_rename_and_memory_limit_are_one_save_and_can_be_cleared(cx: &mut TestAppContext) {
+    let mut page = Page::open(cx);
+    let revision = page.revision();
+    page.fill(NAME, "Harbor");
+    page.fill(MEMORY_MAX, "26.5");
+    page.fill(MEMORY_HIGH, "24");
+    page.save_ok();
+
+    assert_eq!(page.revision(), revision + 1);
+    assert_eq!(page.stored(PROJECT_ATLAS).name, "Harbor");
+    assert_eq!(page.settings().memory_max_mib, 26 * 1024 + 512);
+    assert_eq!(page.settings().memory_high_mib, 24 * 1024);
+
+    page.fill(MEMORY_MAX, "");
+    page.save_ok();
+    assert_eq!(page.revision(), revision + 2);
+    assert_eq!(page.settings().memory_max_mib, 0);
+    assert_eq!(page.settings().memory_high_mib, 0);
+    assert!(page.draft().memory_max.is_empty());
+    assert!(page.draft().memory_high.is_empty());
+}
+
+#[gpui::test]
+fn memory_validation_blocks_save_and_unsupported_host_disables_inputs(cx: &mut TestAppContext) {
+    let mut page = Page::open(cx);
+    let revision = page.revision();
+
+    page.fill(MEMORY_MAX, "0.5");
+    assert!(page.has(MEMORY_MAX_ERROR));
+    page.click(SAVE);
+    assert_eq!(page.revision(), revision);
+
+    page.fill(MEMORY_MAX, "20");
+    assert!(!page.has(MEMORY_MAX_ERROR));
+    page.fill(MEMORY_HIGH, "25");
+    assert!(page.has(MEMORY_HIGH_ERROR));
+    page.click(SAVE);
+    assert_eq!(page.revision(), revision);
+
+    page.click("project-settings-discard");
+    assert!(!page.draft().is_unsaved());
+
+    page.act(|s, cx| {
+        s.set_resource_usage_for_test(
+            Some(v1::GetResourceUsageResponse {
+                unavailable_reason: Some("cgroup v2 is required".to_owned()),
+                ..Default::default()
+            }),
+            None,
+            cx,
+        );
+    });
+    assert!(page.has(MEMORY_UNAVAILABLE));
+    page.fill(MEMORY_MAX, "16");
+    assert!(page.draft().memory_max.is_empty());
+    assert!(!page.draft().is_unsaved());
 }

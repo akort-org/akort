@@ -18,6 +18,7 @@ mod draft;
 pub mod folders;
 pub mod icon_picker;
 mod inputs;
+pub mod memory;
 mod patch;
 mod search_facts;
 
@@ -27,6 +28,7 @@ pub use draft::{
     pending_save_attempt_id, save_project_settings,
 };
 use inputs::{InputSlot, field};
+pub use memory::{format_mib_as_gb, memory_state_text, parse_limit_gb};
 pub use patch::{ProjectSettingsPatch, build_settings_patch, name_problem, validate_draft};
 pub(crate) use search_facts::project_facts;
 
@@ -161,17 +163,21 @@ pub(crate) fn render_project(
         .child(page_title(name.clone(), Some(subtitle.into()), None, bump).flex_1());
     let icon = icon_picker::render_icon(&draft, favicon_note, narrow, bump, cx);
     let folders = folders::render_folders(&draft, narrow, bump, cx);
+    let memory = memory::render_memory(session, &draft, narrow, bump, cx);
     let archive = render_archive(&draft, bump, cx);
     let stale = draft.stale_remote_notice.clone().map(|text| {
         notice(Tone::Warn, text, bump).debug_selector(|| "project-settings-stale-notice".to_owned())
     });
+    let blocked = shown_name_problem(&draft)
+        .map(str::to_owned)
+        .or_else(|| memory::shown_memory_problem(&draft));
     let save = save_bar(
         "project-settings",
         SaveState {
             dirty: draft.is_unsaved(),
             saving: draft.saving,
             error: draft.error.clone().map(Into::into),
-            blocked: shown_name_problem(&draft).map(Into::into),
+            blocked: blocked.map(Into::into),
         },
         discard_project_draft,
         save_project_settings,
@@ -185,6 +191,7 @@ pub(crate) fn render_project(
         .child(render_name(&draft, narrow, bump, cx))
         .child(anchor_target(session, &at("icon"), icon, cx))
         .child(anchor_target(session, &at("folders"), folders, cx))
+        .child(anchor_target(session, &at("memory"), memory, cx))
         .child(render_shared(&name, bump, cx))
         .child(anchor_target(session, &at("archive"), archive, cx))
         .children(stale)

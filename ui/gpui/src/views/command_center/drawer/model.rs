@@ -243,6 +243,7 @@ pub(crate) fn is_thread(item: &OngoingItem) -> bool {
 pub(crate) enum Line {
     Header(Section),
     Need(usize),
+    OngoingMemory,
     Ongoing(usize),
     Event(usize),
     /// So many rows of this section are not listed.
@@ -337,10 +338,13 @@ fn push_needs(model: &CenterModel, lines: &mut Vec<Line>) {
 }
 
 fn push_ongoing(model: &CenterModel, lines: &mut Vec<Line>) {
-    if model.ongoing.items.is_empty() {
+    if model.ongoing.items.is_empty() && model.ongoing.memory_line.is_none() {
         return;
     }
     lines.push(Line::Header(Section::Ongoing));
+    if model.ongoing.memory_line.is_some() {
+        lines.push(Line::OngoingMemory);
+    }
     lines.extend((0..model.ongoing.items.len()).map(Line::Ongoing));
     push_more(
         Section::Ongoing,

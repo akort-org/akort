@@ -13,7 +13,7 @@ use super::{
     AccountsBatch, COORDINATOR_TRANSCRIPT, CommandCenter, DesktopSession, DetailsSubView,
     HistoryImportState, LastError, OnboardingBatchState, PanelTab, PlanSubView, PrSubTab,
     SchedulesUi, SessionEvent, SettingsPage, Toasts, WindowSlot, chat_ux, default_workflow_stages,
-    history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides,
+    history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides, resource_usage,
 };
 use crate::composer::attachments::ComposerAttachmentsState;
 use crate::composer::citations::ComposerCitationsState;
@@ -217,6 +217,7 @@ impl DesktopSession {
             route_picker_open: false,
             context_menu: None,
             center: CommandCenter::default(),
+            resource_usage: resource_usage::ResourceUsageState::default(),
             tree_zoom: 1.0,
             tree_pan: (0.0, 0.0),
             tree_camera_custom: false,
@@ -257,8 +258,11 @@ impl DesktopSession {
             .detach();
         session.load_setup_choice(cx);
         session.take_restored_marks(cx);
-        cx.observe_self(|session, _| session.drop_left_reveal())
-            .detach();
+        cx.observe_self(|session, cx| {
+            session.drop_left_reveal();
+            session.sync_resource_usage_visibility(cx);
+        })
+        .detach();
         session
     }
 
@@ -331,6 +335,7 @@ impl DesktopSession {
         self.settle_resolved_answers(cx);
         self.reconcile_backend_queued_handoffs(cx);
         self.sync_update_status_on_snapshot(seen_connections, cx);
+        self.sync_resource_usage_on_snapshot(seen_connections, cx);
         self.follow_activity(cx);
         self.follow_import_journal(cx);
         self.restore_arrived_targets();

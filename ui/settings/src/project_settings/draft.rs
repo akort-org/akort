@@ -6,6 +6,7 @@ use gpui::{App, Context, EntityId, Global, Subscription};
 
 use super::icon_picker;
 use super::inputs::InputSlot;
+use super::memory;
 use super::patch::build_settings_patch;
 use crate::v1;
 use akort_ui_kit::project_icon::project_monogram;
@@ -28,6 +29,8 @@ struct ProjectSettingsBaseline {
     favicon_path: String,
     archived: bool,
     tracked_folders: Vec<v1::TrackedFolder>,
+    memory_max_mib: u32,
+    memory_high_mib: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -46,11 +49,15 @@ pub struct ProjectSettingsDraft {
     pub new_folder_name: String,
     pub new_folder_path: String,
     pub archived: bool,
+    pub memory_max: String,
+    pub memory_high: String,
     pub name_dirty: bool,
     pub icon_dirty: bool,
     pub favicon_path_dirty: bool,
     pub archived_dirty: bool,
     pub folders_dirty: bool,
+    pub memory_max_dirty: bool,
+    pub memory_high_dirty: bool,
     pub saving: bool,
     pub stale_remote_notice: Option<String>,
     pub error: Option<String>,
@@ -66,11 +73,26 @@ impl ProjectSettingsDraft {
         self.favicon_path_dirty = self.favicon_path.trim() != self.baseline.favicon_path.trim();
         self.archived_dirty = self.archived != self.baseline.archived;
         self.folders_dirty = self.tracked_folders != self.baseline.tracked_folders;
+        self.memory_max_dirty =
+            memory::parse_limit_gb(&self.memory_max) != Ok(self.baseline.memory_max_mib);
+        self.memory_high_dirty = if self.memory_max.trim().is_empty() {
+            false
+        } else {
+            memory::parse_limit_gb(&self.memory_high) != Ok(self.baseline.memory_high_mib)
+        };
     }
 
     /// What the host stores, whatever the draft says.
     pub(super) fn stored_archived(&self) -> bool {
         self.baseline.archived
+    }
+
+    pub(super) fn stored_memory_max_mib(&self) -> u32 {
+        self.baseline.memory_max_mib
+    }
+
+    pub(super) fn stored_memory_high_mib(&self) -> u32 {
+        self.baseline.memory_high_mib
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -79,6 +101,8 @@ impl ProjectSettingsDraft {
             || self.favicon_path_dirty
             || self.archived_dirty
             || self.folders_dirty
+            || self.memory_max_dirty
+            || self.memory_high_dirty
     }
 
     /// Also true for a folder that is typed but not added yet.
@@ -136,6 +160,8 @@ pub(super) fn hydrate_draft(
         .map(|s| s.tracked_folders.clone())
         .unwrap_or_default();
     let archived = settings.is_some_and(|s| s.archived);
+    let memory_max_mib = settings.map_or(0, |s| s.memory_max_mib);
+    let memory_high_mib = settings.map_or(0, |s| s.memory_high_mib);
     *draft = ProjectSettingsDraft {
         project_id: project_id.to_owned(),
         base_revision: revision,
@@ -147,6 +173,8 @@ pub(super) fn hydrate_draft(
         favicon_path: favicon_path.clone(),
         tracked_folders: tracked_folders.clone(),
         archived,
+        memory_max: memory::format_mib_as_gb(memory_max_mib),
+        memory_high: memory::format_mib_as_gb(memory_high_mib),
         ..Default::default()
     };
     match settings
@@ -176,6 +204,8 @@ pub(super) fn hydrate_draft(
         favicon_path,
         archived,
         tracked_folders,
+        memory_max_mib,
+        memory_high_mib,
     };
     draft.sync_dirty_flags();
 }
@@ -207,6 +237,8 @@ pub(super) fn load(session: &DesktopSession, project_id: &str, cx: &mut App) {
             favicon_path: saved.favicon_path,
             archived: saved.archived,
             tracked_folders: saved.tracked_folders,
+            memory_max_mib: saved.memory_max_mib,
+            memory_high_mib: saved.memory_high_mib,
             ..Default::default()
         };
         hydrate_draft(
@@ -400,12 +432,29 @@ fn apply_save_receipt(
             }
             draft.error = None;
             draft.stale_remote_notice = None;
+            let next_max_mib = if draft.memory_max_dirty {
+                memory::parse_limit_gb(&draft.memory_max).unwrap_or(draft.baseline.memory_max_mib)
+            } else {
+                draft.baseline.memory_max_mib
+            };
+            let next_high_mib = if next_max_mib == 0 {
+                0
+            } else if draft.memory_high_dirty {
+                memory::parse_limit_gb(&draft.memory_high).unwrap_or(draft.baseline.memory_high_mib)
+            } else {
+                draft.baseline.memory_high_mib
+            };
+            if next_max_mib == 0 {
+                draft.memory_high.clear();
+            }
             draft.baseline = ProjectSettingsBaseline {
                 name: draft.name.clone(),
                 icon: icon_picker::draft_icon(draft, None),
                 favicon_path: draft.favicon_path.clone(),
                 archived: draft.archived,
                 tracked_folders: draft.tracked_folders.clone(),
+                memory_max_mib: next_max_mib,
+                memory_high_mib: next_high_mib,
             };
             draft.sync_dirty_flags();
         }
@@ -453,7 +502,7 @@ pub fn save_project_settings(session: &mut DesktopSession, cx: &mut Context<Desk
         entry.draft.folder_error = None;
     }
     cx.notify();
-    session.update_project_settings_with_callback(
+    session.update_project_settings_with_memory_callback(
         project_id.clone(),
         patch.name,
         patch.archived,
@@ -462,6 +511,8 @@ pub fn save_project_settings(session: &mut DesktopSession, cx: &mut Context<Desk
         patch.favicon_path,
         patch.set_tracked_folders,
         patch.tracked_folders,
+        patch.memory_max_mib,
+        patch.memory_high_mib,
         Some(draft.base_revision),
         cx,
         move |session, result, cx| apply_save_receipt(session, &project_id, attempt, result, cx),

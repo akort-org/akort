@@ -58,6 +58,12 @@ impl Rows<'_> {
                 let need = self.model.needs.items.get(at)?;
                 Some(self.render_need(need, cx))
             }
+            Line::OngoingMemory => self
+                .model
+                .ongoing
+                .memory_line
+                .as_ref()
+                .map(|line| rows::memory_line(line, self.bump)),
             Line::Ongoing(at) => self.render_ongoing(at, cx),
             Line::Event(at) => self.render_event(at, cx),
             Line::More(section, count) => Some(self.render_more(section, count, cx)),

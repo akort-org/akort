@@ -12,6 +12,7 @@ use gpui::{
 use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::format::relative_age;
 use akort_ui_kit::theme::{self, Token, radius};
+use akort_ui_session::command_center::ongoing::MemoryLine;
 use akort_ui_session::command_center::{Action, EventKey, NeedsKey, OngoingKey, RecentItem};
 
 pub(crate) use items::{EventCallbacks, event_row, job_row, thread_row};
@@ -240,6 +241,27 @@ pub(crate) fn more_line(
         );
     }
     line.into_any_element()
+}
+
+/// The single Ongoing memory line for limited projects and the shared pool.
+pub(crate) fn memory_line(line: &MemoryLine, bump: f32) -> AnyElement {
+    let color = if line.unavailable {
+        theme::NEEDS_YOU_DOT
+    } else {
+        theme::MUTED
+    };
+    row_flex()
+        .id("cc-ongoing-memory")
+        .debug_selector(|| "cc-ongoing-memory".to_owned())
+        .w_full()
+        .px(px(8.0))
+        .py(px(4.0))
+        .child(
+            components::text(theme::size::CHROME_SMALL + bump, color, line.display_text())
+                .min_w_0()
+                .truncate(),
+        )
+        .into_any_element()
 }
 
 /// A quiet line of text below or above the events.

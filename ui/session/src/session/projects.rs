@@ -81,6 +81,8 @@ impl DesktopSession {
             favicon_path,
             set_tracked_folders,
             tracked_folders,
+            None,
+            None,
             expected_revision,
             |message| Failure::action(message, None),
             cx,
@@ -104,6 +106,41 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
     ) {
+        self.update_project_settings_with_memory_callback(
+            project_id,
+            name,
+            archived,
+            set_icon,
+            icon,
+            favicon_path,
+            set_tracked_folders,
+            tracked_folders,
+            None,
+            None,
+            expected_revision,
+            cx,
+            on_done,
+        );
+    }
+
+    /// Same as `update_project_settings_with_callback`, carrying optional memory-limit updates in one save.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project_settings_with_memory_callback(
+        &mut self,
+        project_id: String,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+        memory_max_mib: Option<u32>,
+        memory_high_mib: Option<u32>,
+        expected_revision: Option<u64>,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
+    ) {
         self.submit_project_settings(
             project_id,
             name,
@@ -113,6 +150,8 @@ impl DesktopSession {
             favicon_path,
             set_tracked_folders,
             tracked_folders,
+            memory_max_mib,
+            memory_high_mib,
             expected_revision,
             Failure::shown,
             cx,
@@ -131,12 +170,14 @@ impl DesktopSession {
         favicon_path: Option<String>,
         set_tracked_folders: bool,
         tracked_folders: Vec<v1::TrackedFolder>,
+        memory_max_mib: Option<u32>,
+        memory_high_mib: Option<u32>,
         expected_revision: Option<u64>,
         make_failure: impl FnOnce(String) -> Failure + 'static,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
     ) {
-        let rpc = self.store.update_project(
+        let rpc = self.store.update_project_with_memory_limits(
             &project_id,
             name,
             archived,
@@ -145,6 +186,8 @@ impl DesktopSession {
             favicon_path,
             set_tracked_folders,
             tracked_folders,
+            memory_max_mib,
+            memory_high_mib,
             expected_revision.filter(|&rev| rev > 0),
         );
         self.run_receipt_with_result(
@@ -159,6 +202,7 @@ impl DesktopSession {
                         cx.default_global::<FaviconCache>().invalidate(&project_id);
                         session.apply_store_snapshot(session.store.snapshot(), cx);
                         session.refresh_projects(cx);
+                        session.refresh_resource_usage_now(cx);
                         Ok(committed)
                     }
                     Err(err) => Err(err),
