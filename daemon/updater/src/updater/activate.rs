@@ -11,7 +11,6 @@ use std::time::Duration;
 use akort_proto::v1;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
 use crate::storage::{self, DATABASE_FILE};
@@ -20,229 +19,7 @@ use crate::updater::stage::{fsync_dir, read_file_bounded_nofollow_sync};
 
 pub use crate::storage::UpdateResumeEntry as ResumeHandoffEntry;
 
-/// The schema-independent list of agents an update must resume, bound to its update, environment and DB snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateResumeHandoff {
-    pub schema_version: u32,
-    pub update_id: String,
-    pub environment_id: String,
-    #[serde(default)]
-    pub pre_update_db_sha256: Option<String>,
-    pub created_at_ms: i64,
-    pub entries: Vec<ResumeHandoffEntry>,
-    /// SHA-256 over every other field, resume times included, so any edit fails closed.
-    pub integrity_sha256: String,
-}
-
-impl UpdateResumeHandoff {
-    pub fn new(
-        update_id: &str,
-        environment_id: &str,
-        entries: impl IntoIterator<Item = ResumeHandoffEntry>,
-        created_at_ms: i64,
-    ) -> Result<Self, DaemonError> {
-        if environment_id.is_empty() {
-            return Err(DaemonError::Invalid(
-                "resume handoff needs an environment_id".into(),
-            ));
-        }
-        let mut handoff = Self {
-            schema_version: RESUME_HANDOFF_SCHEMA_VERSION,
-            update_id: update_id.to_owned(),
-            environment_id: environment_id.to_owned(),
-            pre_update_db_sha256: None,
-            created_at_ms,
-            entries: storage::dedup_update_resume_entries(update_id, entries)?,
-            integrity_sha256: String::new(),
-        };
-        handoff.seal()?;
-        Ok(handoff)
-    }
-
-    fn compute_integrity(&self) -> Result<String, DaemonError> {
-        use sha2::{Digest, Sha256};
-        let unsealed = Self {
-            integrity_sha256: String::new(),
-            ..self.clone()
-        };
-        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&unsealed)?)))
-    }
-
-    fn seal(&mut self) -> Result<(), DaemonError> {
-        self.integrity_sha256 = self.compute_integrity()?;
-        Ok(())
-    }
-
-    pub fn pending(&self) -> impl Iterator<Item = &ResumeHandoffEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.resumed_at_ms.is_none())
-    }
-
-    fn bind_snapshot(&mut self, pre_update_db_sha256: &str) -> Result<(), DaemonError> {
-        self.pre_update_db_sha256 = Some(pre_update_db_sha256.to_owned());
-        self.seal()
-    }
-}
-
-static HANDOFF_FILE: Mutex<()> = Mutex::new(());
-
-/// Writes the handoff atomically as an owner-only file and returns its integrity digest.
-pub fn write_resume_handoff(
-    state_dir: &Path,
-    handoff: &UpdateResumeHandoff,
-) -> Result<String, DaemonError> {
-    if handoff.integrity_sha256 != handoff.compute_integrity()? {
-        return Err(DaemonError::Invalid(
-            "resume handoff integrity digest does not match its contents".into(),
-        ));
-    }
-    let bytes = serde_json::to_vec_pretty(handoff)?;
-    crate::ipc::write_private_file(state_dir, UPDATE_RESUME_HANDOFF_FILE, &bytes)?;
-    Ok(handoff.integrity_sha256.clone())
-}
-
-/// Reads the handoff and verifies its digest; a tampered or foreign-schema file fails closed.
-pub fn read_resume_handoff(state_dir: &Path) -> Result<Option<UpdateResumeHandoff>, DaemonError> {
-    let Some(raw) = read_optional(&state_dir.join(UPDATE_RESUME_HANDOFF_FILE))? else {
-        return Ok(None);
-    };
-    let handoff: UpdateResumeHandoff = serde_json::from_slice(&raw).map_err(|error| {
-        DaemonError::QuarantineRejected(format!("corrupt {UPDATE_RESUME_HANDOFF_FILE}: {error}"))
-    })?;
-    if handoff.schema_version != RESUME_HANDOFF_SCHEMA_VERSION
-        || handoff.integrity_sha256 != handoff.compute_integrity()?
-    {
-        return Err(DaemonError::QuarantineRejected(format!(
-            "{UPDATE_RESUME_HANDOFF_FILE} failed its schema or integrity check"
-        )));
-    }
-    Ok(Some(handoff))
-}
-
-/// Rejects a handoff that names another environment or another snapshot than the one being recovered.
-fn verify_handoff_binding(
-    state_dir: &Path,
-    handoff: &UpdateResumeHandoff,
-    expected_snapshot: Option<&str>,
-) -> Result<(), DaemonError> {
-    if database_environment_id(state_dir)?.as_deref() != Some(handoff.environment_id.as_str()) {
-        return Err(DaemonError::QuarantineRejected(format!(
-            "{UPDATE_RESUME_HANDOFF_FILE} belongs to another environment"
-        )));
-    }
-    if let (Some(expected), Some(bound)) =
-        (expected_snapshot, handoff.pre_update_db_sha256.as_deref())
-        && expected != bound
-    {
-        return Err(DaemonError::QuarantineRejected(format!(
-            "{UPDATE_RESUME_HANDOFF_FILE} is bound to another database snapshot"
-        )));
-    }
-    Ok(())
-}
-
-/// Records one agent's resume in the handoff file; true only for its first resume.
-pub fn mark_handoff_agent_resumed(
-    state_dir: &Path,
-    update_id: &str,
-    agent_id: &str,
-    now_ms: i64,
-) -> Result<bool, DaemonError> {
-    let _serial = HANDOFF_FILE.lock();
-    let Some(mut handoff) = read_resume_handoff(state_dir)? else {
-        return Ok(false);
-    };
-    if handoff.update_id != update_id {
-        return Err(DaemonError::Invalid(format!(
-            "resume handoff belongs to update {}, not {update_id}",
-            handoff.update_id
-        )));
-    }
-    let Some(entry) = handoff
-        .entries
-        .iter_mut()
-        .find(|entry| entry.agent_id == agent_id)
-    else {
-        return Err(DaemonError::Invalid(format!(
-            "agent {agent_id} is not in the resume handoff of update {update_id}"
-        )));
-    };
-    if entry.resumed_at_ms.is_some() {
-        return Ok(false);
-    }
-    entry.resumed_at_ms = Some(now_ms);
-    handoff.seal()?;
-    write_resume_handoff(state_dir, &handoff)?;
-    Ok(true)
-}
-
-/// Marks every handoff entry of `update_id` the store already resumed, so a crash between the two marks heals.
-fn reconcile_handoff_with_store(
-    state_dir: &Path,
-    update_id: &str,
-    resumed_in_store: impl Fn(&str) -> bool,
-    now_ms: i64,
-) -> Result<(), DaemonError> {
-    let _serial = HANDOFF_FILE.lock();
-    let Some(mut handoff) = read_resume_handoff(state_dir)? else {
-        return Ok(());
-    };
-    if handoff.update_id != update_id {
-        return Ok(());
-    }
-    let mut changed = false;
-    for entry in &mut handoff.entries {
-        if entry.resumed_at_ms.is_none() && resumed_in_store(&entry.agent_id) {
-            entry.resumed_at_ms = Some(now_ms);
-            changed = true;
-        }
-    }
-    if changed {
-        handoff.seal()?;
-        write_resume_handoff(state_dir, &handoff)?;
-    }
-    Ok(())
-}
-
-/// Deletes the handoff once every agent of `update_id` resumed; true when it is gone.
-pub fn remove_resume_handoff_if_complete(
-    state_dir: &Path,
-    update_id: &str,
-) -> Result<bool, DaemonError> {
-    let _serial = HANDOFF_FILE.lock();
-    let Some(handoff) = read_resume_handoff(state_dir)? else {
-        return Ok(true);
-    };
-    if handoff.update_id != update_id || handoff.pending().next().is_some() {
-        return Ok(false);
-    }
-    remove_if_exists(&state_dir.join(UPDATE_RESUME_HANDOFF_FILE))?;
-    fsync_dir(state_dir)?;
-    Ok(true)
-}
-
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, DaemonError>> + Send + 'a>>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ActivationFaultPoint {
-    BeforeDrain,
-    AfterDrain,
-    AfterRelease,
-    AfterSnapshot,
-    AfterSwap,
-    AfterPreflight,
-    AfterCommit,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FaultAction {
-    Continue,
-    /// Fails the activation here, taking the normal rollback path.
-    Fail(String),
-    /// Stops as if the process died: no cleanup, the OS lock is released and the state file stays.
-    Crash,
-}
 
 /// How the live predecessor plugs its runtime into an activation; tests inject faults and launchers.
 pub trait ActivationRuntimeHooks: Send + Sync {
@@ -268,11 +45,18 @@ pub trait ActivationRuntimeHooks: Send + Sync {
         binary: &'a Path,
         state_dir: &'a Path,
     ) -> HookFuture<'a, ()>;
-    /// After a pre-commit rollback: restart or reopen the predecessor, which then resumes agents from the handoff.
+    /// After a rollback, or one that failed or stayed undecided: restart the installed binary, whose boot finishes it.
     fn resume_after_rollback(&self, runtime_released: bool) -> HookFuture<'_, ()>;
 
     fn current_binary_path(&self) -> Result<PathBuf, DaemonError> {
         Ok(std::env::current_exe()?)
+    }
+
+    /// The locks this daemon holds on its install folder, which the update makes exclusive and gives back.
+    ///
+    /// The default holds none yet and frees them when the activation returns; a live akortd returns its boot fence.
+    fn install_fence(&self) -> Result<Arc<InstallFence>, DaemonError> {
+        InstallFence::for_binary(&self.current_binary_path()?)
     }
 
     /// Runs the candidate's write-free preflight (migrate, load, health check) and fails unless it exits cleanly.
@@ -399,39 +183,17 @@ pub fn install_activation_runtime(
     ActivationRuntimeGuard { key }
 }
 
-enum StepError {
-    Failed(DaemonError),
-    Crashed(ActivationFaultPoint),
+async fn on_blocking_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, DaemonError> + Send + 'static,
+) -> Result<T, DaemonError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| DaemonError::Invalid(format!("update file task failed: {error}")))?
 }
 
-impl From<DaemonError> for StepError {
-    fn from(error: DaemonError) -> Self {
-        Self::Failed(error)
-    }
-}
-
-fn checkpoint(
-    hooks: &dyn ActivationRuntimeHooks,
-    point: ActivationFaultPoint,
-) -> Result<(), StepError> {
-    match hooks.fault(point) {
-        FaultAction::Continue => Ok(()),
-        FaultAction::Fail(reason) => Err(StepError::Failed(DaemonError::Invalid(format!(
-            "injected activation fault at {point:?}: {reason}"
-        )))),
-        FaultAction::Crash => Err(StepError::Crashed(point)),
-    }
-}
-
-fn prev_binary_path(current: &Path) -> Result<PathBuf, DaemonError> {
-    let name = current
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| DaemonError::Invalid("daemon binary path has no file name".into()))?;
-    Ok(current.with_file_name(format!("{name}.prev")))
-}
-
-/// Drives a whole activation; any pre-commit failure rolls back before returning its error.
+/// Drives a whole activation.
+///
+/// A failure before the drain leaves the daemon serving and its locks as they were; a later one ends on one side.
 pub async fn run_activation(
     plan: &ActivationPlan,
     hooks: &dyn ActivationRuntimeHooks,
@@ -441,37 +203,166 @@ pub async fn run_activation(
             "activation plan has no update_id".into(),
         ));
     }
-    let initial = UpdateLockState::draining(plan, hooks.current_binary_path()?, hooks.now_ms())?;
-    let mut guard = acquire_update_lock(&plan.state_dir, initial)?;
+    let binary = hooks.current_binary_path()?;
+    let initial = UpdateLockState::draining(plan, binary.clone(), hooks.now_ms())?;
+    let fence = hooks.install_fence()?;
+    if !binary.ends_with(DAEMON_BINARY_NAME) || install_dir(&binary)? != fence.dir() {
+        return Err(DaemonError::Invalid(format!(
+            "Akort can't update itself because {} is not an installed {DAEMON_BINARY_NAME}",
+            binary.display()
+        )));
+    }
+    let faults = |point| hooks.fault(point);
+    fence.begin_update()?;
+    let mut guard = match prepare_update(plan, &fence, initial, &faults).await {
+        Ok(guard) => guard,
+        Err(crashed @ StepError::Crashed(_)) => {
+            fence.release();
+            return Err(crashed.into());
+        }
+        Err(StepError::Failed(error)) => {
+            abandon_staged_update(&fence, &plan.update_id);
+            return Err(error);
+        }
+    };
     let mut released = false;
-    match activation_steps(plan, hooks, &mut guard, &mut released).await {
+    match activation_steps(plan, hooks, &fence, &mut guard, &mut released, &faults).await {
         Ok(()) => {
-            let binary = guard.state.current_binary_path.clone();
             drop(guard);
             hooks
                 .launch_committed_candidate(&binary, &plan.state_dir)
                 .await
         }
-        Err(StepError::Crashed(point)) => {
+        Err(crashed @ StepError::Crashed(_)) => {
             drop(guard);
-            Err(DaemonError::Invalid(format!(
-                "activation stopped as if crashed at {point:?}"
-            )))
-        }
-        Err(StepError::Failed(error)) if guard.state.activation_committed => {
-            let _ = guard.update(|state| state.last_error = Some(error.to_string()));
-            Err(error)
+            fence.release();
+            Err(crashed.into())
         }
         Err(StepError::Failed(error)) => {
-            if let Err(rollback) =
-                rollback_failed_activation(guard, hooks, &error.to_string()).await
-            {
-                return Err(DaemonError::Invalid(format!(
-                    "activation failed ({error}) and its rollback failed: {rollback}"
-                )));
+            let ended = end_failed_activation(plan, hooks, &fence, guard, released, error, &faults);
+            match ended.await {
+                Err(crashed @ StepError::Crashed(_)) => {
+                    fence.release();
+                    Err(crashed.into())
+                }
+                ended => ended.map_err(DaemonError::from),
             }
+        }
+    }
+}
+
+/// Steps 2 to 4, while the daemon still serves: stages all binaries, writes the journal, then the first marker.
+async fn prepare_update(
+    plan: &ActivationPlan,
+    fence: &Arc<InstallFence>,
+    initial: UpdateLockState,
+    faults: Faults<'_>,
+) -> Result<UpdateLockGuard, StepError> {
+    checkpoint(faults, ActivationFaultPoint::AfterFence)?;
+    let members = {
+        let (fence, artifact) = (fence.clone(), plan.artifact_path.clone());
+        let sha256 = plan.staged_sha256.clone();
+        on_blocking_thread(move || {
+            settle_interrupted(&fence)?;
+            stage_bundle(fence.dir(), &artifact, &sha256)
+        })
+        .await?
+    };
+    checkpoint(faults, ActivationFaultPoint::AfterStage)?;
+    write_install_journal(fence.dir(), &BundleJournal::staged(plan, members)?)
+        .map_err(|error| name_full_disk(fence.dir(), error))?;
+    checkpoint(faults, ActivationFaultPoint::AfterJournal)?;
+    acquire_update_lock_probed(&plan.state_dir, initial, faults)
+}
+
+/// Deletes what a failed preparation staged and hands the install locks back; the caller reports its own error.
+fn abandon_staged_update(fence: &InstallFence, update_id: &str) {
+    let cleaned = read_install_journal(fence.dir()).and_then(|journal| match journal {
+        None => sweep_leftovers(fence.dir()),
+        Some(own) if own.update_id == update_id && own.phase == BundlePhase::Staged => {
+            settle_bundle(fence, CommitDecision::NotCommitted)
+        }
+        Some(_) => Ok(()),
+    });
+    if let Err(error) = cleaned {
+        tracing::warn!(
+            code = "install_cleanup_failed",
+            dir = %fence.dir().display(),
+            update_id,
+            %error,
+            "could not delete the files of a failed update; the next update or start deletes them"
+        );
+    }
+    fence.hand_back();
+}
+
+/// Ends an update that failed after its drain began, on the side [`commit_decision`] names.
+async fn end_failed_activation(
+    plan: &ActivationPlan,
+    hooks: &dyn ActivationRuntimeHooks,
+    fence: &InstallFence,
+    mut guard: UpdateLockGuard,
+    released: bool,
+    error: DaemonError,
+    faults: Faults<'_>,
+) -> Result<(), StepError> {
+    match commit_decision_probed(&plan.state_dir, &plan.update_id, faults) {
+        Err(crashed @ StepError::Crashed(_)) => Err(crashed),
+        Err(StepError::Failed(undecided)) => {
+            tracing::error!(
+                code = "update_undecided",
+                update_id = %plan.update_id,
+                %error,
+                %undecided,
+                "the update failed and its outcome is unknown; both journals stay for the next start"
+            );
+            drop(guard);
             hooks.resume_after_rollback(released).await?;
-            Err(error)
+            Err(DaemonError::Invalid(format!("{error}; {undecided}")).into())
+        }
+        Ok(CommitDecision::Committed) => {
+            tracing::warn!(
+                code = "update_forward_after_error",
+                update_id = %plan.update_id,
+                %error,
+                "the update is committed despite an error; starting the new akortd"
+            );
+            let noted = guard
+                .refresh()
+                .and_then(|()| guard.update(|state| state.last_error = Some(error.to_string())));
+            if let Err(error) = noted {
+                tracing::warn!(update_id = %plan.update_id, %error, "could not note the error in the update marker");
+            }
+            let binary = guard.state.current_binary_path.clone();
+            drop(guard);
+            hooks
+                .launch_committed_candidate(&binary, &plan.state_dir)
+                .await?;
+            Ok(())
+        }
+        Ok(CommitDecision::NotCommitted) => {
+            match rollback_failed_activation(guard, hooks, fence, &error.to_string(), faults).await
+            {
+                Ok(()) => {
+                    hooks.resume_after_rollback(released).await?;
+                    Err(error.into())
+                }
+                Err(StepError::Failed(rollback)) => {
+                    tracing::error!(
+                        code = "update_rollback_failed",
+                        update_id = %plan.update_id,
+                        %error,
+                        %rollback,
+                        "the update failed and so did its rollback; both journals stay for the next start"
+                    );
+                    hooks.resume_after_rollback(released).await?;
+                    Err(DaemonError::Invalid(format!(
+                        "activation failed ({error}) and its rollback failed: {rollback}"
+                    ))
+                    .into())
+                }
+                Err(crashed) => Err(crashed),
+            }
         }
     }
 }
@@ -479,25 +370,53 @@ pub async fn run_activation(
 async fn activation_steps(
     plan: &ActivationPlan,
     hooks: &dyn ActivationRuntimeHooks,
+    fence: &InstallFence,
     guard: &mut UpdateLockGuard,
     released: &mut bool,
+    faults: Faults<'_>,
 ) -> Result<(), StepError> {
-    checkpoint(hooks, ActivationFaultPoint::BeforeDrain)?;
+    checkpoint(faults, ActivationFaultPoint::BeforeDrain)?;
     let entries = prepare_drain(plan, hooks, guard).await?;
-    checkpoint(hooks, ActivationFaultPoint::AfterDrain)?;
+    checkpoint(faults, ActivationFaultPoint::AfterDrain)?;
     hooks.record_resume_list(&plan.update_id, &entries).await?;
     hooks.release_runtime().await?;
     *released = true;
-    checkpoint(hooks, ActivationFaultPoint::AfterRelease)?;
+    checkpoint(faults, ActivationFaultPoint::AfterRelease)?;
     snapshot_database(plan, guard).await?;
-    checkpoint(hooks, ActivationFaultPoint::AfterSnapshot)?;
-    swap_candidate_binary(plan, guard)?;
-    checkpoint(hooks, ActivationFaultPoint::AfterSwap)?;
+    checkpoint(faults, ActivationFaultPoint::AfterSnapshot)?;
+    swap_bundle(plan, fence, faults).await?;
+    checkpoint(faults, ActivationFaultPoint::AfterSwap)?;
     run_candidate_preflight_barrier(plan, hooks, guard).await?;
-    checkpoint(hooks, ActivationFaultPoint::AfterPreflight)?;
-    commit_activation_point(plan, hooks, guard)?;
-    checkpoint(hooks, ActivationFaultPoint::AfterCommit)?;
+    checkpoint(faults, ActivationFaultPoint::AfterPreflight)?;
+    commit_activation_point(plan, hooks, guard, faults)?;
+    checkpoint(faults, ActivationFaultPoint::AfterCommit)?;
     Ok(())
+}
+
+/// Step 6: the journal reads `Swapping` before the first rename, and every candidate is checked again.
+async fn swap_bundle(
+    plan: &ActivationPlan,
+    fence: &InstallFence,
+    faults: Faults<'_>,
+) -> Result<(), StepError> {
+    let dir = fence.dir();
+    let mut journal = read_install_journal(dir)?
+        .filter(|own| own.update_id == plan.update_id && own.phase == BundlePhase::Staged)
+        .ok_or_else(|| {
+            DaemonError::Invalid(format!(
+                "{} does not hold the staged update {}",
+                dir.display(),
+                plan.update_id
+            ))
+        })?;
+    journal.phase = BundlePhase::Swapping;
+    write_install_journal(dir, &journal)?;
+    checkpoint(faults, ActivationFaultPoint::AfterSwapping)?;
+    let journal = {
+        let dir = dir.to_path_buf();
+        on_blocking_thread(move || verify_candidates(&dir, &journal).map(|()| journal)).await?
+    };
+    rename_candidates(dir, &journal, faults)
 }
 
 /// Closes admission, drains within the grace period and writes the handoff before anything is fenced.
@@ -530,9 +449,7 @@ pub async fn snapshot_database(
     let dest = guard.state.pre_update_db_path.clone();
     let schema = storage::schema_version(&db)?;
     let digest =
-        tokio::task::spawn_blocking(move || storage::checkpoint_and_snapshot_db(&db, &dest))
-            .await
-            .map_err(|error| DaemonError::Invalid(format!("snapshot task failed: {error}")))??;
+        on_blocking_thread(move || storage::checkpoint_and_snapshot_db(&db, &dest)).await?;
     let mut handoff = read_resume_handoff(&plan.state_dir)?.ok_or_else(|| {
         DaemonError::Invalid("resume handoff vanished before the snapshot".into())
     })?;
@@ -543,56 +460,6 @@ pub async fn snapshot_database(
         state.pre_update_schema_version = Some(schema);
         state.handoff_sha256 = Some(handoff_digest);
     })
-}
-
-/// Extracts the verified release binary, keeps a digest-checked `<name>.prev`, then installs the candidate.
-pub fn swap_candidate_binary(
-    plan: &ActivationPlan,
-    guard: &mut UpdateLockGuard,
-) -> Result<(), DaemonError> {
-    let current = guard.state.current_binary_path.clone();
-    let prev = guard.state.prev_binary_path.clone();
-    let dir = current
-        .parent()
-        .ok_or_else(|| DaemonError::Invalid("daemon binary has no parent directory".into()))?
-        .to_path_buf();
-    let nonce = uuid::Uuid::now_v7();
-    let verified = dir.join(format!(".akortd.artifact.{nonce}"));
-    let incoming = dir.join(format!(".akortd.candidate.{nonce}"));
-    // Extracting from a private, digest-checked copy closes the window to swap the staged artifact.
-    let extracted = (|| -> Result<(), DaemonError> {
-        std::fs::copy(&plan.artifact_path, &verified)?;
-        if storage::sha256_file_hex(&verified)? != plan.staged_sha256 {
-            return Err(DaemonError::QuarantineRejected(
-                "staged artifact no longer matches its signed digest".into(),
-            ));
-        }
-        extract_daemon_binary(&verified, &incoming)
-    })();
-    let _ = std::fs::remove_file(&verified);
-    if let Err(error) = extracted {
-        let _ = std::fs::remove_file(&incoming);
-        return Err(error);
-    }
-    let installed = (|| -> Result<(), DaemonError> {
-        let prev_sha = storage::sha256_file_hex(&current)?;
-        copy_file_durably(&current, &prev)?;
-        if storage::sha256_file_hex(&prev)? != prev_sha {
-            return Err(DaemonError::Invalid(format!(
-                "{} does not match the running binary it preserves",
-                prev.display()
-            )));
-        }
-        guard.update(|state| {
-            state.prev_binary_sha256 = Some(prev_sha);
-            state.binary_swapped = true;
-        })?;
-        replace_file_durably(&incoming, &current)
-    })();
-    if installed.is_err() {
-        let _ = std::fs::remove_file(&incoming);
-    }
-    installed
 }
 
 /// Runs the candidate's write-free preflight under the lock's `Preflight` phase and requires a schema no older than before.
@@ -707,33 +574,62 @@ fn replace_file_durably(tmp: &Path, dest: &Path) -> Result<(), DaemonError> {
 }
 
 mod archive;
+mod bundle;
+mod faults;
+mod handoff;
+mod image;
+mod install_fence;
 mod lock;
 mod rollback;
+mod staging;
 #[cfg(test)]
 mod tests;
+mod void_marker;
 
-pub use archive::extract_daemon_binary;
 #[cfg(test)]
-use archive::{crc32_update, tar_padding};
+use archive::crc32_update;
+#[cfg(test)]
+use archive::extract_bundle;
+#[cfg(all(test, unix))]
+use archive::tar_padding;
+pub use bundle::{
+    BUNDLE_BINARIES, BundleJournal, BundleMember, BundlePhase, INSTALL_JOURNAL_FILE,
+    read_install_journal, settle_bundle, settle_bundle_with_faults,
+};
+use bundle::{rename_candidates, settle_interrupted, verify_candidates, write_install_journal};
+pub use faults::{ActivationFaultPoint, FaultAction};
+use faults::{Faults, StepError, checkpoint};
+pub use handoff::{
+    UpdateResumeHandoff, mark_handoff_agent_resumed, read_resume_handoff,
+    remove_resume_handoff_if_complete, write_resume_handoff,
+};
+use handoff::{reconcile_handoff_with_store, verify_handoff_binding};
+pub use image::{
+    IMAGE_ID_ARG, IMAGE_REEXEC_ENV, ImageCheck, check_installed_image, installed_path, own_image_id,
+};
+use install_fence::install_dir;
+pub use install_fence::{INSTALL_IN_USE_LOCK_FILE, INSTALL_UPDATE_LOCK_FILE, InstallFence};
 #[cfg(test)]
 use lock::write_update_lock_state;
 pub use lock::{
-    ActivationPlan, CANDIDATE_PREFLIGHT_ARG, DAEMON_BINARY_NAME, MAX_DAEMON_BINARY_BYTES,
+    ActivationPlan, CANDIDATE_PREFLIGHT_ARG, CommitDecision, DAEMON_BINARY_NAME,
     PRE_UPDATE_DB_FILE, PREFLIGHT_UPDATE_ID_ARG, RESUME_HANDOFF_SCHEMA_VERSION, UPDATE_LOCK_FILE,
     UPDATE_LOCK_GUARD_FILE, UPDATE_LOCK_SCHEMA_VERSION, UPDATE_RESUME_HANDOFF_FILE,
     UpdateLaunchAction, UpdateLockGuard, UpdateLockPhase, UpdateLockState, acquire_update_lock,
-    check_update_lock_for_launch, is_activation_locked, read_update_lock_state,
+    check_update_lock_for_launch, commit_decision, is_activation_locked, read_update_lock_state,
     verify_preflight_fence,
 };
 use lock::{
-    CANDIDATE_PREFLIGHT_TIMEOUT, DRAIN_SLACK, MAX_ARCHIVE_TEXT_BYTES,
+    CANDIDATE_PREFLIGHT_TIMEOUT, DRAIN_SLACK, MAX_ARCHIVE_TEXT_BYTES, MAX_BINARY_BYTES,
     MAX_DECOMPRESSED_ARCHIVE_BYTES, MAX_STATE_FILE_BYTES, MAX_ZIP_CENTRAL_DIRECTORY_BYTES,
-    RECOVERY_STATE_LOCK_WAIT, reclaim_update_lock, record_preflight_pid,
+    RECOVERY_STATE_LOCK_WAIT, acquire_update_lock_probed, commit_decision_probed,
+    peek_interrupted_update, reclaim_update_lock, record_preflight_pid,
 };
 pub use rollback::{
-    BootRecovery, acquire_daemon_state_lock, commit_activation_point, recover_forward_after_commit,
+    BootRecovery, acquire_daemon_state_lock, recover_forward_after_commit,
     recover_interrupted_update_on_boot, resume_pending_handoff_after_rollback,
-    rollback_failed_activation,
 };
+use rollback::{commit_activation_point, rollback_failed_activation};
 #[cfg(test)]
-use rollback::{record_rolled_back, restore_pre_update_files};
+use rollback::{record_rolled_back, restore_pre_update_database};
+use staging::{name_full_disk, stage_bundle, sweep_leftovers};

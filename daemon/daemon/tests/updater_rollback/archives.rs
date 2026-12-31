@@ -1,5 +1,39 @@
 use super::*;
 
+/// The fixture's root folder, as a launcher installed in its `bin` spells it.
+const BESIDE_BIN: &str = "${0%/*}/..";
+
+/// A `.tar.gz` whose only daemon member escapes its directory as `../payload/akortd`.
+fn traversal_tar_gz(root: &Path) -> PathBuf {
+    let work = root.join("traversal");
+    let payload = root.join("payload");
+    std::fs::create_dir_all(&work).expect("work dir");
+    std::fs::create_dir_all(&payload).expect("payload dir");
+    std::fs::write(payload.join("akortd"), candidate_launcher()).expect("payload");
+    let archive = root.join("traversal.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-C")
+        .arg(&work)
+        .arg("--absolute-names")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("../payload/akortd")
+        .status()
+        .expect("run tar");
+    assert!(status.success(), "tar: {status}");
+    let listed = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(&archive)
+        .output()
+        .expect("list tar");
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout).trim(),
+        "../payload/akortd",
+        "the archive really carries a traversal member"
+    );
+    archive
+}
+
 #[test]
 fn the_akortd_update_preflight_passes_a_current_db_without_tokens_or_sockets() {
     let _serial = SERIAL.blocking_lock();
@@ -97,27 +131,19 @@ fn an_undecodable_updater_state_fails_the_akortd_update_preflight() {
 #[tokio::test]
 async fn a_pre_release_database_is_refused_by_the_candidate_and_rolled_back() {
     let _serial = SERIAL.lock().await;
-    let fx = Fixture::new("pre-release", "upd-pre-release");
+    let launcher = format!("#!/bin/sh\nexec '{AKORTD}' \"$@\" 2>\"{BESIDE_BIN}/preflight.err\"\n");
+    let new = Bundle::candidate().with(DAEMON_BINARY_NAME, launcher);
+    let fx = Fixture::with_bundles("pre-release", "upd-pre-release", Bundle::predecessor(), new);
     seed_predecessor(&fx.db(), "upd-pre-release");
     record_pre_release_migrations(&fx.db());
     let before = predecessor_rows(&read_only(&fx.db()));
-    let stderr_path = fx.root.0.join("preflight.err");
-    let artifact = fx.root.0.join("candidate.bin");
-    std::fs::write(
-        &artifact,
-        format!(
-            "#!/bin/sh\nexec '{AKORTD}' \"$@\" 2>'{}'\n",
-            stderr_path.display()
-        ),
-    )
-    .expect("artifact");
     let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
 
-    let error = run_activation(&fx.with_artifact(artifact), &hooks)
+    let error = run_activation(&fx.plan, &hooks)
         .await
         .expect_err("the preflight refuses the database");
     assert!(error.to_string().contains("exit status: 1"), "{error}");
-    let stderr = std::fs::read_to_string(&stderr_path).expect("stderr");
+    let stderr = std::fs::read_to_string(fx.root.0.join("preflight.err")).expect("stderr");
     for part in ["pre-release", "reset", DATABASE_FILE] {
         assert!(stderr.contains(part), "{part}: {stderr}");
     }
@@ -142,11 +168,8 @@ async fn a_pre_release_database_is_refused_by_the_candidate_and_rolled_back() {
         updater_state(&fx.db())["phase"],
         v1::UpdatePhase::RolledBack as i32
     );
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY
-    );
-    assert!(!fx.prev().exists());
+    fx.assert_all_old();
+    fx.assert_settled();
     assert!(
         read_update_lock_state(&fx.state_dir)
             .expect("lock")
@@ -155,26 +178,22 @@ async fn a_pre_release_database_is_refused_by_the_candidate_and_rolled_back() {
 }
 
 #[tokio::test]
-async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it() {
+async fn a_real_release_tar_gz_installs_all_five_binaries_and_preflights_its_akortd() {
     let _serial = SERIAL.lock().await;
-    let fx = Fixture::new("f771-targz", "upd-targz");
-    seed_predecessor(&fx.db(), "upd-targz");
-    let args_path = fx.root.0.join("preflight.args");
     let launcher = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" >'{}'\nexec '{AKORTD}' \"$@\"\n",
-        args_path.display()
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"{BESIDE_BIN}/preflight.args\"\nexec '{AKORTD}' \"$@\"\n"
     );
-    let mut members = vec![("akortd", launcher.as_bytes())];
-    members.extend(sibling_members());
-    let archive = release_tar_gz(&fx.root.0, &members);
+    let new = Bundle::candidate().with(DAEMON_BINARY_NAME, launcher);
+    let fx = Fixture::with_bundles("f771-targz", "upd-targz", Bundle::predecessor(), new);
+    seed_predecessor(&fx.db(), "upd-targz");
     assert_eq!(
-        &std::fs::read(&archive).expect("archive")[..2],
+        &std::fs::read(&fx.plan.artifact_path).expect("archive")[..2],
         [0x1f, 0x8b],
         "the staged artifact is a gzip archive"
     );
-    let hooks = LiveHooks::new(&fx, None, Preflight::Pass).with_launcher(&launcher);
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
 
-    run_activation(&fx.with_artifact(archive.clone()), &hooks)
+    run_activation(&fx.plan, &hooks)
         .await
         .expect("the archive activation commits");
     assert_eq!(
@@ -188,20 +207,16 @@ async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it()
             "launch",
         ]
     );
-    let installed = std::fs::read(&fx.binary).expect("binary");
-    assert_eq!(installed, launcher.as_bytes(), "akortd, not the archive");
-    assert_ne!(installed, std::fs::read(&archive).expect("archive"));
-    {
+    fx.assert_all_new();
+    for name in BUNDLE_BINARIES {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&fx.binary)
-            .expect("meta")
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o755);
+        let meta = std::fs::metadata(fx.bin_dir().join(name)).expect("meta");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755, "{name}");
     }
-    assert_eq!(std::fs::read(fx.prev()).expect("prev"), PREDECESSOR_BINARY);
+    fx.assert_swapping_with_old_saved();
     assert_eq!(schema_of(&fx.db()), LATEST_SCHEMA_VERSION);
-    let args = std::fs::read_to_string(&args_path).expect("the extracted akortd ran");
+    let args = std::fs::read_to_string(fx.root.0.join("preflight.args"))
+        .expect("the extracted akortd ran");
     let state_dir = fx.state_dir.display().to_string();
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
@@ -216,25 +231,23 @@ async fn a_real_release_tar_gz_installs_its_extracted_akortd_and_preflights_it()
     let lock = read_update_lock_state(&fx.state_dir)
         .expect("lock")
         .expect("committed lock");
-    assert!(lock.activation_committed && lock.binary_swapped);
+    assert!(lock.activation_committed);
 }
 
 #[tokio::test]
 async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit() {
     let _serial = SERIAL.lock().await;
-    let fx = Fixture::new("bad-shim", "upd-shim");
-    let before = seed_predecessor(&fx.db(), "upd-shim");
-    let shim = fx.root.0.join("missing-shim");
-    let artifact = fx.root.0.join("bad-shim.bin");
+    let shim = std::env::temp_dir().join(format!("akort-no-shim-{}", uuid::Uuid::now_v7()));
     let launcher = format!(
-        "#!/bin/sh\nexport AKORT_SHIM_BIN='{}'\nexec '{AKORTD}' \"$@\" 2>'{}'\n",
-        shim.display(),
-        fx.root.0.join("preflight.err").display()
+        "#!/bin/sh\nexport AKORT_SHIM_BIN='{}'\nexec '{AKORTD}' \"$@\" 2>\"{BESIDE_BIN}/preflight.err\"\n",
+        shim.display()
     );
-    std::fs::write(&artifact, launcher).expect("artifact");
+    let new = Bundle::candidate().with(DAEMON_BINARY_NAME, launcher);
+    let fx = Fixture::with_bundles("bad-shim", "upd-shim", Bundle::predecessor(), new);
+    let before = seed_predecessor(&fx.db(), "upd-shim");
     let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
 
-    let error = run_activation(&fx.with_artifact(artifact), &hooks)
+    let error = run_activation(&fx.plan, &hooks)
         .await
         .expect_err("the preflight refuses the shim");
     assert!(error.to_string().contains("exit status: 2"), "{error}");
@@ -255,11 +268,8 @@ async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit()
         ],
         "never launched"
     );
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY
-    );
-    assert!(!fx.prev().exists());
+    fx.assert_all_old();
+    fx.assert_settled();
     assert_predecessor_restored(&fx, &before);
     assert!(
         read_update_lock_state(&fx.state_dir)
@@ -268,44 +278,43 @@ async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit()
     );
 }
 
+fn bare_akortd(root: &Path) -> PathBuf {
+    let artifact = root.join("akortd-bare");
+    write_executable(&artifact, candidate_launcher().as_bytes());
+    artifact
+}
+
 #[tokio::test]
-async fn a_traversal_or_daemonless_tar_gz_fails_closed_before_the_swap() {
+async fn a_traversal_or_incomplete_tar_gz_or_a_bare_akortd_is_refused_before_the_drain() {
     let _serial = SERIAL.lock().await;
-    for (label, build) in [
-        ("traversal", traversal_tar_gz as fn(&Path) -> PathBuf),
-        ("no-akortd", |root: &Path| {
-            release_tar_gz(root, &sibling_members())
-        }),
+    for (label, build, reason) in [
+        (
+            "traversal",
+            traversal_tar_gz as fn(&Path) -> PathBuf,
+            "is unsafe",
+        ),
+        (
+            "no-akortd",
+            |root: &Path| release_tar_gz(root, &Bundle::candidate().without(DAEMON_BINARY_NAME)),
+            "has no akortd",
+        ),
+        ("bare", bare_akortd, "not a release archive"),
     ] {
         let update_id = format!("upd-{label}");
         let fx = Fixture::new(label, &update_id);
         let before = seed_predecessor(&fx.db(), &update_id);
-        let archive = build(&fx.root.0);
         let hooks = LiveHooks::new(&fx, None, Preflight::Pass);
 
-        let error = run_activation(&fx.with_artifact(archive), &hooks)
+        let error = run_activation(&fx.with_artifact(build(&fx.root.0)), &hooks)
             .await
-            .expect_err("the archive is refused");
+            .expect_err("the artifact is refused");
         assert!(
-            matches!(error, DaemonError::QuarantineRejected(_)),
+            matches!(&error, DaemonError::QuarantineRejected(why) if why.contains(reason)),
             "{label}: {error}"
         );
-        assert!(
-            !hooks.calls().iter().any(|call| call == "preflight"),
-            "{label}: nothing ran"
-        );
-        assert_eq!(
-            std::fs::read(&fx.binary).expect("binary"),
-            PREDECESSOR_BINARY,
-            "{label}: akortd was never swapped"
-        );
-        assert!(!fx.prev().exists(), "{label}: no akortd.prev was cut");
-        let leftovers: Vec<_> = std::fs::read_dir(fx.binary.parent().expect("bin dir"))
-            .expect("bin dir")
-            .map(|entry| entry.expect("entry").file_name())
-            .filter(|name| name != "akortd")
-            .collect();
-        assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
+        assert_eq!(hooks.calls(), Vec::<String>::new(), "{label}: nothing ran");
+        fx.assert_all_old();
+        fx.assert_settled();
         assert_predecessor_restored(&fx, &before);
         assert!(
             read_update_lock_state(&fx.state_dir)

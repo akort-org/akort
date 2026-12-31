@@ -1,19 +1,16 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use akort_daemon_updater::updater::activate;
 use akort_daemon_updater::updater::control::test_support::*;
 use akort_daemon_updater::updater::control::*;
-use akort_daemon_updater::updater::stage::UPDATES_DIR_NAME;
 use akort_proto::v1;
-use akort_proto::v1::IssueCode;
 use rusqlite::Connection;
 
 use crate::clock::ManualClock;
 use crate::daemon::{Actor, AkortDaemon, DaemonConfig};
-use crate::error::{DaemonError, Rejection, issue};
+use crate::error::Rejection;
 use crate::fixture::at;
-use crate::storage::{self, Accepted, DATABASE_FILE};
+use crate::storage::Accepted;
 
 fn open(dir: &TempDir) -> Arc<AkortDaemon> {
     crate::domain_tests::open(
@@ -252,6 +249,15 @@ async fn auto_check_runs_only_when_enabled_provisioned_due_and_idle() {
         },
     );
     assert!(!due(60, 1_000_000), "no verifying key, no check");
+    let _unsupported = install_runtime_overrides(
+        daemon.state_dir(),
+        UpdaterRuntimeOverrides {
+            public_key_b64url: Some(key.clone()),
+            current_target: Some("windows-x86_64".into()),
+            ..Default::default()
+        },
+    );
+    assert!(!due(60, 1_000_000), "no release for this host, no check");
     let _provisioned = install_runtime_overrides(
         daemon.state_dir(),
         UpdaterRuntimeOverrides {
@@ -403,165 +409,5 @@ async fn cancelling_another_version_keeps_the_active_daemon_update() {
         Some(v1::IssueCode::GateBlocked as i32),
         "a claimed activation cannot be cancelled"
     );
-    daemon.shutdown();
-}
-
-fn claim_files(state_dir: &Path) -> usize {
-    std::fs::read_dir(state_dir.join(UPDATES_DIR_NAME))
-        .expect("updates")
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| name.starts_with(DESKTOP_HANDOFF_CLAIM_PREFIX))
-        })
-        .count()
-}
-
-#[tokio::test]
-async fn a_claim_that_fails_verification_is_not_recorded_consumed() {
-    let dir = TempDir::new("consume-fail");
-    let daemon = open(&dir);
-    seed_state(
-        &daemon,
-        PersistedUpdateState {
-            pending_desktop_handoff: Some(handoff_record("upd-d")),
-            ..Default::default()
-        },
-    )
-    .await;
-    claim_desktop_handoff_with(daemon.state_dir(), &test_verify_options())
-        .await
-        .expect_err("an unverifiable handoff is never claimed");
-    let state_dir = daemon.state_dir().to_path_buf();
-    assert!(
-        read_consumed_handoff_ids_locked(&state_dir)
-            .expect("consumed")
-            .is_empty()
-    );
-    assert_eq!(claim_files(&state_dir), 0);
-    let _lock = acquire_desktop_handoff_lock(&state_dir).expect("lock");
-    let db = state_dir.join(DATABASE_FILE);
-    assert_eq!(
-        recover_pending_desktop_handoff_locked(&state_dir, &db).expect("recover"),
-        ReconciledHandoff::Pending("upd-d".into())
-    );
-    assert!(
-        desktop_handoff_path(&state_dir).exists(),
-        "the handoff is re-offered"
-    );
-    drop(_lock);
-    daemon.shutdown();
-}
-
-#[tokio::test]
-async fn corrupt_committed_state_fails_closed_without_consuming_the_handoff() {
-    let dir = TempDir::new("corrupt-state");
-    let daemon = open(&dir);
-    daemon
-        .host(|tx| {
-            storage::set_meta(tx.sql, UPDATER_STATE_META_KEY, "{not json")
-                .map_err(|_| issue(IssueCode::GateBlocked))
-        })
-        .await
-        .expect("host")
-        .expect("corrupt state");
-    let handoff = plant_handoff(daemon.state_dir(), "upd-c");
-
-    read_desktop_handoff_with(daemon.state_dir(), &test_verify_options())
-        .await
-        .expect_err("corrupt state fails the read closed");
-    claim_desktop_handoff_with(daemon.state_dir(), &test_verify_options())
-        .await
-        .expect_err("corrupt state fails the claim closed");
-    complete_desktop_handoff_if_installed(daemon.state_dir(), "9.0.0")
-        .await
-        .expect_err("corrupt state fails install recovery closed");
-    assert!(handoff.exists(), "a fail-closed claim never moves the file");
-    assert_eq!(claim_files(daemon.state_dir()), 0);
-    assert!(
-        read_consumed_handoff_ids_locked(daemon.state_dir())
-            .expect("consumed")
-            .is_empty()
-    );
-    daemon.shutdown();
-}
-
-#[tokio::test]
-async fn a_corrupt_consumed_marker_fails_closed() {
-    let dir = TempDir::new("corrupt-consumed");
-    let daemon = open(&dir);
-    seed_state(
-        &daemon,
-        PersistedUpdateState {
-            pending_desktop_handoff: Some(handoff_record("upd-k")),
-            ..Default::default()
-        },
-    )
-    .await;
-    let handoff = plant_handoff(daemon.state_dir(), "upd-k");
-    let consumed = daemon
-        .state_dir()
-        .join(UPDATES_DIR_NAME)
-        .join(DESKTOP_HANDOFF_CONSUMED_FILE);
-    std::fs::write(&consumed, b"not-a-json-list").expect("corrupt consumed");
-
-    assert!(matches!(
-        read_desktop_handoff_with(daemon.state_dir(), &test_verify_options()).await,
-        Err(DaemonError::QuarantineRejected(_))
-    ));
-    assert!(matches!(
-        claim_desktop_handoff_with(daemon.state_dir(), &test_verify_options()).await,
-        Err(DaemonError::QuarantineRejected(_))
-    ));
-    assert!(handoff.exists());
-    assert_eq!(claim_files(daemon.state_dir()), 0);
-    assert_eq!(
-        std::fs::read(&consumed).expect("consumed"),
-        b"not-a-json-list"
-    );
-    daemon.shutdown();
-}
-
-#[tokio::test]
-async fn a_failure_marker_reports_failed_and_is_cleared_once_settled() {
-    let dir = TempDir::new("failed-marker");
-    let daemon = open(&dir);
-    seed_state(
-        &daemon,
-        PersistedUpdateState {
-            pending_desktop_handoff: Some(handoff_record("upd-f")),
-            ..Default::default()
-        },
-    )
-    .await;
-    let state_dir = daemon.state_dir().to_path_buf();
-    let handoff = plant_handoff(&state_dir, "upd-f");
-    let failed = state_dir
-        .join(UPDATES_DIR_NAME)
-        .join(DESKTOP_HANDOFF_FAILED_FILE);
-    std::fs::write(&failed, failure_marker("upd-f", "disk full")).expect("failure marker");
-    let db = state_dir.join(DATABASE_FILE);
-    {
-        let _lock = acquire_desktop_handoff_lock(&state_dir).expect("lock");
-        assert_eq!(
-            recover_pending_desktop_handoff_locked(&state_dir, &db).expect("recover"),
-            ReconciledHandoff::Failed {
-                update_id: "upd-f".into(),
-                error: "disk full".into(),
-            }
-        );
-    }
-    assert!(!handoff.exists(), "a failed handoff is never re-offered");
-    seed_state(&daemon, PersistedUpdateState::default()).await;
-    {
-        let _lock = acquire_desktop_handoff_lock(&state_dir).expect("lock");
-        assert_eq!(
-            recover_pending_desktop_handoff_locked(&state_dir, &db).expect("recover"),
-            ReconciledHandoff::NoPending
-        );
-    }
-    assert!(!failed.exists(), "a settled failure marker is swept");
     daemon.shutdown();
 }

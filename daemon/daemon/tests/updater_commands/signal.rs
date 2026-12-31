@@ -5,9 +5,6 @@ use std::sync::Arc;
 use akort_daemon_kernel::error::issue;
 use akort_daemon_kernel::identity::Actor;
 use akort_daemon_kernel::storage::CommitBatch;
-use akort_daemon_runtime::bound::update_status::{
-    settle_desktop_handoff, settle_desktop_handoff_failed,
-};
 use akort_daemon_runtime::internal;
 use akort_daemon_updater::updater::control::{DaemonActivationOutcome, store_update_state};
 use akort_proto::v1::{ActivityAudience, IssueCode, UpdateApplyTarget, UpdatePhase};
@@ -43,34 +40,22 @@ async fn each_write_of_the_state_signals_once() {
     host.stage(VERSION).await;
     assert_signals(&mut commits, 1, "a manual download");
 
-    let desktop = host.apply(VERSION, UpdateApplyTarget::DesktopOnly).await;
+    let activation = host.apply(VERSION, UpdateApplyTarget::Daemon).await;
     host.cleaned_up().await;
-    assert_signals(&mut commits, 1, "a desktop install");
+    assert_signals(&mut commits, 1, "an install");
     host.check("next").await;
     assert_signals(&mut commits, 1, "a check during an install");
-    let failed = settle_desktop_handoff_failed(&host.daemon, &desktop, "no space left").await;
-    assert!(failed.expect("settled"));
-    assert_signals(&mut commits, 1, "a failed desktop install");
-
-    let desktop = host.apply(VERSION, UpdateApplyTarget::DesktopOnly).await;
-    host.cleaned_up().await;
-    assert_signals(&mut commits, 1, "a second desktop install");
-    let settled = settle_desktop_handoff(&host.daemon, &desktop).await;
-    assert!(settled.expect("settled"));
-    assert_signals(&mut commits, 1, "a finished desktop install");
-    let again = settle_desktop_handoff(&host.daemon, &desktop).await;
-    assert!(!again.expect("ignored"));
-    assert_signals(&mut commits, 0, "an outcome that came twice");
-
-    let activation = host.apply(VERSION, UpdateApplyTarget::Daemon).await;
-    assert_signals(&mut commits, 1, "a daemon install");
-    for (update_id, count) in [("upd-other", 0), (activation.as_str(), 1)] {
+    for (update_id, count) in [
+        ("upd-other", 0),
+        (activation.as_str(), 1),
+        (activation.as_str(), 0),
+    ] {
         let outcome = DaemonActivationOutcome::RolledBack;
         let recorded = host
             .daemon
             .record_daemon_activation_outcome(update_id, outcome, None);
         assert_eq!(recorded.await.expect("recorded"), count == 1);
-        assert_signals(&mut commits, count, "a daemon outcome");
+        assert_signals(&mut commits, count, "an outcome, also one that came twice");
     }
 
     host.cancel(None).await;

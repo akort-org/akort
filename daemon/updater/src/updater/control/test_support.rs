@@ -1,15 +1,10 @@
-//! Update records and handoff files as a daemon would leave them.
+//! Update records as a daemon would leave them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use akort_proto::v1;
 
-use super::{
-    DESKTOP_HANDOFF_SCHEMA_VERSION, DesktopHandoffFailure, DesktopHandoffRecord,
-    DesktopHandoffVerifyOptions, PendingDaemonActivation, PersistedCandidate, PersistedUpdateState,
-};
-use crate::error::DaemonError;
-use crate::updater::manifest::RELEASE_SIGNING_PUBLIC_KEY_B64URL;
+use super::{PendingDaemonActivation, PersistedCandidate, PersistedUpdateState};
 
 #[doc(hidden)]
 pub const UPDATER_STATE_META_KEY: &str = super::UPDATER_STATE_META_KEY;
@@ -57,67 +52,6 @@ pub fn draining_state(update_id: &str) -> PersistedUpdateState {
         }),
         ..Default::default()
     }
-}
-
-#[doc(hidden)]
-pub fn handoff_record(update_id: &str) -> DesktopHandoffRecord {
-    DesktopHandoffRecord {
-        schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
-        update_id: update_id.into(),
-        version: "9.0.0".into(),
-        source_sha: "abc".into(),
-        min_schema_version: 14,
-        target: "x86_64-unknown-linux-gnu".into(),
-        sha256: "11".repeat(32),
-        size_bytes: 1,
-        artifact_path: PathBuf::from("/nonexistent/artifact.bin"),
-        requested_at_ms: 1,
-        daemon_disruption: false,
-        signed_manifest_json: "{}".into(),
-    }
-}
-
-#[doc(hidden)]
-pub fn test_verify_options() -> DesktopHandoffVerifyOptions<'static> {
-    DesktopHandoffVerifyOptions {
-        public_key_b64url: RELEASE_SIGNING_PUBLIC_KEY_B64URL,
-        current_desktop_version: "1.0.0",
-        current_schema_version: 1,
-        target: "x86_64-unknown-linux-gnu",
-        allow_http_loopback: false,
-    }
-}
-
-#[doc(hidden)]
-pub fn plant_handoff(state_dir: &Path, update_id: &str) -> PathBuf {
-    let path = super::desktop_handoff_path(state_dir);
-    std::fs::create_dir_all(path.parent().expect("updates")).expect("updates");
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&handoff_record(update_id)).expect("json"),
-    )
-    .expect("plant handoff");
-    path
-}
-
-#[doc(hidden)]
-pub fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
-    super::desktop_handoff_path(state_dir)
-}
-
-#[doc(hidden)]
-pub fn read_consumed_handoff_ids_locked(state_dir: &Path) -> Result<Vec<String>, DaemonError> {
-    super::read_consumed_handoff_ids_locked(state_dir)
-}
-
-/// The failure marker a desktop leaves for `update_id`.
-#[doc(hidden)]
-pub fn failure_marker(update_id: &str, error: &str) -> Vec<u8> {
-    serde_json::to_vec(&DesktopHandoffFailure {
-        update_id: update_id.into(),
-        error: error.into(),
-    })
-    .expect("json")
 }
 
 #[doc(hidden)]

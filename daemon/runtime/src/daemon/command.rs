@@ -50,15 +50,12 @@ pub trait Command: Message + Clone + Send + Sync + 'static {
 /// Runs on the writer thread right after a command commits; it must never block.
 pub type SettledHook = Box<dyn FnOnce(&v1::Receipt) + Send + 'static>;
 
-/// Wakes the activation dispatcher once an `ApplyUpdate(Daemon)` intent commits.
+/// Wakes the activation dispatcher once an `ApplyUpdate` intent commits; a refused one never does.
 pub(super) fn apply_update_settled(
-    request: &v1::ApplyUpdateRequest,
+    _request: &v1::ApplyUpdateRequest,
     daemon: &AkortDaemon,
     _actor: &Actor,
 ) -> Option<SettledHook> {
-    if request.apply_target != Some(v1::UpdateApplyTarget::Daemon as i32) {
-        return None;
-    }
     let notify = daemon.activation_notify();
     Some(Box::new(move |receipt| {
         if receipt_accepted(receipt) {

@@ -35,34 +35,90 @@ impl Drop for TempDir {
     }
 }
 
-/// A launcher whose bytes are the staged artifact and which execs the real `akortd`, so the swap copies bytes, not 800 MB.
+/// Execs the real `akortd`, so staging copies a script instead of 800 MB.
 pub(super) fn candidate_launcher() -> String {
     format!("#!/bin/sh\nexec '{AKORTD}' \"$@\"\n")
 }
 
+/// The contents of the five binaries by name; one that is left out is not installed, or missing from the archive.
+#[derive(Clone)]
+pub(super) struct Bundle(BTreeMap<&'static str, Vec<u8>>);
+
+impl Bundle {
+    fn of(version: &str, akortd: impl Into<Vec<u8>>) -> Self {
+        let helper = |name: &str| format!("#!/bin/sh\n# {name} {version}\nexit 0\n").into_bytes();
+        Self(BUNDLE_BINARIES.map(|name| (name, helper(name))).into())
+            .with(DAEMON_BINARY_NAME, akortd)
+    }
+
+    /// What `Fixture::new` installs.
+    pub(super) fn predecessor() -> Self {
+        Self::of("1.0.0", PREDECESSOR_BINARY)
+    }
+
+    /// What `Fixture::new` offers as the update; every member differs from the predecessor's.
+    pub(super) fn candidate() -> Self {
+        Self::of("2.0.0", candidate_launcher())
+    }
+
+    pub(super) fn with(mut self, name: &'static str, contents: impl Into<Vec<u8>>) -> Self {
+        self.0.insert(name, contents.into());
+        self
+    }
+
+    pub(super) fn without(mut self, name: &str) -> Self {
+        self.0.remove(name).expect("a member");
+        self
+    }
+
+    pub(super) fn akortd(&self) -> &[u8] {
+        &self.0[DAEMON_BINARY_NAME]
+    }
+
+    fn digests(&self) -> BTreeMap<&'static str, String> {
+        self.0
+            .iter()
+            .map(|(name, contents)| (*name, hex::encode(Sha256::digest(contents))))
+            .collect()
+    }
+
+    fn write_to(&self, dir: &Path) {
+        for (name, contents) in &self.0 {
+            write_executable(&dir.join(name), contents);
+        }
+    }
+}
+
+pub(super) fn write_executable(path: &Path, contents: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, contents).expect("binary");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+}
+
+/// A state folder, an install folder holding `old`, and a plan whose release archive carries `new`.
 pub(super) struct Fixture {
     pub(super) root: TempDir,
     pub(super) state_dir: PathBuf,
+    /// The installed `akortd`.
     pub(super) binary: PathBuf,
     pub(super) plan: ActivationPlan,
+    pub(super) old: Bundle,
+    pub(super) new: Bundle,
 }
 
 impl Fixture {
     pub(super) fn new(label: &str, update_id: &str) -> Self {
+        Self::with_bundles(label, update_id, Bundle::predecessor(), Bundle::candidate())
+    }
+
+    pub(super) fn with_bundles(label: &str, update_id: &str, old: Bundle, new: Bundle) -> Self {
         let root = TempDir::new(label);
         let state_dir = root.0.join("state");
         akort_daemon_kernel::ipc::ensure_private_dir(&state_dir).expect("state dir");
         let bin_dir = root.0.join("bin");
         std::fs::create_dir_all(&bin_dir).expect("bin dir");
-        let binary = bin_dir.join("akortd");
-        std::fs::write(&binary, PREDECESSOR_BINARY).expect("predecessor binary");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-                .expect("executable");
-        }
-        let artifact = root.0.join("artifact.bin");
-        std::fs::write(&artifact, candidate_launcher()).expect("artifact");
+        old.write_to(&bin_dir);
+        let artifact = release_tar_gz(&root.0, &new);
         let plan = ActivationPlan {
             update_id: update_id.into(),
             version: "2.0.0".into(),
@@ -76,8 +132,10 @@ impl Fixture {
         Self {
             root,
             state_dir,
-            binary,
+            binary: bin_dir.join(DAEMON_BINARY_NAME),
             plan,
+            old,
+            new,
         }
     }
 
@@ -85,8 +143,8 @@ impl Fixture {
         self.state_dir.join(DATABASE_FILE)
     }
 
-    pub(super) fn prev(&self) -> PathBuf {
-        self.binary.with_file_name("akortd.prev")
+    pub(super) fn bin_dir(&self) -> &Path {
+        self.binary.parent().expect("bin dir")
     }
 
     pub(super) fn sidecar(&self, suffix: &str) -> PathBuf {
@@ -107,19 +165,105 @@ impl Fixture {
             ..self.plan.clone()
         }
     }
+
+    fn installed(&self) -> BTreeMap<&'static str, String> {
+        BUNDLE_BINARIES
+            .into_iter()
+            .filter(|name| self.bin_dir().join(name).symlink_metadata().is_ok())
+            .map(|name| {
+                let sha = sha256_file_hex(&self.bin_dir().join(name)).expect("installed sha");
+                (name, sha)
+            })
+            .collect()
+    }
+
+    /// All five installed binaries are `old`, by digest.
+    #[track_caller]
+    pub(super) fn assert_all_old(&self) {
+        assert_eq!(self.installed(), self.old.digests(), "all five old");
+    }
+
+    /// All five installed binaries are `new`, by digest.
+    #[track_caller]
+    pub(super) fn assert_all_new(&self) {
+        assert_eq!(self.installed(), self.new.digests(), "all five new");
+    }
+
+    /// The binaries at `new` in `BUNDLE_BINARIES` are the new ones, by digest, and the others the old ones.
+    #[track_caller]
+    pub(super) fn assert_only_new(&self, new: std::ops::Range<usize>) {
+        let (mut expected, candidates) = (self.old.digests(), self.new.digests());
+        for name in &BUNDLE_BINARIES[new.clone()] {
+            expected.insert(name, candidates[name].clone());
+        }
+        assert_eq!(self.installed(), expected, "only {new:?} are new");
+    }
+
+    /// The install folder holds no staged file and no journal: only the binaries and the two lock files.
+    #[track_caller]
+    pub(super) fn assert_settled(&self) {
+        let mut extra = listing(self.bin_dir());
+        extra.retain(|name| {
+            !BUNDLE_BINARIES.contains(&name.as_str())
+                && name != INSTALL_UPDATE_LOCK_FILE
+                && name != INSTALL_IN_USE_LOCK_FILE
+        });
+        assert_eq!(extra, BTreeSet::new(), "no staged files and no journal");
+    }
+
+    /// The journal of an update that has not settled.
+    #[track_caller]
+    pub(super) fn journal(&self) -> BundleJournal {
+        read_install_journal(self.bin_dir())
+            .expect("journal")
+            .expect("an unsettled update")
+    }
+
+    /// The swap is journaled for this fixture's folder, and every replaced binary is saved with its recorded digest.
+    #[track_caller]
+    pub(super) fn assert_swapping_with_old_saved(&self) {
+        let journal = self.journal();
+        assert_eq!(journal.phase, BundlePhase::Swapping);
+        let mut saved = BTreeMap::new();
+        for (name, member) in BUNDLE_BINARIES.into_iter().zip(&journal.members) {
+            let sha = sha256_file_hex(&self.bin_dir().join(&member.prev)).ok();
+            assert_eq!(sha, member.prev_sha256, "{name}");
+            saved.extend(sha.map(|sha| (name, sha)));
+        }
+        assert_eq!(saved, self.old.digests());
+    }
+}
+
+/// Boots an akortd of `version`: the installed binaries settle first, then its own database.
+pub(super) fn boot(fx: &Fixture, version: &str) -> (Arc<InstallFence>, BootRecovery) {
+    let fence = InstallFence::enter(&fx.binary).expect("the binaries settle");
+    assert!(fence.holds_in_use() && !fence.holds_exclusive());
+    let recovery =
+        recover_interrupted_update_on_boot(&fx.state_dir, version).expect("the database settles");
+    (fence, recovery)
+}
+
+/// Every file of an install folder with its contents, except the two lock files.
+pub(super) fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    listing(dir)
+        .into_iter()
+        .filter(|name| name != INSTALL_UPDATE_LOCK_FILE && name != INSTALL_IN_USE_LOCK_FILE)
+        .map(|name| {
+            let bytes = std::fs::read(dir.join(&name)).expect("read");
+            (name, bytes)
+        })
+        .collect()
 }
 
 const RELEASE_TARGET: &str = "x86_64-unknown-linux-gnu";
 
-/// Packs `members` the way `.github/workflows/release.yml` does: `tar -C dist -czf <name>.tar.gz akort-<v>-<target>`.
-pub(super) fn release_tar_gz(root: &Path, members: &[(&str, &[u8])]) -> PathBuf {
-    let dist = root.join("dist");
+/// Packs `bundle` the way `.github/workflows/release.yml` does: `tar -C dist -czf <name>.tar.gz akort-<v>-<target>`.
+pub(super) fn release_tar_gz(root: &Path, bundle: &Bundle) -> PathBuf {
+    let dist = root.join(format!("dist-{}", uuid::Uuid::now_v7()));
     let stage_name = format!("akort-2.0.0-{RELEASE_TARGET}");
     let stage = dist.join(&stage_name);
     std::fs::create_dir_all(&stage).expect("stage dir");
-    for (name, bytes) in members {
-        std::fs::write(stage.join(name), bytes).expect("member");
-    }
+    bundle.write_to(&stage);
     let archive = dist.join(format!("{stage_name}.tar.gz"));
     let status = std::process::Command::new("tar")
         .arg("-C")
@@ -131,45 +275,6 @@ pub(super) fn release_tar_gz(root: &Path, members: &[(&str, &[u8])]) -> PathBuf 
         .expect("run tar");
     assert!(status.success(), "tar: {status}");
     archive
-}
-
-/// A `.tar.gz` whose only daemon member escapes its directory as `../payload/akortd`.
-pub(super) fn traversal_tar_gz(root: &Path) -> PathBuf {
-    let work = root.join("traversal");
-    let payload = root.join("payload");
-    std::fs::create_dir_all(&work).expect("work dir");
-    std::fs::create_dir_all(&payload).expect("payload dir");
-    std::fs::write(payload.join("akortd"), candidate_launcher()).expect("payload");
-    let archive = root.join("traversal.tar.gz");
-    let status = std::process::Command::new("tar")
-        .arg("-C")
-        .arg(&work)
-        .arg("--absolute-names")
-        .arg("-czf")
-        .arg(&archive)
-        .arg("../payload/akortd")
-        .status()
-        .expect("run tar");
-    assert!(status.success(), "tar: {status}");
-    let listed = std::process::Command::new("tar")
-        .arg("-tzf")
-        .arg(&archive)
-        .output()
-        .expect("list tar");
-    assert_eq!(
-        String::from_utf8_lossy(&listed.stdout).trim(),
-        "../payload/akortd",
-        "the archive really carries a traversal member"
-    );
-    archive
-}
-
-pub(super) fn sibling_members() -> [(&'static str, &'static [u8]); 3] {
-    [
-        ("akort-mcp-bridge", b"#!/bin/sh\nexit 0\n"),
-        ("akort-browser-host", b"#!/bin/sh\nexit 0\n"),
-        ("akort-desktop", b"#!/bin/sh\nexit 0\n"),
-    ]
 }
 
 /// Rewrites `akortd.update.lock` as a crashed holder would have left it.
@@ -254,9 +359,7 @@ pub(super) fn updater_state_json(update_id: Option<&str>, phase: v1::UpdatePhase
         "last_checked_at_ms": null,
         "active_update_id": update_id,
         "pending_target": update_id.map(|_| v1::UpdateApplyTarget::Daemon as i32),
-        "pending_desktop_handoff": null,
         "pending_daemon_activation": null,
-        "pending_desktop_receipt": null,
     })
     .to_string()
 }
@@ -344,9 +447,9 @@ pub(super) fn fixed_entries() -> Vec<UpdateResumeEntry> {
     ]
 }
 
-/// File names in the state directory other than SQLite's WAL sidecars.
-pub(super) fn listing(state_dir: &Path) -> BTreeSet<String> {
-    std::fs::read_dir(state_dir)
+/// File names in a directory other than SQLite's WAL sidecars.
+pub(super) fn listing(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir)
         .expect("read dir")
         .map(|entry| {
             entry

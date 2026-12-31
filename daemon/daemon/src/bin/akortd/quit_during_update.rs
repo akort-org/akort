@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use akort_daemon_kernel::identity::Actor;
 use akort_daemon_kernel::storage::LATEST_SCHEMA_VERSION;
+use akort_daemon_updater::updater::activate::{BUNDLE_BINARIES, DAEMON_BINARY_NAME};
 use akort_daemon_updater::updater::control::{UpdaterRuntimeOverrides, install_runtime_overrides};
 use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
@@ -51,6 +52,40 @@ fn candidate(dir: &Path, waits: bool) -> String {
     format!("#!/bin/sh\n: >'{}'\n{wait}exit 0\n", held.display())
 }
 
+type Binaries = [(&'static str, String); 5];
+
+/// The five binaries of a release whose `akortd` is the given script.
+fn binaries(version: &str, akortd: &str) -> Binaries {
+    BUNDLE_BINARIES.map(|name| match name {
+        DAEMON_BINARY_NAME => (name, akortd.to_owned()),
+        _ => (name, format!("#!/bin/sh\n# {name} {version}\nexit 1\n")),
+    })
+}
+
+fn write_binaries(dir: &Path, binaries: &Binaries) {
+    std::fs::create_dir_all(dir).expect("binaries folder");
+    for (name, script) in binaries {
+        std::fs::write(dir.join(name), script).expect("a binary");
+    }
+}
+
+/// The `.tar.gz` a release publishes for these binaries.
+fn release_archive(dir: &Path, binaries: &Binaries) -> Vec<u8> {
+    let dist = dir.join("dist");
+    write_binaries(&dist.join("akort"), binaries);
+    let archive = dir.join("release.tar.gz");
+    let status = std::process::Command::new("tar")
+        .arg("-C")
+        .arg(&dist)
+        .arg("-czf")
+        .arg(&archive)
+        .arg("akort")
+        .status()
+        .expect("run tar");
+    assert!(status.success(), "tar: {status}");
+    std::fs::read(&archive).expect("the archive")
+}
+
 fn manifest(signing: &SigningKey, url: &str, artifact: &[u8]) -> Vec<u8> {
     let artifact = TargetArtifact {
         url: url.to_owned(),
@@ -74,12 +109,12 @@ fn manifest(signing: &SigningKey, url: &str, artifact: &[u8]) -> Vec<u8> {
 }
 
 /// Leaves an accepted `ApplyUpdate` in the state dir, which the next start activates.
-async fn apply_an_update(state_dir: &Path, signing: &SigningKey, artifact: String) {
+async fn apply_an_update(state_dir: &Path, signing: &SigningKey, artifact: Vec<u8>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
-    let signed = manifest(signing, &format!("{base}/artifact"), artifact.as_bytes());
+    let signed = manifest(signing, &format!("{base}/artifact"), &artifact);
     let app = axum::Router::new()
         .route("/manifest", get(|| async { signed }))
         .route("/artifact", get(|| async { artifact }));
@@ -155,8 +190,9 @@ fn update(quit: Quit) {
     let dir = TempDir(std::env::temp_dir().join(format!("akortd-quit-{}", &id[20..])));
     let state_dir = dir.0.join("state");
     akort_daemon_kernel::ipc::ensure_private_dir(&state_dir).expect("state dir");
-    let install_path = dir.0.join("akortd");
-    std::fs::write(&install_path, "#!/bin/sh\nexit 1\n").expect("the installed akortd");
+    let install_dir = dir.0.join("bin");
+    let install_path = install_dir.join(DAEMON_BINARY_NAME);
+    write_binaries(&install_dir, &binaries("1.0.0", "#!/bin/sh\nexit 1\n"));
     let signing = SigningKey::from_bytes(&[73; 32]);
     let _overrides = install_runtime_overrides(
         &state_dir,
@@ -167,10 +203,11 @@ fn update(quit: Quit) {
             ..Default::default()
         },
     );
-    let artifact = candidate(&dir.0, quit == Quit::WhileUpdating);
+    let released = binaries(VERSION, &candidate(&dir.0, quit == Quit::WhileUpdating));
+    let artifact = release_archive(&dir.0, &released);
     tokio::runtime::Runtime::new()
         .expect("runtime")
-        .block_on(apply_an_update(&state_dir, &signing, artifact.clone()));
+        .block_on(apply_an_update(&state_dir, &signing, artifact));
 
     let flags = ["--tray", "--update-check-interval-secs", "0", "--state-dir"];
     let flags = flags.map(str::to_owned).into_iter();
@@ -192,8 +229,10 @@ fn update(quit: Quit) {
         (quit != Quit::Never, None),
         "{quit:?}"
     );
-    let installed = std::fs::read_to_string(&install_path).expect("installed");
-    assert_eq!(installed, artifact, "the update itself is complete");
+    for (name, script) in &released {
+        let installed = std::fs::read_to_string(install_dir.join(name)).expect("installed");
+        assert_eq!(&installed, script, "{name}: the update itself is complete");
+    }
 }
 
 #[test]

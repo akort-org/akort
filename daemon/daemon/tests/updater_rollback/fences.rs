@@ -13,23 +13,20 @@ async fn a_crash_after_rollback_wrote_rolled_back_but_before_the_lock_cleared_fi
         .expect("left behind");
     let snapshot = lock.pre_update_db_sha256.clone().expect("snapshot");
 
+    drop(InstallFence::enter(&fx.binary).expect("the binaries settle first"));
+    fx.assert_all_old();
     std::fs::copy(fx.state_dir.join(PRE_UPDATE_DB_FILE), fx.db()).expect("restore db");
     for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(fx.sidecar(suffix));
     }
     std::fs::remove_file(fx.state_dir.join(PRE_UPDATE_DB_FILE)).expect("drop snapshot");
-    std::fs::copy(fx.prev(), &fx.binary).expect("restore binary");
-    std::fs::remove_file(fx.prev()).expect("drop prev");
     let mut state = updater_state(&fx.db());
     state["phase"] = (v1::UpdatePhase::RolledBack as i32).into();
     state["active_update_id"] = serde_json::Value::Null;
     state["pending_target"] = serde_json::Value::Null;
     state["last_error"] = "candidate health check failed".into();
     put_meta(&fx.db(), UPDATER_STATE_KEY, &state.to_string());
-    rewrite_lock(&fx.state_dir, |state| {
-        state.db_restored = true;
-        state.binary_restored = true;
-    });
+    rewrite_lock(&fx.state_dir, |state| state.db_restored = true);
     let restored_sha = sha256_file_hex(&fx.db()).expect("db sha");
     assert_ne!(
         restored_sha, snapshot,
@@ -60,10 +57,8 @@ async fn a_crash_after_rollback_wrote_rolled_back_but_before_the_lock_cleared_fi
         updater_state(&fx.db())["phase"],
         v1::UpdatePhase::RolledBack as i32
     );
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY
-    );
+    fx.assert_all_old();
+    fx.assert_settled();
     assert_eq!(
         recover_interrupted_update_on_boot(&fx.state_dir, "1.0.0").expect("boot"),
         BootRecovery::NormalBoot
@@ -77,36 +72,35 @@ fn reopen_journal_as_predecessor(db: &Path) {
         .expect("wal");
 }
 
+const STALE: &[u8] = b"#!/bin/sh\n# akortd 0.9.0 stale leftover\nexit 0\n";
+
+/// A saved `akortd` that an update killed before its journal left in the install folder.
+fn leave_stale_saved_akortd(fx: &Fixture) {
+    let name = format!(".{DAEMON_BINARY_NAME}.prev.{}", uuid::Uuid::now_v7());
+    write_executable(&fx.bin_dir().join(name), STALE);
+}
+
 #[tokio::test]
-async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predecessor() {
+async fn a_stale_saved_akortd_is_never_restored_unless_it_is_the_recorded_predecessor() {
     let _serial = SERIAL.lock().await;
-    const STALE: &[u8] = b"#!/bin/sh\n# akortd 0.9.0 stale leftover\nexit 0\n";
     let fx = Fixture::new("f773", "upd-f773-a");
     let before = seed_predecessor(&fx.db(), "upd-f773-a");
-    std::fs::write(fx.prev(), STALE).expect("stale prev");
+    leave_stale_saved_akortd(&fx);
 
     let crashed = LiveHooks::new(&fx, None, Preflight::Pass)
         .with_fault(ActivationFaultPoint::AfterSnapshot, FaultAction::Crash);
     run_activation(&fx.plan, &crashed)
         .await
         .expect_err("crashed");
-    assert!(
-        !read_update_lock_state(&fx.state_dir)
-            .expect("lock")
-            .expect("left")
-            .binary_swapped
-    );
+    assert_eq!(fx.journal().phase, BundlePhase::Staged);
     assert!(matches!(
         recover_interrupted_update_on_boot(&fx.state_dir, "1.0.0").expect("boot"),
         BootRecovery::RolledBack { .. }
     ));
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY,
-        "an unswapped boot recovery never copies akortd.prev"
-    );
-    assert_eq!(std::fs::read(fx.prev()).expect("prev"), STALE);
+    fx.assert_all_old();
+    fx.assert_settled();
 
+    leave_stale_saved_akortd(&fx);
     reopen_journal_as_predecessor(&fx.db());
     let failed = LiveHooks::new(&fx, None, Preflight::Pass).with_fault(
         ActivationFaultPoint::AfterSnapshot,
@@ -115,15 +109,10 @@ async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predece
     run_activation(&fx.with_update("upd-f773-b"), &failed)
         .await
         .expect_err("failed");
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY,
-        "an unswapped in-process rollback never copies akortd.prev"
-    );
-    assert_eq!(std::fs::read(fx.prev()).expect("prev"), STALE);
+    fx.assert_all_old();
+    fx.assert_settled();
     assert_predecessor_restored(&fx, &before);
 
-    std::fs::remove_file(fx.prev()).expect("clear stale");
     reopen_journal_as_predecessor(&fx.db());
     let swapped = LiveHooks::new(&fx, None, Preflight::Pass)
         .with_fault(ActivationFaultPoint::AfterSwap, FaultAction::Crash);
@@ -131,33 +120,32 @@ async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predece
         .await
         .expect_err("crashed");
     assert!(crash.to_string().contains("AfterSwap"), "{crash}");
-    let lock = read_update_lock_state(&fx.state_dir)
-        .expect("lock")
-        .expect("left");
-    assert!(lock.binary_swapped);
-    assert_eq!(
-        lock.prev_binary_sha256.as_deref(),
-        Some(hex::encode(Sha256::digest(PREDECESSOR_BINARY)).as_str())
-    );
-    std::fs::write(fx.prev(), STALE).expect("prev replaced by a stale release");
+    fx.assert_all_new();
+    fx.assert_swapping_with_old_saved();
+    let journal = fx.journal();
+    let akortd = journal.members.last().expect("akortd is last");
+    assert_eq!(akortd.name, DAEMON_BINARY_NAME);
+    let saved = fx.bin_dir().join(&akortd.prev);
+    write_executable(&saved, STALE);
 
     let refused = recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0")
-        .expect_err("a mismatched akortd.prev is refused");
+        .expect_err("a mismatched saved akortd is refused");
     assert!(
         matches!(refused, DaemonError::QuarantineRejected(_)),
         "{refused}"
     );
     assert_eq!(
         std::fs::read(&fx.binary).expect("binary"),
-        candidate_launcher().as_bytes(),
+        fx.new.akortd(),
         "the mismatched binary was not installed"
     );
+    assert_eq!(fx.journal().phase, BundlePhase::Restoring);
     let lock = read_update_lock_state(&fx.state_dir)
         .expect("lock")
         .expect("kept for the next boot");
-    assert!(lock.db_restored && !lock.binary_restored);
+    assert!(!lock.db_restored, "the database waits for the binaries");
 
-    std::fs::write(fx.prev(), PREDECESSOR_BINARY).expect("real predecessor back");
+    write_executable(&saved, PREDECESSOR_BINARY);
     assert!(matches!(
         recover_interrupted_update_on_boot(&fx.state_dir, "2.0.0").expect("boot"),
         BootRecovery::RolledBack {
@@ -165,11 +153,8 @@ async fn a_stale_akortd_prev_is_never_restored_unless_it_is_the_recorded_predece
             ..
         }
     ));
-    assert_eq!(
-        std::fs::read(&fx.binary).expect("binary"),
-        PREDECESSOR_BINARY
-    );
-    assert!(!fx.prev().exists());
+    fx.assert_all_old();
+    fx.assert_settled();
     assert_predecessor_restored(&fx, &before);
 }
 

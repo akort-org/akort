@@ -210,14 +210,5 @@ async fn daemon_apply_commits_verified_intent_and_dispatches_to_updater_activate
         status.active_update_id.as_deref(),
         Some(committed_update_id.as_str())
     );
-    assert!(
-        !daemon
-            .state_dir()
-            .join("updates")
-            .join("desktop-handoff.json")
-            .exists(),
-        "daemon apply must not write a desktop-only handoff record"
-    );
-
     daemon.shutdown();
 }

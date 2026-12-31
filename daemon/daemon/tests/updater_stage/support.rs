@@ -324,6 +324,56 @@ pub(super) async fn start_mock_server(
     }
 }
 
+impl MockUpdateServer {
+    pub(super) fn manifest_url(&self) -> String {
+        format!("{}/release-manifest.json", self.base_url)
+    }
+}
+
+/// A server that offers `version`, signed with `signing_key`.
+pub(super) async fn start_release(signing_key: &SigningKey, version: &str) -> MockUpdateServer {
+    let payload = format!("release {version}").into_bytes();
+    let server = start_mock_server(Vec::new(), ArtifactBehavior::Full(payload.clone())).await;
+    *server.state.manifest_bytes.lock() = build_signed_manifest(
+        signing_key,
+        version,
+        CURRENT_SCHEMA_VERSION,
+        &format!("{}/akort-release.tar.gz", server.base_url),
+        &sha256_hex(&payload),
+        payload.len() as u64,
+    );
+    server
+}
+
+/// Checks `release` and downloads `version` by hand.
+pub(super) async fn check_and_stage(
+    daemon: &AkortDaemon,
+    owner: &Actor,
+    release: &MockUpdateServer,
+    version: &str,
+) {
+    disable_auto_stage(daemon, owner).await;
+    let check = v1::CheckForUpdateRequest {
+        meta: cmd_meta(owner, daemon.environment_id()),
+        manifest_url: Some(release.manifest_url()),
+    };
+    let checked = daemon.submit(owner, check).await.expect("check");
+    assert_eq!(checked.phase, Some(v1::ReceiptPhase::Completed as i32));
+    let download = v1::StageUpdateRequest {
+        meta: cmd_meta(owner, daemon.environment_id()),
+        version: version.into(),
+    };
+    let staged = daemon.submit(owner, download).await.expect("download");
+    assert_eq!(staged.phase, Some(v1::ReceiptPhase::Completed as i32));
+}
+
+pub(super) fn assert_refused(receipt: v1::Receipt, reason: &str) {
+    assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Rejected as i32));
+    let issue = receipt.issue.expect("an issue");
+    assert_eq!(issue.code, Some(v1::IssueCode::GateBlocked as i32));
+    assert_eq!(issue.provider.expect("a reason").reason_code, reason);
+}
+
 pub(super) async fn disable_auto_stage(daemon: &AkortDaemon, owner: &Actor) -> u64 {
     let receipt = daemon
         .submit(

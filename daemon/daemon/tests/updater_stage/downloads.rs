@@ -4,8 +4,7 @@ use std::time::Duration;
 
 use akort_daemon_kernel::identity::Actor;
 use akort_daemon_updater::updater::control::{
-    UpdaterRuntimeOverrides, install_runtime_overrides, read_desktop_handoff,
-    wait_for_active_stage, wait_for_post_commit,
+    UpdaterRuntimeOverrides, install_runtime_overrides, wait_for_active_stage, wait_for_post_commit,
 };
 use akort_proto::v1;
 use tokio::sync::Notify;
@@ -390,7 +389,7 @@ async fn repeated_check_while_auto_staging_does_not_strand_verified_download() {
             v1::ApplyUpdateRequest {
                 meta: cmd_meta(&owner, daemon.environment_id()),
                 version: "1.5.1".into(),
-                apply_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
+                apply_target: None,
                 drain_mode: None,
                 grace_secs: None,
             },
@@ -398,11 +397,15 @@ async fn repeated_check_while_auto_staging_does_not_strand_verified_download() {
         .await
         .expect("apply after repeated check");
     assert_eq!(apply.phase, Some(v1::ReceiptPhase::Accepted as i32));
-    let handoff = read_desktop_handoff(daemon.state_dir())
+    let status = daemon
+        .read_update_status(&owner, v1::GetUpdateStatusRequest::default())
         .await
-        .expect("read handoff")
-        .expect("handoff published");
-    assert_eq!(handoff.version, "1.5.1");
+        .expect("status after apply");
+    assert_eq!(status.phase, Some(v1::UpdatePhase::Draining as i32));
+    assert_eq!(
+        status.active_update_id,
+        apply.result.map(|update| update.id)
+    );
     daemon.shutdown();
 }
 

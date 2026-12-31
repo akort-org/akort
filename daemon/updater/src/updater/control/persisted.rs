@@ -1,103 +1,12 @@
-//! Persisted updater state records, receipts, activation claims, and handoff verification.
+//! Persisted updater state records and activation claims.
 
 use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
-use akort_proto::v1::IssueCode;
 use serde::{Deserialize, Serialize};
 
-use super::{
-    DEFAULT_DRAIN_GRACE_SECS, DESKTOP_HANDOFF_FILE, DESKTOP_HANDOFF_SCHEMA_VERSION,
-    DesktopHandoffRecord, DesktopHandoffVerifyOptions, PendingDaemonActivation, runtime_for,
-};
-use crate::error::DaemonError;
-use crate::storage::Tx;
-use crate::updater::manifest::{
-    MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, ReleaseManifest, TargetArtifact,
-    VerifiedManifest, verify_manifest_with,
-};
-use crate::updater::stage::{UPDATES_DIR_NAME, verify_staged_update_sync};
-
-/// The `ApplyUpdate` receipt a desktop apply settles once the supervisor reports its outcome.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[doc(hidden)]
-pub struct PendingUpdateReceipt {
-    actor: String,
-    device_id: String,
-    client_request_id: String,
-    target_bytes: Vec<u8>,
-}
-
-pub(super) fn pending_update_receipt(
-    tx: &Tx,
-    meta: Option<&v1::CommandMeta>,
-) -> PendingUpdateReceipt {
-    PendingUpdateReceipt {
-        actor: tx.actor.to_owned(),
-        device_id: (!tx.device.is_empty())
-            .then(|| tx.device.to_owned())
-            .or_else(|| meta.map(|m| m.device_id.clone()))
-            .unwrap_or_default(),
-        client_request_id: tx
-            .request_id
-            .map(str::to_owned)
-            .or_else(|| meta.map(|m| m.client_request_id.clone()))
-            .unwrap_or_default(),
-        target_bytes: meta
-            .and_then(|m| m.target.as_ref())
-            .map(prost::Message::encode_to_vec)
-            .unwrap_or_default(),
-    }
-}
-
-#[doc(hidden)]
-pub fn settle_pending_update_receipt(
-    tx: &mut Tx,
-    pending: PendingUpdateReceipt,
-    revision: u64,
-    outcome: Result<v1::Ref, IssueCode>,
-) {
-    let target = (!pending.target_bytes.is_empty())
-        .then(|| <v1::Target as prost::Message>::decode(pending.target_bytes.as_slice()).ok())
-        .flatten()
-        .unwrap_or_else(|| v1::Target {
-            environment_id: tx.env.to_owned(),
-            ..Default::default()
-        });
-    let (phase, result, issue) = match outcome {
-        Ok(result) => (v1::ReceiptPhase::Completed, Some(result), None),
-        Err(code) => (
-            v1::ReceiptPhase::Failed,
-            None,
-            Some(v1::Issue {
-                code: Some(code as i32),
-                ..Default::default()
-            }),
-        ),
-    };
-    tx.settle_receipt(
-        pending.actor,
-        pending.device_id,
-        v1::Receipt {
-            client_request_id: pending.client_request_id,
-            target: Some(target),
-            phase: Some(phase as i32),
-            revision,
-            result,
-            issue,
-            ..Default::default()
-        },
-    );
-}
-
-/// Fails the desktop apply receipt once its handoff is dropped; a receipt lives exactly as long as its handoff.
-pub(super) fn settle_dropped_desktop_receipt(tx: &mut Tx, state: &mut PersistedUpdateState) {
-    if state.pending_desktop_handoff.is_none()
-        && let Some(receipt) = state.pending_desktop_receipt.take()
-    {
-        settle_pending_update_receipt(tx, receipt, state.revision, Err(IssueCode::GateBlocked));
-    }
-}
+use super::{DEFAULT_DRAIN_GRACE_SECS, PendingDaemonActivation, runtime_for};
+use crate::updater::manifest::{ReleaseManifest, TargetArtifact, VerifiedManifest};
 
 /// Reserves an update_id in `dispatched_activations` so it is dispatched once; released on drop unless kept.
 #[doc(hidden)]
@@ -152,60 +61,6 @@ pub fn activation_still_current(
             .pending_daemon_activation
             .as_ref()
             .is_some_and(|pending| pending.update_id == update_id)
-}
-
-pub(super) fn verify_desktop_handoff_record_sync(
-    state_dir: &Path,
-    record: &DesktopHandoffRecord,
-    options: &DesktopHandoffVerifyOptions<'_>,
-) -> Result<(), DaemonError> {
-    if record.schema_version != DESKTOP_HANDOFF_SCHEMA_VERSION || record.daemon_disruption {
-        return Err(DaemonError::QuarantineRejected(
-            "invalid desktop handoff record schema or disruption flag".into(),
-        ));
-    }
-    let manifest_opts = ManifestVerifyOptions {
-        public_key_b64url: options.public_key_b64url,
-        current_version: options.current_desktop_version,
-        current_schema_version: options.current_schema_version,
-        target: options.target,
-        allow_http_loopback: options.allow_http_loopback,
-        allow_same_version: false,
-        max_artifact_bytes: MAX_ARTIFACT_SIZE_BYTES,
-    };
-    let verified = verify_manifest_with(record.signed_manifest_json.as_bytes(), &manifest_opts)?;
-    if record.version != verified.manifest.version
-        || record.source_sha != verified.manifest.source_sha
-        || record.min_schema_version != verified.manifest.min_schema_version
-        || record.target != verified.target
-        || record.sha256 != verified.artifact.sha256
-        || record.size_bytes != verified.artifact.size_bytes
-    {
-        return Err(DaemonError::QuarantineRejected(
-            "desktop handoff record fields diverge from signed release manifest".into(),
-        ));
-    }
-    // Verify the artifact on disk strictly against the signed manifest's digest and size.
-    let staged = verify_staged_update_sync(
-        state_dir,
-        &verified.manifest.version,
-        &verified.artifact.sha256,
-        verified.artifact.size_bytes,
-    )?;
-    if staged.source_sha != verified.manifest.source_sha
-        || staged.target != verified.target
-        || staged.min_schema_version != verified.manifest.min_schema_version
-        || staged.artifact_path != record.artifact_path
-    {
-        return Err(DaemonError::QuarantineRejected(
-            "desktop handoff record does not match verified staged artifact".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(UPDATES_DIR_NAME).join(DESKTOP_HANDOFF_FILE)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -390,13 +245,7 @@ pub struct PersistedUpdateState {
     pub pending_target: Option<i32>,
     #[doc(hidden)]
     #[serde(deserialize_with = "Option::deserialize")]
-    pub pending_desktop_handoff: Option<DesktopHandoffRecord>,
-    #[doc(hidden)]
-    #[serde(deserialize_with = "Option::deserialize")]
     pub pending_daemon_activation: Option<PendingDaemonActivation>,
-    #[doc(hidden)]
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub pending_desktop_receipt: Option<PendingUpdateReceipt>,
 }
 
 impl Default for PersistedUpdateState {
@@ -413,9 +262,7 @@ impl Default for PersistedUpdateState {
             last_checked_at_ms: None,
             active_update_id: None,
             pending_target: None,
-            pending_desktop_handoff: None,
             pending_daemon_activation: None,
-            pending_desktop_receipt: None,
         }
     }
 }

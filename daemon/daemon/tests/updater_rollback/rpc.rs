@@ -53,7 +53,9 @@ pub(super) async fn start_release_server(signing: &SigningKey) -> ReleaseServer 
         .await
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
-    let artifact = b"akortd-daemon-release-1.8.0".to_vec();
+    let packed = TempDir::new("release");
+    let artifact =
+        std::fs::read(release_tar_gz(&packed.0, &Bundle::candidate())).expect("the archive");
     let release = Release {
         manifest: Arc::new(Mutex::new(signed_manifest(
             signing,
@@ -302,6 +304,8 @@ async fn apply_update_daemon_over_rpc_reaches_the_activation_runtime_through_the
 
     stop.send_replace(true);
     dispatcher.await.expect("dispatcher stops");
+    fx.assert_all_old();
+    fx.assert_settled();
     shutdown(daemon);
 }
 
@@ -338,6 +342,8 @@ async fn a_daemon_apply_committed_without_a_dispatcher_runs_when_the_dispatcher_
 
     stop.send_replace(true);
     dispatcher.await.expect("dispatcher stops");
+    fx.assert_all_old();
+    fx.assert_settled();
     shutdown(daemon);
 }
 

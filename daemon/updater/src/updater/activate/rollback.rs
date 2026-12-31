@@ -2,15 +2,18 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Arc;
 
+use super::bundle::{read_install_journal, settle_bundle, settle_bundle_probed};
+use super::faults::{Faults, StepError};
+use super::install_fence::{Backoff, InstallFence, install_dir};
 use super::{
-    ActivationPlan, ActivationRuntimeHooks, BootRecoveryHooks, RECOVERY_STATE_LOCK_WAIT,
-    ResumeHandoffEntry, UpdateLaunchAction, UpdateLockGuard, UpdateLockPhase, UpdateLockState,
-    check_update_lock_for_launch, copy_file_durably, mark_handoff_agent_resumed, open_raw,
-    open_read_only, read_resume_handoff, read_update_lock_state, reclaim_update_lock,
-    reconcile_handoff_with_store, remove_if_exists, remove_resume_handoff_if_complete,
-    verify_handoff_binding,
+    ActivationPlan, ActivationRuntimeHooks, BootRecoveryHooks, CommitDecision,
+    RECOVERY_STATE_LOCK_WAIT, ResumeHandoffEntry, UpdateLockGuard, UpdateLockPhase,
+    UpdateLockState, commit_decision, copy_file_durably, mark_handoff_agent_resumed, open_raw,
+    open_read_only, peek_interrupted_update, read_resume_handoff, read_update_lock_state,
+    reclaim_update_lock, reconcile_handoff_with_store, remove_if_exists,
+    remove_resume_handoff_if_complete, verify_handoff_binding,
 };
 use crate::error::DaemonError;
 use crate::file_lock::HeldFileLock;
@@ -19,61 +22,50 @@ use crate::updater::control::{self, DaemonActivationOutcome};
 use crate::updater::stage::fsync_dir;
 
 /// The one commit point: the database records the activation, then the lock flips to forward-only.
-pub fn commit_activation_point(
+pub(super) fn commit_activation_point(
     plan: &ActivationPlan,
     hooks: &dyn ActivationRuntimeHooks,
     guard: &mut UpdateLockGuard,
-) -> Result<(), DaemonError> {
+    faults: Faults<'_>,
+) -> Result<(), StepError> {
     let conn = open_raw(&plan.state_dir.join(DATABASE_FILE))?;
     storage::ensure_update_activation_committed(&conn, &plan.update_id, hooks.now_ms())?;
     drop(conn);
-    guard.update(|state| {
-        state.activation_committed = true;
-        state.phase = UpdateLockPhase::Committed;
-    })
+    guard.commit(
+        |state| {
+            state.activation_committed = true;
+            state.phase = UpdateLockPhase::Committed;
+        },
+        faults,
+    )
 }
 
-/// Pre-commit rollback: stops the candidate, restores the database and binary, keeps the handoff and clears the lock.
-pub async fn rollback_failed_activation(
+/// Undoes an update decided `NotCommitted`: stops the candidate, settles the bundle, restores the database, clears the lock.
+pub(super) async fn rollback_failed_activation(
     mut guard: UpdateLockGuard,
     hooks: &dyn ActivationRuntimeHooks,
+    fence: &InstallFence,
     reason: &str,
-) -> Result<(), DaemonError> {
-    if guard.state.activation_committed {
-        return Err(DaemonError::Invalid(
-            "a committed activation only recovers forward".into(),
-        ));
-    }
+    faults: Faults<'_>,
+) -> Result<(), StepError> {
     guard.update(|state| state.last_error = Some(reason.to_owned()))?;
     hooks.terminate_candidate().await?;
-    restore_pre_update_files(&mut guard)?;
+    settle_bundle_probed(fence, CommitDecision::NotCommitted, faults)?;
+    restore_pre_update_database(&mut guard)?;
     let state_dir = guard.state_dir.clone();
     record_rolled_back(&state_dir, &guard.state.update_id, reason, true)?;
-    guard.clear()
+    Ok(guard.clear()?)
 }
 
-/// Restores the database and then the binary, persisting each step so a crash at any point resumes where it stopped.
-pub(super) fn restore_pre_update_files(guard: &mut UpdateLockGuard) -> Result<(), DaemonError> {
+/// Restores the database, persisting the step so a crash at any point resumes where it stopped.
+pub(super) fn restore_pre_update_database(guard: &mut UpdateLockGuard) -> Result<(), DaemonError> {
     let state_dir = guard.state_dir.clone();
     if !guard.state.db_restored {
         restore_database(&state_dir, &guard.state)?;
         guard.update(|state| state.db_restored = true)?;
     }
     remove_if_exists(&guard.state.pre_update_db_path)?;
-    fsync_dir(&state_dir)?;
-    if !guard.state.binary_swapped {
-        return Ok(());
-    }
-    if !guard.state.binary_restored {
-        restore_binary(&guard.state)?;
-        guard.update(|state| state.binary_restored = true)?;
-    }
-    let prev = guard.state.prev_binary_path.clone();
-    remove_if_exists(&prev)?;
-    if let Some(dir) = prev.parent() {
-        fsync_dir(dir)?;
-    }
-    Ok(())
+    fsync_dir(&state_dir)
 }
 
 /// Copies the verified snapshot over the candidate's database, keeping the snapshot until the lock records it.
@@ -96,33 +88,6 @@ fn restore_database(state_dir: &Path, state: &UpdateLockState) -> Result<(), Dae
         remove_if_exists(&state_dir.join(format!("{DATABASE_FILE}{sidecar}")))?;
     }
     copy_file_durably(pre, &state_dir.join(DATABASE_FILE))
-}
-
-/// Puts back the predecessor binary, but only the exact one the swap recorded.
-fn restore_binary(state: &UpdateLockState) -> Result<(), DaemonError> {
-    let expected = state.prev_binary_sha256.as_deref().ok_or_else(|| {
-        DaemonError::QuarantineRejected(
-            "the swapped binary has no recorded predecessor digest".into(),
-        )
-    })?;
-    let prev = &state.prev_binary_path;
-    let actual = match storage::sha256_file_hex(prev) {
-        Ok(actual) => actual,
-        Err(DaemonError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(DaemonError::QuarantineRejected(format!(
-                "{} is missing before the binary was restored",
-                prev.display()
-            )));
-        }
-        Err(error) => return Err(error),
-    };
-    if actual != expected {
-        return Err(DaemonError::QuarantineRejected(format!(
-            "{} is not the predecessor this update preserved",
-            prev.display()
-        )));
-    }
-    copy_file_durably(prev, &state.current_binary_path)
 }
 
 /// Marks the update rolled back in the restored database and retires its resume intents there; replays are no-ops.
@@ -184,63 +149,90 @@ pub enum BootRecovery {
     ForwardPending(UpdateLockState),
 }
 
+/// Whether the folder of the update's binaries still has the journal of exactly this update.
+fn has_own_journal(state_dir: &Path, state: &UpdateLockState) -> Result<bool, DaemonError> {
+    let dir = install_dir(&state.current_binary_path)?;
+    let Some(journal) = read_install_journal(&dir)? else {
+        return Ok(false);
+    };
+    Ok(journal.update_id == state.update_id
+        && journal.state_dir == std::fs::canonicalize(state_dir)?)
+}
+
+/// The install locks if this update's bundle has yet to settle; `InstallFence::enter` normally settled it before.
+///
+/// Taken before the state folder's lock, in the order an activation takes them.
+fn own_unsettled_bundle(
+    state_dir: &Path,
+    state: &UpdateLockState,
+) -> Result<Option<Arc<InstallFence>>, DaemonError> {
+    if !has_own_journal(state_dir, state)? {
+        return Ok(None);
+    }
+    InstallFence::own_within(&state.current_binary_path, RECOVERY_STATE_LOCK_WAIT).map(Some)
+}
+
 /// Settles an interrupted activation before the Store opens: rolls back pre-commit, or prepares forward recovery.
+///
+/// Decides once and applies that decision to the installed binaries, if they are unsettled, and then to the database.
 pub fn recover_interrupted_update_on_boot(
     state_dir: &Path,
     running_version: &str,
 ) -> Result<BootRecovery, DaemonError> {
-    match check_update_lock_for_launch(state_dir)? {
-        UpdateLaunchAction::NormalBoot => Ok(BootRecovery::NormalBoot),
-        UpdateLaunchAction::RecoverRollback(_) => {
-            let Some(mut guard) = reclaim_update_lock(state_dir)? else {
-                return Ok(BootRecovery::NormalBoot);
-            };
-            if guard.state.activation_committed {
-                return Ok(BootRecovery::ForwardPending(guard.state.clone()));
-            }
-            // Fences any orphaned preflight before waiting for it to release `akortd.lock`.
-            guard.update(|state| {
-                state.phase = UpdateLockPhase::RecoveringRollback;
-                state.preflight_pid = None;
-            })?;
-            let state_lock = acquire_daemon_state_lock(state_dir)?;
-            let already_restored = guard.state.db_restored
-                && (guard.state.binary_restored || !guard.state.binary_swapped);
-            restore_pre_update_files(&mut guard)?;
-            let relaunch_required = running_version != guard.state.from_version;
-            let reason = guard
-                .state
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "activation interrupted before commit".into());
-            let settled = record_rolled_back(
-                state_dir,
-                &guard.state.update_id,
-                &reason,
-                !relaunch_required,
-            )?;
-            let state = guard.state.clone();
-            if settled {
-                guard.clear()?;
-            } else if already_restored {
-                // A second handover means the restored binary is not that version: relaunching would loop.
-                return Err(DaemonError::Invalid(format!(
-                    "update {} was rolled back, but its saved state does not decode for akortd {running_version}; start akortd {} to record the rollback",
-                    state.update_id, state.from_version
-                )));
-            }
-            drop(state_lock);
-            Ok(BootRecovery::RolledBack {
-                relaunch_required,
-                state,
-            })
-        }
-        UpdateLaunchAction::RecoverForward(state) => {
-            remove_if_exists(&state.pre_update_db_path)?;
-            fsync_dir(state_dir)?;
-            Ok(BootRecovery::ForwardPending(state))
-        }
+    let Some(interrupted) = peek_interrupted_update(state_dir)? else {
+        return Ok(BootRecovery::NormalBoot);
+    };
+    let fence = own_unsettled_bundle(state_dir, &interrupted)?;
+    let Some(mut guard) = reclaim_update_lock(state_dir)? else {
+        return Ok(BootRecovery::NormalBoot);
+    };
+    let decision = commit_decision(state_dir, &guard.state.update_id)?;
+    if let Some(fence) = &fence
+        && has_own_journal(state_dir, &guard.state)?
+    {
+        settle_bundle(fence, decision)?;
     }
+    drop(fence);
+    if decision == CommitDecision::Committed {
+        remove_if_exists(&guard.state.pre_update_db_path)?;
+        fsync_dir(state_dir)?;
+        return Ok(BootRecovery::ForwardPending(guard.state.clone()));
+    }
+    // Fences any orphaned preflight before waiting for it to release `akortd.lock`.
+    guard.update(|state| {
+        state.phase = UpdateLockPhase::RecoveringRollback;
+        state.preflight_pid = None;
+    })?;
+    let state_lock = acquire_daemon_state_lock(state_dir)?;
+    let already_restored = guard.state.db_restored;
+    restore_pre_update_database(&mut guard)?;
+    let relaunch_required = running_version != guard.state.from_version;
+    let reason = guard
+        .state
+        .last_error
+        .clone()
+        .unwrap_or_else(|| "activation interrupted before commit".into());
+    let settled = record_rolled_back(
+        state_dir,
+        &guard.state.update_id,
+        &reason,
+        !relaunch_required,
+    )?;
+    let state = guard.state.clone();
+    if settled {
+        guard.clear()?;
+    } else if already_restored {
+        // A second handover means the restored binary is not that version: relaunching would loop.
+        return Err(DaemonError::Invalid(format!(
+            "update {} was rolled back, but its saved state does not decode for akortd {running_version}; start akortd {} to record the rollback",
+            state.update_id, state.from_version
+        )));
+    }
+    drop(state_lock);
+    Ok(BootRecovery::RolledBack {
+        relaunch_required,
+        state,
+    })
 }
 
 /// Takes `akortd.lock`, waiting a bounded time for an orphaned preflight that still holds it to exit.
@@ -248,21 +240,18 @@ pub fn recover_interrupted_update_on_boot(
 pub fn acquire_daemon_state_lock(state_dir: &Path) -> Result<HeldFileLock, DaemonError> {
     let mut file =
         crate::ipc::open_private_lock_file(state_dir, akort_daemon_kernel::ipc::LOCK_FILE)?;
-    let deadline = std::time::Instant::now() + RECOVERY_STATE_LOCK_WAIT;
-    let mut backoff = Duration::from_millis(5);
+    let mut wait = Backoff::new(RECOVERY_STATE_LOCK_WAIT);
     loop {
         file = match HeldFileLock::try_exclusive(file)? {
             Ok(lock) => return Ok(lock),
             Err(busy) => busy,
         };
-        if std::time::Instant::now() >= deadline {
+        if !wait.pause() {
             return Err(DaemonError::Invalid(format!(
                 "{} is still held; an update preflight or daemon is using the state directory",
                 akort_daemon_kernel::ipc::LOCK_FILE
             )));
         }
-        std::thread::sleep(backoff);
-        backoff = (backoff * 2).min(Duration::from_millis(250));
     }
 }
 
@@ -278,6 +267,11 @@ pub async fn recover_forward_after_commit(
         ));
     }
     let update_id = state.update_id.as_str();
+    if has_own_journal(state_dir, state)? {
+        return Err(DaemonError::Invalid(format!(
+            "the installed binaries of update {update_id} must be settled before its forward recovery"
+        )));
+    }
     remove_if_exists(&state.pre_update_db_path)?;
     if let Some(handoff) = read_resume_handoff(state_dir)?
         && handoff.update_id == update_id
