@@ -78,12 +78,21 @@ pub(crate) fn nobody_admits(tx: &Tx, account: &str) -> Rejection {
     ))
 }
 
-/// The refusal of `RestartAgent` while the agent is held.
-pub(crate) fn restart_refused(tx: &Tx, account: &str) -> Rejection {
+/// A restart and a credential hold never stay open together: the hold keeps the restart from being claimed, and the
+/// restart closes the handoff gate to any other account. `true` when the agent is already pinned to another account,
+/// so the restart must end the hold in its own transaction; refused while no other account has it.
+pub(crate) fn restart_leaves_hold(tx: &Tx, agent_id: &str) -> Result<bool, Rejection> {
+    let Some(account) = held_account(tx, agent_id) else {
+        return Ok(false);
+    };
+    let pin = tx.get::<v1::Pin>(agent_id);
+    if pin.is_some_and(|pin| pin.account_key != account) {
+        return Ok(true);
+    }
     let label = account_label(tx, account);
-    issue(IssueCode::GateBlocked).with_reason(&format!(
+    Err(issue(IssueCode::GateBlocked).with_reason(&format!(
         "The provider rejected the login of account {label}. Resume the agent to run it on another account, or sign in to {label} again; then restart it."
-    ))
+    )))
 }
 
 /// Ends a credential or outage hold, in the transaction that made the agent's Send runnable. A `SettleFailed` hold

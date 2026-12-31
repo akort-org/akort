@@ -10,6 +10,8 @@ use akort_daemon_kernel::test_support::TempDir;
 use super::*;
 use crate::capacity::DEFAULT_ACCOUNT_CAPACITY;
 use crate::harness::session_store::DispatchBlock;
+use crate::ledger::revision;
+use crate::mission::completion::Cause;
 use crate::mission::{IntentClaim, blockers, claim_intent, delivery, waves};
 use crate::state::AccountMeta;
 use crate::storage::Decision;
@@ -59,12 +61,12 @@ fn free_account(tx: &mut Tx) {
     });
 }
 
-fn pin(tx: &mut Tx) {
+fn pin(tx: &mut Tx, account: &str) {
     tx.put(v1::Pin {
         r#ref: Some(tx.make_ref("pins", AGENT, 1)),
         agent_id: AGENT.into(),
         route: Some(route()),
-        account_key: HEALTHY.into(),
+        account_key: account.into(),
         generation: 1,
         ..Default::default()
     });
@@ -138,7 +140,7 @@ fn a_queue_item_is_left_alone_on_every_way_to_it() {
         for reason in [Some(credential()), None] {
             held(AgentState::Queued, reason.clone(), |tx| {
                 free_account(tx);
-                pin(tx);
+                pin(tx, HEALTHY);
                 let item = v1::QueueItem {
                     r#ref: Some(tx.make_ref("queue", "q1", 1)),
                     thread_id: "thread-1".into(),
@@ -166,7 +168,7 @@ fn an_inbox_alone_starts_no_send() {
     ] {
         for reason in [Some(credential()), None] {
             held(state, reason.clone(), |tx| {
-                pin(tx);
+                pin(tx, HEALTHY);
                 waves::enqueue_system_wake(tx, AGENT, "k", "news".into(), None).expect("wake");
                 assert!(waves::inbox_holds(tx, AGENT, "k"));
                 assert_eq!(send_staged(tx), reason.is_none(), "{state:?} {reason:?}");
@@ -181,7 +183,7 @@ fn an_inbox_alone_starts_no_send() {
 #[test]
 fn a_direct_message_is_refused_or_queued() {
     held(AgentState::Running, Some(credential()), |tx| {
-        pin(tx);
+        pin(tx, HEALTHY);
         names_the_account(send(tx, None).err());
         assert!(!send_staged(tx));
     });
@@ -194,7 +196,7 @@ fn a_direct_message_is_refused_or_queued() {
         assert_eq!(tx.get::<v1::Pin>(AGENT), None, "the hold decides the route");
     });
     held(AgentState::Running, None, |tx| {
-        pin(tx);
+        pin(tx, HEALTHY);
         send(tx, None).expect("sent");
         assert!(send_staged(tx));
     });
@@ -215,21 +217,55 @@ fn a_delegated_parent_cannot_resume_past_the_hold() {
     });
 }
 
+fn restart(tx: &mut Tx) -> Decision {
+    let request = v1::RestartAgentRequest {
+        meta: command(),
+        context_policy: Some(v1::ContextPolicy::Keep as i32),
+    };
+    crate::mission::restart_agent(tx, &request)
+}
+
+/// The restart a route change stages, which no command guards.
+fn staged_restart(tx: &mut Tx) -> Decision {
+    let keep = v1::ContextPolicy::Keep;
+    crate::mission::restart_seeded_in_tx(tx, AGENT.into(), keep, None, None, None, Cause::System)
+}
+
 /// An open restart would make the handoff gate refuse the account that could take the agent over.
 #[test]
 fn a_restart_command_is_refused_while_the_agent_is_held() {
-    for before in [AgentState::Stopped, AgentState::NeedsYou] {
-        held(before, Some(credential()), |tx| {
+    for on_rejected_account in [false, true] {
+        for before in [AgentState::Stopped, AgentState::NeedsYou] {
+            for run in [restart, staged_restart] {
+                held(before, Some(credential()), |tx| {
+                    free_account(tx);
+                    if on_rejected_account {
+                        pin(tx, ACCOUNT);
+                    }
+                    names_the_account(run(tx).err());
+                    assert!(!crate::handoff::restart_open(tx, AGENT).expect("outbox"));
+                    assert_eq!(hold(tx), Some(credential()));
+                    assert_eq!(state(tx), Some(before));
+                    assert_eq!(tx.get::<v1::Pin>(AGENT).is_some(), on_rejected_account);
+                });
+            }
+        }
+    }
+}
+
+/// A route change pins another account first and then stages its restart: that restart must be free to run.
+#[test]
+fn a_restart_on_another_account_ends_the_hold() {
+    for run in [restart, staged_restart] {
+        held(AgentState::NeedsYou, Some(credential()), |tx| {
             free_account(tx);
-            let request = v1::RestartAgentRequest {
-                meta: command(),
-                context_policy: Some(v1::ContextPolicy::Keep as i32),
-            };
-            names_the_account(crate::mission::restart_agent(tx, &request).err());
-            assert!(!crate::handoff::restart_open(tx, AGENT).expect("outbox"));
-            assert_eq!(hold(tx), Some(credential()));
-            assert_eq!(state(tx), Some(before));
-            assert_eq!(tx.get::<v1::Pin>(AGENT), None);
+            pin(tx, HEALTHY);
+            let accepted = run(tx).expect("restarted");
+            assert!(crate::handoff::restart_open(tx, AGENT).expect("outbox"));
+            assert_eq!(hold(tx), None);
+            assert_eq!(state(tx), Some(AgentState::Running));
+            let agent = tx.get::<v1::Agent>(AGENT).expect("agent");
+            assert_eq!(accepted.revision, revision(&agent.r#ref));
         });
     }
 }

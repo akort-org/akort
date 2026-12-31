@@ -23,10 +23,6 @@ pub fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision
     // Unknown agent wins over a bad policy, as before the restart_in_tx split.
     tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
     let policy: v1::ContextPolicy = enum_field("context_policy", request.context_policy)?;
-    // An open restart would close the handoff gate to the account change that ends the hold.
-    if let Some(account) = credential::held_account(tx, &agent_id) {
-        return Err(credential::restart_refused(tx, account));
-    }
     let mission_id = mission_of_agent(tx.state(), &agent_id);
     let accepted = restart_in_tx(
         tx,
@@ -73,6 +69,7 @@ pub(crate) fn restart_seeded_in_tx(
     {
         return Err(issue(IssueCode::GateBlocked));
     }
+    let leaves_hold = credential::restart_leaves_hold(tx, &agent_id)?;
     if !completion::reopen(tx, &agent_id, cause)? {
         return Err(issue(IssueCode::GateBlocked)
             .with_reason("The agent has failed. Send it a message to start it again."));
@@ -112,6 +109,9 @@ pub(crate) fn restart_seeded_in_tx(
         attachments: Vec::new(),
         citations: Vec::new(),
     });
+    if leaves_hold {
+        credential::leave_hold(tx, &agent_id)?;
+    }
     let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     if !mission_id.is_empty() {
         refresh_mission(tx, &mission_id);
