@@ -152,3 +152,44 @@ fn a_failure_during_an_entrance_cut_short_gets_its_toast(cx: &mut TestAppContext
         assert!(s.center.log[0].unread);
     });
 }
+
+#[gpui::test]
+fn an_entrance_that_ends_in_an_inactive_window_counts_when_it_is_active_again(
+    cx: &mut TestAppContext,
+) {
+    let mut app = open_drawer(cx);
+    pass(&mut app, DRAWER_ANIM_MS / 2);
+    app.vcx.deactivate_window();
+    pass(&mut app, DRAWER_ANIM_MS);
+    pass(&mut app, DRAWER_ANIM_MS);
+    let asked = app.vcx.update(|window, cx| window.simulate_next_frame(cx));
+    assert_eq!(asked, 0, "the entrance is over");
+    assert!(!is_read(&app), "nobody looked");
+
+    app.vcx.update(|window, _| window.activate_window());
+    app.vcx.run_until_parked();
+    assert!(is_read(&app));
+}
+
+#[gpui::test]
+fn a_failure_during_an_entrance_that_reduced_motion_ends_is_settled_by_the_next_frame(
+    cx: &mut TestAppContext,
+) {
+    let mut app = open_drawer(cx);
+    pass(&mut app, DRAWER_ANIM_MS / 4);
+    fail(&mut app);
+    let is_unread = |app: &ScaleApp| {
+        app.session
+            .read_with(&app.vcx, |s, _| s.center.log[0].unread)
+    };
+    assert!(is_unread(&app) && toasts(&app) == 0, "not decided yet");
+
+    app.vcx.update(|_, cx| cx.set_reduce_motion(true));
+    // Long before the toast would come by itself after 250 ms.
+    pass(&mut app, 1);
+    let told = |app: &ScaleApp| (is_unread(app), toasts(app));
+    let settled = told(&app);
+    assert!(matches!(settled, (false, 0) | (true, 1)), "{settled:?}");
+    pass(&mut app, 1_000);
+    assert_eq!(told(&app), settled, "decided once");
+}
