@@ -1,0 +1,683 @@
+use super::*;
+
+/// A generic ACP runtime; [`AntigravityAcp`] is its `antigravity` registration.
+pub struct AcpRuntime {
+    supervisor: SharedHostSupervisor<AcpLauncher>,
+    /// Live hosts by control channel URI, whichever supervisor slot owns them.
+    hosts: Mutex<HashMap<String, Arc<AcpHost>>>,
+    /// Learned from the first handshake: whether this binary multiplexes sessions on one host.
+    multiplex: Mutex<Option<bool>>,
+}
+
+pub type AntigravityAcp = AcpRuntime;
+
+impl AcpRuntime {
+    pub fn new(host: Arc<dyn ProcessHost>, config: AcpConfig) -> Self {
+        Self::build(host, config, None, None)
+    }
+
+    /// Launches every host on its account's verified home; `config.binary` is not used.
+    pub fn managed(host: Arc<dyn ProcessHost>, config: AcpConfig, launch: ManagedLaunch) -> Self {
+        Self::build(host, config, Some(launch), None)
+    }
+
+    fn build(
+        process_host: Arc<dyn ProcessHost>,
+        config: AcpConfig,
+        managed: Option<ManagedLaunch>,
+        observer: Option<Arc<dyn TurnObserver>>,
+    ) -> Self {
+        Self {
+            supervisor: SharedHostSupervisor::new(AcpLauncher {
+                config,
+                process_host,
+                observer,
+                specs: Mutex::new(BTreeMap::new()),
+                managed: managed.map(ManagedHosts::new),
+            }),
+            hosts: Mutex::new(HashMap::new()),
+            multiplex: Mutex::new(None),
+        }
+    }
+
+    pub fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
+        let launcher = self.supervisor.launcher();
+        Self::build(
+            launcher.process_host.clone(),
+            launcher.config.clone(),
+            launcher.managed.as_ref().map(ManagedHosts::launch).cloned(),
+            Some(observer),
+        )
+    }
+
+    /// The sink its event stream reports turn events to.
+    pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
+        self.supervisor.launcher().observer.as_ref()
+    }
+
+    fn config(&self) -> &AcpConfig {
+        &self.supervisor.launcher().config
+    }
+
+    /// The account's shared slot probes an unknown binary; once it is known not to multiplex, each session gets its own.
+    fn slot_for(&self, key: &SessionKey) -> String {
+        match *self.multiplex.lock() {
+            Some(false) => session_slot(key),
+            _ => shared_slot(&key.account_key),
+        }
+    }
+
+    /// The supervisor slot named by a host URI, only if it is one `key` may own.
+    pub(super) fn slot_of(&self, key: &SessionKey, uri: &str) -> Option<String> {
+        let slot = self.supervisor.launcher().host_folder(uri).ok()?.slot;
+        (slot == shared_slot(&key.account_key) || slot == session_slot(key)).then_some(slot)
+    }
+
+    fn host(&self, uri: Option<&str>) -> Result<Arc<AcpHost>, PoolError> {
+        uri.and_then(|uri| self.hosts.lock().get(uri).cloned())
+            .ok_or_else(|| PoolError::BindingMismatch("acp: binding names no live host".into()))
+    }
+
+    fn session_of(
+        &self,
+        launch: &SessionLaunch,
+    ) -> Result<(Arc<AcpHost>, Arc<AcpSession>), PoolError> {
+        let host = self.host(launch.control_channel_uri.as_deref())?;
+        if let Some(reason) = host.conn.closed.lock().clone() {
+            return Err(PoolError::Launch(format!("acp: host closed: {reason}")));
+        }
+        let session = host
+            .conn
+            .session(&launch.external_session_id)
+            .ok_or_else(|| {
+                PoolError::TurnRejected(format!(
+                    "acp: session {} is not live in this daemon",
+                    launch.external_session_id
+                ))
+            })?;
+        Ok((host, session))
+    }
+
+    /// Starts routing `external_session_id`; its model is the reader's, recorded in wire order.
+    fn register(
+        &self,
+        host: &AcpHost,
+        agent_id: &str,
+        external_session_id: &str,
+        identity: SampleSession,
+    ) {
+        let mut sessions = host.conn.sessions.lock();
+        if sessions.contains_key(external_session_id) {
+            return;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(AcpSession {
+            agent_id: agent_id.to_owned(),
+            external_session_id: external_session_id.to_owned(),
+            book: Mutex::new(Book::default()),
+            progress: Arc::new(tokio::sync::Mutex::new(())),
+            settled: Notify::new(),
+            prompts: tx,
+            identity,
+        });
+        sessions.insert(external_session_id.to_owned(), session.clone());
+        host.tasks
+            .lock()
+            .push(tokio::spawn(pump(host.conn.clone(), session, rx)));
+    }
+
+    fn session_params(&self, key: &SessionKey, spec: &LaunchSpec) -> Result<Value, PoolError> {
+        if !spec.cwd.is_absolute() {
+            return Err(PoolError::LaunchRefused(format!(
+                "acp: session cwd {} is not absolute",
+                spec.cwd.display()
+            )));
+        }
+        let config = self.config();
+        let mcp_servers = match &config.mcp_bridge {
+            None => json!([]),
+            Some(bridge) => {
+                let refused = |reason: &str| {
+                    PoolError::LaunchRefused(format!("acp: {reason}; refusing an MCP-less session"))
+                };
+                let endpoint = match spec
+                    .env
+                    .get(ENV_MCP_SOCK)
+                    .map(|endpoint| endpoint.trim())
+                    .filter(|endpoint| !endpoint.is_empty())
+                {
+                    Some(endpoint) => endpoint.to_owned(),
+                    None => {
+                        let state_dir = config
+                            .state_dir
+                            .as_deref()
+                            .ok_or_else(|| refused("no MCP endpoint and no daemon state_dir"))?;
+                        agent_mcp_endpoint(state_dir, &key.agent_id)
+                            .map_err(|error| refused(&error.to_string()))?
+                    }
+                };
+                let bearer = spec
+                    .env
+                    .get(ENV_AGENT_TOKEN)
+                    .map(|bearer| bearer.trim())
+                    .filter(|bearer| !bearer.is_empty())
+                    .ok_or_else(|| refused("launch carries no agent bearer"))?;
+                let mut args = bridge.args.clone();
+                args.push(endpoint);
+                json!([{
+                    "name": "akort",
+                    "command": bridge.command,
+                    "args": args,
+                    "env": [{ "name": ENV_AGENT_TOKEN, "value": bearer }],
+                }])
+            }
+        };
+        Ok(json!({ "cwd": spec.cwd, "mcpServers": mcp_servers }))
+    }
+
+    async fn reserve(
+        &self,
+        key: &SessionKey,
+        binding: &SessionBinding,
+    ) -> Result<Arc<AcpHost>, PoolError> {
+        let host = self.host(binding.control_channel_uri.as_deref())?;
+        let slot = self.slot_of(key, &host.uri()).ok_or_else(|| {
+            PoolError::BindingMismatch("acp: host belongs to another session".into())
+        })?;
+        if !host.capabilities().multiplex_sessions {
+            let held = host.conn.read_bindings()?;
+            if held.iter().any(|record| {
+                record.external_session_id.is_some()
+                    && record.session_bind_token != binding.session_bind_token
+            }) {
+                return Err(PoolError::BindingMismatch(
+                    "acp: a single-session host already holds a session".into(),
+                ));
+            }
+        }
+        self.supervisor.reserve_binding(&slot, binding).await?;
+        Ok(host)
+    }
+}
+
+impl Observed for AcpRuntime {
+    fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
+        AcpRuntime::with_observer(self, observer)
+    }
+}
+
+impl RuntimeAdapter for AcpRuntime {
+    fn adapter_key(&self) -> &'static str {
+        self.config().adapter_key
+    }
+
+    fn runtime_class(&self) -> RuntimeClass {
+        RuntimeClass::Multiplexed
+    }
+
+    /// Ensures the session's reconnectable host; its URI is persisted before any session RPC.
+    fn prepare<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+    ) -> Io<'a, Result<Prepared, PoolError>> {
+        Box::pin(async move {
+            let slot = self.slot_for(key);
+            if let Some(managed) = &self.supervisor.launcher().managed {
+                managed.admit(&slot, self.config(), key, spec)?;
+            }
+            if slot != shared_slot(&key.account_key) {
+                self.supervisor
+                    .launcher()
+                    .specs
+                    .lock()
+                    .insert(slot.clone(), spec.clone());
+            }
+            let instance = self.supervisor.ensure(&slot).await?;
+            let host = instance.handle.clone();
+            self.multiplex
+                .lock()
+                .get_or_insert(host.capabilities().multiplex_sessions);
+            self.hosts
+                .lock()
+                .insert(instance.control_channel_uri.clone(), host);
+            Ok(Prepared {
+                control_channel_uri: Some(instance.control_channel_uri.clone()),
+            })
+        })
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        Box::pin(async move {
+            let mut params = self.session_params(key, spec)?;
+            let host = self.reserve(key, binding).await?;
+            let token = &binding.session_bind_token;
+            params["_meta"] = json!({ META_BIND_TOKEN: token });
+            let result = host
+                .conn
+                .request(
+                    request_id("new", token),
+                    Call::SessionNew,
+                    "session/new",
+                    params,
+                    self.config().request_timeout,
+                )
+                .await?;
+            let external = result["sessionId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    PoolError::Launch("acp: session/new returned no sessionId".into())
+                })?;
+            host.conn.accept_binding(token, external)?;
+            self.register(
+                &host,
+                &key.agent_id,
+                external,
+                key.sample_session(binding.session_gen),
+            );
+            Ok(in_process_launch(external.to_owned(), binding))
+        })
+    }
+
+    /// Native `session/load` when negotiated; otherwise refuses before any RPC so the daemon replays a handoff.
+    fn resume<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        external_session_id: &'a str,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        Box::pin(async move {
+            let host = self.host(binding.control_channel_uri.as_deref())?;
+            if !host.capabilities().load_session {
+                return Err(PoolError::ResumeUnsupported(format!(
+                    "{}: agent did not negotiate loadSession",
+                    self.adapter_key()
+                )));
+            }
+            let mut params = self.session_params(key, spec)?;
+            self.reserve(key, binding).await?;
+            let token = &binding.session_bind_token;
+            params["sessionId"] = json!(external_session_id);
+            params["_meta"] = json!({ META_BIND_TOKEN: token });
+            host.conn
+                .request(
+                    request_id("load", token),
+                    Call::SessionLoad {
+                        session_id: external_session_id.to_owned(),
+                    },
+                    "session/load",
+                    params,
+                    self.config().request_timeout,
+                )
+                .await?;
+            host.conn.accept_binding(token, external_session_id)?;
+            self.register(
+                &host,
+                &key.agent_id,
+                external_session_id,
+                key.sample_session(binding.session_gen),
+            );
+            Ok(in_process_launch(external_session_id.to_owned(), binding))
+        })
+    }
+
+    fn reattach<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+        Box::pin(async move {
+            let uri = binding
+                .control_channel_uri
+                .as_deref()
+                .ok_or(ReattachRefused::NotReconnectable)?;
+            let slot = self.slot_of(key, uri).ok_or(ReattachRefused::Mismatch)?;
+            let target = self.supervisor.reattach(&slot, binding).await?;
+            let host = target.instance.handle.clone();
+            self.multiplex
+                .lock()
+                .get_or_insert(host.capabilities().multiplex_sessions);
+            self.hosts.lock().insert(uri.to_owned(), host.clone());
+            self.register(
+                &host,
+                &key.agent_id,
+                &target.external_session_id,
+                key.sample_session(binding.session_gen),
+            );
+            Ok(Reattached {
+                launch: in_process_launch(target.external_session_id, binding),
+                session_gen: binding.session_gen,
+            })
+        })
+    }
+
+    /// Stops a single-session host and confirms its exit (`NotRunning`); on a multiplexing host only unbinds (`Unbound`), since ACP has no session close.
+    /// Local records alone prove nothing, so a session whose exact binding this akortd cannot drop is an error, never `NotRunning`.
+    fn terminate<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+        Box::pin(async move {
+            let unproven = || {
+                PoolError::BindingMismatch(format!(
+                    "acp: no live binding {} to drop",
+                    launch.session_bind_token
+                ))
+            };
+            let host = launch
+                .control_channel_uri
+                .as_deref()
+                .and_then(|uri| self.hosts.lock().get(uri).cloned())
+                .ok_or_else(unproven)?;
+            let folder = self.supervisor.launcher().host_folder(&host.uri());
+            let slot = folder.map_err(|_| unproven())?.slot;
+            let session = host
+                .conn
+                .sessions
+                .lock()
+                .remove(&launch.external_session_id);
+            host.conn.models.lock().remove(&launch.external_session_id);
+            if let Some(session) = &session {
+                settle_all(&host.conn, session, TurnOutcome::Cancelled).await;
+            }
+            if !host.capabilities().multiplex_sessions {
+                self.hosts.lock().remove(&host.uri());
+                return match self.supervisor.remove(&slot).await? {
+                    true => Ok(TerminateOutcome::NotRunning),
+                    false => Err(unproven()),
+                };
+            }
+            let held = host
+                .conn
+                .read_bindings()?
+                .iter()
+                .find(|record| record.session_bind_token == launch.session_bind_token)
+                .map(BindingRecord::host_binding);
+            let unbound = match held {
+                Some(held) => {
+                    self.supervisor
+                        .unbind(&slot, &held.binding, &launch.external_session_id)
+                        .await?
+                }
+                None => false,
+            };
+            match unbound {
+                true => Ok(TerminateOutcome::Unbound),
+                false => Err(unproven()),
+            }
+        })
+    }
+
+    fn deliver_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        turn: &'a TurnRequest,
+    ) -> Io<'a, Result<TurnAccepted, PoolError>> {
+        Box::pin(async move {
+            let (_, session) = self.session_of(launch)?;
+            let mut book = session.book.lock();
+            if let Some(delivered) = book.delivered.get(&turn.attempt.intent_key) {
+                return Ok(delivered.accepted.clone());
+            }
+            let accepted = TurnAccepted {
+                runtime_ack_id: format!(
+                    "acp:{}:{}",
+                    session.external_session_id,
+                    uuid::Uuid::now_v7()
+                ),
+            };
+            let prompt_id = request_id("prompt", &turn.attempt.intent_key);
+            session
+                .prompts
+                .send(Prompt {
+                    attempt: turn.attempt.clone(),
+                    id: prompt_id.clone(),
+                    blocks: prompt_blocks(turn),
+                })
+                .map_err(|_| PoolError::Launch("acp: session pump stopped".into()))?;
+            book.queue.push_back(Queued {
+                attempt: turn.attempt.clone(),
+                cancel_requested: false,
+            });
+            book.delivered.insert(
+                turn.attempt.intent_key.clone(),
+                Delivered {
+                    attempt: turn.attempt.clone(),
+                    accepted: accepted.clone(),
+                    prompt_id,
+                    evidence: None,
+                },
+            );
+            Ok(accepted)
+        })
+    }
+
+    fn reconcile_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        intent_key: &'a str,
+    ) -> Io<'a, TurnReconcile> {
+        Box::pin(async move {
+            let Ok((_, session)) = self.session_of(launch) else {
+                return TurnReconcile::Unknown(format!(
+                    "acp session {} is not live in this daemon",
+                    launch.external_session_id
+                ));
+            };
+            match session.book.lock().delivered.get(intent_key) {
+                Some(delivered) => TurnReconcile::Accepted(delivered.accepted.clone()),
+                None => TurnReconcile::Unknown(format!(
+                    "acp session {} has no record of {intent_key}, and ACP cannot report which prompts an agent received",
+                    launch.external_session_id
+                )),
+            }
+        })
+    }
+
+    /// A queued attempt settles `Cancelled` without running; the running one gets `session/cancel` and settles when its prompt answers.
+    fn cancel_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let (host, session) = self.session_of(launch)?;
+            let deadline = Instant::now() + self.config().cancel_deadline;
+            request_cancel(&host, &session, attempt, deadline)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn turn_identity<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        Box::pin(async move {
+            let (_, session) = self.session_of(launch).ok()?;
+            let book = session.book.lock();
+            book.delivered
+                .get(&attempt.intent_key)
+                .filter(|delivered| delivered.attempt == *attempt)
+                .map(|delivered| delivered.prompt_id.clone())
+        })
+    }
+
+    /// ACP cannot be asked about a prompt, so only a prompt this daemon delivered is tracked; one from before a restart is refused.
+    fn resume_tracking<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let (_, session) = self.session_of(launch)?;
+            let Some(prompt_id) = provider_turn_id else {
+                return Err(PoolError::Unsupported(
+                    "resume_tracking without a provider turn id",
+                ));
+            };
+            match session.book.lock().delivered.get(&attempt.intent_key) {
+                Some(delivered)
+                    if delivered.attempt == *attempt && delivered.prompt_id == prompt_id =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err(PoolError::BindingMismatch(format!(
+                    "acp: {} already tracks another prompt",
+                    attempt.intent_key
+                ))),
+                None => Err(PoolError::Unsupported(
+                    "acp cannot prove a prompt delivered before this daemon started",
+                )),
+            }
+        })
+    }
+
+    /// Cancels only a prompt this daemon delivered under `provider_turn_id`, and reports it done only once the agent's own answer to that prompt arrived within the deadline; transport loss and anything else is `Unknown`.
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        Box::pin(async move {
+            let Ok((host, session)) = self.session_of(launch) else {
+                return CancelOutcome::Unknown;
+            };
+            let known = session
+                .book
+                .lock()
+                .delivered
+                .get(&attempt.intent_key)
+                .is_some_and(|delivered| {
+                    delivered.attempt == *attempt && delivered.prompt_id == provider_turn_id
+                });
+            if !known {
+                return CancelOutcome::Unknown;
+            }
+            let verdict = |evidence: Option<Evidence>| match evidence {
+                Some(Evidence::Provider(TurnOutcome::Cancelled)) => CancelOutcome::Cancelled,
+                Some(Evidence::Provider(_) | Evidence::NeverSent) => CancelOutcome::AlreadyTerminal,
+                Some(Evidence::Unproven) | None => CancelOutcome::Unknown,
+            };
+            let deadline = Instant::now() + self.config().cancel_deadline;
+            match request_cancel(&host, &session, attempt, deadline).await {
+                Ok(CancelStep::Dropped) => CancelOutcome::Cancelled,
+                Ok(CancelStep::Signalled) => {
+                    verdict(settled_evidence(&session, &attempt.intent_key, deadline).await)
+                }
+                Ok(CancelStep::Gone) => match recorded_evidence(&session, &attempt.intent_key) {
+                    Some(Evidence::Provider(_) | Evidence::NeverSent) => {
+                        CancelOutcome::AlreadyTerminal
+                    }
+                    Some(Evidence::Unproven) | None => CancelOutcome::Unknown,
+                },
+                Err(_) => CancelOutcome::Unknown,
+            }
+        })
+    }
+}
+
+/// What a cancel did to its attempt.
+enum CancelStep {
+    /// No longer queued: it already settled.
+    Gone,
+    /// Still waiting behind the running prompt, so it is settled here and never sent.
+    Dropped,
+    /// The running prompt, which now has a `session/cancel` in flight.
+    Signalled,
+}
+
+/// Flags `attempt` cancelled and, if it is the running prompt, writes `session/cancel`. The progression guard travels with the write, so no prompt can start or finish until the notification is on the wire, even if this call gives up at `deadline`.
+async fn request_cancel(
+    host: &AcpHost,
+    session: &AcpSession,
+    attempt: &TurnAttempt,
+    deadline: Instant,
+) -> Result<CancelStep, PoolError> {
+    let late = |what: &str| PoolError::Launch(format!("acp: {what} past the cancel deadline"));
+    let progress = tokio::time::timeout_at(deadline, Arc::clone(&session.progress).lock_owned())
+        .await
+        .map_err(|_| late("waiting for the session to progress"))?;
+    let step = {
+        let mut book = session.book.lock();
+        let Some(queued) = book
+            .queue
+            .iter_mut()
+            .find(|queued| queued.attempt == *attempt)
+        else {
+            return Ok(CancelStep::Gone);
+        };
+        queued.cancel_requested = true;
+        match book.running.as_ref() == Some(attempt) {
+            true => CancelStep::Signalled,
+            false => CancelStep::Dropped,
+        }
+    };
+    match step {
+        CancelStep::Signalled => {
+            // A write cut off midway would corrupt the stream, so it runs detached and only the wait is bounded.
+            let conn = host.conn.clone();
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session.external_session_id },
+            });
+            let write = tokio::spawn(async move {
+                let _fence = progress;
+                conn.send(&notification).await
+            });
+            tokio::time::timeout_at(deadline, write)
+                .await
+                .map_err(|_| late("writing the cancel"))?
+                .map_err(|error| PoolError::Launch(format!("acp: cancel write: {error}")))??;
+        }
+        _ => {
+            let settled_now = finish(session, attempt, Evidence::NeverSent);
+            drop(progress);
+            if !settled_now {
+                return Ok(CancelStep::Gone);
+            }
+            announce(&host.conn, session, attempt, TurnOutcome::Cancelled).await;
+        }
+    }
+    Ok(step)
+}
+
+fn recorded_evidence(session: &AcpSession, intent_key: &str) -> Option<Evidence> {
+    session
+        .book
+        .lock()
+        .delivered
+        .get(intent_key)
+        .and_then(|delivered| delivered.evidence.clone())
+}
+
+/// How the attempt settled, or `None` if that takes longer than `deadline`.
+async fn settled_evidence(
+    session: &AcpSession,
+    intent_key: &str,
+    deadline: Instant,
+) -> Option<Evidence> {
+    let settled = async {
+        loop {
+            let notified = session.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(evidence) = recorded_evidence(session, intent_key) {
+                return evidence;
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout_at(deadline, settled).await.ok()
+}
