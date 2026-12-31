@@ -53,8 +53,7 @@ pub use workspace_data::{
 pub use workspace_grid::render_workspace_picker;
 pub use workspace_ops::{
     build_workspace_import_plan, history_failure_messages, history_import_status_copy,
-    opening_workspaces_copy, retryable_history, trigger_workspace_import,
-    trigger_workspace_import_with_advance,
+    opening_workspaces_copy, trigger_workspace_import, trigger_workspace_import_with_advance,
 };
 
 pub(super) const BG_SIDEBAR: Token = Token(0x0D0E12);
@@ -218,7 +217,8 @@ pub fn render_import_wizard(
 
     let batch = &session.onboarding_workspaces_batch;
     let history_failures = history_failure_messages(&session.history_import);
-    let history_failed_ids = retryable_history(&session.history_import);
+    let history_failed_ids: Vec<String> =
+        history_failures.iter().map(|(id, _)| id.clone()).collect();
     let mut error_parts = Vec::new();
     if batch.phase == OnboardingBatchPhase::Failed {
         if batch.errors.is_empty() {

@@ -1,11 +1,10 @@
 //! Import manifests: listing, previewing, staging, committing and removing them.
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
+use akort_client::{ActivityFeed, AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
-use super::history_import::is_commit_recorded;
 use super::receipts::BackgroundCall;
 use super::{
     DesktopSession, DeviceLogEntry, ErrorOwner, Failure, ReceiptOutcome, classify_receipt,
@@ -72,6 +71,15 @@ fn previewed_manifest(label: &str, receipt: v1::Receipt) -> Result<v1::Ref, Stri
 fn failed_commit(entry: &DeviceLogEntry) -> Option<&str> {
     let is_history = entry.action.is_some();
     entry.manifest_id.as_deref().filter(|_| !is_history)
+}
+
+/// Whether the host's journal tells that it committed this manifest.
+fn is_commit_recorded(journal: &ActivityFeed, manifest_id: &str) -> bool {
+    let committed = Some(v1::ActivityKind::ImportCommitted as i32);
+    journal.rows.values().any(|row| {
+        let subject = row.subject.as_ref();
+        row.kind == committed && subject.is_some_and(|subject| subject.id == manifest_id)
+    })
 }
 
 impl DesktopSession {
@@ -285,27 +293,26 @@ impl DesktopSession {
         }
     }
 
-    /// The host's row about a wizard commit takes back what this device said when that commit failed here, and has the wizard read what the host has now.
-    pub(super) fn settle_recorded_commits(&mut self, cx: &mut Context<Self>) {
-        let logged = self.center.log.iter().filter_map(failed_commit);
-        let mut proven: BTreeSet<String> = logged
-            .chain(self.last_error.failed_commit())
-            .map(str::to_owned)
-            .collect();
-        proven.retain(|id| is_commit_recorded(&self.snapshot.activity, id));
-        for id in proven {
-            tracing::info!(manifest_id = %id, "the journal proves a commit whose answer was lost");
-            self.remove_log_entries(|entry| failed_commit(entry) == Some(id.as_str()), cx);
-            let manifest = self.import_manifest(&id);
-            let manifest_ref = manifest.and_then(|manifest| manifest.r#ref.clone());
-            self.clear_error_of(&ErrorOwner::ImportCommit { manifest_id: id });
-            // These reads leave an unrelated inline error alone.
-            self.refresh_imports_then(cx, |_, _, _| {});
-            if let Some(manifest_ref) = manifest_ref {
-                self.refresh_import_items_then(manifest_ref, cx, |_, _, _| {});
-            }
-            self.refresh_projects(cx);
-            crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
+    /// Runs with every applied snapshot; does nothing while the journal is the same.
+    pub(super) fn follow_import_journal(&mut self, cx: &mut Context<Self>) {
+        let journal = &self.snapshot.activity;
+        let followed = self.followed_journal.as_ref();
+        if !followed.is_some_and(|followed| Arc::ptr_eq(followed, journal)) {
+            self.followed_journal = Some(journal.clone());
+            self.drop_recorded_commit_failures(cx);
+        }
+    }
+
+    /// The host's row about a wizard commit replaces what this device said when that commit failed here; it changes nothing else.
+    fn drop_recorded_commit_failures(&mut self, cx: &mut Context<Self>) {
+        let journal = self.snapshot.activity.clone();
+        self.remove_log_entries(
+            |entry| failed_commit(entry).is_some_and(|id| is_commit_recorded(&journal, id)),
+            cx,
+        );
+        let shown = self.last_error.failed_commit();
+        if shown.is_some_and(|id| is_commit_recorded(&journal, id)) {
+            self.clear_last_error();
             cx.notify();
         }
     }
@@ -355,7 +362,7 @@ impl DesktopSession {
             match result {
                 Ok(receipt) => s.read_back_import(label, Some(manifest_ref), receipt, cx),
                 // The row can be there before the failure.
-                Err(_) => s.settle_recorded_commits(cx),
+                Err(_) => s.drop_recorded_commit_failures(cx),
             }
         });
     }

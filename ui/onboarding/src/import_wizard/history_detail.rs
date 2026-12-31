@@ -397,15 +397,14 @@ pub(super) fn render_manifest_detail(
         let (commit_ref, cancel_ref) = (manifest_ref.clone(), manifest_ref.clone());
         actions_row = actions_row
             .child(
-                components::primary_button("import-wizard-commit", "Commit import")
-                    .debug_selector(|| "import-wizard-commit".to_owned())
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                components::primary_button("import-wizard-commit", "Commit import").on_click(
+                    cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.commit_import(commit_ref.clone(), cx)
-                    })),
+                    }),
+                ),
             )
             .child(
                 components::danger_button("import-wizard-cancel-staged", "Cancel staged import")
-                    .debug_selector(|| "import-wizard-cancel-staged".to_owned())
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.cancel_import(cancel_ref.clone(), cx);
                     })),
@@ -425,7 +424,6 @@ pub(super) fn render_manifest_detail(
                 SharedString::from(format!("import-wizard-remove-{}", target_ref.id)),
                 label,
             )
-            .debug_selector(|| "import-wizard-remove".to_owned())
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                 s.remove_import(target_ref.clone(), rev, cx);
             })),
@@ -593,7 +591,3 @@ mod tests {
         });
     }
 }
-
-#[cfg(test)]
-#[path = "history_detail_tests.rs"]
-mod button_tests;
