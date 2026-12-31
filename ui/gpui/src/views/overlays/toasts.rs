@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::time::Duration;
 
 use gpui::{
@@ -56,7 +57,9 @@ pub(super) fn render_toasts(
         toast_placement(layout.window.w, layout.mode, session.center.drawer_open);
     let bottom_offset = layout.status.h + 12.0;
 
+    let mut toasts: Vec<&ToastItem> = session.toasts.iter().collect();
     let mut stack = div()
+        .id("toast-stack")
         .absolute()
         .right(px(right_inset))
         .bottom(px(bottom_offset))
@@ -67,10 +70,12 @@ pub(super) fn render_toasts(
         .gap(px(8.0));
     if overlaps_drawer {
         let max_h = (layout.status.y - layout.chrome.bottom() - DRAWER_HEADER_H - 12.0).max(0.0);
-        stack = stack.max_h(px(max_h)).justify_end().overflow_hidden();
+        stack = stack.max_h(px(max_h)).occlude().overflow_y_scroll();
+        // The top shows first when not all fit, and an Undo is gone after a few seconds.
+        toasts.sort_by_key(|toast| (toast.undo.is_none(), Reverse(toast.id)));
     }
 
-    for toast in &session.toasts {
+    for toast in toasts {
         stack = stack.child(render_toast_card(toast, width, bump, covers, cx));
     }
 
@@ -132,6 +137,7 @@ fn render_toast_card(
         actions = actions.child(
             div()
                 .id(SharedString::from(format!("toast-action-{id}")))
+                .debug_selector(move || format!("toast-action-{id}"))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -174,6 +180,7 @@ fn render_toast_card(
     actions = actions.child(
         div()
             .id(SharedString::from(format!("toast-dismiss-{id}")))
+            .debug_selector(move || format!("toast-dismiss-{id}"))
             .flex()
             .items_center()
             .justify_center()
@@ -191,8 +198,10 @@ fn render_toast_card(
 
     let card = components::l5_surface()
         .id(SharedString::from(format!("toast-card-{id}")))
+        .debug_selector(move || format!("toast-card-{id}"))
+        .flex_none()
         .w(px(width))
-        .occlude()
+        .block_mouse_except_scroll()
         .flex()
         .flex_row()
         .items_center()
