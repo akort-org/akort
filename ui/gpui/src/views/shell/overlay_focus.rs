@@ -81,7 +81,10 @@ impl RootView {
                 self.focus_overlay(top, window, cx);
             }
             (Some(previous), Some(top)) => {
-                if previous != top || focused.is_none() {
+                // Whatever moves the focus below the open drawer, the drawer takes it back.
+                let left_drawer =
+                    top == DismissTarget::CommandCenterDrawer && !self.holds_focus(top, window, cx);
+                if previous != top || focused.is_none() || left_drawer {
                     self.focus_overlay(top, window, cx);
                 }
             }

@@ -4,12 +4,12 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use super::super::arming::Armed;
 use super::super::exposure::ExposureFrame;
-use super::super::keys::{CenterUi, open_row, run_need};
+use super::super::keys::{CenterUi, open_row, run_offer};
 use super::super::rows::{
     self, ActionCallback, ClickCallback, EventCallbacks, ROW_BTN_H, RequestCallbacks,
     RequestCardContent, RowFlags, SectionAction,
@@ -175,6 +175,7 @@ impl Rows<'_> {
         let key = need.key();
         let row = RowKey::Need(key.clone());
         let flags = self.flags(&row, cx);
+        let offer = need.offer();
         let open = |cx: &mut Context<DesktopSession>| -> ClickCallback {
             let row = row.clone();
             Box::new(cx.listener(move |session, _: &ClickEvent, _, cx| {
@@ -185,8 +186,12 @@ impl Rows<'_> {
             on_click: Some(open(cx)),
             on_review: Some(open(cx)),
             on_primary: Some(Box::new(cx.listener({
-                let key = key.clone();
-                move |session, _: &ClickEvent, _, cx| run_need(session, &key, cx)
+                let (row, offer) = (row.clone(), offer.clone());
+                move |session, _: &ClickEvent, _, cx| {
+                    if let Some(offer) = &offer {
+                        run_offer(session, &row, offer, cx);
+                    }
+                }
             }))),
         };
         let now_secs = self.now_ms / 1_000;
@@ -235,6 +240,11 @@ impl Rows<'_> {
                 (id, card, None)
             }
         };
+        // A press counts only for the button it began on, so a new offer is a new element.
+        let card = div()
+            .id(SharedString::from(format!("cc-offer-{offer:?}")))
+            .w_full()
+            .child(card);
         let card = rows::col_flex().w_full().gap(px(4.0)).child(card);
         let card = card.children(notice.map(|notice| div().px(px(8.0)).child(notice)));
         self.frame

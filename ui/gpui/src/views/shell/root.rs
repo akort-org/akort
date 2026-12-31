@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::views::command_center::keys::{self as center_keys, CenterUi};
-use crate::views::{overlays, popout};
+use crate::views::popout;
 use akort_ui_chat::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use akort_ui_design::design_inspector::open;
 use akort_ui_kit::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
@@ -18,9 +18,10 @@ use akort_ui_kit::theme;
 use akort_ui_session::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
 use akort_ui_settings::settings::search_field;
 
+use super::dismiss::TopLayer;
 use super::{
     Regions, Reporters, RootModel, RootView, SharedUi, ShellRegion, ShellUiState, Splitter,
-    arrange, layout_for, should_start_setup,
+    WindowLayers, arrange, layout_for, should_start_setup,
 };
 
 /// How often relative ages such as "4m ago" are drawn again.
@@ -46,7 +47,12 @@ impl RootView {
     ) -> Self {
         let shell_ui = cx.new(|_| ShellUiState::default());
         let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
-        let center_ui = CenterUi::open(&session, cx);
+        let main_window_id = window.window_handle().window_id();
+        let layers = WindowLayers {
+            shell: Some(shell_ui.clone()),
+            window_id: Some(main_window_id),
+        };
+        let center_ui = CenterUi::open(&session, layers.clone(), cx);
         let center_focus = center_ui.read(cx).focus.clone();
         let observe_session = cx.observe(&session, |this, session, cx| {
             if !this.setup_decided {
@@ -75,7 +81,6 @@ impl RootView {
                 None => this.focus.focus(window, cx),
             }
         });
-        let main_window_id = window.window_handle().window_id();
         // Runs before the key is handled, and Escape decides in `handle_dismiss_top_layer`.
         let armed_ui = center_ui.downgrade();
         let watch_keys = cx.intercept_keystrokes(move |event, window, cx| {
@@ -141,6 +146,7 @@ impl RootView {
             session,
             shell_ui,
             center_ui,
+            layers,
             focus,
             palette_focus,
             overlay_focus,
@@ -167,16 +173,18 @@ impl RootView {
 
     /// What lets the drawer and the page report which rows are on screen, or that something covers them.
     fn reporters(&self, model: &RootModel, window: &Window, cx: &Context<Self>) -> Reporters {
-        let window_id = window.window_handle().window_id();
-        // Layers that `top_overlay` does not name.
-        let is_covered = overlays::is_lightbox_open_for_window(Some(window_id), true, cx)
-            || self.shell_ui.read(cx).has_open_menu();
-        let drawer_on_top = model.top_overlay == Some(DismissTarget::CommandCenterDrawer);
+        let session = self.session.read(cx);
+        let covers_all = matches!(
+            self.layers.top(session, cx),
+            Some(TopLayer::Lightbox | TopLayer::Layer(DismissTarget::ShellDropdown))
+        );
+        let drawer_covered =
+            covers_all || model.top_overlay != Some(DismissTarget::CommandCenterDrawer);
         Reporters {
-            page_covered: is_covered || self.page_overlay(window, cx).is_some(),
+            page_covered: covers_all || self.page_overlay(window, cx).is_some(),
             center: model
                 .center_open
-                .then(|| center_keys::reporter(&self.center_ui, is_covered || !drawer_on_top, cx)),
+                .then(|| center_keys::reporter(&self.center_ui, drawer_covered, cx)),
         }
     }
 

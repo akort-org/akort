@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Styled, WindowId, div,
+    Styled, WindowId, div, prelude::FluentBuilder as _,
 };
 
 use super::super::keys::{ChatKey, OverlayKey, Page, PanelKey};
@@ -142,7 +142,7 @@ pub(crate) struct Overlays {
 }
 
 impl Overlays {
-    /// True when `render` draws anything; it must name every layer that `render_overlays_for_window` has, and no other.
+    /// True when `render` draws anything; it must name every layer that `render_main_overlays` has, and no other.
     fn is_showing(&self, session: &DesktopSession, cx: &App) -> bool {
         let menu_in_window = session.context_menu.as_ref().is_some_and(|menu| {
             self.window_id
@@ -185,18 +185,24 @@ impl RegionBody for Overlays {
         layout: &LayoutRects,
         cx: &mut Context<DesktopSession>,
     ) -> AnyElement {
-        let menus = self
+        let menu = self
             .shell_ui
             .as_ref()
             .filter(|_| Page::of(session) != Page::Onboarding)
             .and_then(|ui| Some((ui, MenuModel::of(session, ui.read(cx))?)))
-            .map(|(ui, menu)| render_shell_dropdowns(&menu, layout, ui, cx));
-        let layers = overlays::render_overlays_for_window(
+            .map(|(ui, menu)| render_shell_dropdowns(&menu, layout, ui, cx))
+            .map(|menu| {
+                let host = div().absolute().inset_0().child(menu);
+                // Its rows and backdrop let clicks through, which must not reach the drawer's rows.
+                let host = host.when(session.center.drawer_open, |host| host.occlude());
+                host.into_any_element()
+            });
+        let layers = overlays::render_main_overlays(
             session,
             layout,
             self.window_id,
-            true,
             self.palette_focus.as_ref(),
+            menu,
             cx,
         );
         let draws_top = session
@@ -212,10 +218,6 @@ impl RegionBody for Overlays {
                 .into_any_element(),
             _ => layers,
         };
-        div()
-            .size_full()
-            .children(menus)
-            .child(host)
-            .into_any_element()
+        div().size_full().child(host).into_any_element()
     }
 }

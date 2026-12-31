@@ -27,6 +27,7 @@ use akort_ui_session::session::{DesktopSession, ManagementView, SettingsAnchor, 
 use crate::views::command_center::keys::CenterUi;
 pub use crate::views::sidebar::{GroupedProjects, ProjectGroup};
 
+pub(crate) use dismiss::WindowLayers;
 pub use rail::grouped_projects;
 pub use status::{UpdatePillModel, footer_update_pill};
 
@@ -114,6 +115,7 @@ pub struct RootView {
     session: Entity<DesktopSession>,
     shell_ui: Entity<ShellUiState>,
     center_ui: Entity<CenterUi>,
+    layers: WindowLayers,
     focus: FocusHandle,
     palette_focus: FocusHandle,
     overlay_focus: FocusHandle,
@@ -183,7 +185,7 @@ pub fn compose(
             Part::Panel => Panel.render(session, layout, cx),
             Part::Status => Status::default().render(session, layout, cx),
             Part::Center => {
-                let ui = CenterUi::open(&entity, cx);
+                let ui = CenterUi::open(&entity, WindowLayers::default(), cx);
                 Center::new(ui).render(session, layout, cx)
             }
             Part::Overlays => Overlays::default().render(session, layout, cx),

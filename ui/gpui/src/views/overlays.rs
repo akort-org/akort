@@ -11,6 +11,7 @@ use gpui::{
 use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_kit::shortcuts::DismissTarget;
 use akort_ui_kit::surface::placed;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme::{self, AgentState};
@@ -254,161 +255,190 @@ pub fn render_overlays_for_window(
     palette_focus: Option<&FocusHandle>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    if is_main_window {
+        return render_main_overlays(session, layout, window_id, palette_focus, None, cx);
+    }
     #[cfg(test)]
     akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
-    let mut layers = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
-    let mut any = false;
+    stack(render_context_layer(session, layout, window_id, false, cx))
+}
 
-    if is_main_window {
-        sync_palette_lifecycle(session, cx);
-        new_thread::sync_new_thread_lifecycle(session, cx);
-        route_picker::sync_route_picker_lifecycle(session, cx);
-        let account_open_gen = sync_account_popover_lifecycle(session, cx);
+/// Draws every layer above the Command Center drawer from bottom to top; `shell_menu` is the open header menu.
+pub(crate) fn render_main_overlays(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    window_id: Option<WindowId>,
+    palette_focus: Option<&FocusHandle>,
+    mut shell_menu: Option<AnyElement>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    #[cfg(test)]
+    akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
+    sync_palette_lifecycle(session, cx);
+    new_thread::sync_new_thread_lifecycle(session, cx);
+    route_picker::sync_route_picker_lifecycle(session, cx);
+    let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
-        let recovery = session.shown_recovery_banner();
-        if let Some(banner) = &recovery {
-            any = true;
-            layers = layers.child(recovery_banner::render_recovery_banner(
-                session, layout, banner, cx,
-            ));
-        }
-
-        if let Some(banner) =
-            action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), cx)
-        {
-            any = true;
-            layers = layers.child(banner);
-        }
-
-        // Below the import dialog, as Escape closes that one first.
-        if let Some(modal) = action_prompt::render_action_prompt_modal(session, layout, cx) {
-            any = true;
-            layers = layers.child(modal);
-        }
-
-        if session.import_modal_open {
-            any = true;
-            layers = layers
-                .child(
-                    components::scrim("import-modal-scrim", theme::SCRIM_ALPHA)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            s.close_import_modal(cx);
-                        })),
-                )
-                .child(import_modal::render_import_modal(session, layout, cx));
-        }
-
-        if session.command_palette_open {
-            any = true;
-            let session_id = cx.entity_id();
-            layers = layers
-                .child(
-                    components::scrim("palette-scrim", theme::SCRIM_ALPHA)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            set_palette_selected_index(session_id, 0, cx);
-                            s.toggle_command_palette(cx);
-                        })),
-                )
-                .child(palette_view::render_command_palette(
+    let mut layers: Vec<AnyElement> = Vec::new();
+    for target in DismissTarget::LAYERS.into_iter().rev() {
+        match target {
+            DismissTarget::RecoveryDrawer => layers.extend(render_banners(session, layout, cx)),
+            DismissTarget::ShellDropdown => layers.extend(shell_menu.take()),
+            DismissTarget::ActionPromptModal => {
+                layers.extend(action_prompt::render_action_prompt_modal(
+                    session, layout, cx,
+                ));
+            }
+            DismissTarget::ImportModal if session.import_modal_open => {
+                layers.push(render_import_scrim(cx));
+                layers.push(import_modal::render_import_modal(session, layout, cx));
+            }
+            DismissTarget::CommandPalette if session.command_palette_open => {
+                layers.push(render_palette_scrim(cx));
+                layers.push(palette_view::render_command_palette(
                     session,
                     layout,
                     palette_focus,
                     cx,
                 ));
-        }
-
-        if session.route_picker_open {
-            any = true;
-            layers = layers.child(route_picker::render_route_picker(session, layout, cx));
-        }
-
-        if session.new_thread_popover_open {
-            any = true;
-            layers = layers.child(new_thread::render_new_thread_popover(session, layout, cx));
-        }
-
-        if session.account_popover_open {
-            any = true;
-            layers = layers.child(account_popover::render_account_popover(
-                session,
-                layout,
-                account_open_gen,
-                cx,
-            ));
-        }
-
-        if !session.toasts.is_empty() {
-            any = true;
-            layers = layers.child(toasts::render_toasts(session, layout, cx));
-        }
-
-        // Register Lightbox/media overlays whenever Coordinator is not already mounting the same window slot.
-        if session.full_page_open()
-            && let Some(media) =
-                akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window(
-                    window_id,
-                    layout.type_bump,
+            }
+            DismissTarget::RoutePicker if session.route_picker_open => {
+                layers.push(route_picker::render_route_picker(session, layout, cx));
+            }
+            DismissTarget::NewThreadPopover if session.new_thread_popover_open => {
+                layers.push(new_thread::render_new_thread_popover(session, layout, cx));
+            }
+            DismissTarget::AccountPopover if session.account_popover_open => {
+                layers.push(account_popover::render_account_popover(
+                    session,
+                    layout,
+                    account_open_gen,
                     cx,
-                )
-        {
-            any = true;
-            layers = layers.child(media);
+                ));
+            }
+            DismissTarget::ContextMenu => {
+                if !session.toasts.is_empty() {
+                    layers.push(toasts::render_toasts(session, layout, cx));
+                }
+                layers.extend(render_context_layer(session, layout, window_id, true, cx));
+            }
+            DismissTarget::ImportModal
+            | DismissTarget::CommandPalette
+            | DismissTarget::RoutePicker
+            | DismissTarget::NewThreadPopover
+            | DismissTarget::AccountPopover => {}
+            // Painted below this host, by the drawer's own region and by the page.
+            DismissTarget::CommandCenterDrawer
+            | DismissTarget::QueueEditor
+            | DismissTarget::SettingsMenu
+            | DismissTarget::SettingsSearch
+            | DismissTarget::SidebarDrawer
+            | DismissTarget::Settings
+            | DismissTarget::ManagementView
+            | DismissTarget::InlineAgent
+            | DismissTarget::FocusedSubtree
+            | DismissTarget::SelectedAgent => {}
         }
-        if (window_id.is_some() || (!session.full_page_open() && session.main_window_id.is_some()))
-            && let Some(media) =
-                akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window(
-                    None,
-                    layout.type_bump,
-                    cx,
-                )
-        {
-            any = true;
-            layers = layers.child(media);
-        }
     }
+    // Escape closes a lightbox before every other layer.
+    layers.extend(render_lightbox(session, layout, window_id, cx));
+    stack(layers)
+}
 
-    if let Some(menu) = &session.context_menu
-        && context_menu_visible_in_window(menu, window_id, is_main_window)
-    {
-        any = true;
-        layers = layers
-            .child(
-                placed(layout.window)
-                    .id("context-menu-backdrop")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        if s.context_menu.as_ref().is_some_and(|m| {
-                            context_menu_visible_in_window(m, window_id, is_main_window)
-                        }) {
-                            s.context_menu = None;
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(context_menu::render_context_menu(
-                session,
-                layout,
-                menu,
-                window_id,
-                is_main_window,
-                cx,
-            ));
+fn stack(layers: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    let mut layers = layers.into_iter().peekable();
+    if layers.peek().is_none() {
+        return div().into_any_element();
     }
+    let host = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
+    host.children(layers).into_any_element()
+}
 
-    if any {
-        layers.into_any_element()
-    } else {
-        div().into_any_element()
-    }
+fn render_banners(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> impl Iterator<Item = AnyElement> + use<> {
+    let recovery = session.shown_recovery_banner();
+    let banner = recovery
+        .as_ref()
+        .map(|banner| recovery_banner::render_recovery_banner(session, layout, banner, cx));
+    let prompt = action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), cx);
+    banner.into_iter().chain(prompt)
+}
+
+fn render_import_scrim(cx: &mut Context<DesktopSession>) -> AnyElement {
+    components::scrim("import-modal-scrim", theme::SCRIM_ALPHA)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            s.close_import_modal(cx);
+        }))
+        .into_any_element()
+}
+
+fn render_palette_scrim(cx: &mut Context<DesktopSession>) -> AnyElement {
+    let session_id = cx.entity_id();
+    components::scrim("palette-scrim", theme::SCRIM_ALPHA)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            set_palette_selected_index(session_id, 0, cx);
+            s.toggle_command_palette(cx);
+        }))
+        .into_any_element()
+}
+
+/// Lightboxes that the chat is not already mounting for the same window slot.
+fn render_lightbox(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> impl Iterator<Item = AnyElement> + use<> {
+    use akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window as render;
+    let full_page = session.full_page_open();
+    let bump = layout.type_bump;
+    let own = full_page.then(|| render(window_id, bump, cx)).flatten();
+    let is_shared = window_id.is_some() || (!full_page && session.main_window_id.is_some());
+    let shared = is_shared.then(|| render(None, bump, cx)).flatten();
+    own.into_iter().chain(shared)
+}
+
+fn render_context_layer(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    window_id: Option<WindowId>,
+    is_main_window: bool,
+    cx: &mut Context<DesktopSession>,
+) -> Vec<AnyElement> {
+    let visible = |menu: &&akort_ui_session::session::ContextMenuState| {
+        context_menu_visible_in_window(menu, window_id, is_main_window)
+    };
+    let Some(menu) = session.context_menu.as_ref().filter(visible) else {
+        return Vec::new();
+    };
+    let backdrop = placed(layout.window)
+        .id("context-menu-backdrop")
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            let is_shown = s
+                .context_menu
+                .as_ref()
+                .is_some_and(|m| context_menu_visible_in_window(m, window_id, is_main_window));
+            if is_shown {
+                s.context_menu = None;
+                cx.notify();
+            }
+        }));
+    let menu =
+        context_menu::render_context_menu(session, layout, menu, window_id, is_main_window, cx);
+    vec![backdrop.into_any_element(), menu.into_any_element()]
 }
 
 fn sync_account_popover_lifecycle(

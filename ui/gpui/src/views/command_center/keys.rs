@@ -3,15 +3,15 @@
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, IntoElement,
     KeyDownEvent, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, ScrollHandle, Styled,
-    Subscription, WeakEntity, Window, canvas, div, point, px,
+    Subscription, WeakEntity, canvas, div, point, px,
 };
 
 use super::arming::{Armed, Arming, when_stop_expires};
-use super::drawer::model::{RequestStep, RowKey, drawer_query};
+use super::drawer::model::{Offer, RequestStep, RowKey, drawer_query};
 use super::exposure::{ExposureReport, ExposureTracker};
 use super::rows::EVENT_ROW_H;
-use crate::views::overlays;
-use akort_ui_kit::shortcuts::{DismissTarget, is_primary_mod};
+use crate::views::shell::WindowLayers;
+use akort_ui_kit::shortcuts::is_primary_mod;
 use akort_ui_session::command_center::{
     Action, Jump, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentItem, RequestPrimaryAction,
     ongoing, recent,
@@ -29,10 +29,11 @@ pub(crate) const EVENT_GAP: f32 = 4.0;
 pub(crate) const EVENT_STRIDE: f32 = EVENT_ROW_H + EVENT_GAP;
 
 /// A row of the last frame and its place among the children of the scroll area.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DrawnRow {
     pub(crate) key: RowKey,
     pub(crate) child: usize,
+    pub(crate) offer: Option<Offer>,
 }
 
 /// View state of the drawer; what the rows show stays in the session.
@@ -43,48 +44,70 @@ pub(crate) struct CenterUi {
     pub(crate) scroll: ScrollHandle,
     pub(crate) tracker: ExposureTracker,
     pub(crate) highlight: Option<RowKey>,
+    /// What the highlighted row offered when the user highlighted it; gone once it offers something else.
+    confirmed: Option<Offer>,
+    layers: WindowLayers,
     pub(crate) hovered: Option<RowKey>,
     pub(crate) arming: Arming,
     drawn: Vec<DrawnRow>,
     was_open: bool,
-    _follow: [Subscription; 2],
+    _follow: Vec<Subscription>,
 }
 
 impl CenterUi {
-    pub(crate) fn open(session: &Entity<DesktopSession>, cx: &mut App) -> Entity<Self> {
+    pub(crate) fn open(
+        session: &Entity<DesktopSession>,
+        layers: WindowLayers,
+        cx: &mut App,
+    ) -> Entity<Self> {
         cx.new(|cx| Self {
             session: session.downgrade(),
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             tracker: ExposureTracker::new(),
             highlight: None,
+            confirmed: None,
             hovered: None,
             arming: Arming::default(),
             drawn: Vec::new(),
             was_open: false,
-            _follow: [
-                cx.observe(session, |ui: &mut Self, session, cx| {
-                    ui.follow(&session, cx)
-                }),
-                cx.subscribe(
-                    session,
-                    |ui: &mut Self, session, SessionEvent::StoreChanged, cx| {
-                        ui.follow(&session, cx);
-                    },
-                ),
-            ],
+            _follow: Self::follow_layers(session, &layers, cx),
+            layers,
         })
+    }
+
+    fn follow_layers(
+        session: &Entity<DesktopSession>,
+        layers: &WindowLayers,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        let mut follow = vec![
+            cx.observe(session, |ui: &mut Self, session, cx| {
+                ui.follow(&session, cx)
+            }),
+            cx.subscribe(
+                session,
+                |ui: &mut Self, session, SessionEvent::StoreChanged, cx| ui.follow(&session, cx),
+            ),
+        ];
+        let session = session.downgrade();
+        follow.extend(layers.shell.as_ref().map(|shell| {
+            cx.observe(shell, move |ui, _, cx| {
+                if let Some(session) = session.upgrade() {
+                    ui.follow(&session, cx);
+                }
+            })
+        }));
+        follow
     }
 
     /// Starts afresh when the drawer opens or closes, and disarms under a layer above it.
     fn follow(&mut self, session: &Entity<DesktopSession>, cx: &mut Context<Self>) {
-        let (is_open, top) = {
-            let session = session.read(cx);
-            (session.center.drawer_open, session.top_overlay())
-        };
+        let is_open = session.read(cx).center.drawer_open;
         if self.was_open != is_open {
             self.was_open = is_open;
             self.highlight = None;
+            self.confirmed = None;
             self.hovered = None;
             self.drawn.clear();
             self.arming.disarm();
@@ -95,7 +118,7 @@ impl CenterUi {
                     session.clear_recent_on_screen(RecentSurface::Drawer, cx);
                 });
             }
-        } else if is_open && top != Some(DismissTarget::CommandCenterDrawer) {
+        } else if is_open && !self.layers.drawer_is_top(session.read(cx), cx) {
             self.disarm(cx);
         }
     }
@@ -107,6 +130,13 @@ impl CenterUi {
         {
             // A newer event folded into the row, which now goes by that one.
             self.highlight = row.keys.first().cloned().map(RowKey::Event);
+        }
+        let row = drawn
+            .iter()
+            .find(|row| Some(&row.key) == self.highlight.as_ref());
+        // Only a new step onto the row confirms what it offers now.
+        if row.is_none_or(|row| row.offer != self.confirmed) {
+            self.confirmed = None;
         }
         let is_drawn = |key: &RowKey| drawn.iter().any(|row| row.key == *key);
         if self.highlight.as_ref().is_some_and(|key| !is_drawn(key)) {
@@ -174,6 +204,7 @@ impl CenterUi {
         };
         let row = &self.drawn[at];
         self.highlight = Some(row.key.clone());
+        self.confirmed = row.offer.clone();
         // The heading above the first row comes into view with it.
         self.scroll
             .scroll_to_item(if at == 0 { 0 } else { row.child });
@@ -197,6 +228,7 @@ impl CenterUi {
         let after = self.drawn.get(at + 1).filter(is_event);
         let before = at.checked_sub(1).and_then(|at| self.drawn.get(at));
         let next = after.or_else(|| before.filter(is_event));
+        self.confirmed = None;
         self.highlight = next.map(|row| row.key.clone());
     }
 
@@ -319,13 +351,9 @@ pub(crate) fn handle_key(
     ui: &Entity<CenterUi>,
     session: &mut DesktopSession,
     event: &KeyDownEvent,
-    window: &Window,
     cx: &mut Context<DesktopSession>,
 ) {
-    let window_id = window.window_handle().window_id();
-    if session.top_overlay() != Some(DismissTarget::CommandCenterDrawer)
-        || overlays::is_lightbox_open_for_window(Some(window_id), true, cx)
-    {
+    if !ui.read(cx).layers.drawer_is_top(session, cx) {
         return;
     }
     let Some(command) = command_of(event) else {
@@ -347,8 +375,10 @@ pub(crate) fn handle_key(
             }
         }
         Command::RunPrimary => {
-            if let Some(key) = ui.read(cx).highlight_on_screen().cloned() {
-                run_primary(session, &key, cx);
+            let ui = ui.read(cx);
+            let offered = ui.highlight_on_screen().zip(ui.confirmed.as_ref());
+            if let Some((key, offer)) = offered.map(|(key, offer)| (key.clone(), offer.clone())) {
+                run_offer(session, &key, &offer, cx);
             }
         }
         Command::Dismiss => {
@@ -394,62 +424,52 @@ pub(crate) fn open_row(
     }
 }
 
-/// Runs what the first button of a row does, unless that could end or stop something.
-fn run_primary(session: &mut DesktopSession, key: &RowKey, cx: &mut Context<DesktopSession>) {
-    let action = match key {
-        RowKey::Need(key) => return run_need(session, key, cx),
-        RowKey::Ongoing(key) => {
-            ongoing_of(session, key).and_then(|item| item.actions.into_iter().next())
+/// What the first button of the row does now, by the session itself and not by the last frame.
+fn offer_now(session: &DesktopSession, key: &RowKey) -> Option<Offer> {
+    match key {
+        RowKey::Need(NeedsKey::Recovery(id)) => {
+            Offer::run(Some(&Action::ResumeRecovery(id.clone())))
         }
-        RowKey::Event(_) => event_of(session, key).and_then(|item| item.action),
-    };
-    if let Some(action) = action.filter(is_safe) {
-        session.run_action(action, cx);
+        RowKey::Need(NeedsKey::Request(id)) => {
+            let open = session.requests_in(&NeedsScope::All);
+            let request = open
+                .into_iter()
+                .find(|request| request_id(request) == *id)?;
+            Offer::of_request(session, id, request)
+        }
+        RowKey::Ongoing(key) => Offer::run(ongoing_of(session, key)?.actions.first()),
+        RowKey::Event(_) => Offer::run(event_of(session, key)?.action.as_ref()),
     }
 }
 
-fn is_safe(action: &Action) -> bool {
-    match action {
-        Action::Stop(_) | Action::CancelImport(_) | Action::CancelUpdate => false,
-        Action::RetryImport(_)
-        | Action::StageUpdate(_)
-        | Action::OpenUpdates
-        | Action::Pause(_)
-        | Action::Resume(_)
-        | Action::ResumeRecovery(_)
-        | Action::RunSchedule(_) => true,
-    }
-}
-
-/// The first button of a request or of paused leads, for the mouse and the keyboard.
-pub(crate) fn run_need(
+/// Runs `offer`, which the user saw on the row, unless the row offers something else by now.
+pub(crate) fn run_offer(
     session: &mut DesktopSession,
-    key: &NeedsKey,
+    key: &RowKey,
+    offer: &Offer,
     cx: &mut Context<DesktopSession>,
 ) {
-    let id = match key {
-        NeedsKey::Recovery(id) => {
-            return session.run_action(Action::ResumeRecovery(id.clone()), cx);
-        }
-        NeedsKey::Request(id) => id,
-    };
-    let step = {
-        let open = session.requests_in(&NeedsScope::All);
-        let request = open.into_iter().find(|request| request_id(request) == *id);
-        request.map(|request| RequestStep::of(session, id, request))
+    if offer_now(session, key).as_ref() != Some(offer) {
+        return;
+    }
+    let (id, step) = match offer {
+        Offer::Run(action) => return session.run_action(action.clone(), cx),
+        Offer::Answer {
+            request_id, step, ..
+        } => (request_id, step),
     };
     match step {
-        Some(RequestStep::CheckAgain) => session.check_answer_again(id, cx),
-        Some(RequestStep::SendAgain) => session.send_answer_again(id, cx),
-        Some(RequestStep::Answer(RequestPrimaryAction::ActionPrompt(action))) => {
-            session.execute_action_prompt_action(id, &action, cx);
+        RequestStep::CheckAgain => session.check_answer_again(id, cx),
+        RequestStep::SendAgain => session.send_answer_again(id, cx),
+        RequestStep::Answer(RequestPrimaryAction::ActionPrompt(action)) => {
+            session.execute_action_prompt_action(id, action, cx);
         }
-        Some(RequestStep::Answer(RequestPrimaryAction::DecisionOption { option_key, .. })) => {
+        RequestStep::Answer(RequestPrimaryAction::DecisionOption { option_key, .. }) => {
             let environment = session.snapshot.environment_id.clone();
-            if let Some(answer) = build_decision_answer(&option_key, "", &environment) {
+            if let Some(answer) = build_decision_answer(option_key, "", &environment) {
                 session.answer_request(id, answer, cx);
             }
         }
-        Some(RequestStep::Sending | RequestStep::Review) | None => {}
+        RequestStep::Sending | RequestStep::Review => {}
     }
 }

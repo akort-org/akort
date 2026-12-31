@@ -190,6 +190,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The quote takes the keyboard to a composer, which a layer over the page would hide.
+        if self.session.read(cx).main_window_overlay_open() {
+            return;
+        }
         if agent_chat::quote_active_assistant_selection(window, cx) {
             self.session.update(cx, |_, cx| cx.notify());
         }
@@ -495,8 +499,12 @@ impl RootView {
         {
             cx.stop_propagation();
         } else if ks.key == "f" {
-            let in_docs = self.session.read(cx).active_management == Some(ManagementView::Docs);
-            if in_docs {
+            let session = self.session.read(cx);
+            let in_docs = session.active_management == Some(ManagementView::Docs);
+            if in_docs && session.main_window_overlay_open() {
+                // The field is below that layer.
+                cx.stop_propagation();
+            } else if in_docs {
                 let docs_input = input_for(
                     DOCS_SEARCH_INPUT_KEY,
                     TextInputConfig::single_line("Search docs…"),

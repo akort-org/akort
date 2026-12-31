@@ -9,8 +9,8 @@ use super::super::rows::{
 use crate::v1;
 use akort_ui_session::command_center::recent::RecentInputs;
 use akort_ui_session::command_center::{
-    EventKey, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentFilter, RecentQuery, RecentView,
-    RequestPrimaryAction, SECTION_ORDER, Section, needs_items, ongoing, recent,
+    Action, EventKey, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentFilter, RecentQuery,
+    RecentView, RequestPrimaryAction, SECTION_ORDER, Section, needs_items, ongoing, recent,
     safe_primary_action,
 };
 use akort_ui_session::session::{AnswerNotice, DesktopSession};
@@ -50,6 +50,58 @@ impl RequestStep {
         } else {
             safe_primary_action(request).map_or(Self::Review, Self::Answer)
         }
+    }
+}
+
+/// What the first button of a row does, as painted; it runs only while the row still offers exactly this.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Offer {
+    Answer {
+        request_id: String,
+        /// Rises with every change of the question.
+        revision: u64,
+        step: RequestStep,
+    },
+    Run(Action),
+}
+
+impl Offer {
+    pub(crate) fn of_request(
+        session: &DesktopSession,
+        id: &str,
+        request: &v1::OwnerRequest,
+    ) -> Option<Self> {
+        Self::answer(id, request, RequestStep::of(session, id, request))
+    }
+
+    fn answer(id: &str, request: &v1::OwnerRequest, step: RequestStep) -> Option<Self> {
+        let does_nothing = matches!(step, RequestStep::Sending | RequestStep::Review);
+        (!does_nothing).then(|| Self::Answer {
+            request_id: id.to_owned(),
+            revision: request.r#ref.as_ref().map_or(0, |r| r.revision),
+            step,
+        })
+    }
+
+    /// `None` for an action that stops or cancels something.
+    pub(crate) fn run(action: Option<&Action>) -> Option<Self> {
+        action
+            .filter(|action| is_safe(action))
+            .cloned()
+            .map(Self::Run)
+    }
+}
+
+fn is_safe(action: &Action) -> bool {
+    match action {
+        Action::Stop(_) | Action::CancelImport(_) | Action::CancelUpdate => false,
+        Action::RetryImport(_)
+        | Action::StageUpdate(_)
+        | Action::OpenUpdates
+        | Action::Pause(_)
+        | Action::Resume(_)
+        | Action::ResumeRecovery(_)
+        | Action::RunSchedule(_) => true,
     }
 }
 
@@ -102,6 +154,15 @@ impl Need {
         match self {
             Self::Request { id, .. } => NeedsKey::Request(id.clone()),
             Self::Recovery { id, .. } => NeedsKey::Recovery(id.clone()),
+        }
+    }
+
+    pub(crate) fn offer(&self) -> Option<Offer> {
+        match self {
+            Self::Request {
+                id, request, step, ..
+            } => Offer::answer(id, request, step.clone()),
+            Self::Recovery { id, .. } => Offer::run(Some(&Action::ResumeRecovery(id.clone()))),
         }
     }
 }
@@ -244,6 +305,16 @@ impl Line {
                 let item = model.recent.items.get(at)?;
                 item.keys.first().cloned().map(RowKey::Event)
             }
+            _ => None,
+        }
+    }
+
+    /// What the first button of the row does.
+    pub(crate) fn offer(self, model: &CenterModel) -> Option<Offer> {
+        match self {
+            Self::Need(at) => model.needs.get(at)?.offer(),
+            Self::Ongoing(at) => Offer::run(model.ongoing.get(at)?.actions.first()),
+            Self::Event(at) => Offer::run(model.recent.items.get(at)?.action.as_ref()),
             _ => None,
         }
     }

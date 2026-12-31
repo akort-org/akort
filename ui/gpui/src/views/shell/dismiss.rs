@@ -1,13 +1,45 @@
 //! Escape: unwinds the top layer of the main window.
 
-use gpui::{Context, Window};
+use gpui::{App, Context, Entity, Window, WindowId};
 
 use crate::views::overlays;
 use akort_ui_kit::shortcuts::{DismissTarget, DismissTopLayer};
 use akort_ui_onboarding::onboarding;
+use akort_ui_session::session::DesktopSession;
 use akort_ui_settings::settings::search_field;
 
-use super::RootView;
+use super::{RootView, ShellUiState};
+
+/// The layer that Escape closes and that has the keys, for one main window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TopLayer {
+    /// An enlarged picture, above everything.
+    Lightbox,
+    Layer(DismissTarget),
+}
+
+/// What decides the top layer beside the session.
+#[derive(Clone, Default)]
+pub(crate) struct WindowLayers {
+    pub(crate) shell: Option<Entity<ShellUiState>>,
+    pub(crate) window_id: Option<WindowId>,
+}
+
+impl WindowLayers {
+    pub(crate) fn top(&self, session: &DesktopSession, cx: &App) -> Option<TopLayer> {
+        if overlays::is_lightbox_open_for_window(self.window_id, true, cx) {
+            return Some(TopLayer::Lightbox);
+        }
+        let shell = self.shell.as_ref();
+        let menu_open = shell.is_some_and(|ui| ui.read(cx).has_open_menu());
+        session.top_dismiss_target(menu_open).map(TopLayer::Layer)
+    }
+
+    /// Whether the Command Center drawer is open with nothing above it that takes keys.
+    pub(crate) fn drawer_is_top(&self, session: &DesktopSession, cx: &App) -> bool {
+        self.top(session, cx) == Some(TopLayer::Layer(DismissTarget::CommandCenterDrawer))
+    }
+}
 
 impl RootView {
     pub(super) fn handle_dismiss_top_layer(
@@ -17,23 +49,26 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let window_id = window.window_handle().window_id();
-        if overlays::is_lightbox_open_for_window(Some(window_id), true, cx) {
-            overlays::close_lightbox_in_window(Some(window_id), true, window, cx);
-            self.session.update(cx, |_, cx| cx.notify());
-            return;
-        }
-        let dropdown_open = self.shell_ui.read(cx).has_open_menu();
-        match self.session.read(cx).top_dismiss_target(dropdown_open) {
-            Some(DismissTarget::CommandPalette) => self.close_command_palette(window, cx),
-            Some(DismissTarget::ShellDropdown) => self.shell_ui.update(cx, |ui, cx| {
+        let target = match self.layers.top(self.session.read(cx), cx) {
+            Some(TopLayer::Lightbox) => {
+                overlays::close_lightbox_in_window(Some(window_id), true, window, cx);
+                self.session.update(cx, |_, cx| cx.notify());
+                return;
+            }
+            Some(TopLayer::Layer(target)) => target,
+            None => return,
+        };
+        match target {
+            DismissTarget::CommandPalette => self.close_command_palette(window, cx),
+            DismissTarget::ShellDropdown => self.shell_ui.update(cx, |ui, cx| {
                 if ui.close_menus() {
                     cx.notify();
                 }
             }),
             // With Stop or Clear armed, the first Escape only takes that back.
-            Some(DismissTarget::CommandCenterDrawer)
+            DismissTarget::CommandCenterDrawer
                 if self.center_ui.update(cx, |ui, cx| ui.disarm(cx)) => {}
-            Some(target) => self.session.update(cx, |session, cx| {
+            target => self.session.update(cx, |session, cx| {
                 if target == DismissTarget::ManagementView
                     && onboarding::dismiss_inside_step(session, cx)
                 {
@@ -44,7 +79,6 @@ impl RootView {
                     search_field::fold_back(session, cx);
                 }
             }),
-            None => {}
         }
     }
 }

@@ -27,8 +27,12 @@ fn device(id: u64) -> RowKey {
 
 fn drawn(keys: &[RowKey]) -> Vec<DrawnRow> {
     let rows = keys.iter().cloned().enumerate();
-    rows.map(|(at, key)| DrawnRow { key, child: at + 1 })
-        .collect()
+    rows.map(|(at, key)| DrawnRow {
+        key,
+        child: at + 1,
+        offer: None,
+    })
+    .collect()
 }
 
 fn folded(ids: &[u64]) -> RecentItem {
@@ -49,7 +53,7 @@ fn folded(ids: &[u64]) -> RecentItem {
 
 fn open(cx: &mut TestAppContext) -> (Entity<DesktopSession>, Entity<CenterUi>) {
     let session = test_session(cx, true);
-    let ui = cx.update(|cx| CenterUi::open(&session, cx));
+    let ui = cx.update(|cx| CenterUi::open(&session, WindowLayers::default(), cx));
     session.update(cx, |session, cx| session.toggle_command_center(cx));
     cx.run_until_parked();
     (session, ui)
@@ -97,10 +101,45 @@ fn nothing_that_stops_or_cancels_is_a_primary_action() {
         Action::CancelImport(id()),
         Action::CancelUpdate,
     ] {
-        assert!(!is_safe(&action), "{action:?}");
+        assert_eq!(Offer::run(Some(&action)), None, "{action:?}");
     }
-    assert!(is_safe(&Action::Pause(id())));
-    assert!(is_safe(&Action::ResumeRecovery(id())));
+    for action in [Action::Pause(id()), Action::ResumeRecovery(id())] {
+        assert_eq!(Offer::run(Some(&action)), Some(Offer::Run(action.clone())));
+    }
+}
+
+#[gpui::test]
+fn a_changed_offer_takes_the_confirmation_away_and_keeps_the_highlight(cx: &mut TestAppContext) {
+    let (_session, ui) = open(cx);
+    let row = |action: Action| {
+        vec![DrawnRow {
+            key: thread("a"),
+            child: 1,
+            offer: Some(Offer::Run(action)),
+        }]
+    };
+    let (pause, resume) = (
+        Action::Pause("a".to_owned()),
+        Action::Resume("a".to_owned()),
+    );
+    ui.update(cx, |ui, cx| {
+        ui.set_drawn(row(pause.clone()), &[]);
+        ui.step(1, cx);
+        ui.set_drawn(row(pause.clone()), &[]);
+        assert_eq!(ui.confirmed, Some(Offer::Run(pause.clone())));
+
+        ui.set_drawn(row(resume.clone()), &[]);
+        assert_eq!((&ui.highlight, &ui.confirmed), (&Some(thread("a")), &None));
+        ui.set_drawn(row(pause), &[]);
+        assert_eq!(
+            ui.confirmed, None,
+            "the first offer coming back confirms nothing"
+        );
+
+        ui.set_drawn(row(resume.clone()), &[]);
+        ui.step(1, cx);
+        assert_eq!(ui.confirmed, Some(Offer::Run(resume)));
+    });
 }
 
 #[gpui::test]

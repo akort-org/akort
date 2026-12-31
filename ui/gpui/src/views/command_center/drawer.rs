@@ -93,8 +93,8 @@ pub(crate) fn render_drawer(
         .absolute()
         .inset_0()
         .track_focus(&focus)
-        .on_key_down(cx.listener(move |session, event, window, cx| {
-            handle_key(&keys, session, event, window, cx);
+        .on_key_down(cx.listener(move |session, event, _, cx| {
+            handle_key(&keys, session, event, cx);
         }))
         .child(render_click_catcher(cx))
         .child(panel)
@@ -177,7 +177,11 @@ fn render_body(
     // The probe is child 0 of the scroll area, so every line comes one later.
     let drawn = lines.iter().enumerate().filter_map(|(at, line)| {
         let key = line.key(model)?;
-        Some(DrawnRow { key, child: at + 1 })
+        Some(DrawnRow {
+            key,
+            child: at + 1,
+            offer: line.offer(model),
+        })
     });
     let drawn: Vec<DrawnRow> = drawn.collect();
     let (scroll, frame) = ui.update(cx, |ui, _| {
