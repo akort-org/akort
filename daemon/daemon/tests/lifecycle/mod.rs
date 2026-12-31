@@ -2,6 +2,10 @@
 //!
 //! [`rig`] holds the daemon, the workers and the provider's side; the commands a test can send are here.
 
+mod designs;
+mod full_run;
+mod quota;
+mod removal;
 mod replaced;
 mod rig;
 mod worktrees;
