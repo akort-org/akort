@@ -397,6 +397,12 @@ fn a_block_that_seems_to_end_too_early_hides_the_rest_too() {
     let at_the_end = "Fix the build\n<system-reminder>\nPrivate draft.\n```\n<system-reminder>\n\
                       ```\n</system-reminder>";
     assert_eq!(title_text(at_the_end), Some("Fix the build"));
+    let other_close = "<system-reminder>Context</system-reminder>\n<ide_selection>\n\
+                       </system-reminder>\nPrivate draft.\n</ide_selection>\nFix the build";
+    assert_eq!(title_text(other_close), Some("Fix the build"));
+    let other_opening = "Fix the build\n<ide_selection>\nPrivate draft.\n<system-reminder>\n\
+                         </ide_selection>\n<system-reminder>Context</system-reminder>";
+    assert_eq!(title_text(other_opening), Some("Fix the build"));
     let two_blocks =
         "<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>\nGo";
     assert_eq!(title_text(two_blocks), Some("Go"));
@@ -405,4 +411,6 @@ fn a_block_that_seems_to_end_too_early_hides_the_rest_too() {
         title_text(asked),
         Some("What does `</system-reminder>` do?")
     );
+    let own_tags = "Why is </system-reminder> before <system-reminder> here?";
+    assert_eq!(title_text(own_tags), Some(own_tags));
 }

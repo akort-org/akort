@@ -43,6 +43,7 @@ struct BlockSpan {
 /// Returns the user's own text without leading/trailing injected envelopes, or `None`.
 pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
     let mut s = raw.trim();
+    let mut has_dropped = false;
     let mut unwraps = 0usize;
     for _ in 0..MAX_BLOCKS {
         if s.is_empty() {
@@ -54,16 +55,24 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
         }
         let known = parse_open_tag(s, 0).and_then(|open| Some((known_tag(open.name)?, open)));
         let Some((kind, open)) = known else {
-            let Some(rest) = strip_trailing_block(s) else {
+            if let Some(rest) = strip_trailing_block(s) {
+                s = rest;
+                has_dropped = true;
+                continue;
+            }
+            // Without a block, tags in the text are the user's own.
+            let own = if has_dropped { without_remains(s) } else { s };
+            if own.len() == s.len() {
                 return Some(s);
-            };
-            s = rest;
+            }
+            s = own;
             continue;
         };
         let span = find_close(s, &open)?;
         match kind {
             TagKind::Drop => {
-                s = s[end_of_injected(s, span.end, open.name)..].trim();
+                s = s[span.end..].trim();
+                has_dropped = true;
             }
             TagKind::Unwrap => {
                 unwraps += 1;
@@ -446,60 +455,35 @@ fn quotations(bytes: &[u8], line: Range<usize>) -> Vec<(usize, usize)> {
     spans
 }
 
-/// Every opening (true) and closing tag of `name` in a part of `s` that is no mention, with its place.
-fn tags_of(s: &str, part: Range<usize>, name: &str) -> Vec<(bool, usize, usize)> {
+/// What is left of a text when every whole block is gone. No reading of quotations is perfect, but a known
+/// tag without its partner tells that a block was cut at the wrong place: the text before such a close, or
+/// after such an opening, is still injected.
+fn without_remains(s: &str) -> &str {
     let bytes = s.as_bytes();
     let mut quotes = Quotes::default();
-    let mut tags = Vec::new();
-    for at in part.clone().filter(|at| bytes[*at] == b'<') {
-        let tag = match parse_close_tag(s, at) {
-            Some((found, end)) => Some((false, found, end)),
-            None => parse_open_tag(s, at)
-                .filter(|open| !open.self_closing)
-                .and_then(|open| Some((true, open.name, open.end?))),
+    let mut from = 0;
+    let mut opened: HashMap<&str, Vec<usize>> = HashMap::new();
+    for at in (0..bytes.len()).filter(|at| bytes[*at] == b'<') {
+        let (name, end, is_open) = match (parse_close_tag(s, at), parse_open_tag(s, at)) {
+            (Some((name, end)), _) => (name, end, false),
+            (None, Some(open)) if !open.self_closing => match open.end {
+                Some(end) => (open.name, end, true),
+                None => continue,
+            },
+            _ => continue,
         };
-        if let Some((is_open, found, end)) = tag
-            && found == name
-            && end <= part.end
-            && !quotes.hold(bytes, at, end)
-        {
-            tags.push((is_open, at, end));
+        if !matches!(known_tag(name), Some(TagKind::Drop)) || quotes.hold(bytes, at, end) {
+            continue;
         }
-    }
-    tags
-}
-
-/// Where the text after a block really begins. No reading of quotations is perfect: a close that nothing
-/// opened tells that the block ended too early, and what lies before it is still injected.
-fn end_of_injected(s: &str, end: usize, name: &str) -> usize {
-    let mut depth = 0usize;
-    let mut really = end;
-    for (is_open, _, tag_end) in tags_of(s, end..s.len(), name) {
         if is_open {
-            depth += 1;
-        } else if depth == 0 {
-            really = tag_end;
-        } else {
-            depth -= 1;
+            opened.entry(name).or_default().push(at);
+        } else if opened.get_mut(name).and_then(Vec::pop).is_none() {
+            from = end;
+            opened.clear();
         }
     }
-    really
-}
-
-/// The same for a block at the end: an opening that nothing closed before it is where it really begins.
-fn start_of_injected(s: &str, start: usize, name: &str) -> usize {
-    let mut depth = 0usize;
-    let mut really = start;
-    for (is_open, tag_start, _) in tags_of(s, 0..start, name).into_iter().rev() {
-        if !is_open {
-            depth += 1;
-        } else if depth == 0 {
-            really = tag_start;
-        } else {
-            depth -= 1;
-        }
-    }
-    really
+    let to = opened.values().flatten().min();
+    s[from..to.copied().unwrap_or(s.len())].trim()
 }
 
 /// The balanced end of a block. A first close alone may belong to a block inside a cut one.
@@ -597,7 +581,7 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
         {
             depth -= 1;
             if depth == 0 {
-                return Some(s[..start_of_injected(s, pos, name)].trim_end());
+                return Some(s[..pos].trim_end());
             }
         }
     }
