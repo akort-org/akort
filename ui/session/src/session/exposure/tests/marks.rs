@@ -222,6 +222,52 @@ fn changes_are_written_at_most_every_two_seconds_and_on_closing(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_write_that_waited_keeps_the_next_one_two_seconds_away(cx: &mut TestAppContext) {
+    let disk = Arc::new(Disk::default());
+    let session = open(cx, &disk);
+    let attempts = || disk.write_attempts.load(Ordering::SeqCst);
+    publish(cx, &session, &[1, 2, 3]);
+    see(cx, &session, 1);
+    disk.refuses_writes.store(true, Ordering::SeqCst);
+    let release = disk.hold_next_call();
+    close(cx, &session);
+    disk.refuses_writes.store(false, Ordering::SeqCst);
+    see(cx, &session, 2);
+    wait(cx, Duration::from_millis(2_100));
+    see(cx, &session, 3);
+    wait(cx, Duration::from_millis(1_800));
+    assert_eq!(attempts(), 1, "the second is due and waits for the first");
+
+    release.send(()).expect("the write waits");
+    cx.run_until_parked();
+    assert_eq!(attempts(), 2, "at 3.9 s");
+    see(cx, &session, 1);
+    session.update(cx, |s, cx| {
+        s.dismiss_event(&[EventKey::Host(row_id(1))], cx)
+    });
+    wait(cx, Duration::from_millis(1_900));
+    assert_eq!(attempts(), 2, "the timer for 4.1 s came too early");
+    wait(cx, Duration::from_millis(200));
+    assert_eq!(attempts(), 3);
+}
+
+#[gpui::test]
+fn a_write_on_closing_puts_off_the_scheduled_one(cx: &mut TestAppContext) {
+    let disk = Arc::new(Disk::default());
+    let session = open(cx, &disk);
+    publish(cx, &session, &[1, 2]);
+    see(cx, &session, 1);
+    wait(cx, Duration::from_millis(1_900));
+    close(cx, &session);
+    see(cx, &session, 2);
+    wait(cx, Duration::from_millis(1_900));
+    assert_eq!(disk.inner.commit_count(), 1, "3.8 s");
+    wait(cx, Duration::from_millis(200));
+    assert_eq!(disk.inner.commit_count(), 2);
+    assert_eq!(disk.read_marks(), [row_id(1), row_id(2)]);
+}
+
+#[gpui::test]
 fn a_failed_write_is_told_once_and_made_up_for(cx: &mut TestAppContext) {
     let disk = Arc::new(Disk::default());
     let session = open(cx, &disk);

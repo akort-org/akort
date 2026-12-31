@@ -1,7 +1,7 @@
 //! The marks of read and dismissed rows: bounded by the journal, and kept in device storage.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use akort_client::{ActivityFeed, AkortStore};
 use gpui::{AppContext as _, Context, Task};
@@ -77,6 +77,7 @@ pub(super) struct MarksSync {
     phase: StoragePhase,
     changed: bool,
     write_scheduled: bool,
+    last_write_at: Option<Instant>,
     /// A write came due during a call and starts when that one ends.
     write_next: bool,
     read_failure_told: bool,
@@ -135,9 +136,24 @@ impl DesktopSession {
         if std::mem::replace(&mut sync.write_scheduled, true) {
             return;
         }
-        let due = cx.background_executor().timer(WRITE_EVERY);
+        self.write_marks_after(WRITE_EVERY, cx);
+    }
+
+    /// Writes when `wait` is over, or later if another write started less than `WRITE_EVERY` before that.
+    fn write_marks_after(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        let due = cx.background_executor().timer(wait);
         self.when_marks_call_ends(due, cx, |session, (), cx| {
-            session.center.exposure.marks.write_scheduled = false;
+            let now = cx.background_executor().now();
+            let sync = &mut session.center.exposure.marks;
+            let since = sync
+                .last_write_at
+                .map(|at| now.saturating_duration_since(at));
+            let left = since.map_or(Duration::ZERO, |since| WRITE_EVERY.saturating_sub(since));
+            if sync.changed && !left.is_zero() {
+                session.write_marks_after(left, cx);
+                return;
+            }
+            sync.write_scheduled = false;
             session.write_marks(cx);
         });
     }
@@ -155,6 +171,7 @@ impl DesktopSession {
         }
         sync.changed = false;
         sync.phase = StoragePhase::Writing;
+        sync.last_write_at = Some(cx.background_executor().now());
         let saved = cx.background_spawn(self.store.save_activity_marks(&self.center.marks));
         self.when_marks_call_ends(saved, cx, |session, outcome, cx| {
             let sync = &mut session.center.exposure.marks;
