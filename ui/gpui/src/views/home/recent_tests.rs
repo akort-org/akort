@@ -46,7 +46,34 @@ fn the_kept_list_notices_a_link_that_goes_and_comes_back(cx: &mut TestAppContext
         s.center.gone_targets = Arc::new(HashSet::from([link.clone()]));
         let gone = page.view(s);
         assert!(!Rc::ptr_eq(&first, &gone));
+        assert_eq!(gone.items[0].jump, None);
         s.center.gone_targets = Arc::default();
         assert_eq!(page.view(s).items[0].jump.as_ref(), Some(&link));
+    });
+}
+
+#[gpui::test]
+fn the_kept_list_reuses_entries_for_a_selected_project_and_rebuilds_on_change(
+    cx: &mut TestAppContext,
+) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        s.publish_edit_for_test(
+            |next| Arc::make_mut(&mut next.activity).rows = [failed_run()].into(),
+            cx,
+        );
+        s.center.project = Some("proj-alpha".to_owned());
+        let mut page = RecentState::default();
+        let first = page.view(s);
+        assert!(Rc::ptr_eq(&first, &page.view(s)));
+
+        s.center.project = Some("proj-beta".to_owned());
+        let switched = page.view(s);
+        assert!(!Rc::ptr_eq(&first, &switched));
+        assert!(Rc::ptr_eq(&switched, &page.view(s)));
+
+        page.set_filter(RecentFilter::Failures);
+        assert!(!Rc::ptr_eq(&switched, &page.view(s)));
     });
 }
