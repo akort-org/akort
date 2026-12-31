@@ -62,13 +62,6 @@ pub struct PendingAgentJump {
     seq: u64,
 }
 
-/// Targets of journal rows that a jump found to be gone; they hold for one load of the journal.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct GoneTargets {
-    loads: u64,
-    targets: HashSet<Jump>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandCenter {
     pub drawer_open: bool,
@@ -78,8 +71,10 @@ pub struct CommandCenter {
     pub reveal_request: Option<String>,
     pub pending_agent_jump: Option<PendingAgentJump>,
     agent_jump_seq: u64,
-    /// Changes only together with `log` or the journal, which caches of Recent compare.
-    gone: GoneTargets,
+    /// Targets of journal rows that a jump found to be gone; replaced only when one is added or comes back.
+    pub gone_targets: Arc<HashSet<Jump>>,
+    /// The load of the journal that `gone_targets` belongs to.
+    gone_in_load: u64,
     pub recovery_drawer_batch: Option<String>,
     /// Replaced only when an entry changes, so that caches can compare the pointer; `marks` too.
     pub log: Arc<Vec<DeviceLogEntry>>,
@@ -347,23 +342,74 @@ impl DesktopSession {
 
     /// Reports `target`, which the snapshot's `list` lacks; its rows lose their link if that list is whole and current.
     fn report_gone(&mut self, target: Jump, list: &str, title: &str, cx: &mut Context<Self>) {
-        if settled(&self.snapshot) && !self.snapshot.truncated_lists.contains_key(list) {
+        if self.is_whole_and_current(list) && !self.is_known_gone(&target) {
             let named = recent::row_targets(self);
-            let loads = self.snapshot.activity.loads;
-            let gone = &mut self.center.gone;
-            if gone.loads != loads {
-                gone.loads = loads;
-                gone.targets.clear();
+            if named.contains(&target) {
+                let gone = Arc::make_mut(&mut self.center.gone_targets);
+                gone.retain(|known| named.contains(known));
+                gone.insert(target);
+                self.center.gone_in_load = self.snapshot.activity.loads;
             }
-            gone.targets.insert(target);
-            gone.targets.retain(|known| named.contains(known));
         }
         self.report_failure(Failure::action(title, None), cx);
     }
 
+    /// After a reconnect an interest is live before the events missed meanwhile have arrived.
+    fn is_whole_and_current(&self, list: &str) -> bool {
+        let interest_id = if list == "agents" {
+            "tree"
+        } else {
+            "environment"
+        };
+        let interest = self.snapshot.interest(interest_id);
+        settled(&self.snapshot)
+            && interest.is_some_and(|interest| interest.caught_up)
+            && !self.snapshot.truncated_lists.contains_key(list)
+    }
+
     pub(crate) fn is_known_gone(&self, target: &Jump) -> bool {
-        let gone = &self.center.gone;
-        gone.loads == self.snapshot.activity.loads && gone.targets.contains(target)
+        self.center.gone_targets.contains(target)
+    }
+
+    /// Gives rows their link back once the target has arrived after all, or the journal was loaded again.
+    pub(super) fn restore_arrived_targets(&mut self) {
+        if self.center.gone_targets.is_empty() {
+            return;
+        }
+        if self.center.gone_in_load != self.snapshot.activity.loads {
+            self.center.gone_targets = Arc::default();
+            return;
+        }
+        let gone = self.center.gone_targets.iter();
+        let arrived: Vec<Jump> = gone.filter(|t| self.has_target(t)).cloned().collect();
+        if !arrived.is_empty() {
+            let gone = Arc::make_mut(&mut self.center.gone_targets);
+            gone.retain(|target| !arrived.contains(target));
+        }
+    }
+
+    fn has_target(&self, target: &Jump) -> bool {
+        let snapshot = &self.snapshot;
+        match target {
+            Jump::Thread(mission_id) => snapshot.missions.contains_key(mission_id),
+            Jump::Agent {
+                mission_id,
+                agent_id,
+            } => {
+                snapshot.missions.contains_key(mission_id)
+                    && self
+                        .resolve_agent_target(agent_id)
+                        .is_some_and(|found| found.mission_id == *mission_id)
+            }
+            Jump::Pr { mission_id, pr_id } => {
+                (mission_id.is_empty() || snapshot.missions.contains_key(mission_id))
+                    && snapshot.prs.contains_key(pr_id)
+            }
+            Jump::Schedule(task_id) => snapshot.scheduled_tasks.contains_key(task_id),
+            Jump::Request(request_id) => snapshot.requests.contains_key(request_id),
+            Jump::Recovery(recovery_id) => snapshot.recovery_batches.contains_key(recovery_id),
+            Jump::Imports | Jump::Updates | Jump::Accounts => true,
+        }
     }
 
     fn report_unopened_agent(&mut self, reason: String, cx: &mut Context<Self>) {

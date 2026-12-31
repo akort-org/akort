@@ -54,6 +54,21 @@ fn load_journal(next: &mut StoreSnapshot, rows: impl IntoIterator<Item = v1::Act
     });
     feed.rows = keyed.collect();
     feed.loads += 1;
+    set_caught_up(next, true);
+}
+
+fn set_caught_up(next: &mut StoreSnapshot, caught_up: bool) {
+    let interests = Arc::make_mut(&mut next.interests);
+    let environment = interests.iter_mut().find(|i| i.interest_id == "environment");
+    environment.unwrap().caught_up = caught_up;
+}
+
+fn add_schedule(next: &mut StoreSnapshot, task: &str) {
+    let arrived = v1::ScheduledTask {
+        id: task.to_owned(),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut next.scheduled_tasks).insert(task.to_owned(), arrived);
 }
 
 fn schedule(task: &str) -> Jump {
@@ -76,18 +91,63 @@ fn a_row_loses_its_link_until_the_journal_loads_again(cx: &mut TestAppContext) {
         assert_eq!(links(s), [schedule("b"), schedule("a")]);
         let mut cache = PulseCache::default();
         pulse_cached(s, &mut cache);
-        let log = Arc::clone(&s.center.log);
+        let gone = Arc::clone(&s.center.gone_targets);
 
         s.jump(schedule("a"), cx);
         assert_eq!(total_failures(s), 1);
         assert_eq!(links(s), [schedule("b")]);
-        assert!(!Arc::ptr_eq(&log, &s.center.log), "caches of Recent notice");
+        assert!(!Arc::ptr_eq(&gone, &s.center.gone_targets));
         assert_eq!(pulse_cached(s, &mut cache), &pulse(s));
 
         s.publish_edit_for_test(|next| load_journal(next, rows()), cx);
         assert_eq!(links(s), [schedule("b"), schedule("a")]);
         s.jump(schedule("b"), cx);
         assert_eq!(links(s), [schedule("a")]);
+    });
+}
+
+#[gpui::test]
+fn a_link_comes_back_when_its_target_arrives_after_all(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        let rows = [schedule_row(1, "a"), schedule_row(2, "b")];
+        s.publish_edit_for_test(|next| load_journal(next, rows), cx);
+        s.jump(schedule("a"), cx);
+        s.jump(schedule("b"), cx);
+        assert_eq!(links(s), []);
+
+        let gone = Arc::clone(&s.center.gone_targets);
+        s.publish_edit_for_test(|_| {}, cx);
+        assert!(Arc::ptr_eq(&gone, &s.center.gone_targets), "nothing changed");
+        s.publish_edit_for_test(|next| add_schedule(next, "a"), cx);
+        assert!(!Arc::ptr_eq(&gone, &s.center.gone_targets));
+        assert_eq!(links(s), [schedule("a")]);
+    });
+}
+
+#[gpui::test]
+fn a_click_before_the_missed_events_arrive_proves_nothing(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        let ready = |next: &mut StoreSnapshot| {
+            load_journal(next, [schedule_row(1, "a")]);
+            set_caught_up(next, false);
+        };
+        s.publish_edit_for_test(ready, cx);
+        s.jump(schedule("a"), cx);
+        assert_eq!(total_failures(s), 1);
+        assert_eq!(links(s), [schedule("a")]);
+
+        let replayed = |next: &mut StoreSnapshot| {
+            add_schedule(next, "a");
+            set_caught_up(next, true);
+        };
+        s.publish_edit_for_test(replayed, cx);
+        assert_eq!(links(s), [schedule("a")]);
+        s.jump(schedule("a"), cx);
+        assert_eq!(s.selected_schedule_id.as_deref(), Some("a"));
     });
 }
 
@@ -99,7 +159,7 @@ fn only_targets_that_a_row_names_are_remembered(cx: &mut TestAppContext) {
         let rows = [schedule_row(1, "a"), schedule_row(2, "b")];
         s.publish_edit_for_test(|next| load_journal(next, rows), cx);
         s.jump(schedule("unnamed"), cx);
-        assert!(s.center.gone.targets.is_empty());
+        assert!(s.center.gone_targets.is_empty());
 
         s.jump(schedule("a"), cx);
         let evict = |next: &mut StoreSnapshot| {
@@ -107,7 +167,7 @@ fn only_targets_that_a_row_names_are_remembered(cx: &mut TestAppContext) {
         };
         s.publish_edit_for_test(evict, cx);
         s.jump(schedule("b"), cx);
-        assert_eq!(s.center.gone.targets, [schedule("b")].into());
+        assert_eq!(*s.center.gone_targets, [schedule("b")].into());
     });
 }
 
