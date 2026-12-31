@@ -24,6 +24,8 @@ pub(crate) struct AgentProcess {
     child: Child,
     /// `child` is bubblewrap, and signals to it would not reach the agent.
     wrapped: bool,
+    /// `systemd-run` ran in front of bubblewrap.
+    placed: bool,
     info: Option<InfoPipe>,
     /// The agent's pid and start identity, once known.
     agent: Option<(u32, String)>,
@@ -38,6 +40,7 @@ impl AgentProcess {
         Ok(Self {
             child: command.spawn()?,
             wrapped: false,
+            placed: false,
             info: None,
             agent: None,
             named: None,
@@ -45,9 +48,13 @@ impl AgentProcess {
         })
     }
 
-    /// `args` start with bubblewrap's own options.
+    /// `command` ends with bubblewrap, and `args` start with its own options.
     #[cfg(unix)]
-    pub(crate) fn spawn_wrapped(mut command: Command, args: &[String]) -> std::io::Result<Self> {
+    pub(crate) fn spawn_wrapped(
+        mut command: Command,
+        args: &[String],
+        placed: bool,
+    ) -> std::io::Result<Self> {
         use command_fds::{CommandFdExt, FdMapping};
 
         let (info, parent_fd) = std::io::pipe()?;
@@ -63,6 +70,7 @@ impl AgentProcess {
         Ok(Self {
             child: command.spawn()?,
             wrapped: true,
+            placed,
             info: Some(info.into()),
             agent: None,
             named: None,
@@ -71,7 +79,11 @@ impl AgentProcess {
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn spawn_wrapped(_command: Command, _args: &[String]) -> std::io::Result<Self> {
+    pub(crate) fn spawn_wrapped(
+        _command: Command,
+        _args: &[String],
+        _placed: bool,
+    ) -> std::io::Result<Self> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
 
@@ -104,7 +116,7 @@ impl AgentProcess {
             .ok_or_else(|| PoolError::Launch("acp: host has no start identity".into()))
     }
 
-    /// Kills a host that failed to start; a complaint of bubblewrap in `stderr` replaces `error`, and an agent that
+    /// Kills a host that failed to start; a complaint of its launchers in `stderr` replaces `error`, and an agent that
     /// cannot be proven gone replaces both.
     pub(crate) async fn abort(
         mut self,
@@ -134,11 +146,17 @@ impl AgentProcess {
         if !(reaped && gone) {
             return PoolError::MayStillRun(proof.map(|proof| proof.stray()));
         }
-        match self.wrapped.then(|| bwrap_complaint(stderr)).flatten() {
-            Some(reason) => PoolError::LaunchRefused(format!(
-                "acp: the agent could not be kept away from the keyring: {reason}"
+        // Without a named agent none ever ran, so nothing in the file can be its private words.
+        let unplaced = self.placed && self.named.is_none();
+        match self.wrapped.then(|| first_line(stderr)).flatten() {
+            Some(line) if line.starts_with("bwrap: ") => PoolError::LaunchRefused(format!(
+                "acp: the agent could not be kept away from the keyring: {line}"
             )),
-            None => match error {
+            Some(line) if unplaced => PoolError::NeverRan(NotRun::Containment {
+                adapter: "acp",
+                error: format!("could not start in its project's memory group: {line}"),
+            }),
+            _ => match error {
                 PoolError::Launch(_) => PoolError::NeverRan(NotRun::NotReady("the ACP agent")),
                 error => error,
             },
@@ -239,14 +257,13 @@ async fn wrapped_pid(info: InfoPipe) -> std::io::Result<u32> {
         .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
-/// Only bubblewrap's own first line: anything else there comes from the agent and may be private.
-fn bwrap_complaint(stderr: &Path) -> Option<String> {
+/// Shown only when a launcher wrote it: anything else there comes from the agent and may be private.
+fn first_line(stderr: &Path) -> Option<String> {
     use std::io::Read as _;
 
     let mut start = Vec::new();
     let file = std::fs::File::open(stderr).ok()?;
     file.take(MAX_INFO_BYTES).read_to_end(&mut start).ok()?;
     let line = String::from_utf8_lossy(&start).lines().next()?.to_owned();
-    line.starts_with("bwrap: ")
-        .then(|| line.chars().take(MAX_REASON_CHARS).collect())
+    Some(line.chars().take(MAX_REASON_CHARS).collect())
 }

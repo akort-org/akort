@@ -187,6 +187,7 @@ fn supervisor(world: &World, binary: PathBuf) -> SharedHostSupervisor<AcpLaunche
         wiring: Wiring::default(),
         starts: Mutex::default(),
         managed: None,
+        containment: ContainmentPolicy::new(),
     })
 }
 

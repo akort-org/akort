@@ -5,7 +5,7 @@ pub struct AcpRuntime {
     supervisor: SharedHostSupervisor<AcpLauncher>,
     /// Live hosts by control channel URI, whichever supervisor slot owns them.
     hosts: Mutex<HashMap<String, Arc<AcpHost>>>,
-    /// Learned from the first handshake: whether this binary multiplexes sessions on one host.
+    /// Whether agents of an account share a host: learned from the first handshake, never where launches are placed.
     multiplex: Mutex<Option<bool>>,
 }
 
@@ -13,20 +13,29 @@ pub type AntigravityAcp = AcpRuntime;
 
 impl AcpRuntime {
     pub fn new(host: Arc<dyn ProcessHost>, config: AcpConfig) -> Self {
-        Self::build(host, config, None, Wiring::default())
+        Self::build(
+            host,
+            config,
+            None,
+            ContainmentPolicy::new(),
+            Wiring::default(),
+        )
     }
 
     /// Launches every host on its account's verified home; `config.binary` is not used.
     pub fn managed(host: Arc<dyn ProcessHost>, config: AcpConfig, launch: ManagedLaunch) -> Self {
-        Self::build(host, config, Some(launch), Wiring::default())
+        let containment = ContainmentPolicy::new();
+        Self::build(host, config, Some(launch), containment, Wiring::default())
     }
 
     fn build(
         process_host: Arc<dyn ProcessHost>,
         config: AcpConfig,
         managed: Option<ManagedLaunch>,
+        containment: ContainmentPolicy,
         wiring: Wiring,
     ) -> Self {
+        let multiplex = containment.places_launches().then_some(false);
         Self {
             supervisor: SharedHostSupervisor::new(AcpLauncher {
                 config,
@@ -34,10 +43,17 @@ impl AcpRuntime {
                 wiring,
                 starts: Mutex::new(BTreeMap::new()),
                 managed: managed.map(ManagedHosts::new),
+                containment,
             }),
             hosts: Mutex::new(HashMap::new()),
-            multiplex: Mutex::new(None),
+            multiplex: Mutex::new(multiplex),
         }
+    }
+
+    /// Where `policy` places launches, every agent gets a host of its own in its project's memory group.
+    pub fn placed_by(self, policy: &ContainmentPolicy) -> Self {
+        let wiring = self.supervisor.launcher().wiring.clone();
+        self.rebuilt(policy.clone(), wiring)
     }
 
     pub fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
@@ -54,11 +70,17 @@ impl AcpRuntime {
     }
 
     fn rewired(self, wiring: Wiring) -> Self {
+        let containment = self.supervisor.launcher().containment.clone();
+        self.rebuilt(containment, wiring)
+    }
+
+    fn rebuilt(self, containment: ContainmentPolicy, wiring: Wiring) -> Self {
         let launcher = self.supervisor.launcher();
         Self::build(
             launcher.process_host.clone(),
             launcher.config.clone(),
             launcher.managed.as_ref().map(ManagedHosts::launch).cloned(),
+            containment,
             wiring,
         )
     }
@@ -262,6 +284,28 @@ impl AcpRuntime {
     }
 }
 
+impl AcpRuntime {
+    /// After an unbind: an idle host that no later launch joins would hold its memory for nothing.
+    async fn end_unjoinable(&self, slot: &str, host: &AcpHost) -> TerminateOutcome {
+        let places = self.supervisor.launcher().containment.places_launches();
+        if host.record.launch.is_shared() && !places {
+            return TerminateOutcome::Unbound;
+        }
+        let uri = host.uri();
+        match self.supervisor.retire_if_idle(slot, &uri).await {
+            Ok(Retired::Stopped) => {
+                self.hosts.lock().remove(&uri);
+                TerminateOutcome::NotRunning
+            }
+            Ok(Retired::Busy | Retired::NotCurrent) => TerminateOutcome::Unbound,
+            Err(error) => {
+                tracing::warn!(code = "antigravity_idle_host_not_stopped", slot, uri, %error, "acp: the session is over, but its host may still run");
+                TerminateOutcome::Unbound
+            }
+        }
+    }
+}
+
 impl Observed for AcpRuntime {
     fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
         AcpRuntime::with_observer(self, observer)
@@ -289,7 +333,11 @@ impl RuntimeAdapter for AcpRuntime {
                 managed.admit(&slot, self.config(), key, spec)?;
             }
             let next = match slot == shared_slot(&key.account_key) {
-                true => NextStart::Account(spec.account),
+                true => {
+                    // Joining counts as a launch too: this agent's session runs outside every memory group.
+                    self.supervisor.launcher().place(&key.agent_id)?;
+                    NextStart::Account(spec.account)
+                }
                 false => NextStart::Agent {
                     agent_id: key.agent_id.clone(),
                     spec: Box::new(spec.clone()),
@@ -433,7 +481,7 @@ impl RuntimeAdapter for AcpRuntime {
         })
     }
 
-    /// Stops a single-session host and confirms its exit (`NotRunning`); on a multiplexing host only unbinds (`Unbound`), since ACP has no session close.
+    /// Stops a single-session host and confirms its exit (`NotRunning`); on a multiplexing host only unbinds (`Unbound`), since ACP has no session close, and then stops the host if nobody else will join it.
     /// Local records alone prove nothing, so a session whose exact binding this akortd cannot drop is an error, never `NotRunning`.
     fn terminate<'a>(
         &'a self,
@@ -486,7 +534,7 @@ impl RuntimeAdapter for AcpRuntime {
                 None => false,
             };
             match unbound {
-                true => Ok(TerminateOutcome::Unbound),
+                true => Ok(self.end_unjoinable(&slot, &host).await),
                 false => Err(unproven()),
             }
         })

@@ -15,6 +15,8 @@ mod lifecycle;
 mod login;
 mod models;
 mod permissions;
+#[cfg(all(test, target_os = "linux"))]
+mod placement_tests;
 pub mod provider;
 mod reconnect;
 mod runtime;
@@ -42,7 +44,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use akort_daemon_containment::containment::{ENV_AGENT_TOKEN, ENV_MCP_SOCK};
+use akort_daemon_containment::containment::{ContainmentPolicy, ENV_AGENT_TOKEN, ENV_MCP_SOCK};
 use akort_daemon_containment::process::{Liveness, ProcessHost};
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::session::ProviderSignal;
@@ -58,6 +60,7 @@ use akort_providers::pool::{
     TurnRequest, in_process_launch, terminate_verified,
 };
 use akort_providers::replay::render_replay;
+use akort_providers::sandbox_launch::contained_launch_error;
 use akort_providers::shared_host::{
     DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof, Retired,
     SharedHostSupervisor, StartedHost, UnbindProof,

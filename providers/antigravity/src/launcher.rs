@@ -1,3 +1,7 @@
+use std::ffi::OsString;
+
+use akort_daemon_containment::resources::LaunchPrefix;
+
 use super::*;
 
 /// Spawns and reconnects FIFO-backed ACP hosts; the protocol half of [`SharedHostSupervisor`].
@@ -9,6 +13,8 @@ pub struct AcpLauncher {
     pub(super) starts: Mutex<BTreeMap<String, NextStart>>,
     /// `None` launches `config.binary` as it is, on whatever home the agent picks.
     pub(super) managed: Option<ManagedHosts>,
+    /// Only its placements matter here: a host's sandbox is bubblewrap's work for the keyring.
+    pub(super) containment: ContainmentPolicy,
 }
 
 impl AcpLauncher {
@@ -63,6 +69,27 @@ impl AcpLauncher {
         Ok((conn, task))
     }
 
+    /// Takes `agent_id`'s place under its launch permit; an agent without one is refused.
+    pub(super) fn place(&self, agent_id: &str) -> Result<Option<LaunchPrefix>, PoolError> {
+        self.containment
+            .launch_prefix(agent_id)
+            .map_err(|error| contained_launch_error(self.config.adapter_key, error))
+    }
+
+    /// Where the host started for `next` goes; one for a whole account belongs to no project, so it has no place.
+    fn place_of(&self, next: Option<&NextStart>) -> Result<Option<LaunchPrefix>, PoolError> {
+        match next {
+            Some(NextStart::Agent { agent_id, .. }) => self.place(agent_id),
+            Some(NextStart::Account(_)) | None if self.containment.places_launches() => {
+                Err(PoolError::LaunchRefused(format!(
+                    "{}: a host shared by an account would escape the memory limits of its agents' projects",
+                    self.config.adapter_key
+                )))
+            }
+            Some(NextStart::Account(_)) | None => Ok(None),
+        }
+    }
+
     fn spawn_agent(&self, folder: &HostFolder) -> Result<(AgentProcess, HostStart), PoolError> {
         let HostFolder { slot, path: dir } = folder;
         let io = |what: &str, error: std::io::Error| {
@@ -102,11 +129,16 @@ impl AcpLauncher {
             Some(NextStart::Account(_)) | None => None,
         };
         let cwd = spec.map_or(dir.as_path(), |spec| spec.cwd.as_path());
-        let mut command = tokio::process::Command::new(binary);
+        let prefix = self.place_of(next.as_ref())?;
+        let argv = prefix.iter().flat_map(|prefix| &prefix.argv);
+        let mut argv = argv.map(OsString::as_os_str).chain([binary.as_os_str()]);
+        let mut command = tokio::process::Command::new(argv.next().unwrap_or(binary.as_os_str()));
         command
+            .args(argv)
             .envs(&self.config.env)
             .envs(spec.iter().flat_map(|spec| &spec.env))
             .env_remove(ENV_AGENT_TOKEN)
+            .envs(prefix.iter().flat_map(|prefix| prefix.env.clone()))
             .current_dir(cwd)
             .stdin(Stdio::from(stdin))
             .stdout(Stdio::from(stdout))
@@ -115,7 +147,9 @@ impl AcpLauncher {
         #[cfg(unix)]
         command.process_group(0);
         let spawned = match &isolated {
-            Some(isolated) => AgentProcess::spawn_wrapped(command, &isolated.args),
+            Some(isolated) => {
+                AgentProcess::spawn_wrapped(command, &isolated.args, prefix.is_some())
+            }
             None => {
                 command.args(&self.config.args);
                 AgentProcess::spawn(command)

@@ -3,11 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use akort_daemon_containment::containment::ContainmentPolicy;
 use akort_daemon_kernel::login_files::{LocalLoginCommand, LoginStyle};
 use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
 };
-use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S};
+use akort_proto::v1::CapabilitySupport::{Partial as P, Supported as S, Unavailable as U};
 use akort_providers::Observed;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
@@ -26,7 +27,7 @@ use crate::models::AntigravityModels;
 use crate::{AcpConfig, AcpRuntime};
 
 const HOME_FLAG: &str = "--gemini-dir";
-pub static META: ProviderMeta = ProviderMeta {
+const SHARED_HOSTS: ProviderMeta = ProviderMeta {
     harness_key: "antigravity",
     account_key: "antigravity",
     label: "Antigravity",
@@ -48,10 +49,21 @@ pub static META: ProviderMeta = ProviderMeta {
     seals_agent_bearer: true,
     uncopyable_traces: TRACES,
 };
+pub static META: ProviderMeta = SHARED_HOSTS;
+/// Where launches go into their project's memory group.
+static OWN_HOSTS: ProviderMeta = ProviderMeta {
+    turn_support: [S, S, S, S, P, S, S, P, U],
+    turn_notes: &[(
+        "low_memory",
+        "Runs one ACP server per active agent (about 500 MB each), so that the memory limit of each project holds.",
+    )],
+    ..SHARED_HOSTS
+};
 
 pub struct AntigravityProvider {
     config: AcpConfig,
     launch: ManagedLaunch,
+    containment: ContainmentPolicy,
     /// The own hosts of a held provider, whose runtime adopts none of them.
     abandoned: Option<AbandonedHosts>,
 }
@@ -99,6 +111,7 @@ impl AntigravityProvider {
         Self {
             config,
             launch,
+            containment: settings.containment.clone(),
             abandoned,
         }
     }
@@ -111,12 +124,16 @@ impl AntigravityProvider {
         )
         .observed(wiring.observer.as_ref())
         .with_permissions(wiring.permissions.clone())
+        .placed_by(&self.containment)
     }
 }
 
 impl Provider for AntigravityProvider {
     fn meta(&self) -> &ProviderMeta {
-        &META
+        match self.containment.places_launches() {
+            true => &OWN_HOSTS,
+            false => &META,
+        }
     }
 
     fn home(&self) -> HomeContract {

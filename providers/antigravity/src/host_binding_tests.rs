@@ -19,6 +19,7 @@ fn supervisor(
         wiring: Wiring::default(),
         starts: Mutex::default(),
         managed: None,
+        containment: ContainmentPolicy::new(),
     })
 }
 

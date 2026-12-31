@@ -70,6 +70,11 @@ impl HostStart {
         })
     }
 
+    /// Whether other agents of the account may join this host.
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self, Self::Account { .. })
+    }
+
     /// Why the host cannot serve `spec` with the folders as they are now; a host shared by an account runs on no agent's folders.
     pub(crate) fn stale_for(&self, spec: &LaunchSpec) -> Result<Option<String>, PoolError> {
         #[cfg(not(unix))]
