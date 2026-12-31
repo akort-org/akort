@@ -10,7 +10,7 @@ use crate::error::{gate_blocked, invalid, issue, not_found, revision_conflict, u
 use crate::fsutil::canonical_path;
 use crate::ledger::canonical_scope;
 use crate::mission::mission_of_agent;
-use crate::plan_engine::nodes::{live_node, put_node};
+use crate::plan_engine::nodes::{live_node, put_node, set_node_owner};
 use crate::plan_engine::{grants, pipelining};
 use crate::process;
 use crate::state::{DaemonState, agent_state};
@@ -375,7 +375,7 @@ pub fn adopt_agent_fenced(
     let owner_stamp = mission_owner_stamp(tx.state(), request.mission_id);
     let node_rev = node.revision;
     let owner_changes = node.owner != request.agent_id;
-    node.owner = request.agent_id.to_owned();
+    set_node_owner(tx, &mut node, request.agent_id.to_owned());
     let node_id = node.id.clone();
     put_node(tx, node);
     if owner_changes {
@@ -536,18 +536,34 @@ fn adopt_lock_conflicts(
     )
 }
 
-/// Shared unless the agent's workspace is resolvable and no other live agent resolves to it.
+fn is_live_agent(agent: &v1::Agent) -> bool {
+    !matches!(
+        agent_state(agent),
+        Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
+    )
+}
+
+/// Shared unless the agent's checkout or workspace is exclusive to it among live agents.
 fn workspace_shared(state: &DaemonState, agent_id: &str) -> bool {
+    use akort_daemon_mission::mission::checkout::folder_owner;
+
     use crate::harness::workspace::agent_workspace_id;
+
+    if let Some(owner) = folder_owner(state, agent_id) {
+        return state.rows::<v1::Agent>().iter().any(|(id, agent)| {
+            id != agent_id && is_live_agent(agent) && folder_owner(state, id) == Some(owner)
+        });
+    }
     let Some(workspace) = agent_workspace_id(state, agent_id) else {
         return true;
     };
     state.rows::<v1::Agent>().iter().any(|(id, agent)| {
         id != agent_id
-            && !matches!(
-                agent_state(agent),
-                Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
-            )
+            && is_live_agent(agent)
+            && folder_owner(state, id).is_none()
             && agent_workspace_id(state, id).as_deref() == Some(workspace.as_str())
     })
 }
+
+#[cfg(test)]
+mod worktree_tests;

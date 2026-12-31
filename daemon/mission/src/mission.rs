@@ -84,7 +84,7 @@ pub use browser_grants::{
 pub use claim::{IntentClaim, claim_intent, refuse_intent, revalidate_for_dispatch};
 use close_sends::close_unsettled_sends;
 #[doc(hidden)]
-pub use create::{archive_mission, create_mission, create_mission_admitted};
+pub use create::{AdmittedMission, archive_mission, create_mission, create_mission_admitted};
 #[doc(hidden)]
 pub use delivery::send;
 pub use envelope::{CancelPhase, CancelResolution, ENVELOPE_FRESH_CONTEXT};

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use akort_daemon_mission::mission::checkout::folder_owner;
 use akort_proto::v1;
 use akort_proto::v1::{IssueCode, PlanNodeKind};
 
@@ -9,7 +10,7 @@ use crate::error::{invalid, issue, not_found, unsupported};
 use crate::ledger::{is_node_archived, node_target};
 use crate::mission::{enum_field, expect_revision};
 use crate::staging::STAGED_BATCH_KIND;
-use crate::state::{DaemonState, NodeMeta};
+use crate::state::{CheckoutState, DaemonState, NodeMeta};
 use crate::storage::{Accepted, Decision, Tx};
 
 #[doc(hidden)]
@@ -169,6 +170,42 @@ pub(super) fn bump_structure(tx: &mut Tx, node_id: &str) {
     }
 }
 
+pub(super) fn set_node_owner(tx: &Tx, node: &mut v1::PlanNode, new_owner: String) {
+    let owner_changed = node.owner != new_owner;
+    if !owner_changed && node.worktree_ref.is_some() {
+        return;
+    }
+    node.owner = new_owner;
+    if node.kind != Some(PlanNodeKind::Lane as i32) {
+        return;
+    }
+    let replaceable = match node.worktree_ref.as_ref() {
+        None => true,
+        Some(worktree) => is_akort_worktree_ref(tx.state(), worktree),
+    };
+    if !replaceable {
+        return;
+    }
+    node.worktree_ref =
+        ready_checkout_path(tx.state(), &node.owner).map(|path| tx.make_ref("worktree", path, 0));
+}
+
+fn is_akort_worktree_ref(state: &DaemonState, worktree: &v1::Ref) -> bool {
+    !worktree.id.is_empty()
+        && state.internal.agents.values().any(|meta| {
+            meta.checkout.as_ref().is_some_and(|checkout| {
+                !checkout.adopted && !checkout.path.is_empty() && checkout.path == worktree.id
+            })
+        })
+}
+
+fn ready_checkout_path<'s>(state: &'s DaemonState, agent_id: &str) -> Option<&'s str> {
+    let owner = folder_owner(state, agent_id)?;
+    let checkout = state.internal.agents.get(owner)?.checkout.as_ref()?;
+    (checkout.state == CheckoutState::Ready && !checkout.path.is_empty())
+        .then_some(checkout.path.as_str())
+}
+
 #[doc(hidden)]
 pub fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision {
     let node_id = node_target(&request.meta)?;
@@ -184,7 +221,7 @@ pub fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision {
     };
     let before = structure(&node);
     match patch.kind.as_str() {
-        "owner" => node.owner = patch.id,
+        "owner" => set_node_owner(tx, &mut node, patch.id),
         "exclusive_resource" => {
             node.exclusive_resource = (!patch.id.is_empty()).then_some(patch.id);
         }
@@ -259,3 +296,6 @@ pub(super) fn check_evidence_ref(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod owner_tests;
