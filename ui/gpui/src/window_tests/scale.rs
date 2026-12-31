@@ -13,7 +13,7 @@ use akort_ui_session::test_support::scale::{Scale, ScaleSession};
 pub(crate) fn once(regions: &[Region]) -> [usize; REGIONS] {
     let mut renders = [0; REGIONS];
     for region in regions {
-        renders[*region as usize] += 1;
+        renders[*region as usize] = 1;
     }
     renders
 }

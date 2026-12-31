@@ -127,6 +127,15 @@ fn ages_are_drawn_again_on_every_tick(cx: &mut TestAppContext) {
     assert_eq!(app.take_counts().renders, [0; REGIONS]);
 }
 
+/// Runs the timers due within `time`, then the callbacks for the next frame, and returns how many there were.
+fn next_frame_after(app: &mut ScaleApp, time: Duration) -> usize {
+    app.vcx.executor().advance_clock(time);
+    app.vcx.run_until_parked();
+    let asked = app.vcx.update(|window, cx| window.simulate_next_frame(cx));
+    app.vcx.run_until_parked();
+    asked
+}
+
 /// Only the header's loader may turn, on whichever surface the job is listed as well.
 #[gpui::test]
 fn a_running_download_repaints_only_the_header(cx: &mut TestAppContext) {
@@ -159,9 +168,14 @@ fn a_running_download_repaints_only_the_header(cx: &mut TestAppContext) {
             app.act(show);
             let job = app.vcx.debug_bounds("cc-job-update");
             assert_eq!(job.is_some(), lists_job, "{at}");
+            // The drawer's entrance ends well within these frames.
+            for _ in 0..5 {
+                next_frame_after(&mut app, Duration::from_millis(100));
+            }
             app.take_counts();
             for _ in 0..20 {
-                app.vcx.executor().advance_clock(Duration::from_millis(500));
+                let asked = next_frame_after(&mut app, Duration::from_millis(500));
+                assert_eq!(asked, 0, "{at}: something asks for every frame");
             }
             let mut renders = app.take_counts().renders;
             let header = std::mem::take(&mut renders[Region::Header as usize]);
