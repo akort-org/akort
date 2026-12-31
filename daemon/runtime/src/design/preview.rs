@@ -16,9 +16,9 @@ mod emoji;
 mod report;
 mod rows;
 mod scope;
-mod source;
 #[cfg(test)]
 mod size_tests;
+mod source;
 #[cfg(test)]
 mod tests;
 mod work;

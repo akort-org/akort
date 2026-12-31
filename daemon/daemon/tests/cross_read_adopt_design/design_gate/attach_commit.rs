@@ -89,7 +89,8 @@ async fn after_a_failed_commit_a_preview_of_the_same_design_keeps_the_blob() {
         )),
         ..Default::default()
     };
-    let rendered = workspace.daemon.render_design_preview(&owner(), preview);
+    let actor = owner();
+    let rendered = workspace.daemon.render_design_preview(&actor, preview);
     let rendered = rendered.await.expect("preview");
     assert_eq!(rendered.content_sha256, request.content_digest);
 

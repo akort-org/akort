@@ -104,10 +104,7 @@ fn extended_grpc_paths_name_their_services() {
             "list_node_pipelining",
             "/akort.v1.PlanService/ListNodePipelining",
         ),
-        (
-            "list_design_gates",
-            "/akort.v1.PlanService/ListDesignGates",
-        ),
+        ("list_design_gates", "/akort.v1.PlanService/ListDesignGates"),
         (
             "reconcile_upstream",
             "/akort.v1.PlanService/ReconcileUpstream",

@@ -14,7 +14,6 @@ use akort_proto::v1::{self, IssueCode};
 
 use super::super::adopt_gate::{code, host, ui_lane};
 use super::support::{FILES, PATH, Workspace, attach_request};
-use crate::common::*;
 
 const LANE: &str = "attach";
 const LEAD: &str = "agent-attach-lead";

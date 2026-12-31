@@ -87,7 +87,8 @@ async fn writer_caught_up(workspace: &Workspace) {
 }
 
 async fn resend(workspace: &Workspace, request: v1::AttachDesignRequest) -> v1::Receipt {
-    let submitted = workspace.daemon.submit(&owner(), request);
+    let actor = owner();
+    let submitted = workspace.daemon.submit(&actor, request);
     let receipt = timeout(PATIENCE, submitted).await.expect("in time");
     receipt.expect("a receipt")
 }
