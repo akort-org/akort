@@ -4,6 +4,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::client::Rpc;
+use crate::store::ActivityMarks;
 use crate::v1;
 
 /// Binds local state to one environment, paired principal and device.
@@ -35,6 +36,9 @@ pub struct LocalState {
     pub cursors: BTreeMap<String, AppliedCursor>,
     pub intents: BTreeMap<String, PendingIntent>,
     pub setup_skipped: bool,
+    pub activity_marks: ActivityMarks,
+    /// Set when persisted marks were refused as malformed; not serialized to disk.
+    pub activity_marks_refused: Option<String>,
     /// What a caller's own request ids were first used for, by id; kept after the request settles.
     pub identities: BTreeMap<String, String>,
 }
@@ -53,6 +57,8 @@ pub struct LocalBatch {
     pub put_identities: Vec<(String, String)>,
     /// `None` leaves the stored choice as it is.
     pub setup_skipped: Option<bool>,
+    /// `None` leaves the stored marks as they are.
+    pub activity_marks: Option<ActivityMarks>,
 }
 
 impl LocalBatch {
@@ -65,6 +71,7 @@ impl LocalBatch {
             settled: Vec::new(),
             put_identities: Vec::new(),
             setup_skipped: None,
+            activity_marks: None,
         }
     }
 }
@@ -123,6 +130,10 @@ impl DeviceStorage for MemoryDeviceStorage {
             }
             if let Some(skipped) = batch.setup_skipped {
                 state.setup_skipped = skipped;
+            }
+            if let Some(marks) = batch.activity_marks {
+                state.activity_marks = marks;
+                state.activity_marks_refused = None;
             }
             *self.commits.lock() += 1;
         }

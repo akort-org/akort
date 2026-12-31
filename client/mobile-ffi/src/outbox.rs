@@ -143,6 +143,8 @@ impl ScopedBlob {
     fn to_local_state(&self) -> LocalState {
         LocalState {
             setup_skipped: false,
+            activity_marks: Default::default(),
+            activity_marks_refused: None,
             identities: self.identities.clone(),
             cursors: self
                 .cursors
@@ -590,7 +592,7 @@ impl MobileDeviceStorage {
     }
 }
 
-// Mobile has no first-run setup, so its blob has no room for `setup_skipped`: it reads false and writes are ignored.
+// Mobile has no first-run setup or desktop Command Center marks, so its blob has no room for `setup_skipped` or `activity_marks`: they read default and writes are ignored.
 impl DeviceStorage for MobileDeviceStorage {
     fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
         let result = self

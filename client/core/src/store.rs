@@ -44,6 +44,7 @@ mod types;
 mod validate;
 
 pub use activity::ActivityFeed;
+pub use api::ActivityMarks;
 pub use hot_tail::ThreadPin;
 pub use limits::*;
 pub use named_login::{NamedLoginOutcome, named_login_outcome};
@@ -199,6 +200,7 @@ struct Inner {
     cursor_write: tokio::sync::Mutex<()>,
     turns: RequestTurns,
     setup: api::SetupChoice,
+    marks: api::MarksState,
     flush_cursors_now: Arc<Notify>,
     pinned_threads: Arc<PinnedThreads>,
 }

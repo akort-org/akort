@@ -73,6 +73,9 @@ impl AkortStore {
         Box::pin(async move {
             let local = inner.storage.load(inner.scope.clone()).await?;
             inner.setup.fill(local.setup_skipped);
+            inner
+                .marks
+                .fill(local.activity_marks, local.activity_marks_refused);
             {
                 let mut state = inner.state.lock();
                 for intent in local.intents.values() {

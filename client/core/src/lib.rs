@@ -43,7 +43,7 @@ pub use outbox::{
 pub use pairing::{PendingContext, PendingPair};
 pub use search::parse_query;
 pub use store::{
-    AccountSourceStatus, ActivityFeed, AgentRouteState, AkortStore, ConnectionState,
+    AccountSourceStatus, ActivityFeed, ActivityMarks, AgentRouteState, AkortStore, ConnectionState,
     DelegationEfficiency, INLINE_COMPACT_SELECTION, MAX_ACCOUNT_SOURCE_ROW_BYTES,
     MAX_ACCOUNT_SOURCES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES,
     MAX_DESIGN_ARTIFACT_ROW_BYTES, MAX_DESIGN_ARTIFACTS, MAX_DESIGN_GATE_ROW_BYTES,
