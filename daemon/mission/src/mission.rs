@@ -36,6 +36,7 @@ pub mod delivery;
 mod envelope;
 mod guide;
 mod intents;
+mod interrupted_turn;
 mod outbox_decode;
 mod owner_recovery;
 mod pause;
@@ -69,7 +70,9 @@ pub mod waves;
 
 #[doc(hidden)]
 pub use agent_state::{refresh_mission, set_agent_state};
-pub(crate) use auto_pin::pin_best_route;
+#[doc(hidden)]
+pub use auto_pin::missing_route;
+pub(crate) use auto_pin::{SendRoute, pin_best_route};
 #[doc(hidden)]
 pub use browser_grants::{
     BROWSER_NO_TAB_ATTACHED_CATEGORY, BROWSER_POPUP_GRANT_PREFIX, BROWSER_POPUP_TAB_ACTION_PREFIX,
@@ -110,6 +113,8 @@ pub use intents::{
 };
 #[doc(hidden)]
 pub use intents::{ClaimedAgentIntent, OutboxWorkerGuard, wait_worker_stop, worker_stopped};
+#[doc(hidden)]
+pub use interrupted_turn::{RUNTIME_GONE_REASON, settle_interrupted_turn};
 #[cfg(test)]
 use outbox_decode::decode_outbox_payload;
 #[doc(hidden)]

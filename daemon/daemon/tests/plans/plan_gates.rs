@@ -135,6 +135,22 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .expect("edge c-d");
     let cycle = daemon.plan_add_edge("live-d", "fold-a").await;
     assert!(cycle.is_err(), "cycles are rejected");
+    // Only a lane that is not done may take a lease.
+    let lease = daemon
+        .submit(
+            &owner(),
+            v1::AcquireLeaseRequest {
+                meta: meta(local(), 0),
+                resource_key: "cargo-build".into(),
+                holder_id: "fold-c".into(),
+                slots: 1,
+                phase: None,
+                plan_node_id: String::new(),
+            },
+        )
+        .await
+        .expect("lease");
+    assert_accepted(&lease);
     for id in ["fold-a", "fold-b", "fold-c"] {
         mark_done(&daemon, id).await;
     }
@@ -177,6 +193,33 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         fold_revisions
     );
     let selection = || ["fold-a", "fold-b", "fold-c"].map(|id| (id, node_revision(&daemon, id)));
+
+    // Active runtime lease blocks the fold.
+    let rejected = daemon
+        .submit(&owner(), compact("milestone-02", &selection()))
+        .await
+        .expect("compact");
+    assert_eq!(
+        rejected
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some("leases")
+    );
+    let lease_ref = lease.result.clone().expect("lease ref");
+    let released = daemon
+        .submit(
+            &owner(),
+            v1::ReleaseLeaseRequest {
+                meta: meta(local(), 0),
+                lease_id: lease_ref.id,
+                fence: lease_ref.revision,
+            },
+        )
+        .await
+        .expect("release lease");
+    assert_accepted(&released);
 
     // Unsettled effect claim blocks the whole fold.
     daemon
@@ -267,48 +310,6 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         )
         .await
         .expect("release");
-    assert_accepted(&released);
-
-    // Active runtime lease blocks the fold.
-    let lease = daemon
-        .submit(
-            &owner(),
-            v1::AcquireLeaseRequest {
-                meta: meta(local(), 0),
-                resource_key: "cargo-build".into(),
-                holder_id: "fold-c".into(),
-                slots: 1,
-                phase: None,
-                plan_node_id: String::new(),
-            },
-        )
-        .await
-        .expect("lease");
-    assert_accepted(&lease);
-    let rejected = daemon
-        .submit(&owner(), compact("milestone-02", &selection()))
-        .await
-        .expect("compact");
-    assert_eq!(
-        rejected
-            .issue
-            .as_ref()
-            .and_then(|i| i.blockers.as_ref())
-            .map(|b| b.kind.as_str()),
-        Some("leases")
-    );
-    let lease_ref = lease.result.clone().expect("lease ref");
-    let released = daemon
-        .submit(
-            &owner(),
-            v1::ReleaseLeaseRequest {
-                meta: meta(local(), 0),
-                lease_id: lease_ref.id,
-                fence: lease_ref.revision,
-            },
-        )
-        .await
-        .expect("release lease");
     assert_accepted(&released);
 
     // Stale, duplicate or implicit selections are rejected.
@@ -972,7 +973,7 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
 
     for (id, owner_id) in [
         ("rr-a", ids::AGENT_CLIENT),
-        ("rr-b", ids::AGENT_REPLAY_TESTS),
+        ("rr-b", ids::AGENT_LOCATION_STREAM),
     ] {
         daemon
             .plan_add_node(
@@ -1085,10 +1086,6 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
     assert_eq!(launched.revision, 1);
     assert_eq!(node_revision(&daemon, "rr-a"), 3);
     assert_eq!(node_revision(&daemon, "rr-b"), 2);
-    assert_eq!(
-        daemon.read(|s| s.get::<v1::Agent>(ids::AGENT_CLIENT).and_then(|a| a.state)),
-        Some(v1::AgentState::Running as i32)
-    );
 
     // Repeating RunReady for rr-b before rr-a finishes launches 0 nodes.
     let blocked_b = daemon
@@ -1124,12 +1121,6 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
         .expect("run rr-b after prereq done");
     assert_eq!(launched_b.revision, 1);
     assert_eq!(node_revision(&daemon, "rr-b"), 3);
-    assert_eq!(
-        daemon.read(|s| s
-            .get::<v1::Agent>(ids::AGENT_REPLAY_TESTS)
-            .and_then(|a| a.state)),
-        Some(v1::AgentState::Running as i32)
-    );
 }
 
 #[tokio::test]

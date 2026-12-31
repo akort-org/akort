@@ -9,6 +9,10 @@ use super::*;
 use crate::mission::set_agent_state;
 use crate::state::{AgentMeta, QueuedSendMeta};
 
+mod hooks;
+mod property;
+pub(in crate::mission) mod rig;
+
 const LEAD: &str = "lead";
 const MEMBER: &str = "member";
 const WAITER: &str = "waiter";

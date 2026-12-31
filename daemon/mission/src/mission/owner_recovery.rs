@@ -14,6 +14,11 @@ pub(super) fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate:
     if tx.get::<v1::Pin>(agent_id).is_some() {
         return Ok(());
     }
+    let meta = tx.internal_ref().agents.get(agent_id);
+    if meta.is_some_and(|meta| meta.spawn_route.is_some()) {
+        tracing::debug!(%agent_id, "not re-pinned: the spawn's own route decision is still open");
+        return Ok(());
+    }
     if let Some(account) = scheduler::credential::held_account(tx, agent_id) {
         tracing::info!(%agent_id, %account, "not re-pinned: the credential hold decides the agent's route");
         return Ok(());

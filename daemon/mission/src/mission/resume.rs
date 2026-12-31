@@ -30,7 +30,7 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
         .ok_or_else(not_found)?;
     let state = agent_state(&agent);
     let stopped = state == Some(AgentState::Stopped);
-    let owner = !caller_is_agent(tx);
+    let owner = !person_work::from_agent(tx);
     let mut hold = tx
         .internal_ref()
         .agents
@@ -62,11 +62,20 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
     {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let mut rev = revision(&agent.r#ref);
     if stopped {
         let before = turn_fence(tx, &agent_id);
-        rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
-        scheduler::continue_turn(tx, &agent_id);
+        // A spawn that never got its account has no turn to continue; `on_turn_settled` below retries its route.
+        let waits_for_spawn_route = tx
+            .internal_ref()
+            .agents
+            .get(&agent_id)
+            .is_some_and(|meta| meta.spawn_route.is_some());
+        if waits_for_spawn_route {
+            set_agent_state(tx, &agent_id, AgentState::Queued)?;
+        } else {
+            set_agent_state(tx, &agent_id, AgentState::Running)?;
+            scheduler::continue_turn(tx, &agent_id);
+        }
         // The Owner's escape never hangs on route capacity: an unadmitted re-pin leaves the agent unpinned, and dispatch waits.
         let refused = repin_after_stop(tx, &agent_id).err();
         if let Some(rejection) = &refused {
@@ -106,19 +115,12 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
     if !mission_id.is_empty() {
         person_work::stamp(tx, &mission_id)?;
     }
-    if credential_held {
-        let moved = tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
-        return Ok(Accepted::intent(
-            revision(&moved.r#ref),
-            moved.r#ref.clone(),
-        ));
-    }
-    Ok(Accepted::intent(rev, agent.r#ref))
-}
-
-/// True when the command comes from a delegated agent; the Owner and paired devices are never agents.
-fn caller_is_agent(tx: &Tx) -> bool {
-    tx.get::<v1::Agent>(tx.actor).is_some()
+    // Read last: any step above may have moved the agent on.
+    let resumed = tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
+    Ok(Accepted::intent(
+        revision(&resumed.r#ref),
+        resumed.r#ref.clone(),
+    ))
 }
 
 /// The one continuation of queued work across a fence change (Owner resume, its re-pin, a first pin install), in that

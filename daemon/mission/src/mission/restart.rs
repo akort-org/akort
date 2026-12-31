@@ -12,10 +12,13 @@ use super::owner_recovery::repin_after_stop;
 use super::person_work;
 use crate::clock::ts;
 use crate::error::{issue, not_found};
+use crate::handoff::refuse_open_request;
 use crate::ledger::{enum_field, mission_of_agent, pause_phase};
 use crate::outbox::OUTBOX_KIND_RESTART_AGENT;
 use crate::scheduler::credential;
 use crate::storage::{Accepted, Decision, Tx};
+
+const NOT_STARTED_REASON: &str = "it has not started yet; resume it instead";
 
 #[doc(hidden)]
 pub fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision {
@@ -69,6 +72,11 @@ pub(crate) fn restart_seeded_in_tx(
     {
         return Err(issue(IssueCode::GateBlocked));
     }
+    let unstarted = tx.internal_ref().agents.get(&agent_id);
+    if unstarted.is_some_and(|meta| meta.spawn_route.is_some()) {
+        return Err(issue(IssueCode::GateBlocked).with_reason(NOT_STARTED_REASON));
+    }
+    refuse_open_request(tx, &agent_id)?;
     let leaves_hold = credential::restart_leaves_hold(tx, &agent_id)?;
     if !completion::reopen(tx, &agent_id, cause)? {
         return Err(issue(IssueCode::GateBlocked)
@@ -169,3 +177,6 @@ pub(crate) fn restart_seeded_in_tx(
     );
     Ok(Accepted::intent(rev, result))
 }
+
+#[cfg(test)]
+mod tests;

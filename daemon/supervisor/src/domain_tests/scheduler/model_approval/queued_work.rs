@@ -18,6 +18,35 @@ pub(super) async fn request_round(daemon: &AkortDaemon, head: &str) -> String {
     receipt.result.expect("reviewer").id
 }
 
+/// Round one with its turn still open and its task back in the queue, so the test decides what starts that task.
+pub(super) async fn open_round(daemon: &AkortDaemon) -> String {
+    let agent = request_round(daemon, "sha-1").await;
+    let id = agent.clone();
+    let task = queue(daemon, &agent)[0].0.id.clone();
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'done' WHERE kind = 'send_agent' AND target_id = ?1",
+                    [&id],
+                )
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            let mut item = tx.get::<v1::QueueItem>(&task).cloned().expect("task");
+            item.claim_id = None;
+            tx.put(item);
+            tx.internal()
+                .agents
+                .get_mut(&id)
+                .expect("meta")
+                .turn_settled = false;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("open round one");
+    agent
+}
+
 /// Puts the reviewer's own model behind owner approval, then requests a second round, which parks it mid-turn.
 pub(super) async fn park_on_card(daemon: &AkortDaemon, reviewer: &str) {
     let model = daemon.read(|s| {
@@ -187,7 +216,7 @@ pub(super) async fn claim(
 #[tokio::test]
 async fn a_parked_reviewers_task_cannot_be_steered_in_and_runs_once_after_approval() {
     let (daemon, dir) = seeded_daemon("steer-parked");
-    let reviewer = request_round(&daemon, "sha-1").await;
+    let reviewer = open_round(&daemon).await;
     let first = queue(&daemon, &reviewer)[0].0.id.clone();
     daemon
         .host(move |tx| {
@@ -243,7 +272,7 @@ async fn a_parked_reviewers_task_cannot_be_steered_in_and_runs_once_after_approv
 #[tokio::test]
 async fn the_owners_own_text_still_steers_a_parked_reviewers_running_turn() {
     let (daemon, dir) = seeded_daemon("steer-parked-own-text");
-    let reviewer = request_round(&daemon, "sha-1").await;
+    let reviewer = open_round(&daemon).await;
     park_on_card(&daemon, &reviewer).await;
     let before = queue(&daemon, &reviewer);
     let body = stage_task(target_of(&daemon, &reviewer), "look at the map too");
@@ -267,7 +296,7 @@ async fn the_owners_own_text_still_steers_a_parked_reviewers_running_turn() {
 #[tokio::test]
 async fn stopping_and_resuming_a_parked_reviewer_does_not_release_its_task() {
     let (daemon, dir) = seeded_daemon("resume-parked");
-    let reviewer = request_round(&daemon, "sha-1").await;
+    let reviewer = open_round(&daemon).await;
     park_on_card(&daemon, &reviewer).await;
     let owner = Actor::owner();
     let agent_target = v1::Target {
@@ -292,8 +321,9 @@ async fn stopping_and_resuming_a_parked_reviewer_does_not_release_its_task() {
         "re-pinned, so only the open card holds the task back"
     );
 
-    let (item, held, _) = queue(&daemon, &reviewer)[0].clone();
-    assert!(held, "Stop holds the queue");
+    let (item, held, claimed) = queue(&daemon, &reviewer)[0].clone();
+    assert!(!held, "Stop holds no untouched message");
+    assert!(!claimed, "the open card still holds the task back");
     let release = v1::EditQueueRequest {
         meta: owner_meta(
             v1::Target {
@@ -306,6 +336,7 @@ async fn stopping_and_resuming_a_parked_reviewer_does_not_release_its_task() {
         edit: Some(v1::edit_queue_request::Edit::SetHeld(false)),
         ..Default::default()
     };
+    // Releasing what is not held asks for a start, which the card refuses as well.
     let released = daemon.submit(&owner, release).await.expect("release");
     assert_eq!(rejected_with(&released), None, "{released:?}");
     let (_, held, claimed) = queue(&daemon, &reviewer)[0].clone();
@@ -318,7 +349,7 @@ async fn stopping_and_resuming_a_parked_reviewer_does_not_release_its_task() {
 #[tokio::test]
 async fn an_undecodable_attachment_holds_the_queued_message_with_a_reason() {
     let (daemon, dir) = seeded_daemon("undecodable-attachment");
-    let reviewer = request_round(&daemon, "sha-1").await;
+    let reviewer = open_round(&daemon).await;
     let task = queue(&daemon, &reviewer)[0].0.id.clone();
     daemon
         .host({

@@ -212,6 +212,7 @@ pub fn settle_dispatched(
         tx.internal().queued_send_meta.remove(&qid);
         tx.remove::<v1::QueueItem>(&qid);
     }
+    let joined_turn = (s.started_turn.is_none() && !s.cancel).then(|| s.agent_id.clone());
     if let Some((agent_id, turn_id)) = s.started_turn {
         waves::on_send_started(tx, &agent_id, &s.intent_key, &turn_id)?;
         start_turn(tx, &agent_id, turn_id)?;
@@ -228,7 +229,25 @@ pub fn settle_dispatched(
             ..Default::default()
         },
     );
+    if let Some(agent_id) = joined_turn {
+        judge_ended_turn(tx, &agent_id)?;
+    }
     Ok(Dispatched::Settled)
+}
+
+/// A turn can end while the row of a restart or Steer in it is still open. The row counted as a continuation then, so
+/// the ending is judged again once it closes.
+fn judge_ended_turn(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    let ended = tx.internal_ref().agents.get(agent_id).and_then(|meta| {
+        let over = meta.turn_settled && meta.active_attempt.is_none();
+        meta.last_turn_end.clone().filter(|end| {
+            over && end.turn_id == meta.turn_id && end.turn_generation == meta.turn_generation
+        })
+    });
+    match ended {
+        Some(end) => completion::on_attempt_settled(tx, agent_id, end),
+        None => Ok(()),
+    }
 }
 
 /// Runtime rejection or proven non-execution: fails the claim with a provider issue carrying `reason`.
@@ -263,14 +282,15 @@ pub(super) fn fail_claim(
     // A Steer gives its draft back. A restart ends here only when stale; `fail_restart` reports every other end of one.
     let stale = failure.code == Some(IssueCode::StaleTurn as i32);
     let reported = s.started_turn.is_some() || (stale && s.restart_turn.is_some());
+    let steer = s.started_turn.is_none() && s.restart_turn.is_none() && !s.cancel;
     let ended = reported.then(|| match stale {
         true => DeliveryEnd::Stale,
         false => DeliveryEnd::Refused {
             reason: delivery::undelivered_reason(&failure, shown).to_owned(),
         },
     });
-    // A failed restart's turn is settled right after, and that settlement retries.
-    let retries = s.restart_turn.is_none();
+    // A failed restart's turn is settled right after, and that settlement retries; a stale one has no turn to settle.
+    let retries = stale || s.restart_turn.is_none();
     let from_queue = s.promoted_item_id.is_some();
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
@@ -289,7 +309,8 @@ pub(super) fn fail_claim(
         restore_draft(tx, thread_id, draft);
     }
     if s.safe_restart {
-        end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
+        let reason = delivery::undelivered_reason(&failure, shown);
+        end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key, reason)?;
         waves::on_turn_settled(tx, &s.agent_id)?;
     }
     if let Some((agent_id, turn_id)) = &s.started_turn {
@@ -316,8 +337,10 @@ pub(super) fn fail_claim(
         waves::continue_after_failure(tx, &agent_id)?;
     }
     blockers::capacity_freed(tx, &agent_id);
-    if let Some(ended) = ended {
-        completion::on_delivery_ended(tx, &agent_id, &s.intent_key, ended)?;
+    match ended {
+        Some(ended) => completion::on_delivery_ended(tx, &agent_id, &s.intent_key, ended)?,
+        None if steer => judge_ended_turn(tx, &agent_id)?,
+        None => {}
     }
     Ok(true)
 }
@@ -355,3 +378,6 @@ pub fn fence_uncertain(
     }
     Ok(still_claimed)
 }
+
+#[cfg(test)]
+mod tests;

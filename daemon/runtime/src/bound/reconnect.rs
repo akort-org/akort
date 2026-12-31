@@ -14,7 +14,7 @@ use crate::routing::accounts::{
     as_new, get, identity::UnreadLogin, provider_sign_ins,
 };
 use crate::routing::cliproxy::cache_dir_key;
-use crate::scheduler::{ReconnectEvidence, SignIn};
+use crate::scheduler::{CredentialCheck, ReconnectEvidence, SignIn};
 use crate::state::account_status;
 use crate::v1::{self, AccountLifecycleStatus as Status};
 
@@ -133,6 +133,7 @@ async fn collect(
         generation: row.generation,
         sign_ins: sign_ins.claimed,
         sign_in,
+        credential: CredentialCheck::NotRejected,
     };
     Ok((Some(evidence), provider))
 }

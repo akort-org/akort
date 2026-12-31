@@ -19,7 +19,7 @@ mod models;
 mod requests;
 
 pub use models::is_offered;
-use models::{ModelEdit, account_model_edits, model_edits, remember_accounts};
+use models::{ModelEdit, Offered, account_model_edits, model_edits, remember_accounts};
 pub(super) use requests::enqueue_listing;
 pub use requests::{ListingIntent, UNREADABLE_LISTING, pending_listings, settle_listing};
 
@@ -204,23 +204,25 @@ fn verify_local(state: &DaemonState, harness: &mut v1::Harness, listed: bool) {
     harness.handshake_verified |= listed && family == AdapterFamily::LocalOpenAiCompatible;
 }
 
-/// Model key to label, the first of a repeated key.
+/// What was listed of each model key, the first of a repeated key.
 fn named_models<'a>(
     harness_key: &str,
     models: &'a [DiscoveredModel],
-) -> BTreeMap<&'a str, &'a str> {
+) -> BTreeMap<&'a str, Offered<'a>> {
     let mut named = BTreeMap::new();
     for DiscoveredModel {
         model_key,
         label,
-        efforts: _,
+        efforts,
     } in models
     {
         if model_key.trim().is_empty() {
             tracing::warn!(harness_key, "a listed model without a key was skipped");
             continue;
         }
-        named.entry(model_key.as_str()).or_insert(label.as_str());
+        named
+            .entry(model_key.as_str())
+            .or_insert(Offered { label, efforts });
     }
     named
 }

@@ -11,6 +11,8 @@ use super::*;
 use crate::daemon::Actor;
 use crate::state::{ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase};
 
+mod ended_attempt;
+
 fn attempt(s: &ClaimSettlement, agent: &str, daemon: &AkortDaemon) -> ActiveAttempt {
     daemon.read(|state| {
         let pin = state.get::<v1::Pin>(agent).expect("pin");

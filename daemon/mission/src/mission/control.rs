@@ -20,7 +20,7 @@ use crate::pr_evidence::bound_pr;
 use crate::state::{DaemonState, ScopedMode, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
-const MAX_ANCESTRY_DEPTH: usize = 10_000;
+pub(super) const MAX_ANCESTRY_DEPTH: usize = 10_000;
 
 /// `Blocker.reason_code` of an unmet required stage check.
 pub const STAGE_CHECK_UNMET: &str = "stage_check_unmet";
@@ -44,7 +44,7 @@ pub(super) fn caller(tx: &Tx) -> Caller {
     }
 }
 
-fn sql_err(_: rusqlite::Error) -> Rejection {
+pub(super) fn sql_err(_: rusqlite::Error) -> Rejection {
     issue(IssueCode::Unsupported)
 }
 

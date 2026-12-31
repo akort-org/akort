@@ -1,6 +1,7 @@
 use akort_proto::v1;
 use akort_proto::v1::{AccountHealth, ErrorClass, IssueCode};
 
+use super::credential::login_rejected;
 use super::review_family::{cross_family_ok, cross_family_wait, no_account, reviewer_author};
 use super::waiting::{account_label, account_wait_reason, unsupported_binding_reason};
 use crate::capacity::{InFlight, account_admits, now_ms, tx_state_dir};
@@ -208,6 +209,9 @@ pub fn sourced_ranked_accounts(
             Some(source) if !source.enabled => {
                 tracing::debug!(account_id = %key, "a disabled account source is skipped")
             }
+            Some(_) if login_rejected(tx, &key) => {
+                tracing::debug!(account_id = %key, "an account whose login was rejected is skipped")
+            }
             Some(source) if supports_binding(&source) => accounts.push(key),
             _ => {}
         }
@@ -256,6 +260,7 @@ pub(super) fn admitting_accounts(
                 .accounts
                 .get(&source.account_id)
                 .is_some_and(|meta| meta.pool_key == route.pool_key)
+            && !login_rejected(tx, &source.account_id)
             && account_admits(tx.state(), in_flight, &source.account_id, now)
             && supports_binding(source)
             && !state_dir
@@ -359,6 +364,11 @@ pub(super) fn resolve_route_account(
                 .any(|admitted| admitted == key);
             let why = if let Some(kind) = crate::routing::accounts::unsupported_binding(&source) {
                 unsupported_binding_reason(tx, key, kind)
+            } else if account.sign_in_required.is_some() {
+                let label = account_label(tx, key);
+                format!(
+                    "the provider rejected the login of account {label}. Sign in to {label} again, or choose another account for this agent."
+                )
             } else if !admitted {
                 let reason = governance::RejectReason::AccountIneligible;
                 account_wait_reason(tx, key, model, &reason)

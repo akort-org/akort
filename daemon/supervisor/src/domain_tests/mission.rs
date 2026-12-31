@@ -751,6 +751,13 @@ mod queue_and_fences {
             }
         };
         let reviewer = submit_spawn(&daemon, &owner, "reviewer", review, round("sha-1")).await;
+        assert_eq!(sends(&daemon, &reviewer).await, 1, "round one starts");
+        let id = reviewer.clone();
+        let delivered = daemon.host(move |tx| {
+            crate::domain_tests::forget_delivered_task(tx, &id);
+            Ok(())
+        });
+        delivered.await.expect("host").expect("round one delivered");
         let model = daemon.read(|s| {
             let pin = s.get::<v1::Pin>(&reviewer).expect("reviewer pin");
             pin.route.as_ref().expect("route").model_key.clone()

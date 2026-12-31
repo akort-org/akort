@@ -6,12 +6,32 @@ use super::browser_grants::{
     BROWSER_NO_TAB_ATTACHED_CATEGORY, BROWSER_POPUP_TAB_ACTION_PREFIX, grant_popup_tab_for_answer,
 };
 use super::person_work;
-use crate::error::{conflict_with, invalid, issue, not_found};
+use crate::error::{Rejection, conflict_with, invalid, issue, not_found};
 use crate::ledger::{enum_field, expect_revision, meta, mission_of_agent, revision};
 use crate::storage::{Accepted, Decision, Tx};
 
 const MODEL_CARD_ANSWER_REASON: &str =
     "This request asks for a model approval. Approve or deny the model instead of answering it.";
+
+/// `CustomRef.kind` of an answer in the answerer's own words, carried in `id`.
+const CUSTOM_ANSWER_KIND: &str = "custom_answer";
+const MAX_CUSTOM_ANSWER_BYTES: usize = 32 * 1024;
+
+/// Checks a free-text answer and masks its bearers before it is stored or told to anyone.
+fn checked_answer(mut answer: v1::RequestAnswer) -> Result<v1::RequestAnswer, Rejection> {
+    if let Some(v1::request_answer::Answer::CustomRef(custom)) = &mut answer.answer
+        && custom.kind == CUSTOM_ANSWER_KIND
+    {
+        if custom.id.trim().is_empty() {
+            return Err(invalid().with_reason("The answer is empty."));
+        }
+        if custom.id.len() > MAX_CUSTOM_ANSWER_BYTES {
+            return Err(invalid().with_reason("The answer is longer than 32 KiB."));
+        }
+        custom.id = akort_daemon_kernel::redact::redact_bearers(&custom.id).into_owned();
+    }
+    Ok(answer)
+}
 
 #[doc(hidden)]
 pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decision {
@@ -34,7 +54,7 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     if meta(&request.meta)?.expected_revision != 0 {
         expect_revision(&request.meta, revision(&owner_request.r#ref))?;
     }
-    let answer = request.answer.clone().ok_or_else(invalid)?;
+    let answer = checked_answer(request.answer.clone().ok_or_else(invalid)?)?;
     let mut action_prompt_label = None;
     let mut popup_tab_answer_key = None;
     match (&owner_request.body, &answer.answer) {
@@ -87,6 +107,9 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     let summary = match (action_prompt_label, &answer.answer) {
         (Some(label), _) => label,
         (None, Some(v1::request_answer::Answer::OptionKey(key))) => format!("option {key}"),
+        (None, Some(v1::request_answer::Answer::CustomRef(r))) if r.kind == CUSTOM_ANSWER_KIND => {
+            r.id.clone()
+        }
         (None, Some(v1::request_answer::Answer::CustomRef(r))) => format!("{} {}", r.kind, r.id),
         (None, Some(v1::request_answer::Answer::Approval(raw))) => {
             format!("approval decision {raw}")
@@ -96,7 +119,7 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     let request_id = &request.request_id;
     let notice = blockers::Notice {
         key: format!("request_answer:{request_id}"),
-        text: format!("Your request {request_id} was answered: {summary}."),
+        text: format!("Your request {request_id} was answered: {summary}"),
     };
     let result = blockers::close_request(tx, owner_request, answer, notice)?;
     if let Some(mission_id) = mission_id.as_deref() {

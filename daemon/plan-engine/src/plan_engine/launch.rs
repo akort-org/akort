@@ -1,5 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use akort_daemon_kernel::redact::redact_bearers;
+use akort_daemon_routing::capacity::turn_in_flight;
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
@@ -7,8 +9,10 @@ use super::nodes::put_node;
 use super::pipelining::launch::LaunchKind;
 use super::{contracts, pipelining};
 use crate::design::gate::{WitnessCheck, WitnessPass};
-use crate::error::{gate_blocked, invalid, issue, not_found, revision_conflict};
-use crate::mission::{pause_phase, refresh_mission, required, revision, set_agent_state, target};
+use crate::error::{Rejection, gate_blocked, invalid, issue, not_found, revision_conflict};
+use crate::mission::{
+    delivery, missing_route, pause_phase, refresh_mission, required, revision, target, waves,
+};
 use crate::selection::decode_run_selection_bytes;
 use crate::staging::{STAGED_BATCH_KIND, read_sealed};
 use crate::state::{DaemonState, agent_state};
@@ -19,7 +23,7 @@ fn decode_run_selection(
     mission_id: &str,
     selection_ref: &v1::Ref,
     consumer: &v1::Target,
-) -> Result<BTreeSet<String>, crate::error::Rejection> {
+) -> Result<BTreeSet<String>, Rejection> {
     if selection_ref.kind == STAGED_BATCH_KIND {
         let bytes = read_sealed(tx, selection_ref, v1::StagePurpose::RunSelection, consumer)?;
         let preconditions = decode_run_selection_bytes(&bytes)?;
@@ -61,7 +65,7 @@ fn decode_run_selection(
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
 
-/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, incoming edges unlocked, contract outputs published.
+/// Whether `run_ready` would launch `node`: in `mission_id`, idle, no turn of its owner open, incoming edges unlocked, contract outputs published.
 pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNode) -> bool {
     let Some(node_meta) = state.internal.nodes.get(&node.id) else {
         return false;
@@ -73,6 +77,8 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
         && (state
             .get::<v1::Agent>(&node.owner)
             .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running))
+            // A resumed agent is Running with its turn already closed; it is free.
+            && turn_in_flight(state, &node.owner)
             || state.rows::<v1::PlanNode>().values().any(|other| {
                 other.id != node.id
                     && other.owner == node.owner
@@ -97,6 +103,10 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
 #[doc(hidden)]
 pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
     let (accepted, over_budget) = launch_ready(tx, request)?;
+    // One receipt names one kind; the nodes over budget are logged and ready again on the next run.
+    if accepted.issue.is_some() {
+        return Ok(accepted);
+    }
     let blockers = tx.make_ref(
         DESIGN_VERIFICATION_BUDGET,
         &encode_node_ids(&over_budget),
@@ -111,6 +121,9 @@ pub fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
 
 /// Blocker kind of an accepted `run_ready` receipt; [`decode_node_ids`] reads the nodes left alone from its id.
 pub const DESIGN_VERIFICATION_BUDGET: &str = "design_verification_budget";
+
+/// Blocker kind of an accepted `run_ready` receipt for ready nodes whose owner cannot take them; same id format.
+pub const RUN_READY_OWNER_UNAVAILABLE: &str = "run_ready_owner_unavailable";
 
 pub(super) fn encode_node_ids(node_ids: &[String]) -> String {
     serde_json::json!(node_ids).to_string()
@@ -130,11 +143,117 @@ pub(super) fn name_over_budget(accepted: Accepted, blockers: v1::Ref, count: u64
     accepted.with_issue(gate_blocked(blockers, count).into_issue())
 }
 
-/// Launches what is ready; also names the nodes left alone because the request ran out of design check budget.
+/// The owners of the nodes one run looks at. Each is judged before any of its nodes is marked running.
+#[derive(Default)]
+struct Owners {
+    refused: BTreeMap<String, String>,
+    judged: BTreeSet<String>,
+    /// The nodes each owner was given, in launch order.
+    launched: BTreeMap<String, Vec<v1::PlanNode>>,
+    /// The ready nodes left alone because of their owner.
+    left_alone: Vec<String>,
+}
+
+impl Owners {
+    /// Whether the node's owner can take work at all; reads only, so a dead owner costs no design check.
+    fn admits(&mut self, tx: &Tx, node: &v1::PlanNode) -> Result<bool, Rejection> {
+        if node.owner.is_empty() {
+            return Ok(true);
+        }
+        if self.judged.insert(node.owner.clone())
+            && let Some(reason) = owner_refusal(tx, &node.owner)?
+        {
+            self.refused.insert(node.owner.clone(), reason);
+        }
+        Ok(self.keeps(node))
+    }
+
+    /// Finds the owner's route before its first node is marked running; an earlier owner may have taken the last account.
+    fn routes(&mut self, tx: &mut Tx, node: &v1::PlanNode) -> Result<bool, Rejection> {
+        if node.owner.is_empty() || self.launched.contains_key(&node.owner) {
+            return Ok(true);
+        }
+        if let Some(reason) = delivery::route_for_work(tx, &node.owner)? {
+            self.refused.insert(node.owner.clone(), reason);
+        }
+        Ok(self.keeps(node))
+    }
+
+    /// Leaves the node ready, and names it, when its owner was refused.
+    fn keeps(&mut self, node: &v1::PlanNode) -> bool {
+        let Some(reason) = self.refused.get(&node.owner) else {
+            return true;
+        };
+        tracing::warn!(
+            code = RUN_READY_OWNER_UNAVAILABLE,
+            node = %node.id,
+            owner = %node.owner,
+            %reason,
+            "a ready node was not launched"
+        );
+        self.left_alone.push(node.id.clone());
+        false
+    }
+
+    /// Wakes each owner once, naming every node it was given.
+    fn wake(&self, tx: &mut Tx) -> Result<(), Rejection> {
+        for (owner, nodes) in &self.launched {
+            let Some(first) = nodes.first() else {
+                continue;
+            };
+            let key = format!("run_ready:{owner}:{}:{}", first.id, first.revision);
+            waves::enqueue_system_wake(tx, owner, &key, wake_text(nodes), None)?;
+        }
+        if !self.launched.is_empty() {
+            tx.wake_outbox();
+        }
+        Ok(())
+    }
+}
+
+fn wake_text(nodes: &[v1::PlanNode]) -> String {
+    let mut text = "[system] These plan nodes you own were launched. Work on them now:".to_owned();
+    for node in nodes {
+        text.push_str("\n- ");
+        text.push_str(&node.id);
+        if let Some(title) = node.title.as_deref().filter(|title| !title.is_empty()) {
+            text.push_str(": ");
+            text.push_str(title);
+        }
+    }
+    // Titles are written by other agents.
+    redact_bearers(&text).into_owned()
+}
+
+/// Why `owner` cannot take a node; `None` for one with a pin, or with a route that is still to land.
+fn owner_refusal(tx: &Tx, owner: &str) -> Result<Option<String>, Rejection> {
+    let (Some(agent), Some(meta)) = (
+        tx.get::<v1::Agent>(owner),
+        tx.internal_ref().agents.get(owner),
+    ) else {
+        return Ok(Some("its owner does not exist any more".to_owned()));
+    };
+    let ended = match agent_state(agent) {
+        Some(v1::AgentState::Stopped) => Some("its owner is stopped"),
+        Some(v1::AgentState::Failed) => Some("its owner has failed"),
+        _ if meta.explicit_stop => Some("its owner is being stopped"),
+        _ => None,
+    };
+    if let Some(reason) = ended {
+        return Ok(Some(reason.to_owned()));
+    }
+    if meta.spawn_route.is_some() || tx.get::<v1::Pin>(owner).is_some() {
+        return Ok(None);
+    }
+    missing_route(tx, owner)
+}
+
+/// Launches what is ready. The issue of `Accepted` names the nodes whose owner cannot take them; the list names those
+/// left alone because the request ran out of design check budget.
 pub fn launch_ready(
     tx: &mut Tx,
     request: &v1::RunReadyRequest,
-) -> Result<(Accepted, Vec<String>), crate::error::Rejection> {
+) -> Result<(Accepted, Vec<String>), Rejection> {
     let consumer = target(&request.meta)?.clone();
     let mission_id = required(consumer.mission_id.as_ref())?;
     let mission = tx
@@ -168,14 +287,12 @@ pub fn launch_ready(
         .cloned()
         .collect();
     let mut launched_count = 0u64;
-    let mut launched_owners: BTreeSet<String> = BTreeSet::new();
-    let mut woke_agent = false;
+    let mut owners = Owners::default();
     let mut over_budget = Vec::new();
     let mut pass = WitnessPass::default();
     for node in ready {
         let node_id = node.id.clone();
-        let owner = node.owner.clone();
-        if launched_owners.contains(&owner) {
+        if !owners.admits(tx, &node)? {
             continue;
         }
         match crate::design::gate::verify_design_gate(tx, &node, &[], &mut pass) {
@@ -188,8 +305,8 @@ pub fn launch_ready(
             Err(rejection) if rejection.code() == Some(IssueCode::GateBlocked) => continue,
             Err(_) => return Err(gate_blocked(tx.make_ref(DESIGN_LEDGER, &node_id, 0), 1)),
         }
-        if !owner.is_empty() {
-            launched_owners.insert(owner.clone());
+        if !owners.routes(tx, &node)? {
+            continue;
         }
         tx.internal()
             .nodes
@@ -197,24 +314,16 @@ pub fn launch_ready(
             .or_default()
             .running = true;
         pipelining::launch::record(tx, &node_id, LaunchKind::Launch)?;
+        if !node.owner.is_empty() {
+            let given = owners.launched.entry(node.owner.clone()).or_default();
+            given.push(node.clone());
+        }
         put_node(tx, node);
         launched_count += 1;
-        if !owner.is_empty()
-            && tx.get::<v1::Agent>(&owner).is_some_and(|a| {
-                matches!(
-                    agent_state(a),
-                    Some(v1::AgentState::Queued | v1::AgentState::Waiting)
-                )
-            })
-        {
-            set_agent_state(tx, &owner, v1::AgentState::Running)?;
-            woke_agent = true;
-        }
-    }
-    if woke_agent {
-        refresh_mission(tx, &mission_id);
     }
     if launched_count > 0 {
+        owners.wake(tx)?;
+        refresh_mission(tx, &mission_id);
         crate::mission::person_work::stamp(tx, &mission_id)?;
     }
     if !over_budget.is_empty() {
@@ -229,5 +338,13 @@ pub fn launch_ready(
         .get::<v1::Mission>(&mission_id)
         .and_then(|m| m.r#ref.clone())
         .or(mission.r#ref);
-    Ok((Accepted::intent(launched_count, mission_ref), over_budget))
+    let accepted = Accepted::intent(launched_count, mission_ref);
+    let left_alone = owners.left_alone;
+    let blockers = tx.make_ref(
+        RUN_READY_OWNER_UNAVAILABLE,
+        &encode_node_ids(&left_alone),
+        0,
+    );
+    let accepted = name_over_budget(accepted, blockers, left_alone.len() as u64);
+    Ok((accepted, over_budget))
 }

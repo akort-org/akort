@@ -11,7 +11,7 @@ use super::pending_route::{
     unbind_parked_switch_cards,
 };
 use super::pin::install_pin;
-use super::policy::{resolve_policy, validate_route};
+use super::policy::{refuse_remote_inference, resolve_policy, validate_route};
 use super::review_family::{cross_family_ok, reviewer_author};
 use super::turn_boundary::{land_requested_switch, park_on_card};
 use super::waiting::account_wait_reason;
@@ -56,7 +56,7 @@ fn resume_approved_pin(
             } else {
                 agent.execution_environment_id.clone()
             };
-            let mode = validate_route(&target_route, &exec_env)?;
+            validate_route(&target_route, &exec_env)?;
             crate::handoff::gate(
                 tx,
                 agent_id,
@@ -72,7 +72,6 @@ fn resume_approved_pin(
                 target_route,
                 &account_key,
                 context_policy,
-                mode,
                 Some(&pin),
                 "manual_switch_approved",
             )?
@@ -122,6 +121,18 @@ fn resume_denied_primary(
     };
     let author = reviewer_author(tx.state(), agent_id);
     if cross_family_ok(tx.state(), author.as_deref(), &primary_route).is_err() {
+        return deny_fallback_state(tx, agent_id);
+    }
+    if let Err(refusal) = refuse_remote_inference(&primary_route) {
+        tracing::warn!(
+            code = "denied_route_primary_refused",
+            %agent_id,
+            environment_id = %primary_route.environment_id,
+            harness_key = %primary_route.harness_key,
+            model_key = %primary_route.model_key,
+            reason = ?refusal.issue(),
+            "the policy's primary cannot replace a denied route; the agent keeps what it has"
+        );
         return deny_fallback_state(tx, agent_id);
     }
     let in_flight = InFlight::read(tx, agent_id)?;
@@ -175,7 +186,7 @@ fn resume_denied_primary(
             } else {
                 agent.execution_environment_id.clone()
             };
-            let mode = validate_route(&primary_route, &exec_env)?;
+            validate_route(&primary_route, &exec_env)?;
             crate::handoff::gate(
                 tx,
                 agent_id,
@@ -191,7 +202,6 @@ fn resume_denied_primary(
                 primary_route,
                 &account_key,
                 context_policy,
-                mode,
                 Some(&pin),
                 "denial_fallback_primary",
             )?;

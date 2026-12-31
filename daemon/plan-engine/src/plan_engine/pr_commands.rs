@@ -93,6 +93,8 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
     Ok(Accepted::completed(rev, result))
 }
 
+const NOTHING_WATCHED_REASON: &str = "No pull request is watched any more.";
+
 #[doc(hidden)]
 pub fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
     let tgt = target(&request.meta)?;
@@ -130,7 +132,8 @@ pub fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
         if any_watched {
             set_agent_state(tx, &agent_id, v1::AgentState::Waiting)?;
         } else {
-            completion::finish(tx, &agent_id, v1::AgentState::Stopped, None)?;
+            let reason = Some(NOTHING_WATCHED_REASON.to_owned());
+            completion::finish(tx, &agent_id, v1::AgentState::Stopped, reason)?;
         }
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
             refresh_mission(tx, &mission_id);

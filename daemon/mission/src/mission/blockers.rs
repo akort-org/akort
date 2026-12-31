@@ -1,10 +1,11 @@
 //! Closing an owner request, and what its agent may start once nothing blocks it any more.
 
 use akort_proto::v1;
+use akort_proto::v1::owner_request::Body;
 use akort_proto::v1::{AccountLifecycleStatus, AgentState, IssueCode};
 
 use super::start_gate::{self, Start, StartWait, start_waits};
-use super::{bump, delivery, mission_of_agent, refresh_mission, set_agent_state, waves};
+use super::{ask, bump, delivery, mission_of_agent, refresh_mission, set_agent_state, waves};
 use crate::clock::ts;
 use crate::error::{DaemonError, Rejection, issue};
 use crate::routing::accounts;
@@ -19,14 +20,13 @@ pub struct Notice {
     pub text: String,
 }
 
-/// Records `answer` on an open request and, when it was its agent's last blocker, starts what that blocker held back.
-/// No other code writes a resolution. Closing always commits: a route that cannot start now stays parked for a retry.
-pub fn close_request(
+/// Records `answer` on an open request and takes back what its addressee was not told yet. No other code writes a resolution.
+pub(super) fn resolve(
     tx: &mut Tx,
-    mut request: v1::OwnerRequest,
+    request: &mut v1::OwnerRequest,
     answer: v1::RequestAnswer,
-    notice: Notice,
-) -> Result<Option<v1::Ref>, Rejection> {
+) -> Option<v1::Ref> {
+    ask::retract_notices(tx, request);
     request.resolution = Some(v1::RequestResolution {
         actor_id: tx.actor.to_owned(),
         device_id: tx.device.to_owned(),
@@ -34,16 +34,76 @@ pub fn close_request(
         answer: Some(answer),
     });
     bump(&mut request.r#ref);
-    let closed = request.r#ref.clone();
-    let source = request.source_id.clone();
     tx.put(request.clone());
+    request.r#ref.clone()
+}
+
+/// A provider permission: the agent's CLI waits for it inside its open turn and gets the answer there.
+pub(super) fn answered_in_turn(request: &v1::OwnerRequest) -> bool {
+    matches!(
+        &request.body,
+        Some(Body::Approval(body))
+            if body.provider_request_ref.as_deref().is_some_and(|id| !id.is_empty())
+    )
+}
+
+/// Closes an open request: the agent's inbox gets `notice`, and its last blocker starts what it held back.
+/// Closing always commits: a route that cannot start now stays parked for a retry.
+pub fn close_request(
+    tx: &mut Tx,
+    mut request: v1::OwnerRequest,
+    answer: v1::RequestAnswer,
+    notice: Notice,
+) -> Result<Option<v1::Ref>, Rejection> {
+    let closed = resolve(tx, &mut request, answer);
+    let source = request.source_id.clone();
+    let in_turn = answered_in_turn(&request);
+    if !in_turn {
+        tell_asker(tx, &request, notice)?;
+    }
     if !start_gate::has_open_request(tx, &source) {
-        release(tx, &source, &request, notice)?;
+        match in_turn {
+            true => resume_open_turn(tx, &source)?,
+            false => release(tx, &source, &request)?,
+        }
     }
     if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
         refresh_mission(tx, &mission_id);
     }
     Ok(closed)
+}
+
+/// Leaves the answer in the asker's inbox, whether or not anything else still blocks it.
+fn tell_asker(tx: &mut Tx, closed: &v1::OwnerRequest, notice: Notice) -> Result<(), Rejection> {
+    let source = &closed.source_id;
+    if tx.get::<v1::Agent>(source).is_none() {
+        tracing::warn!(%source, key = %notice.key, "a closed request has no agent to tell");
+        return Ok(());
+    }
+    // A decided route is the news itself; a notice beside a denied one would start its agent on another model.
+    if is_model_card(closed) && scheduler::has_carded_route(tx, source)? {
+        return Ok(());
+    }
+    waves::push_system_notice(tx, source, &notice.key, notice.text, None).map(drop)
+}
+
+fn is_model_card(request: &v1::OwnerRequest) -> bool {
+    matches!(request.body, Some(Body::ModelApproval(_)))
+}
+
+/// The CLI goes on inside its turn, so nothing new may start; only a turn that ended meanwhile leaves work to continue.
+fn resume_open_turn(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    let state = tx.get::<v1::Agent>(agent_id).and_then(agent_state);
+    if state != Some(AgentState::NeedsYou) {
+        return Ok(());
+    }
+    let agents = &tx.internal_ref().agents;
+    if agents.get(agent_id).is_some_and(|meta| !meta.turn_settled) {
+        return set_agent_state(tx, agent_id, AgentState::Running).map(drop);
+    }
+    tracing::warn!(%agent_id, "a provider permission was answered after its turn had ended");
+    set_agent_state(tx, agent_id, AgentState::Waiting)?;
+    waves::continue_on_route(tx, agent_id)
 }
 
 /// What became of the agent's parked route.
@@ -130,11 +190,18 @@ pub(crate) fn capacity_freed(tx: &mut Tx, agent_id: &str) {
 pub(crate) fn account_freed(tx: &mut Tx, account_key: &str, except: Option<&str>) {
     let mut waiting = scheduler::waiting_on_account(tx, account_key);
     waiting.retain(|agent_id| Some(agent_id.as_str()) != except);
+    let mut exhausted = scheduler::ExhaustedSources::default();
     for agent_id in waiting {
+        if exhausted.covers(tx, &agent_id) {
+            continue;
+        }
         let continued =
             tx.savepoint(|tx| waves::retry_waiting_work(tx, &agent_id).map_err(DaemonError::from));
-        if let Err(error) | Ok(Err(error)) = continued {
-            tracing::error!(%agent_id, %account_key, %error, "an agent waiting for this account could not go on");
+        match continued {
+            Ok(Ok(())) => exhausted.note(tx, &agent_id),
+            Err(error) | Ok(Err(error)) => {
+                tracing::error!(%agent_id, %account_key, %error, "an agent waiting for this account could not go on");
+            }
         }
     }
 }
@@ -161,6 +228,7 @@ impl AccountReach {
         // Health is left out: no source change touches it, and its own recovery retries the waiters.
         let account = tx.get::<v1::Account>(account_id).filter(|account| {
             account_status(account) == Some(AccountLifecycleStatus::AccountStatusActive)
+                && account.sign_in_required.is_none()
                 && (account.harness_key != LOCAL_V1_ADAPTER || endpoint.is_some())
         });
         let usable = source_on && account.is_some();
@@ -215,23 +283,14 @@ fn refusal_reason(refusal: &Rejection) -> String {
 }
 
 /// Continues an agent whose last blocker, `closed`, is gone: its parked route first, else its queue and inbox.
-fn release(
-    tx: &mut Tx,
-    agent_id: &str,
-    closed: &v1::OwnerRequest,
-    notice: Notice,
-) -> Result<(), Rejection> {
-    use v1::owner_request::Body;
-    let model_card = matches!(closed.body, Some(Body::ModelApproval(_)));
+/// A route without a card lands through `waves`, which retries it before anything else starts.
+fn release(tx: &mut Tx, agent_id: &str, closed: &v1::OwnerRequest) -> Result<(), Rejection> {
+    let model_card = is_model_card(closed);
     if scheduler::has_carded_route(tx, agent_id)? {
         let outcome = settle_route(tx, agent_id)?;
         if matches!(outcome, Settled::Waits(StartWait::Stopped)) {
             // F552: a decision never reopens a stopped spawn; it only retires the parked route.
             return scheduler::retire_parked_route(tx, agent_id);
-        }
-        // The decided route is the news; an answer to anything else still has to reach the agent.
-        if !model_card {
-            waves::push_system_notice(tx, agent_id, &notice.key, notice.text, None)?;
         }
         return match outcome {
             Settled::Refused(refusal) => hold(tx, agent_id, closed, &refusal_reason(&refusal)),
@@ -257,9 +316,11 @@ fn release(
         _ => false,
     };
     if blocked {
-        set_agent_state(tx, agent_id, AgentState::Running)?;
+        // A rejected login still needs the owner; `credential::leave_hold` sets the state when that is over.
+        if scheduler::credential::held_account(tx, agent_id).is_none() {
+            set_agent_state(tx, agent_id, AgentState::Running)?;
+        }
         // The inbox holds the continuation through a pause; resume schedules it.
-        waves::push_system_notice(tx, agent_id, &notice.key, notice.text, None)?;
         waves::wake_if_idle(tx, agent_id)?;
     } else {
         waves::continue_on_route(tx, agent_id)?;
@@ -267,3 +328,6 @@ fn release(
     tx.wake_outbox();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

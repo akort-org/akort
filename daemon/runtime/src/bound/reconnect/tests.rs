@@ -222,6 +222,7 @@ fn found(sign_in: SignIn) -> Option<ReconnectEvidence> {
         generation: 1,
         sign_ins: 0,
         sign_in,
+        credential: CredentialCheck::NotRejected,
     })
 }
 

@@ -601,6 +601,7 @@ fn apply_precheck(tx: &Tx, agent_id: &str, rotation_gen: u64) -> Result<ApplyRea
         || held
         || resume_fence(tx, agent_id).is_some()
         || queued_work(tx, agent_id)?
+        || super::start_gate::open_question(tx, agent_id).is_some()
     {
         return Err(issue(IssueCode::GateBlocked));
     }

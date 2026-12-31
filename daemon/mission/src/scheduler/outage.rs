@@ -1,17 +1,23 @@
 use akort_proto::v1;
 use akort_proto::v1::{AccountHealth, AccountLifecycleStatus as Status, AgentState, ErrorClass};
+use akort_provider_types::descriptor::rejects_credential;
+use akort_provider_types::launch::TurnAttempt;
 
 use super::accounts::{aimd_halve, source_enabled};
+use super::credential::credential_rejected;
 use super::overlay::{clear_overlay, set_overlay};
 use super::provider_report::report_green;
-use super::rollover::try_rollover;
+use super::rollover::{account_name, current_account_name, fail_over, wake_interrupted};
 use super::turn_boundary::turn_end_fence;
 use crate::capacity::now_ms;
 use crate::clock::ts;
-use crate::error::{invalid, not_found};
+use crate::error::{Rejection, invalid, not_found};
+use crate::harness::ProviderSignal;
+use crate::harness::session_store::OutboxClaim;
 use crate::mission::{bump, mission_of_agent, refresh_mission, set_agent_state};
 use crate::state::{DaemonState, account_health, account_status, agent_state};
 use crate::storage::Tx;
+use crate::turns::OutageClose;
 
 /// A rate-limit hold without a provider `Retry-After` waits this long before its timer proves recovery.
 pub const RATE_LIMIT_HOLD_MS: i64 = 60_000;
@@ -181,33 +187,48 @@ pub(super) fn network_hold_remains(tx: &Tx, account_key: &str) -> bool {
 }
 
 /// The outage close the turn ledger runs instead of the normal settle once a provider signal was recorded:
-/// the turn ends without its pending route or failback, and the agent waits under a durable hold.
+/// the turn ends without its pending route or failback, and the agent moves on or waits under a durable hold.
 #[doc(hidden)]
-pub fn outage_terminal_in_tx(
-    tx: &mut Tx,
-    close: &crate::turns::OutageClose,
-) -> Result<(), crate::error::Rejection> {
-    let crate::turns::OutageClose {
-        agent_id,
-        attempt,
-        pin_generation,
-        signal,
-    } = *close;
-    let class = crate::harness::classify(signal);
+pub fn outage_terminal_in_tx(tx: &mut Tx, close: &OutageClose) -> Result<(), Rejection> {
+    if rejects_credential(close.signal) {
+        return credential_rejected(tx, close, None).map(drop);
+    }
+    let class = crate::harness::classify(close.signal);
     ProofClass::of(class).ok_or_else(invalid)?;
+    let account = open_turn_account(tx, close)?;
+    record_evidence(tx, &account, class, close.signal);
+    close_turn(tx, close)?;
+    let interrupted = Some(close.attempt);
+    hold_for_outage_in_tx(
+        tx,
+        close.agent_id,
+        account,
+        class,
+        close.signal,
+        interrupted,
+    )
+}
+
+/// The account of the open turn `close` names; refused when its turn or pin has moved.
+pub(super) fn open_turn_account(tx: &Tx, close: &OutageClose) -> Result<String, Rejection> {
     let (_, pin) = turn_end_fence(
         tx,
-        agent_id,
-        &attempt.turn_id,
-        attempt.turn_generation,
-        pin_generation,
+        close.agent_id,
+        &close.attempt.turn_id,
+        close.attempt.turn_generation,
+        close.pin_generation,
     )?;
-    let account = pin.map(|pin| pin.account_key).ok_or_else(not_found)?;
+    pin.map(|pin| pin.account_key).ok_or_else(not_found)
+}
+
+/// Ends an accepted turn. Call it after the account's evidence is recorded: it retries whoever waits for that account.
+pub(super) fn close_turn(tx: &mut Tx, close: &OutageClose) -> Result<(), Rejection> {
+    let agent_id = close.agent_id;
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.turn_settled = true;
     }
     crate::turns::clear_attempt_in_tx(tx, agent_id, |active| {
-        active.intent_key == attempt.intent_key
+        active.intent_key == close.attempt.intent_key
     });
     if tx
         .get::<v1::Agent>(agent_id)
@@ -215,56 +236,87 @@ pub fn outage_terminal_in_tx(
     {
         set_agent_state(tx, agent_id, AgentState::Waiting)?;
     }
-    hold_for_outage_in_tx(tx, agent_id, account, class, signal)
+    Ok(())
 }
 
-/// A refusal before acceptance, fenced on pin, claim and reservation: in one tx the exact claim is requeued, the
-/// reservation released and the agent held, the turn left open; `false` (nothing written) when a fence moved.
+/// A refusal before acceptance, fenced on pin, claim and reservation. In one tx the exact claim is requeued, the
+/// evidence recorded, the reservation released, and the agent moved with its Send or held; `false` (nothing written)
+/// when a fence moved.
 #[doc(hidden)]
 pub fn outage_rejected_in_tx(
     tx: &mut Tx,
     agent_id: &str,
-    claim: &crate::harness::session_store::OutboxClaim,
-    attempt: &akort_provider_types::launch::TurnAttempt,
+    claim: &OutboxClaim,
+    attempt: &TurnAttempt,
     pin_generation: u64,
-    signal: &crate::harness::ProviderSignal,
-) -> Result<bool, crate::error::Rejection> {
+    signal: &ProviderSignal,
+) -> Result<bool, Rejection> {
+    let refused = OutageClose {
+        agent_id,
+        attempt,
+        pin_generation,
+        signal,
+    };
+    if rejects_credential(signal) {
+        return credential_rejected(tx, &refused, Some(claim));
+    }
     let class = crate::harness::classify(signal);
     if ProofClass::of(class).is_none() {
         return Ok(false);
     }
-    let Some(account) = tx
-        .get::<v1::Pin>(agent_id)
-        .filter(|pin| pin.generation == pin_generation)
-        .map(|pin| pin.account_key.clone())
-    else {
+    let Some(account) = requeue_refused(tx, &refused, claim)? else {
         return Ok(false);
     };
-    let reserved = |active: &crate::state::ActiveAttempt| {
-        active.intent_key == attempt.intent_key
-            && active.turn_id == attempt.turn_id
-            && active.turn_generation == attempt.turn_generation
-            && active.phase == crate::state::AttemptPhase::Reserved
+    record_evidence(tx, &account, class, signal);
+    release_reservation(tx, &refused);
+    hold_for_outage_in_tx(tx, agent_id, account, class, signal, None)?;
+    Ok(true)
+}
+
+fn is_reservation(active: &crate::state::ActiveAttempt, attempt: &TurnAttempt) -> bool {
+    active.intent_key == attempt.intent_key
+        && active.turn_id == attempt.turn_id
+        && active.turn_generation == attempt.turn_generation
+        && active.phase == crate::state::AttemptPhase::Reserved
+}
+
+/// Returns the exact claim to pending, so no restart can close it as unknown, and names the account that refused it;
+/// `None`, with nothing written, when the pin, the reservation or the claim has moved.
+pub(super) fn requeue_refused(
+    tx: &mut Tx,
+    refused: &OutageClose,
+    claim: &OutboxClaim,
+) -> Result<Option<String>, Rejection> {
+    let pin = tx.get::<v1::Pin>(refused.agent_id);
+    let Some(account) = pin
+        .filter(|pin| pin.generation == refused.pin_generation)
+        .map(|pin| pin.account_key.clone())
+    else {
+        return Ok(None);
     };
     let holds_reservation = tx
         .internal_ref()
         .agents
-        .get(agent_id)
+        .get(refused.agent_id)
         .and_then(|meta| meta.active_attempt.as_ref())
-        .is_some_and(reserved);
-    // The exact claim goes back to pending with the hold, so no restart can close it as unknown.
+        .is_some_and(|active| is_reservation(active, refused.attempt));
     if !holds_reservation
         || !crate::mission::requeue_claim(tx, &claim.intent_key, claim.claim_generation)?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    crate::turns::clear_attempt_in_tx(tx, agent_id, reserved);
-    hold_for_outage_in_tx(tx, agent_id, account, class, signal)?;
-    Ok(true)
+    Ok(Some(account))
+}
+
+/// Call it after the account's evidence is recorded: it retries whoever waits for that account.
+pub(super) fn release_reservation(tx: &mut Tx, refused: &OutageClose) {
+    crate::turns::clear_attempt_in_tx(tx, refused.agent_id, |active| {
+        is_reservation(active, refused.attempt)
+    });
 }
 
 /// A rejected quota window is fully used until it resets.
-fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::ProviderSignal) {
+fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &ProviderSignal) {
     use crate::harness::QuotaWindowKind;
     let window_key = match signal.quota_window {
         Some(QuotaWindowKind::FiveHour) => "five_hour",
@@ -280,51 +332,59 @@ fn record_exhausted_window(tx: &mut Tx, account: &str, signal: &crate::harness::
     crate::routing::accounts::record_quota_windows_in_tx(tx, account, &[sample]);
 }
 
-/// Records the class's account evidence, the durable hold with its deadline, the overlay, and a new probe epoch.
-/// A quota-exhausted pinned agent with a known reset fails over at once when another source admits it.
+/// What the signal says about the account itself.
+fn record_evidence(tx: &mut Tx, account: &str, class: ErrorClass, signal: &ProviderSignal) {
+    match class {
+        ErrorClass::TransientNetwork => mark_unhealthy(tx, account),
+        ErrorClass::ProviderOutage => {
+            mark_unhealthy(tx, account);
+            let now = now_ms(tx);
+            mark_outage_since(tx, account, now);
+        }
+        ErrorClass::MicroRateLimit => {
+            let retry = retry_at(tx.now, signal.retry_after_ms);
+            throttle_account(tx, account, retry.at_ms());
+        }
+        ErrorClass::MacroQuotaExhausted => {
+            if let Some(at) = signal.resets_at {
+                cool_account(tx, account, ts(at));
+            }
+            record_exhausted_window(tx, account, signal);
+        }
+        ErrorClass::SessionLost | ErrorClass::FatalConfig => {}
+    }
+}
+
+/// Records the durable hold with its deadline, the overlay, and a new probe epoch. A quota-exhausted pinned agent with
+/// a known reset moves to another source at once when one admits it. `interrupted` is the accepted turn that was cut
+/// off: nothing else would continue it, so it gets one wake. A refused Send is still pending and gets none.
 fn hold_for_outage_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     account: String,
     class: ErrorClass,
-    signal: &crate::harness::ProviderSignal,
-) -> Result<(), crate::error::Rejection> {
+    signal: &ProviderSignal,
+    interrupted: Option<&TurnAttempt>,
+) -> Result<(), Rejection> {
     let now = now_ms(tx);
     let retry = retry_at(tx.now, signal.retry_after_ms);
     let retry_after = retry.at_ms();
     let resets_at = signal.resets_at.map(|at| at.timestamp_millis());
-    match class {
-        ErrorClass::TransientNetwork => mark_unhealthy(tx, &account),
-        ErrorClass::ProviderOutage => {
-            mark_unhealthy(tx, &account);
-            mark_outage_since(tx, &account, now);
+    if class == ErrorClass::MacroQuotaExhausted
+        && resets_at.is_some()
+        && tx.get::<v1::Pin>(agent_id).is_some()
+        && fail_over(tx, agent_id, &account, class, "macro_quota_failover")?
+    {
+        if let Some(attempt) = interrupted {
+            let why = format!(
+                "Your previous turn was interrupted: account `{}` has no quota left. You now run on account `{}`.",
+                account_name(tx, &account),
+                current_account_name(tx, agent_id),
+            );
+            let key = format!("rollover-resumed:{}", attempt.intent_key);
+            wake_interrupted(tx, agent_id, &key, &why)?;
         }
-        ErrorClass::MicroRateLimit => throttle_account(tx, &account, retry_after),
-        ErrorClass::MacroQuotaExhausted => {
-            if let Some(at) = signal.resets_at {
-                cool_account(tx, &account, ts(at));
-            }
-            record_exhausted_window(tx, &account, signal);
-            if signal.resets_at.is_some()
-                && tx.get::<v1::Pin>(agent_id).is_some()
-                && try_rollover(tx, agent_id, Some(class), "macro_quota_failover")?.is_some()
-            {
-                clear_overlay(tx, agent_id);
-                if let Some(meta) = tx.internal().agents.get_mut(agent_id)
-                    && matches!(
-                        meta.hold.as_ref().map(|hold| &hold.reason),
-                        Some(crate::state::HoldReason::Outage { .. })
-                    )
-                {
-                    meta.hold = None;
-                }
-                if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
-                    refresh_mission(tx, &mission_id);
-                }
-                return Ok(());
-            }
-        }
-        ErrorClass::SessionLost | ErrorClass::FatalConfig => {}
+        return Ok(());
     }
     let retry_after_until_ms = match class {
         // Out-of-range evidence is no evidence: a timer hold without a deadline waits for the Owner.
@@ -380,7 +440,7 @@ pub fn recover_account_in_tx(
     account_key: &str,
     proof: ProofClass,
     epoch: u64,
-) -> Result<Recovery, crate::error::Rejection> {
+) -> Result<Recovery, Rejection> {
     if account_probe_epoch(tx.state(), account_key) != epoch {
         return Ok(Recovery::Stale);
     }
@@ -430,7 +490,7 @@ pub fn probe_failed_in_tx(
     account_key: &str,
     epoch: u64,
     reason_code: &str,
-) -> Result<bool, crate::error::Rejection> {
+) -> Result<bool, Rejection> {
     if account_probe_epoch(tx.state(), account_key) != epoch
         || source_enabled(tx, account_key)? != Some(true)
     {

@@ -1,4 +1,3 @@
-use akort_provider_types::launch::TurnAttempt;
 use chrono::{TimeZone, Utc};
 use rusqlite::params;
 
@@ -250,25 +249,10 @@ fn a_resume_nobody_admits_keeps_the_hold_and_names_the_account() {
     }
 }
 
-#[test]
-fn the_unfinished_entry_points_refuse() {
-    held(AgentState::Waiting, None, |tx| {
-        let attempt = TurnAttempt {
-            intent_key: "send:1".into(),
-            turn_id: "t".into(),
-            turn_generation: 1,
-        };
-        let rejected = OutageClose {
-            agent_id: AGENT,
-            attempt: &attempt,
-            pin_generation: 1,
-            signal: &crate::harness::ProviderSignal::default(),
-        };
-        let refusal = credential_rejected(tx, &rejected, None).expect_err("refused");
-        assert_eq!(refusal.code(), Some(IssueCode::Unsupported));
-        let refusal = credential_restored_in_tx(tx, ACCOUNT).expect_err("refused");
-        assert_eq!(refusal.code(), Some(IssueCode::Unsupported));
-    });
-}
-
+mod accepted;
+mod moves;
+mod refused;
+mod released;
+mod rig;
+mod route_moves;
 mod starts;

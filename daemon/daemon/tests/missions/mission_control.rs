@@ -697,7 +697,7 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
             tx,
             &v1::AskParentRequest {
                 meta: None,
-                context_ref: None,
+                question: "Which branch should I use?".into(),
                 ..Default::default()
             },
         )
@@ -726,7 +726,7 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
             tx,
             &v1::AskParentRequest {
                 meta: None,
-                context_ref: None,
+                question: "May I ask twice?".into(),
                 ..Default::default()
             },
         )
@@ -780,7 +780,7 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
             tx,
             &v1::AskParentRequest {
                 meta: None,
-                context_ref: None,
+                question: "Should the mission go on?".into(),
                 ..Default::default()
             },
         )
@@ -805,7 +805,7 @@ async fn answering_an_ask_parent_resumes_the_waiting_asker() {
             tx,
             &v1::AskParentRequest {
                 meta: None,
-                context_ref: None,
+                question: "Which file do you mean?".into(),
                 ..Default::default()
             },
         )
@@ -905,7 +905,7 @@ async fn a_parent_answers_a_routed_question_over_mcp_and_the_child_gets_a_turn()
             &asker,
             v1::AskParentRequest {
                 meta: as_actor(&asker),
-                context_ref: None,
+                question: "Which region comes first?".into(),
                 ..Default::default()
             },
         )
@@ -977,7 +977,7 @@ async fn an_implementer_parent_answers_through_ask_parent_and_a_retry_replays() 
             &child,
             v1::AskParentRequest {
                 meta: as_actor(&child),
-                context_ref: None,
+                question: "Can I drop the old index?".into(),
                 ..Default::default()
             },
         )
@@ -1137,7 +1137,7 @@ async fn ask_parent_through_the_gateway_authz_reaches_the_decide() {
             &lead,
             v1::AskParentRequest {
                 meta: as_actor(&lead),
-                context_ref: None,
+                question: "Do we keep the old API?".into(),
                 ..Default::default()
             },
         )

@@ -127,6 +127,8 @@ pub(super) fn settle_in_tx(
         )?;
         return Ok(Settled::OutageClosed);
     }
+    // Settling may land a new route, so the reason names the harness that ran the turn before that.
+    let reason = failure_reason(tx, agent_id, terminal);
     crate::mission::settle_turn(
         tx,
         agent_id,
@@ -139,7 +141,7 @@ pub(super) fn settle_in_tx(
         turn_id: attempt.turn_id.clone(),
         turn_generation: attempt.turn_generation,
         completed: terminal.completed,
-        reason: unanswered_reason(tx, agent_id, terminal),
+        reason,
     };
     let cleared = clear_attempt_in_tx(tx, agent_id, |active| {
         active.intent_key == attempt.intent_key
@@ -174,13 +176,31 @@ pub(super) fn mark_unanswered(
     }
 }
 
+fn harness_name<'t>(tx: &'t Tx, agent_id: &str) -> &'t str {
+    tx.get::<v1::Pin>(agent_id)
+        .and_then(|pin| pin.route.as_ref())
+        .map_or("the agent", |route| route.harness_key.as_str())
+}
+
+/// Why a turn did not complete, whether or not it left text; `None` only for a completed one.
+fn failure_reason(tx: &Tx, agent_id: &str, terminal: &Terminal) -> Option<String> {
+    if terminal.completed {
+        return None;
+    }
+    // A turn that left text keeps no outcome, so a failure and a cancel read the same here.
+    unanswered_reason(tx, agent_id, terminal).or_else(|| {
+        let harness = harness_name(tx, agent_id);
+        let signal = terminal.signal.as_ref();
+        Some(match signal.and_then(|signal| signal.http_status) {
+            Some(status) => format!("{harness} stopped before its turn finished (HTTP {status})"),
+            None => format!("{harness} stopped before its turn finished"),
+        })
+    })
+}
+
 /// Why a failed turn left nothing in the thread; `None` for any other turn.
 fn unanswered_reason(tx: &Tx, agent_id: &str, terminal: &Terminal) -> Option<String> {
-    let harness = || {
-        tx.get::<v1::Pin>(agent_id)
-            .and_then(|pin| pin.route.as_ref())
-            .map_or("the agent", |route| route.harness_key.as_str())
-    };
+    let harness = || harness_name(tx, agent_id);
     Some(match terminal.unanswered.as_ref()? {
         Unanswered::NotRun(why) => why.to_string(),
         Unanswered::Failed {

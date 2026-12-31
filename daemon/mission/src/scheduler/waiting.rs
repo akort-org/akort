@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use akort_proto::v1;
 use akort_proto::v1::AgentState;
 #[cfg(any(test, feature = "test-support"))]
@@ -5,15 +7,18 @@ use akort_proto::v1::IssueCode;
 #[cfg(any(test, feature = "test-support"))]
 use prost::Message;
 
+use super::credential::held_account;
 #[cfg(any(test, feature = "test-support"))]
 use super::dispatch_governance::dispatch_endpoint_fingerprint;
 use super::pending_route::parked_switch_card;
+use super::spawn::{RouteSource, lacks_account, route_source};
 #[cfg(any(test, feature = "test-support"))]
 use crate::capacity::{InFlight, now_ms};
 #[cfg(any(test, feature = "test-support"))]
 use crate::error::issue;
 #[cfg(any(test, feature = "test-support"))]
 use crate::mission::mission_of_agent;
+use crate::mission::start_gate::fenced;
 #[cfg(any(test, feature = "test-support"))]
 use crate::mission::start_gate::{Start, start_waits};
 use crate::routing::governance;
@@ -21,7 +26,7 @@ use crate::routing::governance;
 use crate::routing::governance::{ApprovalRequester, ChainEntry, DispatchKind, GovernanceInput};
 #[cfg(any(test, feature = "test-support"))]
 use crate::spawn_admission::governance_rejection;
-use crate::state::agent_state;
+use crate::state::{AgentMeta, agent_state};
 use crate::storage::Tx;
 
 fn harness_label(tx: &Tx, harness_key: &str) -> String {
@@ -82,25 +87,58 @@ pub(crate) fn parked_decision(
 }
 
 /// The agents that wait for `account_key`: with a parked route on it, Queued on their pin, or with queued messages
-/// and no pin at all.
+/// and no pin at all. Those with an open spawn route or a credential hold wait for any account. Oldest first; an
+/// agent behind the fence is left out, because no retry may change it.
 pub(crate) fn waiting_on_account(tx: &Tx, account_key: &str) -> Vec<String> {
-    let parked = tx.internal_ref().agents.iter().filter(|(_, meta)| {
-        let pending = meta.pending_route.as_ref();
-        pending.is_some_and(|pending| pending.account_key.as_deref() == Some(account_key))
-    });
-    let queued = tx.rows::<v1::Pin>().iter().filter(|(agent_id, pin)| {
-        let agent = tx.get::<v1::Agent>(agent_id);
-        pin.account_key == account_key && agent.and_then(agent_state) == Some(AgentState::Queued)
-    });
-    let unpinned = crate::mission::delivery::agents_with_waiting_items(tx)
-        .into_iter()
-        .filter(|agent_id| tx.get::<v1::Pin>(agent_id).is_none());
-    let parked = parked.map(|(agent_id, _)| agent_id.clone());
-    let waiting: std::collections::BTreeSet<String> = parked
-        .chain(queued.map(|(agent_id, _)| agent_id.clone()))
-        .chain(unpinned)
+    let with_items = crate::mission::delivery::agents_with_waiting_items(tx);
+    let waits = |agent_id: &str, meta: &AgentMeta| {
+        let parked = meta.pending_route.as_ref();
+        let state = tx.get::<v1::Agent>(agent_id).and_then(agent_state);
+        let queued = state == Some(AgentState::Queued);
+        let on_pin = match tx.get::<v1::Pin>(agent_id) {
+            Some(pin) => queued && pin.account_key == account_key,
+            None => with_items.contains(agent_id),
+        };
+        parked.is_some_and(|parked| parked.account_key.as_deref() == Some(account_key))
+            || on_pin
+            || meta.spawn_route.is_some()
+            || held_account(tx, agent_id).is_some()
+    };
+    let agents = tx.internal_ref().agents.iter();
+    let mut waiting: Vec<(u64, &String)> = agents
+        .filter(|(agent_id, meta)| waits(agent_id, meta) && !fenced(tx, agent_id))
+        .map(|(agent_id, meta)| (meta.ordinal, agent_id))
         .collect();
-    waiting.into_iter().collect()
+    waiting.sort();
+    waiting.into_iter().map(|(_, id)| id.clone()).collect()
+}
+
+/// The route sources that had no free account for one waiting spawn; the ones behind it need not search again.
+#[derive(Debug, Default)]
+pub(crate) struct ExhaustedSources(BTreeSet<RouteSource>);
+
+impl ExhaustedSources {
+    /// Never true for an agent without a spawn route.
+    pub(crate) fn covers(&self, tx: &Tx, agent_id: &str) -> bool {
+        !self.0.is_empty()
+            && route_source(tx, agent_id).is_some_and(|source| self.0.contains(&source))
+    }
+
+    /// Call after a retry of `agent_id`. A fence or a cross-family wait is the agent's own and exhausts nothing.
+    pub(crate) fn note(&mut self, tx: &Tx, agent_id: &str) {
+        let Some(source) = route_source(tx, agent_id) else {
+            return;
+        };
+        match lacks_account(tx, agent_id) {
+            Ok(true) => {
+                self.0.insert(source);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%agent_id, ?error, "a waiting spawn's route source cannot be judged")
+            }
+        }
+    }
 }
 
 /// Test support: the agent's approved route is held although its account would take it now.

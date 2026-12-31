@@ -1,4 +1,4 @@
-use super::queued_work::{owner_meta, park_on_card, queue, reason, request_round, turn_end_hook};
+use super::queued_work::{open_round, owner_meta, park_on_card, queue, reason, turn_end_hook};
 use super::*;
 use crate::daemon::Actor;
 
@@ -61,7 +61,7 @@ pub(super) async fn parked(daemon: &AkortDaemon, reviewer: bool) -> String {
         put_implementer_primary(daemon, SCARCE_MODEL).await;
         return spawn_implementer(daemon, Some("parked task")).await;
     }
-    let agent = request_round(daemon, "sha-1").await;
+    let agent = open_round(daemon).await;
     let first = queue(daemon, &agent)[0].0.id.clone();
     let idle = agent.clone();
     daemon
@@ -307,26 +307,50 @@ async fn an_approval_lost_while_another_blocker_was_open_is_asked_again() {
     }
 }
 
-#[tokio::test]
-async fn a_blocker_closed_while_the_agent_is_stopped_retires_its_parked_route() {
-    let (daemon, dir) = seeded_daemon("two-blockers-stopped");
-    let agent = parked(&daemon, false).await;
-    open_question(&daemon, &agent).await;
-    decide(&daemon, &agent, true).await;
+async fn stop(daemon: &AkortDaemon, agent: &str) {
+    let target = v1::Target {
+        entity_id: Some(agent.to_owned()),
+        ..env_target()
+    };
     let stop = v1::StopAgentRequest {
-        meta: owner_meta(
-            v1::Target {
-                entity_id: Some(agent.clone()),
-                ..env_target()
-            },
-            0,
-        ),
+        meta: owner_meta(target, 0),
         ..Default::default()
     };
     let stopped = daemon.submit(&Actor::owner(), stop).await.expect("stop");
     assert_eq!(rejected_with(&stopped), None, "{stopped:?}");
+}
+
+#[tokio::test]
+async fn a_stop_withdraws_the_question_and_keeps_the_approved_route_parked() {
+    let (daemon, dir) = seeded_daemon("two-blockers-stopped");
+    let agent = parked(&daemon, false).await;
+    open_question(&daemon, &agent).await;
+    decide(&daemon, &agent, true).await;
+    stop(&daemon, &agent).await;
+    let withdrawn = daemon.read(|s| {
+        let question = s.get::<v1::OwnerRequest>(ASK).expect("question");
+        question.resolution.is_some()
+    });
+    assert!(withdrawn);
+    assert_eq!(
+        inbox(&daemon, &agent),
+        [format!("requests_withdrawn:{ASK}")]
+    );
+    let late = answer_card(&daemon, ASK).await;
+    assert_eq!(rejected_with(&late), Some(IssueCode::RevisionConflict));
+    assert!(is_parked(&daemon, &agent), "a resume goes on with it");
+    assert_eq!(send_outbox_count(&daemon, &agent).await, 0);
+    close(daemon, &dir);
+}
+
+#[tokio::test]
+async fn a_model_card_outlives_a_stop_and_its_decision_only_retires_the_parked_route() {
+    let (daemon, dir) = seeded_daemon("card-stopped");
+    let agent = parked(&daemon, false).await;
+    stop(&daemon, &agent).await;
     assert!(is_parked(&daemon, &agent));
-    answer(&daemon).await;
+    let decided = decide(&daemon, &agent, true).await;
+    assert_eq!(rejected_with(&decided), None, "{decided:?}");
     assert!(!is_parked(&daemon, &agent), "a resume finds nothing parked");
     assert_eq!(send_outbox_count(&daemon, &agent).await, 0);
     close(daemon, &dir);
@@ -335,7 +359,7 @@ async fn a_blocker_closed_while_the_agent_is_stopped_retires_its_parked_route() 
 #[tokio::test]
 async fn an_answer_starts_the_queue_of_an_agent_with_no_parked_route() {
     let (daemon, dir) = seeded_daemon("answer-starts-queue");
-    let agent = request_round(&daemon, "sha-1").await;
+    let agent = open_round(&daemon).await;
     open_question(&daemon, &agent).await;
     let idle = agent.clone();
     daemon
