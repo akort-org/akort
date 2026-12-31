@@ -1,0 +1,275 @@
+use super::*;
+pub(super) const GOVERNANCE_REFUSAL_PREFIX: &str = "model governance gate refused dispatch: ";
+
+fn plan_node_id_of(state: &crate::state::DaemonState, agent_id: &str) -> Option<String> {
+    if let Some(binding) = state
+        .internal
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.review_binding.as_ref())
+        && !binding.lane_id.is_empty()
+    {
+        return Some(binding.lane_id.clone());
+    }
+    state
+        .rows::<v1::PlanNode>()
+        .values()
+        .find(|node| node.owner == agent_id)
+        .map(|node| node.id.clone())
+}
+
+fn existing_approval(
+    sql: &rusqlite::Connection,
+    input: &GovernanceInput<'_>,
+    tuple: &ApprovalTuple,
+) -> Result<Option<ApprovedDispatch>, GovernanceError> {
+    let generation = i64::try_from(tuple.account_generation()).unwrap_or(i64::MAX);
+    let revision = i64::try_from(tuple.policy_revision()).unwrap_or(i64::MAX);
+    let grant = sql
+        .prepare_cached(
+            "SELECT grant_id, scope FROM model_approval_grants
+             WHERE revoked_at_ms IS NULL
+               AND role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
+               AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
+               AND ((scope = 'mission' AND mission_id = ?8) OR (scope = 'role' AND mission_id IS NULL))
+             ORDER BY scope = 'role', grant_id LIMIT 1",
+        )?
+        .query_row(
+            params![
+                input.role,
+                tuple.route_spec(),
+                tuple.selected_model(),
+                tuple.reasoning_effort(),
+                tuple.account_id(),
+                generation,
+                revision,
+                input.requester.mission_id,
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((approval_id, scope)) = grant {
+        let scope = match scope.as_str() {
+            "mission" => ApprovalScope::Mission,
+            "role" => ApprovalScope::Role,
+            _ => return Ok(None),
+        };
+        return Ok(Some(ApprovedDispatch {
+            approval_id,
+            scope,
+            tuple: tuple.clone(),
+        }));
+    }
+    let binding = sql
+        .prepare_cached(
+            "SELECT approval_id FROM model_approval_bindings
+             WHERE state = 'approved' AND scope = 'once'
+               AND role = ?1 AND route_spec = ?2 AND selected_model = ?3 AND reasoning_effort = ?4
+               AND account_id = ?5 AND account_generation = ?6 AND policy_revision = ?7
+               AND requester_mission_id = ?8 AND requester_agent_id = ?9
+             LIMIT 1",
+        )?
+        .query_row(
+            params![
+                input.role,
+                tuple.route_spec(),
+                tuple.selected_model(),
+                tuple.reasoning_effort(),
+                tuple.account_id(),
+                generation,
+                revision,
+                input.requester.mission_id,
+                input.requester.agent_id,
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(binding.map(|approval_id| ApprovedDispatch {
+        approval_id,
+        scope: ApprovalScope::Once,
+        tuple: tuple.clone(),
+    }))
+}
+
+pub(super) fn refused(reason: impl std::fmt::Display) -> StoreError {
+    StoreError::Writer(format!("{GOVERNANCE_REFUSAL_PREFIX}{reason}"))
+}
+
+pub(crate) fn gate_error(error: StoreError) -> DispatchError {
+    match error {
+        StoreError::Blocked(block) => block_error(block),
+        StoreError::Writer(message) if message.starts_with(GOVERNANCE_REFUSAL_PREFIX) => {
+            // No pin is not a governance verdict: the Owner reads that text without the gate's prefix.
+            if message.ends_with(NO_ROUTE_REASON) {
+                return DispatchError::NotExecuted(NO_ROUTE_REASON.into());
+            }
+            DispatchError::NotExecuted(message)
+        }
+        error => DispatchError::NotExecuted(format!("{GOVERNANCE_REFUSAL_PREFIX}{error}")),
+    }
+}
+
+fn present(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// The consuming pre-dispatch gate, run in the writer tx right before `deliver_turn`: the delivery fence first, so a
+/// stale claim, moved pin or Stop fails before any once approval is spent, then the live governance gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_in_tx(
+    tx: &mut Tx,
+    intent: &AgentDispatch,
+    auth: &store::DispatchAuthorization,
+    key: &SessionKey,
+    session_gen: i64,
+    launch: &SessionLaunch,
+    kind: DispatchKind,
+) -> Result<DispatchedGovernance, StoreError> {
+    store::revalidate_delivery(tx, auth, key, session_gen, launch).map_err(StoreError::Blocked)?;
+    gate_in_tx(tx, &intent.agent_id, kind)
+}
+
+/// Why a probe's savepoint unwound: every outcome rolls back, so the probe never writes.
+enum Probe {
+    Admitted,
+    Refused(StoreError),
+    Storage(crate::error::DaemonError),
+}
+
+impl From<crate::error::DaemonError> for Probe {
+    fn from(error: crate::error::DaemonError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// The same live gate as `admit_in_tx`, run in a savepoint that always rolls back: refuses an ineligible, unapproved
+/// or unenforceable dispatch without consuming a once approval or recording a pending binding.
+pub(crate) fn probe_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    kind: DispatchKind,
+) -> Result<Result<(), DispatchError>, StoreError> {
+    let unwound = tx
+        .savepoint(|tx| -> Result<std::convert::Infallible, Probe> {
+            match gate_in_tx(tx, agent_id, kind) {
+                Ok(_) => Err(Probe::Admitted),
+                Err(error) => Err(Probe::Refused(error)),
+            }
+        })
+        .map_err(|error| StoreError::Writer(error.to_string()))?;
+    match unwound {
+        Err(Probe::Admitted) => Ok(Ok(())),
+        Err(Probe::Refused(error)) => Ok(Err(gate_error(error))),
+        Err(Probe::Storage(error)) => Err(StoreError::Writer(error.to_string())),
+        Ok(never) => match never {},
+    }
+}
+
+/// The live governance gate for `agent_id`'s pin: exact route identity, honored effort, account source,
+/// live eligibility and the policy recheck (consuming a once approval last); fails closed on anything missing.
+fn gate_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    kind: DispatchKind,
+) -> Result<DispatchedGovernance, StoreError> {
+    let agent = tx
+        .get::<v1::Agent>(agent_id)
+        .cloned()
+        .ok_or_else(|| refused(format_args!("agent {agent_id} has no row")))?;
+    let pin = tx
+        .get::<v1::Pin>(agent_id)
+        .cloned()
+        .ok_or_else(|| refused(NO_ROUTE_REASON))?;
+    let route = pin
+        .route
+        .clone()
+        .ok_or_else(|| refused(format_args!("agent {agent_id} has no route")))?;
+    let meta = tx.internal_ref().agents.get(agent_id);
+    let mission_id = meta.map(|meta| meta.mission_id.clone()).unwrap_or_default();
+    let route_ordinal = meta.map_or(0, |meta| meta.route_ordinal);
+    let (Some(_), Some(_), Some(_), Some(_)) = (
+        present(&route.model_key),
+        present(&agent.role_key),
+        present(&mission_id),
+        present(&pin.account_key),
+    ) else {
+        return Err(refused(format_args!(
+            "agent {agent_id} has no complete route identity (model, role, mission, account)"
+        )));
+    };
+    if !governance::effort_enforceable(&route) {
+        return Err(refused(
+            "reasoning effort cannot be enforced by the runtime adapter",
+        ));
+    }
+    let chain_entry = if route_ordinal == 0 {
+        ChainEntry::Standard
+    } else {
+        ChainEntry::FallbackOnly {
+            failover_eligible: true,
+        }
+    };
+    let adapter_key = route.harness_key.clone();
+    let endpoint_fingerprint = (adapter_key == governance::LOCAL_V1_ADAPTER)
+        .then(|| {
+            let meta = tx.internal_ref().accounts.get(&pin.account_key)?;
+            meta.endpoint.as_ref()
+        })
+        .flatten()
+        .map(governance::endpoint_fingerprint);
+    let plan_node_id = plan_node_id_of(tx.state(), agent_id);
+    let now_ms = tx.now.timestamp_millis();
+    let input = GovernanceInput {
+        kind,
+        requester: ApprovalRequester {
+            mission_id: &mission_id,
+            agent_id,
+        },
+        role: &agent.role_key,
+        route: &route,
+        adapter_key: &adapter_key,
+        dispatch_account_key: &pin.account_key,
+        endpoint_fingerprint: endpoint_fingerprint.as_deref(),
+        chain_entry,
+        standard_primary_model: None,
+    };
+    let live = governance::DispatchLiveState {
+        state: tx.state(),
+        now_ms,
+    };
+    let policy = match governance::recheck_before_dispatch(tx.sql, &input, &live, None, now_ms) {
+        Ok(policy) => policy,
+        Err(GovernanceError::Stale) => {
+            let current_policy = governance::load_policy(tx.sql, &agent.role_key, &route.model_key)
+                .map_err(refused)?;
+            let generation = governance::account_generation(tx.sql, &pin.account_key)
+                .map_err(refused)?
+                .ok_or_else(|| refused(GovernanceError::Stale))?;
+            let tuple = ApprovalTuple::new(
+                &route,
+                &adapter_key,
+                &pin.account_key,
+                endpoint_fingerprint.as_deref(),
+                generation,
+                current_policy.policy_revision,
+            )
+            .map_err(refused)?;
+            let approval = existing_approval(tx.sql, &input, &tuple).map_err(refused)?;
+            governance::recheck_before_dispatch(tx.sql, &input, &live, approval.as_ref(), now_ms)
+                .map_err(refused)?
+        }
+        Err(error) => return Err(refused(error)),
+    };
+    Ok(DispatchedGovernance {
+        policy,
+        mission_id,
+        agent_id: agent_id.to_owned(),
+        plan_node_id,
+        role: agent.role_key,
+        route,
+        adapter_key,
+        account_id: pin.account_key,
+        endpoint_fingerprint,
+        chain_entry,
+    })
+}
