@@ -8,9 +8,9 @@ use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    CANCEL_WAIT_TIMEOUT, CandidateIdentity, DesktopHandoffRecord, PersistedCandidate,
-    PersistedPolicy, UpdaterRuntimeOverrides, acquire_desktop_handoff_lock, desktop_handoff_path,
-    read_committed_state_from_path, read_consumed_handoff_ids_locked,
+    CANCEL_WAIT_TIMEOUT, CandidateIdentity, DesktopHandoffRecord, LiveAttempt, PersistedCandidate,
+    PersistedPolicy, StageAttempt, UpdaterRuntimeOverrides, acquire_desktop_handoff_lock,
+    desktop_handoff_path, read_committed_state_from_path, read_consumed_handoff_ids_locked,
 };
 use crate::error::Rejection;
 use crate::updater::manifest::{MAX_ARTIFACT_SIZE_BYTES, VerifiedManifest};
@@ -22,6 +22,9 @@ use crate::updater::stage::{
 #[doc(hidden)]
 pub struct ActiveStageHandle {
     id: u64,
+    /// The background attempt that has the slot; `None` for a manual download.
+    #[doc(hidden)]
+    pub attempt_id: Option<String>,
     #[doc(hidden)]
     pub identity: CandidateIdentity,
     #[doc(hidden)]
@@ -32,17 +35,6 @@ pub struct ActiveStageHandle {
     pub(super) done_rx: watch::Receiver<bool>,
 }
 
-#[derive(Debug, Clone)]
-#[doc(hidden)]
-pub struct CompletedBackgroundStage {
-    #[doc(hidden)]
-    pub identity: CandidateIdentity,
-    #[doc(hidden)]
-    pub cancel_epoch: u64,
-    #[doc(hidden)]
-    pub outcome: Result<PersistedCandidate, String>,
-}
-
 #[derive(Default)]
 #[doc(hidden)]
 pub struct RuntimeInner {
@@ -50,8 +42,8 @@ pub struct RuntimeInner {
     next_dispatch_id: u64,
     #[doc(hidden)]
     pub active_stage: Option<ActiveStageHandle>,
-    #[doc(hidden)]
-    pub completed_background: Option<CompletedBackgroundStage>,
+    /// Attempts with a task, by id; a saved attempt that is not here can no longer end by itself.
+    pub(super) live_attempts: HashMap<String, watch::Receiver<bool>>,
     pub(super) pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
     pub(super) dispatched_activations: HashSet<String>,
     pub(super) auto_check_requests: HashSet<String>,
@@ -61,6 +53,14 @@ pub struct RuntimeInner {
     #[doc(hidden)]
     pub handoff_publish_error: Option<(u64, String, String)>,
     pub(super) overrides: Option<UpdaterRuntimeOverrides>,
+}
+
+impl RuntimeInner {
+    /// Whether a task still lives that will end `attempt`.
+    #[doc(hidden)]
+    pub fn is_live(&self, attempt: &StageAttempt) -> bool {
+        self.live_attempts.contains_key(&attempt.attempt_id)
+    }
 }
 
 #[doc(hidden)]
@@ -158,7 +158,6 @@ pub(super) fn clear_runtime_stage_state(state_dir: &Path, pending_handoff_id: Op
     let rt = runtime_for(state_dir);
     let mut guard = rt.inner.lock();
     guard.last_error_overlay = None;
-    guard.completed_background = None;
     if guard
         .handoff_publish_error
         .as_ref()
@@ -250,19 +249,31 @@ type StageLease = (
     watch::Receiver<bool>,
 );
 
+/// Another download has the slot; `done_rx` turns true once it is free again.
+#[doc(hidden)]
+pub struct SlotTaken {
+    #[doc(hidden)]
+    pub is_same_download: bool,
+    #[doc(hidden)]
+    pub done_rx: watch::Receiver<bool>,
+}
+
+/// Takes the one download slot, for the background attempt `attempt_id` or a manual download.
 #[doc(hidden)]
 pub fn try_begin_stage(
     state_dir: &Path,
     identity: CandidateIdentity,
     cancel_epoch: u64,
-) -> Result<StageLease, Option<watch::Receiver<bool>>> {
+    attempt_id: Option<&str>,
+) -> Result<StageLease, SlotTaken> {
     let rt = runtime_for(state_dir);
     let mut guard = rt.inner.lock();
     if let Some(existing) = guard.active_stage.as_ref() {
-        if existing.identity == identity && existing.cancel_epoch == cancel_epoch {
-            return Err(Some(existing.done_rx.clone()));
-        }
-        return Err(None);
+        return Err(SlotTaken {
+            is_same_download: existing.identity == identity
+                && existing.cancel_epoch == cancel_epoch,
+            done_rx: existing.done_rx.clone(),
+        });
     }
     guard.next_stage_id += 1;
     let id = guard.next_stage_id;
@@ -274,6 +285,7 @@ pub fn try_begin_stage(
     let (done_tx, done_rx) = watch::channel(false);
     guard.active_stage = Some(ActiveStageHandle {
         id,
+        attempt_id: attempt_id.map(str::to_owned),
         identity,
         cancel_epoch,
         progress_rx,
@@ -336,10 +348,9 @@ pub enum PostCommitJob {
         versions_to_clean: Vec<String>,
     },
     StartBackgroundStage {
-        committed_rev: u64,
-        cancel_epoch: u64,
+        attempt: StageAttempt,
+        live: LiveAttempt,
         verified: Box<VerifiedManifest>,
-        candidate: PersistedCandidate,
         overrides: UpdaterRuntimeOverrides,
     },
 }

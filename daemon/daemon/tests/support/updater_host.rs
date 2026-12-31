@@ -15,8 +15,9 @@ use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use akort_daemon_runtime::fixture::at;
 use akort_daemon_runtime::internal;
 use akort_daemon_updater::updater::control::{
-    PersistedUpdateState, UpdaterOverrideGuard, UpdaterRuntimeOverrides, install_runtime_overrides,
-    read_persisted_state, write_persisted_state,
+    PersistedUpdateState, StageAttempt, UpdaterOverrideGuard, UpdaterRuntimeOverrides,
+    install_runtime_overrides, read_persisted_state, read_stage_attempt, wait_for_active_stage,
+    write_persisted_state,
 };
 use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
@@ -394,6 +395,17 @@ impl Host {
             .daemon
             .read_update_status(&owner, v1::GetUpdateStatusRequest::default());
         within("the update status", read).await.expect("status")
+    }
+
+    /// The saved attempt, if a background download is under way.
+    pub async fn attempt(&self) -> Option<StageAttempt> {
+        let read = internal::read_sql(&self.daemon, read_stage_attempt);
+        within("the saved attempt", read).await.expect("attempt")
+    }
+
+    /// Waits until no download is left, neither running nor waiting.
+    pub async fn settled(&self) {
+        within("every download to end", wait_for_active_stage(&self.dir.0)).await;
     }
 
     pub async fn phase(&self) -> v1::UpdatePhase {

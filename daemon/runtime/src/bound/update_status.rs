@@ -1,19 +1,21 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use akort_daemon_authz::authz::ReadScope;
 use akort_daemon_updater::updater::activate::{
     self, ActivationPlan, hook_registry, registry_key, run_activation,
 };
 use akort_daemon_updater::updater::control::{
-    ActivationClaim, CompletedBackgroundStage, DESKTOP_HANDOFF_FILE, DaemonActivationOutcome,
-    DesktopHandoffRecord, PendingDispatchGuard, PersistedCandidate, PersistedUpdateState,
-    PostCommitArm, PostCommitJob, ReconciledHandoff, acquire_desktop_handoff_lock,
-    activation_still_current, cancel_active_stage, clear_error_overlay, current_source_sha_for,
-    current_target_for, current_version_for, effective_overrides, handoff_artifacts_present,
-    ms_to_timestamp, publish_desktop_handoff, read_committed_state_from_path,
-    read_current_schema_version, read_handoff_marker_locked, read_persisted_state,
-    record_handoff_publish_error, record_runtime_error, recover_pending_desktop_handoff_locked,
-    remove_handoff_file_locked, runtime_for, settle_pending_update_receipt, stage_policy_for,
-    try_acquire_desktop_handoff_lock, try_begin_stage, update_ref, wait_for_post_commit,
-    wait_for_shutdown,
+    ActivationClaim, DESKTOP_HANDOFF_FILE, DaemonActivationOutcome, DesktopHandoffRecord,
+    PendingDispatchGuard, PersistedCandidate, PersistedUpdateState, PostCommitArm, PostCommitJob,
+    ReconciledHandoff, acquire_desktop_handoff_lock, activation_still_current, cancel_active_stage,
+    clear_error_overlay, current_source_sha_for, current_target_for, current_version_for,
+    effective_overrides, handoff_artifacts_present, ms_to_timestamp, publish_desktop_handoff,
+    read_committed_state_from_path, read_current_schema_version, read_handoff_marker_locked,
+    read_persisted_state, read_stage_attempt, record_handoff_publish_error, record_runtime_error,
+    recover_pending_desktop_handoff_locked, remove_handoff_file_locked, runtime_for,
+    settle_pending_update_receipt, try_acquire_desktop_handoff_lock, update_ref,
+    wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
@@ -23,9 +25,8 @@ use akort_daemon_updater::updater::outcome::{
     OutcomeKind, UpdateOutcome, refuse_unsaved, store_update_state,
 };
 use akort_daemon_updater::updater::stage::{
-    ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StageOutcome,
-    StagedUpdate, UPDATES_DIR_NAME, read_file_bounded_nofollow, remove_staged_version,
-    stage_background_if_enabled, verify_staged_update,
+    ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StagedUpdate,
+    UPDATES_DIR_NAME, read_file_bounded_nofollow, remove_staged_version, verify_staged_update,
 };
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
@@ -34,6 +35,11 @@ use tonic::Status;
 
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{DaemonError, issue};
+use crate::storage::Projection;
+
+mod background;
+
+use background::BackgroundStage;
 
 /// Runs a committed activation with the hooks installed for the daemon's state directory.
 pub async fn begin_daemon_activation(
@@ -295,72 +301,58 @@ pub(crate) async fn is_replayed_request(
     }
 }
 
+/// The saved state once the transaction that armed a job has committed or rolled back.
+async fn committed_state(
+    state_lock: Arc<Projection>,
+    db_path: PathBuf,
+) -> Result<PersistedUpdateState, DaemonError> {
+    let read = move || {
+        // The writer holds this lock until its transaction has ended.
+        drop(state_lock.read());
+        read_committed_state_from_path(&db_path)
+    };
+    let joined = tokio::task::spawn_blocking(read).await;
+    joined.map_err(|error| DaemonError::Invalid(format!("state read task failed: {error}")))?
+}
+
 pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommitArm {
     let (tx, rx) = oneshot::channel::<(PostCommitJob, PendingDispatchGuard)>();
     let state_dir = daemon.state_dir().to_path_buf();
     let db_path = daemon.store.path.clone();
     let state_lock = daemon.store.state.clone();
     let clock = daemon.clock.clone();
-    let mut shutdown_rx = daemon.shutdown_receiver();
+    let shutdown_rx = daemon.shutdown_receiver();
+    let weak = daemon.self_weak().unwrap_or_default();
 
     tokio::spawn(async move {
         // If replay short-circuits or `decide` returns Err, `tx` drops without sending.
-        let Ok((job, dispatch_guard)) = rx.await else {
+        let Ok((job, dispatch)) = rx.await else {
             return;
         };
-        let _dispatch_guard = dispatch_guard;
         if *shutdown_rx.borrow() {
             return;
         }
-
-        // Acquiring `state_lock.read()` waits until `writer.command_checked` drops its write lock
-        // strictly after `sql.commit()` (or rollback), then reads committed state from SQLite.
-        let db_path_for_read = db_path.clone();
-        let committed_res = tokio::task::spawn_blocking(move || {
-            let _barrier = state_lock.read();
-            drop(_barrier);
-            read_committed_state_from_path(&db_path_for_read)
-        })
-        .await;
-
-        let committed = match committed_res {
-            Ok(Ok(committed)) => committed,
-            Ok(Err(err)) => {
-                if let PostCommitJob::PublishDesktopHandoff {
-                    committed_rev,
-                    record,
-                } = job
-                {
-                    let dir = state_dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _lock = acquire_desktop_handoff_lock(&dir);
+        match job {
+            PostCommitJob::PublishDesktopHandoff {
+                committed_rev,
+                record,
+            } => {
+                let _dispatch = dispatch;
+                let committed = committed_state(state_lock, db_path.clone()).await;
+                let _ = tokio::task::spawn_blocking(move || match committed {
+                    Ok(committed) if committed.revision < committed_rev => {}
+                    Ok(_) => publish_desktop_handoff(&state_dir, &db_path, committed_rev, &record),
+                    Err(err) => {
+                        let _lock = acquire_desktop_handoff_lock(&state_dir);
                         record_handoff_publish_error(
-                            &dir,
+                            &state_dir,
                             committed_rev,
                             &record.update_id,
                             format!(
                                 "post-commit desktop handoff read failed (will recover on read/claim): {err}"
                             ),
                         );
-                    })
-                    .await;
-                }
-                return;
-            }
-            Err(_) => return,
-        };
-
-        match job {
-            PostCommitJob::PublishDesktopHandoff {
-                committed_rev,
-                record,
-            } => {
-                if committed.revision < committed_rev {
-                    return;
-                }
-                let publish_dir = state_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    publish_desktop_handoff(&publish_dir, &db_path, committed_rev, &record);
+                    }
                 })
                 .await;
             }
@@ -369,9 +361,15 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
                 target_version,
                 versions_to_clean,
             } => {
-                if committed.revision < committed_rev {
-                    return;
-                }
+                let _dispatch = dispatch;
+                let committed = match committed_state(state_lock, db_path).await {
+                    Ok(committed) if committed.revision >= committed_rev => committed,
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, "a cancelled download is not cleaned up; the state is unreadable");
+                        return;
+                    }
+                };
                 let active_cancelled =
                     cancel_active_stage(&state_dir, target_version.as_deref()).await;
                 let mut all_versions = versions_to_clean;
@@ -423,68 +421,21 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
                 .await;
             }
             PostCommitJob::StartBackgroundStage {
-                committed_rev,
-                cancel_epoch,
+                attempt,
+                live,
                 verified,
-                candidate,
                 overrides,
             } => {
-                if committed.revision < committed_rev || committed.cancel_epoch != cancel_epoch {
-                    return;
-                }
-                let identity = candidate.identity();
-                let still_wanted = committed.policy.auto_stage
-                    && committed.phase == v1::UpdatePhase::Staging as i32
-                    && committed
-                        .available
-                        .as_ref()
-                        .is_some_and(|a| a.identity() == identity);
-                if !still_wanted {
-                    return;
-                }
-                let Ok((stage_guard, progress_tx, mut cancel_rx)) =
-                    try_begin_stage(&state_dir, identity.clone(), cancel_epoch)
-                else {
-                    return;
+                let stage = BackgroundStage {
+                    daemon: weak,
+                    state_dir,
+                    clock,
+                    shutdown_rx,
+                    attempt,
+                    verified,
+                    overrides,
                 };
-                // Release the post-commit dispatch guard once staging is registered so callers
-                // waiting only on post-commit dispatch don't block on the full download, while
-                // `wait_for_active_stage` observes `stage_guard`.
-                drop(_dispatch_guard);
-
-                let stage_policy = stage_policy_for(&overrides, true);
-                let _stage_guard = stage_guard;
-                if *shutdown_rx.borrow() || *cancel_rx.borrow() {
-                    return;
-                }
-                let now_ms = clock.now().timestamp_millis();
-                let outcome = tokio::select! {
-                    res = stage_background_if_enabled(
-                        &state_dir,
-                        &verified,
-                        &stage_policy,
-                        now_ms,
-                        Some(&progress_tx),
-                        Some(&mut cancel_rx),
-                    ) => res,
-                    _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                };
-                if *cancel_rx.borrow() || *shutdown_rx.borrow() {
-                    return;
-                }
-                let recorded = match outcome {
-                    Ok(StageOutcome::Staged(_)) => Some(Ok(candidate)),
-                    Ok(StageOutcome::OptedOut) => None,
-                    Err(err) => Some(Err(err.to_string())),
-                };
-                if let Some(outcome) = recorded {
-                    runtime_for(&state_dir).inner.lock().completed_background =
-                        Some(CompletedBackgroundStage {
-                            identity,
-                            cancel_epoch,
-                            outcome,
-                        });
-                }
+                stage.run(live, dispatch).await;
             }
         }
     });
@@ -520,8 +471,10 @@ pub async fn get_update_status(
     actor: &Actor,
     request: &v1::GetUpdateStatusRequest,
 ) -> Result<v1::UpdateStatus, Status> {
-    let mut persisted = daemon
-        .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
+    let read =
+        |sql: &rusqlite::Connection| Ok((read_persisted_state(sql)?, read_stage_attempt(sql)?));
+    let (mut persisted, mut attempt) = daemon
+        .read_sql_authorized(actor, ReadScope::OwnerOnly, read)
         .await?;
     if let Some(target) = request.target.as_ref()
         && !target.environment_id.is_empty()
@@ -550,8 +503,8 @@ pub async fn get_update_status(
         _ => false,
     };
     if settled {
-        persisted = daemon
-            .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
+        (persisted, attempt) = daemon
+            .read_sql_authorized(actor, ReadScope::OwnerOnly, read)
             .await?;
     }
     let overrides = effective_overrides(&state_dir);
@@ -561,22 +514,20 @@ pub async fn get_update_status(
         .as_ref()
         .map(PersistedCandidate::identity);
 
-    let (active_progress, completed_bg, error_overlay) = {
+    let (active_progress, is_live, error_overlay) = {
         let rt = runtime_for(&state_dir);
         let guard = rt.inner.lock();
         let progress = guard.active_stage.as_ref().and_then(|s| {
-            let matches = avail_identity.as_ref().is_none_or(|id| *id == s.identity)
-                && s.cancel_epoch == persisted.cancel_epoch;
+            let matches = match s.attempt_id.as_deref() {
+                Some(id) => attempt.as_ref().is_some_and(|a| a.attempt_id == id),
+                None => {
+                    avail_identity.as_ref().is_none_or(|id| *id == s.identity)
+                        && s.cancel_epoch == persisted.cancel_epoch
+                }
+            };
             matches.then(|| *s.progress_rx.borrow())
         });
-        let completed = guard
-            .completed_background
-            .as_ref()
-            .filter(|bg| {
-                bg.cancel_epoch == persisted.cancel_epoch
-                    && avail_identity.as_ref().is_some_and(|id| *id == bg.identity)
-            })
-            .cloned();
+        let is_live = attempt.as_ref().is_some_and(|a| guard.is_live(a));
         let overlay = guard
             .last_error_overlay
             .as_ref()
@@ -592,11 +543,11 @@ pub async fn get_update_status(
                     })
                     .map(|(_, _, msg)| msg.clone())
             });
-        (progress, completed, overlay)
+        (progress, is_live, overlay)
     };
 
     let mut staged = persisted.staged.clone();
-    let mut last_error = persisted.last_error.or(error_overlay);
+    let last_error = persisted.last_error.or(error_overlay);
     let (phase, progress) = if let Some(live) = active_progress {
         (
             v1::UpdatePhase::Staging as i32,
@@ -606,27 +557,7 @@ pub async fn get_update_status(
             }),
         )
     } else if persisted.phase == v1::UpdatePhase::Staging as i32
-        && let Some(bg) = completed_bg
-    {
-        match bg.outcome {
-            Ok(candidate) => {
-                let total = candidate.size_bytes;
-                staged = Some(candidate);
-                last_error = None;
-                (
-                    v1::UpdatePhase::Staged as i32,
-                    Some(v1::UpdateProgress {
-                        downloaded_bytes: total,
-                        total_bytes: total,
-                    }),
-                )
-            }
-            Err(err) => {
-                last_error = Some(err);
-                (v1::UpdatePhase::Failed as i32, None)
-            }
-        }
-    } else if persisted.phase == v1::UpdatePhase::Staging as i32
+        && !is_live
         && let Some(avail) = persisted.available.as_ref()
     {
         // Restart reconciliation: inspect staged metadata or resumable partial progress on disk.

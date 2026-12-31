@@ -53,6 +53,16 @@ impl UpdateOutcome {
         }
     }
 
+    /// A background download that failed; every attempt has its own id, also for the same candidate.
+    pub(crate) fn of_failed_download(attempt_id: &str, version: &str, at_ms: i64) -> Self {
+        Self {
+            key: format!("stage:{attempt_id}"),
+            kind: OutcomeKind::Failed,
+            version: version.to_owned(),
+            at_ms,
+        }
+    }
+
     /// Saves this as the last outcome; call it in the SQL transaction that writes the state it ends.
     pub fn save(&self, sql: &Connection) -> Result<(), DaemonError> {
         storage::set_meta(sql, OUTCOME_META_KEY, &serde_json::to_string(self)?)

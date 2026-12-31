@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use akort_proto::v1;
@@ -21,7 +22,7 @@ use crate::updater::manifest::{
     current_target, parse_verifying_key, validate_safe_version, validate_update_url,
     verify_manifest_with,
 };
-use crate::updater::outcome::{OutcomeKind, UpdateOutcome};
+use crate::updater::outcome::{OutcomeKind, UpdateOutcome, refuse_unsaved};
 
 pub const DESKTOP_HANDOFF_FILE: &str = "desktop-handoff.json";
 pub const DESKTOP_HANDOFF_LOCK_FILE: &str = ".desktop-handoff.lock";
@@ -102,6 +103,10 @@ pub struct UpdaterRuntimeOverrides {
     pub activation_hook: Option<ActivationHook>,
     /// Notified once a concurrent `StageUpdate` has joined the active stage's completion watch.
     pub stage_join_probe: Option<Arc<tokio::sync::Notify>>,
+    /// Holds a background download after its end is saved and before its slot is free.
+    pub stage_ended_gate: Option<Arc<UpdaterGate>>,
+    /// How many more transactions that end a background download are refused.
+    pub failing_stage_ends: Option<Arc<AtomicUsize>>,
 }
 
 /// RAII guard that removes installed [`UpdaterRuntimeOverrides`] for `state_dir` on drop.
@@ -151,19 +156,22 @@ pub async fn wait_for_post_commit(state_dir: &Path) {
     }
 }
 
-/// Waits for any post-commit dispatch and any active staging task for `state_dir` to finish.
+/// Waits until no post-commit dispatch, background download or holder of the download slot is left for `state_dir`.
 pub async fn wait_for_active_stage(state_dir: &Path) {
-    wait_for_post_commit(state_dir).await;
-    let done_rx = {
-        let rt = runtime_for(state_dir);
-        let guard = rt.inner.lock();
-        guard.active_stage.as_ref().map(|s| s.done_rx.clone())
-    };
-    if let Some(mut rx) = done_rx {
-        while !*rx.borrow() {
-            if rx.changed().await.is_err() {
-                break;
-            }
+    loop {
+        wait_for_post_commit(state_dir).await;
+        let waiters: Vec<watch::Receiver<bool>> = {
+            let rt = runtime_for(state_dir);
+            let guard = rt.inner.lock();
+            let live = guard.live_attempts.values().cloned();
+            live.chain(guard.active_stage.as_ref().map(|s| s.done_rx.clone()))
+                .collect()
+        };
+        if waiters.is_empty() {
+            return;
+        }
+        for mut done_rx in waiters {
+            let _ = done_rx.wait_for(|done| *done).await;
         }
     }
 }
@@ -183,7 +191,8 @@ pub fn write_persisted_state(
 ) -> Result<(), Rejection> {
     let encoded = serde_json::to_string(state).map_err(|_| issue(IssueCode::GateBlocked))?;
     storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)
-        .map_err(|_| issue(IssueCode::GateBlocked))
+        .and_then(|()| attempt::drop_ended_attempt(sql, state))
+        .map_err(|error| refuse_unsaved("save the updater state", error))
 }
 
 #[doc(hidden)]
@@ -267,6 +276,7 @@ pub fn record_daemon_activation_outcome(
     state.revision += 1;
     let encoded = serde_json::to_string(&state)?;
     storage::set_meta(sql, UPDATER_STATE_META_KEY, &encoded)?;
+    attempt::drop_ended_attempt(sql, &state)?;
     Ok(true)
 }
 
@@ -472,16 +482,22 @@ pub use saved_state::{check_saved_state, read_committed_state_from_path};
 #[doc(hidden)]
 pub mod test_support;
 
+mod attempt;
 mod commands;
+mod gate;
 mod handoff;
 mod persisted;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
+pub use attempt::{
+    LiveAttempt, StageAttempt, StageEnd, begin_stage_attempt, end_stage_attempt, read_stage_attempt,
+};
 pub use commands::{
     apply_update, cancel_update, check_for_update, set_update_policy, stage_update,
 };
+pub use gate::UpdaterGate;
 #[cfg(any(test, feature = "test-support"))]
 use handoff::DesktopHandoffFailure;
 use handoff::read_consumed_handoff_ids_locked;
@@ -505,9 +521,9 @@ use persisted::{
 };
 pub use runtime::{
     ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind,
-    CompletedBackgroundStage, PendingDispatchGuard, PostCommitArm, PostCommitJob, RuntimeInner,
-    UpdaterRuntime, cancel_active_stage, clear_error_overlay, effective_overrides,
-    publish_desktop_handoff, record_handoff_publish_error, record_runtime_error, runtime_for,
-    stage_policy_for, try_begin_stage, wait_for_shutdown,
+    PendingDispatchGuard, PostCommitArm, PostCommitJob, RuntimeInner, SlotTaken, UpdaterRuntime,
+    cancel_active_stage, clear_error_overlay, effective_overrides, publish_desktop_handoff,
+    record_handoff_publish_error, record_runtime_error, runtime_for, stage_policy_for,
+    try_begin_stage, wait_for_shutdown,
 };
 use runtime::{clear_runtime_stage_state, registry, runtime_for_key, runtime_key};

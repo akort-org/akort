@@ -1,9 +1,9 @@
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL,
-    MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, check_expected_revision,
+    MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, SlotTaken, check_expected_revision,
     current_target_for, current_version_for, effective_overrides, read_current_schema_version,
-    read_persisted_state, recheck_candidate_policy, record_runtime_error, runtime_for,
-    stage_policy_for, try_begin_stage, wait_for_post_commit,
+    read_persisted_state, recheck_candidate_policy, record_runtime_error, stage_policy_for,
+    try_begin_stage, wait_for_post_commit,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
@@ -239,9 +239,12 @@ pub(crate) async fn admit_stage_update(
 
     // If a background auto-stage is already running for this exact candidate, join it rather than duplicating.
     let (stage_guard, progress_tx, mut cancel_rx) =
-        match try_begin_stage(&state_dir, identity.clone(), cancel_epoch) {
+        match try_begin_stage(&state_dir, identity.clone(), cancel_epoch, None) {
             Ok(handles) => handles,
-            Err(Some(mut done_rx)) => {
+            Err(SlotTaken {
+                is_same_download: true,
+                mut done_rx,
+            }) => {
                 if let Some(probe) = overrides.stage_join_probe.as_ref() {
                     probe.notify_one();
                 }
@@ -288,7 +291,7 @@ pub(crate) async fn admit_stage_update(
                         cancel_epoch,
                     });
                 }
-                match try_begin_stage(&state_dir, identity, cancel_epoch) {
+                match try_begin_stage(&state_dir, identity, cancel_epoch, None) {
                     Ok(handles) => handles,
                     Err(_) => {
                         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
@@ -297,7 +300,7 @@ pub(crate) async fn admit_stage_update(
                     }
                 }
             }
-            Err(None) => {
+            Err(_) => {
                 return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
                     IssueCode::GateBlocked,
                 )));
@@ -391,7 +394,7 @@ pub(crate) async fn admit_apply_update(
         return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej));
     }
 
-    // Match persisted `staged`, or an `available` candidate whose background stage already completed.
+    // Match persisted `staged`, or an `available` candidate whose files are in place before its download ends.
     let Some(staged_candidate) = persisted
         .staged
         .as_ref()
@@ -401,16 +404,7 @@ pub(crate) async fn admit_apply_update(
                 .available
                 .as_ref()
                 .filter(|c| c.version == request.version)
-                .filter(|c| {
-                    let rt = runtime_for(&state_dir);
-                    let guard = rt.inner.lock();
-                    let bg_ok = guard.completed_background.as_ref().is_some_and(|bg| {
-                        bg.identity == c.identity()
-                            && bg.cancel_epoch == persisted.cancel_epoch
-                            && bg.outcome.is_ok()
-                    });
-                    bg_ok || persisted.phase == v1::UpdatePhase::Staging as i32
-                })
+                .filter(|_| persisted.phase == v1::UpdatePhase::Staging as i32)
         })
         .cloned()
     else {

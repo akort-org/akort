@@ -208,10 +208,11 @@ pub(super) fn desktop_handoff_path(state_dir: &Path) -> PathBuf {
     state_dir.join(UPDATES_DIR_NAME).join(DESKTOP_HANDOFF_FILE)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[doc(hidden)]
 pub struct CandidateIdentity {
-    pub(super) version: String,
+    #[doc(hidden)]
+    pub version: String,
     source_sha: String,
     min_schema_version: u32,
     target: String,

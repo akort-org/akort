@@ -5,10 +5,11 @@ use akort_proto::v1::IssueCode;
 
 use super::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DESKTOP_HANDOFF_SCHEMA_VERSION, DesktopHandoffRecord,
-    PendingDaemonActivation, PersistedProgress, PostCommitJob, auto_check_allowed,
-    check_expected_revision, clear_error_overlay, clear_runtime_stage_state, is_auto_check_request,
-    pending_update_receipt, read_persisted_state, refuse_if_daemon_activation_in_progress,
-    runtime_for, settle_dropped_desktop_receipt, update_in_flight, update_ref,
+    PendingDaemonActivation, PersistedCandidate, PersistedProgress, PostCommitJob,
+    attempt::arm_stage_attempt, auto_check_allowed, check_expected_revision, clear_error_overlay,
+    clear_runtime_stage_state, is_auto_check_request, pending_update_receipt, read_persisted_state,
+    refuse_if_daemon_activation_in_progress, runtime_for, settle_dropped_desktop_receipt,
+    update_in_flight, update_ref,
 };
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::storage::{Accepted, Decision, Tx};
@@ -69,64 +70,38 @@ pub fn check_for_update(
             post_commit,
         } => {
             let version = candidate.version.clone();
-            let identity = candidate.identity();
-            let cancel_epoch = state.cancel_epoch;
-
-            // Preserve matching in-flight or already-completed background staging across repeated checks.
-            let (same_stage_active, same_bg_completed) = {
-                let rt = runtime_for(&state_dir);
-                let guard = rt.inner.lock();
-                let active = guard
-                    .active_stage
-                    .as_ref()
-                    .is_some_and(|s| s.identity == identity && s.cancel_epoch == cancel_epoch);
-                let completed = guard.completed_background.as_ref().is_some_and(|bg| {
-                    bg.identity == identity && bg.cancel_epoch == cancel_epoch && bg.outcome.is_ok()
-                });
-                (active, completed)
-            };
+            let is_staged = already_staged
+                || state.phase == v1::UpdatePhase::Staged as i32
+                    && state.staged.as_ref().map(PersistedCandidate::identity)
+                        == Some(candidate.identity());
 
             state.available = Some(candidate.clone());
             state.last_error = None;
             state.last_checked_at_ms = Some(tx.now.timestamp_millis());
+            state.revision += 1;
 
-            let should_arm_background = if already_staged || same_bg_completed {
+            if is_staged {
                 state.phase = v1::UpdatePhase::Staged as i32;
                 state.staged = Some(candidate.clone());
                 state.progress = Some(PersistedProgress {
                     downloaded_bytes: candidate.size_bytes,
                     total_bytes: candidate.size_bytes,
                 });
-                false
-            } else if same_stage_active {
-                state.phase = v1::UpdatePhase::Staging as i32;
-                false
+                store_update_state(tx, &state)?;
             } else if state.policy.auto_stage {
-                state.phase = v1::UpdatePhase::Staging as i32;
-                state.progress = Some(PersistedProgress {
-                    downloaded_bytes: 0,
-                    total_bytes: candidate.size_bytes,
+                let (attempt, live) = arm_stage_attempt(tx, &state_dir, &mut state, &candidate)?;
+                post_commit.arm(PostCommitJob::StartBackgroundStage {
+                    attempt,
+                    live,
+                    verified,
+                    overrides,
                 });
-                true
             } else {
                 state.phase = v1::UpdatePhase::Available as i32;
                 state.progress = None;
-                false
-            };
-
-            state.revision += 1;
-            store_update_state(tx, &state)?;
-            clear_error_overlay(&state_dir);
-
-            if should_arm_background {
-                post_commit.arm(PostCommitJob::StartBackgroundStage {
-                    committed_rev: state.revision,
-                    cancel_epoch,
-                    verified,
-                    candidate,
-                    overrides,
-                });
+                store_update_state(tx, &state)?;
             }
+            clear_error_overlay(&state_dir);
 
             Ok(Accepted::completed(
                 state.revision,
