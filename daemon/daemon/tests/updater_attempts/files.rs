@@ -168,6 +168,7 @@ async fn an_install_is_refused_when_its_verified_files_are_not_in_place_any_more
         host.server.publish(&b, Serve::Full);
         host.check("a").await;
         host.settled().await;
+        let staged_a = host.state().await.staged;
         let gate = hold_verified(&mut host);
         let install = host.spawn_apply(VERSION);
         within("the install's admission", gate.arrived(1)).await;
@@ -177,6 +178,10 @@ async fn an_install_is_refused_when_its_verified_files_are_not_in_place_any_more
             host.cleaned_up().await;
             host.check("b").await;
             host.settled().await;
+            // The state still names `a`, so only the files themselves can tell.
+            let mut state = host.state().await;
+            state.staged = staged_a;
+            seed(&host.daemon, state).await;
         } else {
             std::fs::remove_dir_all(host.version_dir(VERSION)).expect("remove the files");
         }
@@ -184,14 +189,12 @@ async fn an_install_is_refused_when_its_verified_files_are_not_in_place_any_more
         gate.open();
         let issue = refused(install).await;
         if is_replaced {
-            assert_eq!(issue.code, Some(IssueCode::NotFound as i32));
             host.assert_files_of(&b).await;
-        } else {
-            assert_eq!(issue.code, Some(IssueCode::GateBlocked as i32));
-            let reason = issue.provider.expect("a reason").reason_code;
-            assert!(reason.contains("files"), "{reason}");
-            assert_eq!(host.status().await.last_error, Some(reason));
         }
+        assert_eq!(issue.code, Some(IssueCode::GateBlocked as i32));
+        let reason = issue.provider.expect("a reason").reason_code;
+        assert!(reason.contains("files"), "{reason}");
+        assert_eq!(host.status().await.last_error, Some(reason));
         assert_eq!(host.state().await.revision, before.revision);
         assert!(host.state().await.pending_desktop_handoff.is_none());
     }
@@ -207,6 +210,7 @@ async fn a_manual_download_is_refused_when_its_files_are_not_in_place_any_more()
         host.server.publish(&b, Serve::Full);
         host.set_auto_stage(false).await;
         host.check("a").await;
+        let available_a = host.state().await.available;
         let gate = hold_verified(&mut host);
         let manual = host.spawn_stage(VERSION);
         within("the end of the download", gate.arrived(1)).await;
@@ -214,18 +218,21 @@ async fn a_manual_download_is_refused_when_its_files_are_not_in_place_any_more()
         if is_replaced {
             host.check("b").await;
             host.stage(VERSION).await;
+            let mut state = host.state().await;
+            state.available = available_a;
+            seed(&host.daemon, state).await;
         } else {
             std::fs::remove_dir_all(host.version_dir(VERSION)).expect("remove the files");
         }
         let before = host.state().await;
         gate.open();
-        let code = refused(manual).await.code;
+        let issue = refused(manual).await;
         if is_replaced {
-            assert_eq!(code, Some(IssueCode::NotFound as i32));
             host.assert_files_of(&b).await;
-        } else {
-            assert_eq!(code, Some(IssueCode::GateBlocked as i32));
         }
+        assert_eq!(issue.code, Some(IssueCode::GateBlocked as i32));
+        let reason = issue.provider.expect("a reason").reason_code;
+        assert!(reason.contains("files"), "{reason}");
         assert_eq!(host.state().await.revision, before.revision);
     }
 }
@@ -290,4 +297,85 @@ async fn only_the_same_artifact_resumes_the_half_of_a_failed_download() {
         host.assert_files_of(next).await;
         assert_eq!(host.rows(), [failed(VERSION)], "no second failure");
     }
+}
+
+#[tokio::test]
+async fn complete_files_count_for_nobody_while_another_candidate_has_the_slot() {
+    let a = Release::new("a", VERSION);
+    let [b, _] = others(&a);
+    let mut host = Host::open("files-slot").await;
+    host.server.publish(&a, Serve::Full);
+    host.server.publish(&b, Serve::Full);
+    host.set_auto_stage(false).await;
+    host.check("a").await;
+    host.stage(VERSION).await;
+    let staged_a = host.state().await.staged;
+    host.check("b").await;
+    let gate = UpdaterGate::closed();
+    host.set_overrides(UpdaterRuntimeOverrides {
+        download_begun_gate: Some(Arc::clone(&gate)),
+        ..Default::default()
+    });
+    let manual = host.spawn_stage(VERSION);
+    within("the begin of the download", gate.arrived(1)).await;
+    release_others(&mut host);
+    let mut state = host.state().await;
+    state.staged = staged_a;
+    seed(&host.daemon, state).await;
+    host.assert_files_of(&a).await;
+
+    let issue = refused(host.spawn_apply(VERSION)).await;
+    let reason = issue.provider.expect("a reason").reason_code;
+    assert!(reason.contains("files"), "{reason}");
+    host.set_auto_stage(true).await;
+    host.check("a").await;
+    assert_eq!(host.phase().await, UpdatePhase::Staging);
+
+    gate.open();
+    assert_eq!(refused(manual).await.code, Some(IssueCode::NotFound as i32));
+    host.settled().await;
+    assert_eq!(host.phase().await, UpdatePhase::Staged);
+    assert_eq!(host.server.downloads("a"), 2);
+    host.assert_files_of(&a).await;
+}
+
+#[tokio::test]
+async fn a_repair_that_does_not_finish_leaves_no_staged_update_behind() {
+    let a = Release::new("a", VERSION);
+    for restarts in [true, false] {
+        let mut host = Host::open("files-repair").await;
+        host.server.publish(&a, Serve::Full);
+        host.set_auto_stage(false).await;
+        host.check("a").await;
+        host.stage(VERSION).await;
+        let artifact = host.version_dir(VERSION).join("artifact.bin");
+        std::fs::write(&artifact, vec![0; a.payload.len()]).expect("damage the file");
+        let (hang_up, held) = watch::channel(false);
+        host.server.publish(&a, Serve::HalfThenHangUp(held));
+        let repair = host.spawn_stage(VERSION);
+        host.server.downloads_reach("a", 2).await;
+        if restarts {
+            host.restart();
+        }
+        hang_up.send_replace(true);
+        let _ = within("the repair", repair).await.expect("no panic");
+        let state = host.state().await;
+        assert_eq!(phase_of(&state), UpdatePhase::Available, "{restarts}");
+        assert!(state.staged.is_none() && state.available.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_start_forgets_a_staged_update_whose_files_are_gone() {
+    let mut host = Host::open("files-boot").await;
+    host.server
+        .publish(&Release::new("a", VERSION), Serve::Full);
+    host.check("a").await;
+    host.settled().await;
+    std::fs::remove_dir_all(host.version_dir(VERSION)).expect("remove the files");
+    host.restart();
+    let state = host.state().await;
+    assert_eq!(phase_of(&state), UpdatePhase::Available);
+    assert!(state.staged.is_none() && state.available.is_some());
+    assert_eq!(host.rows(), []);
 }

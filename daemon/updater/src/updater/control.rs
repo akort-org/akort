@@ -40,7 +40,11 @@ pub const MAX_DRAIN_GRACE_SECS: u32 = 3600;
 
 const UPDATER_STATE_META_KEY: &str = "updater.state.v1";
 const UPDATE_REF_KIND: &str = "update";
-const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long anybody waits for a cancelled download to stop.
+#[doc(hidden)]
+pub const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the daemon waits for a desktop to release the handoff lock.
+const HANDOFF_LOCK_LIMIT: Duration = Duration::from_secs(5);
 
 /// Verified handoff record written post-commit on desktop-only `ApplyUpdate` and exclusively
 /// claimed by the desktop supervisor with zero daemon disruption.
@@ -103,11 +107,17 @@ pub struct UpdaterRuntimeOverrides {
     pub activation_hook: Option<ActivationHook>,
     /// Notified once a concurrent `StageUpdate` has joined the active stage's completion watch.
     pub stage_join_probe: Option<Arc<tokio::sync::Notify>>,
+    /// Holds a manual download that has the slot, before its begin transaction.
+    pub slot_taken_gate: Option<Arc<UpdaterGate>>,
+    /// Holds a manual download after its begin transaction, before it touches a file.
+    pub download_begun_gate: Option<Arc<UpdaterGate>>,
+    /// Runs while a status is read, between the saved state and the runtime.
+    pub status_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Holds a background download after its end is saved and before its slot is free.
     pub stage_ended_gate: Option<Arc<UpdaterGate>>,
     /// Holds a check, a manual download or an Install after it verified its files and before its transaction.
     pub files_verified_gate: Option<Arc<UpdaterGate>>,
-    /// Holds the cleanup of a committed cancel before it signals a download.
+    /// Holds the cleanup of a cancel before it looks whether that cancel was committed.
     pub cancel_cleanup_gate: Option<Arc<UpdaterGate>>,
     /// How many more transactions that end a background download are refused.
     pub failing_stage_ends: Option<Arc<AtomicUsize>>,
@@ -138,24 +148,33 @@ pub fn install_runtime_overrides(
     UpdaterOverrideGuard { key }
 }
 
-/// Waits for all committed post-commit dispatches (handoff publish, cancel cleanup, background arm)
-/// for `state_dir` to finish.
+/// Waits for everything that follows a commit in `state_dir`, the cleanup of a cancel included.
 pub async fn wait_for_post_commit(state_dir: &Path) {
+    wait_for_dispatches(state_dir, DispatchStage::Done).await;
+}
+
+/// Waits only for the post-commit work that a command must see done; each has a limit of its own.
+#[doc(hidden)]
+pub async fn wait_for_prior_commands(state_dir: &Path) {
+    wait_for_dispatches(state_dir, DispatchStage::HoldsUpNobody).await;
+}
+
+async fn wait_for_dispatches(state_dir: &Path, stage: DispatchStage) {
     loop {
-        let waiters: Vec<watch::Receiver<bool>> = {
+        let waiters: Vec<watch::Receiver<DispatchStage>> = {
             let rt = runtime_for(state_dir);
             let guard = rt.inner.lock();
-            guard.pending_dispatches.values().cloned().collect()
+            let dispatches = guard.pending_dispatches.values();
+            dispatches
+                .filter(|dispatch| *dispatch.borrow() < stage)
+                .cloned()
+                .collect()
         };
         if waiters.is_empty() {
             return;
         }
-        for mut rx in waiters {
-            while !*rx.borrow() {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            }
+        for mut dispatch in waiters {
+            let _ = dispatch.wait_for(|reached| *reached >= stage).await;
         }
     }
 }
@@ -308,26 +327,9 @@ pub fn should_run_auto_check(
     Ok(due && auto_check_allowed(state_dir, sql, &state)?)
 }
 
-/// Whether an Install or a download with a task owns `phase`; `Staging` without an attempt counts until the next start.
-fn update_in_flight(
-    state_dir: &Path,
-    sql: &Connection,
-    state: &PersistedUpdateState,
-) -> Result<bool, DaemonError> {
-    if is_install_pending(state) {
-        return Ok(true);
-    }
-    if state.phase != v1::UpdatePhase::Staging as i32 {
-        return Ok(false);
-    }
-    let attempt = read_stage_attempt(sql)?;
-    let rt = runtime_for(state_dir);
-    let inner = rt.inner.lock();
-    Ok(attempt.is_none_or(|attempt| inner.is_live(&attempt)))
-}
-
 /// Whether an Install owns the state and its files, from its commit until its outcome is saved.
-fn is_install_pending(state: &PersistedUpdateState) -> bool {
+#[doc(hidden)]
+pub fn is_install_pending(state: &PersistedUpdateState) -> bool {
     let phases = [v1::UpdatePhase::Applying, v1::UpdatePhase::Draining];
     phases.iter().any(|phase| *phase as i32 == state.phase)
         || state.pending_desktop_handoff.is_some()
@@ -339,7 +341,8 @@ fn auto_check_allowed(
     sql: &Connection,
     state: &PersistedUpdateState,
 ) -> Result<bool, DaemonError> {
-    Ok(state.policy.auto_check && !update_in_flight(state_dir, sql, state)?)
+    let owners = Owners::read(sql, state_dir, state)?;
+    Ok(state.policy.auto_check && may_touch(&Party::Check, &Subject::State(&owners)).is_ok())
 }
 
 /// Marks one in-flight auto-check request so its commit re-checks the policy; unmarked on drop.
@@ -507,6 +510,8 @@ mod attempt;
 mod commands;
 mod gate;
 mod handoff;
+mod manual;
+mod ownership;
 mod persisted;
 mod runtime;
 mod staged_files;
@@ -522,7 +527,8 @@ pub use commands::{
 pub use gate::UpdaterGate;
 #[cfg(any(test, feature = "test-support"))]
 use handoff::DesktopHandoffFailure;
-use handoff::read_consumed_handoff_ids_locked;
+#[doc(hidden)]
+pub use handoff::acquire_desktop_handoff_lock_for_daemon;
 pub use handoff::{
     DesktopHandoffClaim, ReconciledHandoff, acquire_desktop_handoff_lock, claim_desktop_handoff,
     claim_desktop_handoff_with, complete_desktop_handoff_if_installed, handoff_artifacts_present,
@@ -532,6 +538,9 @@ pub use handoff::{
 };
 #[cfg(test)]
 use handoff::{HandoffClaim, parse_expected_handoff, sweep_handoff_claims_locked};
+use handoff::{acquire_desktop_handoff_lock_within, read_consumed_handoff_ids_locked};
+pub use manual::ManualDownload;
+use ownership::{Owners, Party, Subject, may_touch};
 pub use persisted::{
     ActivationClaim, CandidateIdentity, PendingUpdateReceipt, PersistedCandidate, PersistedPolicy,
     PersistedProgress, PersistedUpdateState, activation_still_current,
@@ -543,13 +552,12 @@ use persisted::{
 };
 pub use runtime::{
     ActiveStageGuard, ActiveStageHandle, AdmittedUpdateOp, AdmittedUpdateOpKind, CancelledDownload,
-    PendingDispatchGuard, PostCommitArm, PostCommitJob, RuntimeInner, SlotTaken, UpdaterRuntime,
-    cancel_active_stage, clear_error_overlay, effective_overrides, publish_desktop_handoff,
-    record_handoff_publish_error, record_runtime_error, runtime_for, stage_policy_for,
-    try_begin_stage, wait_for_shutdown,
+    CommitProof, DispatchStage, DownloadBy, PendingDispatchGuard, PostCommitArm, PostCommitJob,
+    RuntimeInner, SlotTaken, UpdaterRuntime, cancel_active_stage, clear_error_overlay,
+    effective_overrides, publish_desktop_handoff, record_handoff_publish_error,
+    record_runtime_error, runtime_for, stage_policy_for, try_begin_stage, wait_for_shutdown,
 };
-use runtime::{clear_runtime_stage_state, registry, runtime_for_key, runtime_key};
+use runtime::{registry, runtime_for_key, runtime_key};
 pub use staged_files::{
-    begin_manual_stage, is_still_wanted, remove_unreferenced_versions, settle_stage_at_boot,
-    staged_files_are,
+    begin_manual_stage, remove_unreferenced_versions, settle_stage_at_boot, staged_files_are,
 };

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use akort_daemon_updater::updater::control::{
-    LiveAttempt, PendingDispatchGuard, StageAttempt, StageEnd, UpdaterGate,
+    DownloadBy, LiveAttempt, PendingDispatchGuard, StageAttempt, StageEnd, UpdaterGate,
     UpdaterRuntimeOverrides, begin_stage_attempt, end_stage_attempt, stage_policy_for,
     try_begin_stage, wait_for_shutdown,
 };
@@ -29,7 +29,7 @@ pub(super) struct BackgroundStage {
     pub(super) shutdown_rx: watch::Receiver<bool>,
     pub(super) attempt: StageAttempt,
     pub(super) verified: Box<VerifiedManifest>,
-    pub(super) overrides: UpdaterRuntimeOverrides,
+    pub(super) overrides: Box<UpdaterRuntimeOverrides>,
 }
 
 impl BackgroundStage {
@@ -38,8 +38,8 @@ impl BackgroundStage {
         let mut dispatch = Some(dispatch);
         let (_slot, progress_tx, mut cancel_rx) = loop {
             let identity = self.attempt.candidate.clone();
-            let (epoch, id) = (self.attempt.cancel_epoch, &self.attempt.attempt_id);
-            match try_begin_stage(&self.state_dir, identity, epoch, Some(id)) {
+            let by = DownloadBy::Attempt(self.attempt.attempt_id.clone());
+            match try_begin_stage(&self.state_dir, identity, by) {
                 Ok(lease) => break lease,
                 Err(mut taken) => {
                     // No other command may wait for a wait.
@@ -54,8 +54,8 @@ impl BackgroundStage {
         drop(dispatch);
 
         // Read only now: a cancel saved before is seen here, and one saved later finds this attempt in the slot.
-        let attempt = self.attempt.clone();
-        let begin = move |tx: &mut Tx| begin_stage_attempt(tx, &attempt);
+        let (state_dir, attempt) = (self.state_dir.clone(), self.attempt.clone());
+        let begin = move |tx: &mut Tx| begin_stage_attempt(tx, &state_dir, &attempt);
         if self.save("start a background download", begin).await != Some(true) {
             return;
         }
@@ -79,6 +79,7 @@ impl BackgroundStage {
             Err(_) if *cancel_rx.borrow() => StageEnd::GivenUp,
             Err(error) => StageEnd::Failed(error.to_string()),
         };
+        let state_dir = self.state_dir.clone();
         let (attempt, failing) = (
             self.attempt.clone(),
             self.overrides.failing_stage_ends.clone(),
@@ -92,7 +93,7 @@ impl BackgroundStage {
             {
                 return Err(issue(IssueCode::GateBlocked));
             }
-            end_stage_attempt(tx, &attempt, end.clone())
+            end_stage_attempt(tx, &state_dir, &attempt, end.clone())
         };
         if self.save("end a background download", save).await == Some(false) {
             let attempt_id = &self.attempt.attempt_id;

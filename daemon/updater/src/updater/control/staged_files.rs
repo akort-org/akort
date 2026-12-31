@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
+use super::ownership::{Download, Owners, Party, Refusal, Subject, may_touch};
+use super::runtime::mark_begun;
 use super::{
-    CandidateIdentity, PersistedCandidate, PersistedProgress, PersistedUpdateState, StageAttempt,
-    is_install_pending, read_persisted_state, read_stage_attempt, record_runtime_error,
-    runtime_for,
+    CancelledDownload, CandidateIdentity, ManualDownload, PersistedCandidate, PersistedProgress,
+    PersistedUpdateState, check_expected_revision, is_install_pending, read_persisted_state,
+    record_runtime_error, runtime_for,
 };
 use crate::error::{DaemonError, Rejection, issue, not_found};
 use crate::storage::Tx;
@@ -51,8 +53,8 @@ pub fn staged_files_are(state_dir: &Path, identity: &CandidateIdentity) -> bool 
         let rt = runtime_for(state_dir);
         let guard = rt.inner.lock();
         guard.active_stage.as_ref().is_some_and(|holder| {
-            holder.identity != *identity
-                && is_same_folder(&holder.identity.version, &identity.version)
+            let download = Download::of_holder(holder.id, &holder.by, &holder.identity);
+            may_touch(&Party::Reader(identity), &Subject::Download(download)).is_err()
         })
     };
     if is_being_replaced {
@@ -87,17 +89,21 @@ pub(super) fn files_changed(state_dir: &Path, revision: u64) -> Rejection {
     refuse_visibly(state_dir, revision, REASON)
 }
 
-/// Refuses a manual download while an Install is pending, whose files, phase and candidate it must leave alone.
-pub(super) fn refuse_during_install(
+/// Refuses a manual download that may not touch the state or its files any more; an Install is a reason the user sees.
+pub(super) fn permit_manual(
     state_dir: &Path,
-    state: &PersistedUpdateState,
+    owners: &Owners<'_>,
+    revision: u64,
+    download: &ManualDownload,
+    identity: &CandidateIdentity,
 ) -> Result<(), Rejection> {
-    const REASON: &str =
+    const INSTALL: &str =
         "another update is being installed; try this download again once that has finished";
-    if is_install_pending(state) {
-        return Err(refuse_visibly(state_dir, state.revision, REASON));
+    match may_touch(&Party::Manual(download, identity), &Subject::State(owners)) {
+        Ok(()) => Ok(()),
+        Err(Refusal::Install) => Err(refuse_visibly(state_dir, revision, INSTALL)),
+        Err(Refusal::NotOwner) => Err(not_found()),
     }
-    Ok(())
 }
 
 /// Gives the reason to whoever sent the command, and to every reader of the status until the state changes.
@@ -130,16 +136,27 @@ pub(super) fn settle_interrupted_stage(state_dir: &Path, state: &mut PersistedUp
 
 /// How much of an interrupted download the next one can resume.
 fn resumable_bytes(state_dir: &Path, candidate: &PersistedCandidate) -> Option<u64> {
-    let dir = version_dir(state_dir, &candidate.version).ok()?;
-    if !is_part_of(&dir, &candidate.sha256) {
-        return None;
-    }
-    let part = std::fs::symlink_metadata(dir.join(PARTIAL_FILE_NAME)).ok()?;
+    let part = version_dir(state_dir, &candidate.version).and_then(|dir| {
+        if !is_part_of(&dir, &candidate.sha256) {
+            return Ok(None);
+        }
+        Ok(Some(std::fs::symlink_metadata(
+            dir.join(PARTIAL_FILE_NAME),
+        )?))
+    });
+    let part = match part {
+        Ok(part) => part?,
+        Err(DaemonError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(version = %candidate.version, %error, "an interrupted download is unreadable; it counts as not begun");
+            return None;
+        }
+    };
     let len = part.len();
     (part.file_type().is_file() && len > 0 && len <= candidate.size_bytes).then_some(len)
 }
 
-/// Settles any saved `Staging` when a daemon opens, for no download can be running then.
+/// Settles any saved `Staging` and any `staged` without its files when a daemon opens; no download can be running then.
 #[doc(hidden)]
 pub fn settle_stage_at_boot(tx: &mut Tx, state_dir: &Path) -> Result<(), Rejection> {
     let mut state = match read_persisted_state(tx.sql) {
@@ -154,41 +171,40 @@ pub fn settle_stage_at_boot(tx: &mut Tx, state_dir: &Path) -> Result<(), Rejecti
         }
         Err(error) => return Err(refuse_unsaved("read the updater state at boot", error)),
     };
-    if state.phase != v1::UpdatePhase::Staging as i32 {
+    let is_interrupted = state.phase == v1::UpdatePhase::Staging as i32;
+    if is_interrupted {
+        settle_interrupted_stage(state_dir, &mut state);
+    }
+    // An interrupted repair has removed the files of the very candidate that is saved as staged.
+    let staged = state.staged.as_ref().map(PersistedCandidate::identity);
+    let lost = staged.filter(|staged| !staged_files_are(state_dir, staged));
+    let is_lost = !is_install_pending(&state)
+        && lost.is_some_and(|staged| let_go_of_replaced(&mut state, &staged, false));
+    if is_lost {
+        tracing::warn!("the files of a staged update are gone; it has to be downloaded again");
+    }
+    if !is_interrupted && !is_lost {
         return Ok(());
     }
-    settle_interrupted_stage(state_dir, &mut state);
     state.revision += 1;
     store_update_state(tx, &state)
 }
 
-/// Whether a download of `candidate` that began in `cancel_epoch` is still wanted.
-#[doc(hidden)]
-pub fn is_still_wanted(
-    state: &PersistedUpdateState,
-    identity: &CandidateIdentity,
-    cancel_epoch: u64,
-) -> bool {
-    let saved = [&state.available, &state.staged];
-    state.cancel_epoch == cancel_epoch
-        && saved
-            .into_iter()
-            .flatten()
-            .any(|candidate| candidate.identity() == *identity)
-}
-
 /// Forgets a saved `staged` whose files a download of `identity` replaces; true when there was one.
+/// With `is_intact` the files of `identity` itself are complete and stay.
 pub(super) fn let_go_of_replaced(
     state: &mut PersistedUpdateState,
     identity: &CandidateIdentity,
+    is_intact: bool,
 ) -> bool {
-    let is_replaced = state.staged.as_ref().is_some_and(|staged| {
-        staged.identity() != *identity && is_same_folder(&staged.version, &identity.version)
+    let replaced = state.staged.take_if(|staged| {
+        is_same_folder(&staged.version, &identity.version)
+            && !(is_intact && staged.identity() == *identity)
     });
-    if !is_replaced {
+    let Some(replaced) = replaced else {
         return false;
-    }
-    state.staged = None;
+    };
+    state.available.get_or_insert(replaced);
     if state.phase == v1::UpdatePhase::Staged as i32 {
         state.phase = v1::UpdatePhase::Available as i32;
         state.progress = None;
@@ -196,51 +212,46 @@ pub(super) fn let_go_of_replaced(
     true
 }
 
-/// Lets a manual download that has the slot touch its files, unless an Install is pending; returns the revision it leaves.
+/// Lets a manual download that has the slot touch its files; returns the revision it leaves, and whether this wrote it.
+/// With `is_intact` it found its files complete and will not write.
 #[doc(hidden)]
 pub fn begin_manual_stage(
     tx: &mut Tx,
     state_dir: &Path,
+    meta: Option<&v1::CommandMeta>,
+    download: &ManualDownload,
     candidate: &PersistedCandidate,
-    cancel_epoch: u64,
-) -> Result<u64, Rejection> {
+    is_intact: bool,
+) -> Result<(u64, bool), Rejection> {
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
-    refuse_during_install(state_dir, &state)?;
     let identity = candidate.identity();
-    if !is_still_wanted(&state, &identity, cancel_epoch) {
-        return Err(not_found());
+    let owners = Owners::read(tx.sql, state_dir, &state)
+        .map_err(|error| refuse_unsaved("read who owns the update", error))?;
+    permit_manual(state_dir, &owners, state.revision, download, &identity)?;
+    check_expected_revision(meta, state.revision)?;
+    mark_begun(state_dir, &identity);
+    if !let_go_of_replaced(&mut state, &identity, is_intact) {
+        return Ok((state.revision, false));
     }
-    if let_go_of_replaced(&mut state, &identity) {
-        state.revision += 1;
-        store_update_state(tx, &state)?;
-    }
-    Ok(state.revision)
+    state.revision += 1;
+    store_update_state(tx, &state)?;
+    Ok((state.revision, true))
 }
 
-fn refers_to(state: &PersistedUpdateState, attempt: Option<&StageAttempt>, version: &str) -> bool {
-    let candidates = [&state.available, &state.staged].into_iter().flatten();
-    let handoff = state.pending_desktop_handoff.as_ref();
-    let activation = state.pending_daemon_activation.as_ref();
-    candidates
-        .map(|candidate| &candidate.version)
-        .chain(attempt.map(|attempt| &attempt.candidate.version))
-        .chain(handoff.map(|handoff| &handoff.version))
-        .chain(activation.map(|activation| &activation.version))
-        .any(|saved| is_same_folder(saved, version))
-}
-
-/// Deletes the files of `versions` that nothing saved refers to; no reference can appear within this transaction.
+/// Deletes the files of `versions` that nothing saved refers to; no owner can appear within this transaction.
 #[doc(hidden)]
 pub fn remove_unreferenced_versions(
     tx: &mut Tx,
     state_dir: &Path,
+    cancelled: &CancelledDownload,
     versions: &[String],
 ) -> Result<(), Rejection> {
     let state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
-    let attempt = read_stage_attempt(tx.sql)
-        .map_err(|error| refuse_unsaved("read the download attempt", error))?;
+    let owners = Owners::read(tx.sql, state_dir, &state)
+        .map_err(|error| refuse_unsaved("read who owns the update", error))?;
+    let cleanup = Party::Cleanup(cancelled);
     for version in versions {
-        if refers_to(&state, attempt.as_ref(), version) {
+        if may_touch(&cleanup, &Subject::Folder(version, &owners)).is_err() {
             continue;
         }
         if let Err(error) = remove_staged_version(state_dir, version) {

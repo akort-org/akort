@@ -250,10 +250,12 @@ async fn answer(mut stream: TcpStream, published: Arc<Mutex<Published>>) -> std:
     let (first, second) = bytes.split_at(size / 2);
     stream.write_all(first).await?;
     stream.flush().await?;
-    if let Serve::HalfUntil(mut open) | Serve::HalfThenHangUp(mut open) = serve.clone()
-        && (open.wait_for(|open| *open).await.is_err() || matches!(serve, Serve::HalfThenHangUp(_)))
-    {
-        return Ok(());
+    if let Serve::HalfUntil(mut open) | Serve::HalfThenHangUp(mut open) = serve.clone() {
+        // Longer than any wait of a test; a test that gave up leaves nobody behind.
+        let opened = tokio::time::timeout(3 * LIMIT, open.wait_for(|open| *open)).await;
+        if !matches!(opened, Ok(Ok(_))) || matches!(serve, Serve::HalfThenHangUp(_)) {
+            return Ok(());
+        }
     }
     stream.write_all(second).await?;
     stream.shutdown().await
@@ -459,6 +461,23 @@ impl Host {
     pub fn spawn_stage(&self, version: &str) -> Submitted {
         let (daemon, request) = (Arc::clone(&self.daemon), self.stage_request(version));
         tokio::spawn(async move { daemon.submit(&Actor::owner(), request).await })
+    }
+
+    /// Like [`Self::spawn_stage`], for a state the caller has seen.
+    pub fn spawn_stage_at(&self, version: &str, revision: u64) -> Submitted {
+        let mut request = self.stage_request(version);
+        request.meta.as_mut().expect("meta").expected_revision = revision;
+        let daemon = Arc::clone(&self.daemon);
+        tokio::spawn(async move { daemon.submit(&Actor::owner(), request).await })
+    }
+
+    /// Runs `batch` in a transaction of its own.
+    pub async fn sql(&self, batch: &'static str) {
+        let run = self.daemon.host(move |tx| {
+            tx.sql.execute_batch(batch).expect("sql");
+            Ok(())
+        });
+        within("sql", run).await.expect("host").expect("accepted");
     }
 
     pub fn spawn_apply(&self, version: &str) -> Submitted {

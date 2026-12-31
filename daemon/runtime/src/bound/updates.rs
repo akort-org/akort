@@ -1,10 +1,14 @@
+use std::path::Path;
+use std::sync::Arc;
+
 use akort_daemon_updater::updater::control::{
-    AdmittedUpdateOp, AdmittedUpdateOpKind, DEFAULT_BETA_MANIFEST_URL, DEFAULT_STABLE_MANIFEST_URL,
-    MAX_DRAIN_GRACE_SECS, PersistedCandidate, PersistedPolicy, SlotTaken, UpdaterGate,
-    begin_manual_stage, check_expected_revision, current_target_for, current_version_for,
-    effective_overrides, is_still_wanted, read_current_schema_version, read_persisted_state,
-    recheck_candidate_policy, record_runtime_error, stage_policy_for, staged_files_are,
-    try_begin_stage, wait_for_post_commit,
+    AdmittedUpdateOp, AdmittedUpdateOpKind, CANCEL_WAIT_TIMEOUT, DEFAULT_BETA_MANIFEST_URL,
+    DEFAULT_STABLE_MANIFEST_URL, DownloadBy, MAX_DRAIN_GRACE_SECS, ManualDownload,
+    PersistedCandidate, PersistedPolicy, SlotTaken, UpdaterGate, begin_manual_stage,
+    check_expected_revision, current_target_for, current_version_for, effective_overrides,
+    read_current_schema_version, read_persisted_state, recheck_candidate_policy,
+    record_runtime_error, stage_policy_for, staged_files_are, try_begin_stage,
+    wait_for_prior_commands, wait_for_shutdown,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, MAX_MANIFEST_BYTES, ManifestVerifyOptions,
@@ -32,7 +36,7 @@ pub(crate) async fn admit_check_for_update(
     }
 
     let state_dir = daemon.state_dir().to_path_buf();
-    wait_for_post_commit(&state_dir).await;
+    wait_for_prior_commands(&state_dir).await;
 
     let (persisted, schema_version) = match daemon
         .store
@@ -168,7 +172,7 @@ pub(crate) async fn admit_check_for_update(
         state_dir,
         verified: Box::new(verified),
         candidate,
-        overrides,
+        overrides: Box::new(overrides),
         is_corrupt,
         post_commit,
     })
@@ -187,16 +191,20 @@ pub(crate) async fn admit_stage_update(
     }
 
     let state_dir = daemon.state_dir().to_path_buf();
-    wait_for_post_commit(&state_dir).await;
+    wait_for_prior_commands(&state_dir).await;
 
+    // Registered before the read, which waits for a running transaction: no cancel can fall between the two.
+    let download = ManualDownload::register(&state_dir, &request.version);
     let (persisted, schema_version) = match daemon
-        .store
-        .read_sql(|sql| {
-            Ok((
-                read_persisted_state(sql)?,
-                read_current_schema_version(sql)?,
-            ))
-        })
+        .read_snapshot(
+            |_, sql| {
+                Ok((
+                    read_persisted_state(sql)?,
+                    read_current_schema_version(sql)?,
+                ))
+            },
+            |read, _| read,
+        )
         .await
     {
         Ok(pair) => pair,
@@ -235,79 +243,62 @@ pub(crate) async fn admit_stage_update(
     }
 
     let identity = candidate.identity();
-    let cancel_epoch = persisted.cancel_epoch;
 
-    // If a background auto-stage is already running for this exact candidate, join it rather than duplicating.
-    let (stage_guard, progress_tx, mut cancel_rx) =
-        match try_begin_stage(&state_dir, identity.clone(), cancel_epoch, None) {
-            Ok(handles) => handles,
-            Err(SlotTaken {
-                is_same_download: true,
-                mut done_rx,
-            }) => {
-                if let Some(probe) = overrides.stage_join_probe.as_ref() {
-                    probe.notify_one();
-                }
-                while !*done_rx.borrow() {
-                    if done_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-                wait_for_post_commit(&state_dir).await;
-                // Re-check persisted cancel_epoch and candidate before reusing or reacquiring the lease.
-                let refreshed = match daemon.store.read_sql(read_persisted_state).await {
-                    Ok(st) => st,
-                    Err(_) => {
-                        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
-                            IssueCode::GateBlocked,
-                        )));
-                    }
-                };
-                if !is_still_wanted(&refreshed, &identity, cancel_epoch) {
-                    return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
-                }
-                if verify_staged_update(
-                    &state_dir,
-                    &candidate.version,
-                    &candidate.sha256,
-                    candidate.size_bytes,
-                )
-                .await
-                .is_ok()
-                {
-                    UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
-                    return AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
-                        state_dir,
-                        candidate,
-                        cancel_epoch,
-                        admitted_revision: persisted.revision,
-                        begun_revision: refreshed.revision,
-                    });
-                }
-                match try_begin_stage(&state_dir, identity, cancel_epoch, None) {
-                    Ok(handles) => handles,
-                    Err(_) => {
-                        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
-                            IssueCode::GateBlocked,
-                        )));
-                    }
-                }
-            }
-            Err(_) => {
-                return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
-                    IssueCode::GateBlocked,
-                )));
-            }
+    // Joins a running download of this exact candidate rather than duplicating it, and waits for a cancelled one to stop.
+    let (stage_guard, progress_tx, mut cancel_rx) = loop {
+        if download.is_cancelled() {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(not_found()));
+        }
+        let SlotTaken {
+            is_same_download,
+            is_cancelled,
+            mut done_rx,
+        } = match try_begin_stage(&state_dir, identity.clone(), DownloadBy::Manual) {
+            Ok(lease) => break lease,
+            Err(taken) => taken,
         };
+        if is_same_download {
+            if let Some(probe) = overrides.stage_join_probe.as_ref() {
+                probe.notify_one();
+            }
+            let _ = done_rx.wait_for(|done| *done).await;
+            if is_intact(&state_dir, &candidate).await {
+                UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
+                return AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
+                    state_dir,
+                    candidate,
+                    download,
+                    own_revision: None,
+                });
+            }
+            continue;
+        }
+        let stopped = done_rx.wait_for(|done| *done);
+        if !is_cancelled
+            || tokio::time::timeout(CANCEL_WAIT_TIMEOUT, stopped)
+                .await
+                .is_err()
+        {
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    };
+    UpdaterGate::pass(overrides.slot_taken_gate.as_ref()).await;
 
-    // The saved state lets go of files before this download may replace them.
+    // Hashed only once: complete files stay as they are, and all others are let go of before they are replaced.
+    let is_intact = is_intact(&state_dir, &candidate).await;
     let begun = {
         let (state_dir, candidate) = (state_dir.clone(), candidate.clone());
+        let (download, meta) = (Arc::clone(&download), request.meta.clone());
         daemon
-            .host(move |tx| begin_manual_stage(tx, &state_dir, &candidate, cancel_epoch))
+            .host(move |tx| {
+                let meta = meta.as_ref();
+                begin_manual_stage(tx, &state_dir, meta, &download, &candidate, is_intact)
+            })
             .await
     };
-    let begun_revision = match begun {
+    let (begun_revision, is_own) = match begun {
         Ok(Ok(revision)) => revision,
         Ok(Err(rejection)) => {
             return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rejection));
@@ -319,35 +310,58 @@ pub(crate) async fn admit_stage_update(
             )));
         }
     };
+    UpdaterGate::pass(overrides.download_begun_gate.as_ref()).await;
 
-    let verified = candidate.to_verified();
-    let stage_policy = stage_policy_for(&overrides, true);
-    let now_ms = daemon.clock.now().timestamp_millis();
-    let staged = stage_candidate(
-        &state_dir,
-        &verified,
-        &stage_policy,
-        now_ms,
-        Some(&progress_tx),
-        Some(&mut cancel_rx),
-    )
-    .await;
+    if !is_intact {
+        let verified = candidate.to_verified();
+        let stage_policy = stage_policy_for(&overrides, true);
+        let now_ms = daemon.clock.now().timestamp_millis();
+        let mut shutdown_rx = daemon.shutdown_receiver();
+        let staged = tokio::select! {
+            staged = stage_candidate(
+                &state_dir,
+                &verified,
+                &stage_policy,
+                now_ms,
+                Some(&progress_tx),
+                Some(&mut cancel_rx),
+            ) => staged,
+            // The successor may write in this folder as soon as this daemon has released the state directory.
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                    IssueCode::GateBlocked,
+                )));
+            }
+        };
+        if let Err(err) = staged {
+            record_runtime_error(&state_dir, begun_revision, err.to_string());
+            return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
+                IssueCode::GateBlocked,
+            )));
+        }
+    }
     // A waiting attempt may start before the commit below; the transaction looks at the files again.
     drop(stage_guard);
-    if let Err(err) = staged {
-        record_runtime_error(&state_dir, begun_revision, err.to_string());
-        return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(issue(
-            IssueCode::GateBlocked,
-        )));
-    }
     UpdaterGate::pass(overrides.files_verified_gate.as_ref()).await;
     AdmittedUpdateOp(AdmittedUpdateOpKind::StageCompleted {
         state_dir,
         candidate,
-        cancel_epoch,
-        admitted_revision: persisted.revision,
-        begun_revision,
+        download,
+        own_revision: is_own.then_some(begun_revision),
     })
+}
+
+/// Whether the files of exactly this candidate are in place and their hash is right.
+async fn is_intact(state_dir: &Path, candidate: &PersistedCandidate) -> bool {
+    staged_files_are(state_dir, &candidate.identity())
+        && verify_staged_update(
+            state_dir,
+            &candidate.version,
+            &candidate.sha256,
+            candidate.size_bytes,
+        )
+        .await
+        .is_ok()
 }
 
 pub(crate) async fn admit_apply_update(
@@ -383,7 +397,7 @@ pub(crate) async fn admit_apply_update(
     }
 
     let state_dir = daemon.state_dir().to_path_buf();
-    wait_for_post_commit(&state_dir).await;
+    wait_for_prior_commands(&state_dir).await;
 
     let (persisted, schema_version) = match daemon
         .store

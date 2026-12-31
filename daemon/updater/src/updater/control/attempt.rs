@@ -11,7 +11,11 @@ use tokio::sync::watch;
 
 use super::{
     CandidateIdentity, PersistedCandidate, PersistedProgress, PersistedUpdateState, UpdaterRuntime,
-    read_persisted_state, runtime_for, staged_files::let_go_of_replaced,
+    ownership::{Owners, Party, Subject, may_touch},
+    read_persisted_state,
+    runtime::mark_begun,
+    runtime_for,
+    staged_files::let_go_of_replaced,
 };
 use crate::error::{DaemonError, Rejection, issue};
 use crate::storage::{self, Tx};
@@ -76,7 +80,7 @@ pub(super) fn arm_stage_attempt(
     state: &mut PersistedUpdateState,
     candidate: &PersistedCandidate,
 ) -> Result<(StageAttempt, LiveAttempt), Rejection> {
-    let_go_of_replaced(state, &candidate.identity());
+    let_go_of_replaced(state, &candidate.identity(), false);
     state.phase = v1::UpdatePhase::Staging as i32;
     state.progress = Some(PersistedProgress {
         downloaded_bytes: 0,
@@ -99,31 +103,32 @@ pub(super) fn arm_stage_attempt(
 /// The state if `attempt` may still start or end: nothing it was armed for has changed since.
 fn state_of_current(
     tx: &Tx,
+    state_dir: &Path,
     attempt: &StageAttempt,
 ) -> Result<Option<PersistedUpdateState>, Rejection> {
     let state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
-    let saved = read_stage_attempt(tx.sql)
+    let owners = Owners::read(tx.sql, state_dir, &state)
         .map_err(|error| refuse_unsaved("read the download attempt", error))?;
-    let is_current = saved.as_ref() == Some(attempt)
-        && state.phase == v1::UpdatePhase::Staging as i32
-        && state.cancel_epoch == attempt.cancel_epoch
-        && state
-            .available
-            .as_ref()
-            .is_some_and(|available| available.identity() == attempt.candidate);
+    let is_current = may_touch(&Party::Attempt(attempt), &Subject::State(&owners)).is_ok();
+    drop(owners);
     Ok(is_current.then_some(state))
 }
 
 /// Whether the holder of the slot may start `attempt`; if auto-stage is off by now, this ends it as `Available`.
 #[doc(hidden)]
-pub fn begin_stage_attempt(tx: &mut Tx, attempt: &StageAttempt) -> Result<bool, Rejection> {
-    let Some(state) = state_of_current(tx, attempt)? else {
+pub fn begin_stage_attempt(
+    tx: &mut Tx,
+    state_dir: &Path,
+    attempt: &StageAttempt,
+) -> Result<bool, Rejection> {
+    let Some(state) = state_of_current(tx, state_dir, attempt)? else {
         return Ok(false);
     };
     if state.policy.auto_stage {
+        mark_begun(state_dir, &attempt.candidate);
         return Ok(true);
     }
-    end_stage_attempt(tx, attempt, StageEnd::GivenUp)?;
+    end_stage_attempt(tx, state_dir, attempt, StageEnd::GivenUp)?;
     Ok(false)
 }
 
@@ -131,10 +136,11 @@ pub fn begin_stage_attempt(tx: &mut Tx, attempt: &StageAttempt) -> Result<bool, 
 #[doc(hidden)]
 pub fn end_stage_attempt(
     tx: &mut Tx,
+    state_dir: &Path,
     attempt: &StageAttempt,
     end: StageEnd,
 ) -> Result<bool, Rejection> {
-    let Some(mut state) = state_of_current(tx, attempt)? else {
+    let Some(mut state) = state_of_current(tx, state_dir, attempt)? else {
         return Ok(false);
     };
     state.progress = None;

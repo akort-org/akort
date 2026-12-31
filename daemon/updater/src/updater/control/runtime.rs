@@ -7,12 +7,16 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, watch};
 
+use super::manual::ManualEntry;
+use super::ownership::{Download, Party, Subject, may_touch};
 use super::{
-    CANCEL_WAIT_TIMEOUT, CandidateIdentity, DesktopHandoffRecord, LiveAttempt, PersistedCandidate,
-    PersistedPolicy, StageAttempt, UpdaterRuntimeOverrides, acquire_desktop_handoff_lock,
-    desktop_handoff_path, read_committed_state_from_path, read_consumed_handoff_ids_locked,
+    CANCEL_WAIT_TIMEOUT, CandidateIdentity, DesktopHandoffRecord, HANDOFF_LOCK_LIMIT, LiveAttempt,
+    ManualDownload, PersistedCandidate, PersistedPolicy, StageAttempt, UpdaterRuntimeOverrides,
+    acquire_desktop_handoff_lock_within, desktop_handoff_path, read_committed_state_from_path,
+    read_consumed_handoff_ids_locked,
 };
 use crate::error::Rejection;
+use crate::storage::Tx;
 use crate::updater::manifest::{MAX_ARTIFACT_SIZE_BYTES, VerifiedManifest};
 use crate::updater::stage::{
     DEFAULT_CHUNK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StagePolicy, StageProgress,
@@ -22,29 +26,61 @@ use crate::updater::stage::{
 #[doc(hidden)]
 pub struct ActiveStageHandle {
     pub(super) id: u64,
-    /// The background attempt that has the slot; `None` for a manual download.
     #[doc(hidden)]
-    pub attempt_id: Option<String>,
+    pub by: DownloadBy,
     #[doc(hidden)]
     pub identity: CandidateIdentity,
+    /// Set by the transaction of the cancel that ends it, and taken back if that rolls back.
     #[doc(hidden)]
-    pub cancel_epoch: u64,
+    pub is_cancelled: bool,
+    /// Set by its begin transaction, before which it may not touch a file.
+    pub(super) has_begun: bool,
     #[doc(hidden)]
     pub progress_rx: watch::Receiver<StageProgress>,
     cancel_tx: watch::Sender<bool>,
     pub(super) done_rx: watch::Receiver<bool>,
 }
 
+/// Whose download has the slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum DownloadBy {
+    Attempt(String),
+    Manual,
+}
+
+impl DownloadBy {
+    #[doc(hidden)]
+    pub fn attempt_id(&self) -> Option<&str> {
+        match self {
+            Self::Attempt(id) => Some(id),
+            Self::Manual => None,
+        }
+    }
+}
+
+/// How far the work after a commit has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[doc(hidden)]
+pub enum DispatchStage {
+    /// The next command waits for it.
+    HoldsUpCommands,
+    HoldsUpNobody,
+    Done,
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct RuntimeInner {
+    pub(super) next_manual_id: u64,
+    pub(super) manual_downloads: HashMap<u64, ManualEntry>,
     next_stage_id: u64,
     next_dispatch_id: u64,
     #[doc(hidden)]
     pub active_stage: Option<ActiveStageHandle>,
     /// Attempts with a task, by id; a saved attempt that is not here can no longer end by itself.
     pub(super) live_attempts: HashMap<String, watch::Receiver<bool>>,
-    pub(super) pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
+    pub(super) pending_dispatches: HashMap<u64, watch::Receiver<DispatchStage>>,
     pub(super) dispatched_activations: HashSet<String>,
     pub(super) auto_check_requests: HashSet<String>,
     #[doc(hidden)]
@@ -92,7 +128,15 @@ impl Drop for ActiveStageGuard {
 pub struct PendingDispatchGuard {
     runtime: Arc<UpdaterRuntime>,
     id: u64,
-    done_tx: watch::Sender<bool>,
+    stage: watch::Sender<DispatchStage>,
+}
+
+impl PendingDispatchGuard {
+    /// Lets every command go on; call it before waiting for anything that a command must not wait for.
+    #[doc(hidden)]
+    pub fn hold_up_nobody(&self) {
+        self.stage.send_replace(DispatchStage::HoldsUpNobody);
+    }
 }
 
 impl Drop for PendingDispatchGuard {
@@ -101,7 +145,7 @@ impl Drop for PendingDispatchGuard {
             let mut guard = self.runtime.inner.lock();
             guard.pending_dispatches.remove(&self.id);
         }
-        let _ = self.done_tx.send(true);
+        self.stage.send_replace(DispatchStage::Done);
     }
 }
 
@@ -145,26 +189,25 @@ pub fn record_runtime_error(state_dir: &Path, base_revision: u64, message: impl 
     runtime_for(state_dir).inner.lock().last_error_overlay = Some((base_revision, message.into()));
 }
 
+/// Clears the errors that the state saved by `tx` settles, and puts them back if `tx` rolls back.
+/// The publish error of the handoff `pending_handoff_id` stays, so its retry stays visible.
 #[doc(hidden)]
-pub fn clear_error_overlay(state_dir: &Path) {
+pub fn clear_error_overlay(tx: &mut Tx, state_dir: &Path, pending_handoff_id: Option<&str>) {
     let rt = runtime_for(state_dir);
     let mut guard = rt.inner.lock();
-    guard.last_error_overlay = None;
-    guard.handoff_publish_error = None;
-}
-
-/// Keeps the publish error of a handoff that is still pending, so its retry stays visible.
-pub(super) fn clear_runtime_stage_state(state_dir: &Path, pending_handoff_id: Option<&str>) {
-    let rt = runtime_for(state_dir);
-    let mut guard = rt.inner.lock();
-    guard.last_error_overlay = None;
-    if guard
-        .handoff_publish_error
-        .as_ref()
-        .is_none_or(|(_, id, _)| Some(id.as_str()) != pending_handoff_id)
-    {
-        guard.handoff_publish_error = None;
-    }
+    let last_error = guard.last_error_overlay.take();
+    let publish = &mut guard.handoff_publish_error;
+    let publish_error = publish.take_if(|(_, id, _)| Some(id.as_str()) != pending_handoff_id);
+    drop(guard);
+    tx.on_rollback(move || {
+        let mut guard = rt.inner.lock();
+        if guard.last_error_overlay.is_none() {
+            guard.last_error_overlay = last_error;
+        }
+        if guard.handoff_publish_error.is_none() {
+            guard.handoff_publish_error = publish_error;
+        }
+    });
 }
 
 /// Recorded while holding the handoff lock, so a reconciliation that repairs the handoff always clears it.
@@ -187,7 +230,7 @@ pub fn publish_desktop_handoff(
     committed_rev: u64,
     record: &DesktopHandoffRecord,
 ) {
-    let lock = match acquire_desktop_handoff_lock(state_dir) {
+    let lock = match acquire_desktop_handoff_lock_within(state_dir, HANDOFF_LOCK_LIMIT) {
         Ok(lock) => lock,
         Err(err) => {
             record_handoff_publish_error(
@@ -243,6 +286,16 @@ pub fn stage_policy_for(
     }
 }
 
+/// Lets the holder of the slot touch its files; only its begin transaction calls it.
+pub(super) fn mark_begun(state_dir: &Path, identity: &CandidateIdentity) {
+    let rt = runtime_for(state_dir);
+    let mut guard = rt.inner.lock();
+    let holder = guard.active_stage.as_mut();
+    if let Some(holder) = holder.filter(|holder| holder.identity == *identity) {
+        holder.has_begun = true;
+    }
+}
+
 type StageLease = (
     ActiveStageGuard,
     watch::Sender<StageProgress>,
@@ -254,24 +307,26 @@ type StageLease = (
 pub struct SlotTaken {
     #[doc(hidden)]
     pub is_same_download: bool,
+    /// It was cancelled and is about to stop.
+    #[doc(hidden)]
+    pub is_cancelled: bool,
     #[doc(hidden)]
     pub done_rx: watch::Receiver<bool>,
 }
 
-/// Takes the one download slot, for the background attempt `attempt_id` or a manual download.
+/// Takes the one download slot; its holder still needs a begin transaction before it may touch a file.
 #[doc(hidden)]
 pub fn try_begin_stage(
     state_dir: &Path,
     identity: CandidateIdentity,
-    cancel_epoch: u64,
-    attempt_id: Option<&str>,
+    by: DownloadBy,
 ) -> Result<StageLease, SlotTaken> {
     let rt = runtime_for(state_dir);
     let mut guard = rt.inner.lock();
     if let Some(existing) = guard.active_stage.as_ref() {
         return Err(SlotTaken {
-            is_same_download: existing.identity == identity
-                && existing.cancel_epoch == cancel_epoch,
+            is_same_download: existing.identity == identity && !existing.is_cancelled,
+            is_cancelled: existing.is_cancelled,
             done_rx: existing.done_rx.clone(),
         });
     }
@@ -285,9 +340,10 @@ pub fn try_begin_stage(
     let (done_tx, done_rx) = watch::channel(false);
     guard.active_stage = Some(ActiveStageHandle {
         id,
-        attempt_id: attempt_id.map(str::to_owned),
+        by,
         identity,
-        cancel_epoch,
+        is_cancelled: false,
+        has_begun: false,
         progress_rx,
         cancel_tx,
         done_rx,
@@ -321,9 +377,11 @@ pub async fn cancel_active_stage(state_dir: &Path, cancelled: &CancelledDownload
         let rt = runtime_for(state_dir);
         let guard = rt.inner.lock();
         guard.active_stage.as_ref().and_then(|holder| {
-            let is_ended = cancelled.holder_id == Some(holder.id)
-                || cancelled.attempt_id.is_some() && cancelled.attempt_id == holder.attempt_id;
-            is_ended.then(|| (holder.cancel_tx.clone(), holder.done_rx.clone()))
+            let download = Download::of_holder(holder.id, &holder.by, &holder.identity);
+            let owned = may_touch(&Party::Cleanup(cancelled), &Subject::Download(download));
+            owned
+                .is_ok()
+                .then(|| (holder.cancel_tx.clone(), holder.done_rx.clone()))
         })
     };
     let Some((cancel_tx, mut done_rx)) = holder else {
@@ -336,8 +394,28 @@ pub async fn cancel_active_stage(state_dir: &Path, cancelled: &CancelledDownload
         .is_ok()
 }
 
-/// Post-commit job dispatched strictly after `writer.command_checked` releases `store.state`'s
-/// write lock (after `sql.commit()`) AND a read-only SQLite probe confirms the committed state.
+/// Tells whether the transaction it was made in was committed, whatever is written later.
+#[doc(hidden)]
+pub struct CommitProof(oneshot::Receiver<()>);
+
+impl CommitProof {
+    /// A rollback runs the hook, which sends; only a commit drops it unrun.
+    fn of(tx: &mut Tx) -> Self {
+        let (rolled_back, proof) = oneshot::channel();
+        tx.on_rollback(move || {
+            let _ = rolled_back.send(());
+        });
+        Self(proof)
+    }
+
+    /// Resolves once that transaction has ended.
+    #[doc(hidden)]
+    pub async fn is_committed(self) -> bool {
+        self.0.await.is_err()
+    }
+}
+
+/// What a command leaves to do after its commit; whoever does it asks the [`CommitProof`] first.
 #[doc(hidden)]
 pub enum PostCommitJob {
     PublishDesktopHandoff {
@@ -345,7 +423,6 @@ pub enum PostCommitJob {
         record: DesktopHandoffRecord,
     },
     CleanupCancel {
-        committed_rev: u64,
         download: CancelledDownload,
         target_version: Option<String>,
         versions_to_clean: Vec<String>,
@@ -354,7 +431,7 @@ pub enum PostCommitJob {
         attempt: StageAttempt,
         live: LiveAttempt,
         verified: Box<VerifiedManifest>,
-        overrides: UpdaterRuntimeOverrides,
+        overrides: Box<UpdaterRuntimeOverrides>,
     },
 }
 
@@ -363,26 +440,27 @@ pub struct PostCommitArm {
     #[doc(hidden)]
     pub state_dir: PathBuf,
     #[doc(hidden)]
-    pub tx: oneshot::Sender<(PostCommitJob, PendingDispatchGuard)>,
+    pub tx: oneshot::Sender<(PostCommitJob, CommitProof, PendingDispatchGuard)>,
 }
 
 impl PostCommitArm {
-    pub(super) fn arm(self, job: PostCommitJob) {
+    pub(super) fn arm(self, tx: &mut Tx, job: PostCommitJob) {
+        let proof = CommitProof::of(tx);
         let rt = runtime_for(&self.state_dir);
-        let (done_tx, done_rx) = watch::channel(false);
+        let (stage, reached) = watch::channel(DispatchStage::HoldsUpCommands);
         let id = {
             let mut guard = rt.inner.lock();
             guard.next_dispatch_id += 1;
             let id = guard.next_dispatch_id;
-            guard.pending_dispatches.insert(id, done_rx);
+            guard.pending_dispatches.insert(id, reached);
             id
         };
         let dispatch_guard = PendingDispatchGuard {
             runtime: rt,
             id,
-            done_tx,
+            stage,
         };
-        let _ = self.tx.send((job, dispatch_guard));
+        let _ = self.tx.send((job, proof, dispatch_guard));
     }
 }
 
@@ -412,7 +490,7 @@ pub enum AdmittedUpdateOpKind {
         state_dir: PathBuf,
         verified: Box<VerifiedManifest>,
         candidate: PersistedCandidate,
-        overrides: UpdaterRuntimeOverrides,
+        overrides: Box<UpdaterRuntimeOverrides>,
         /// The files looked complete when the check was admitted, but their hash was wrong.
         is_corrupt: bool,
         post_commit: PostCommitArm,
@@ -420,10 +498,9 @@ pub enum AdmittedUpdateOpKind {
     StageCompleted {
         state_dir: PathBuf,
         candidate: PersistedCandidate,
-        cancel_epoch: u64,
-        /// The revision the command was admitted at, and the one its own download left behind.
-        admitted_revision: u64,
-        begun_revision: u64,
+        download: Arc<ManualDownload>,
+        /// The revision its own begin transaction wrote, if it wrote one.
+        own_revision: Option<u64>,
     },
     ApplyDesktopReady {
         state_dir: PathBuf,

@@ -128,10 +128,10 @@ async fn a_check_after_a_successful_end_keeps_staged_and_starts_nothing() {
 
 /// Tries to end `attempt` and tells whether that was accepted.
 async fn end(host: &Host, attempt: &StageAttempt, end: StageEnd) -> bool {
-    let attempt = attempt.clone();
+    let (state_dir, attempt) = (host.dir.0.clone(), attempt.clone());
     let ended = host
         .daemon
-        .host(move |tx| end_stage_attempt(tx, &attempt, end));
+        .host(move |tx| end_stage_attempt(tx, &state_dir, &attempt, end));
     within("an end", ended).await.expect("host").expect("saved")
 }
 

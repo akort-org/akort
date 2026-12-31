@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Weak;
 
 use akort_daemon_updater::updater::control::{
-    CancelledDownload, DESKTOP_HANDOFF_FILE, DesktopHandoffRecord, PendingDispatchGuard,
-    PersistedUpdateState, UpdaterGate, acquire_desktop_handoff_lock, cancel_active_stage,
-    effective_overrides, read_committed_state_from_path, read_handoff_marker_locked,
-    remove_handoff_file_locked, remove_unreferenced_versions,
+    CancelledDownload, CommitProof, DESKTOP_HANDOFF_FILE, DesktopHandoffRecord,
+    PendingDispatchGuard, UpdaterGate, acquire_desktop_handoff_lock_for_daemon,
+    cancel_active_stage, effective_overrides, read_committed_state_from_path,
+    read_handoff_marker_locked, remove_handoff_file_locked, remove_unreferenced_versions,
 };
 use akort_daemon_updater::updater::stage::UPDATES_DIR_NAME;
 
@@ -24,22 +24,15 @@ pub(super) struct CancelCleanup {
 }
 
 impl CancelCleanup {
-    /// `committed` is the state once the cancel's transaction ended, if that transaction did commit.
-    pub(super) async fn run(
-        self,
-        committed: Result<Option<PersistedUpdateState>, DaemonError>,
-        _dispatch: PendingDispatchGuard,
-    ) {
-        match committed {
-            Ok(Some(_)) => {}
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%error, "a cancelled download is not cleaned up; the state is unreadable");
-                return;
-            }
-        }
+    /// It waits for a download and for a desktop, so it holds up nobody: every later command checks what it relies on.
+    pub(super) async fn run(self, committed: CommitProof, dispatch: PendingDispatchGuard) {
+        dispatch.hold_up_nobody();
         let gate = effective_overrides(&self.state_dir).cancel_cleanup_gate;
         UpdaterGate::pass(gate.as_ref()).await;
+        if !committed.is_committed().await {
+            tracing::warn!(versions = ?self.versions, "a cancel was rolled back; its download goes on");
+            return;
+        }
 
         if cancel_active_stage(&self.state_dir, &self.download).await {
             self.remove_files().await;
@@ -58,8 +51,9 @@ impl CancelCleanup {
             return;
         };
         let (state_dir, versions) = (self.state_dir.clone(), self.versions.clone());
+        let download = self.download.clone();
         let removed = daemon
-            .host(move |tx| remove_unreferenced_versions(tx, &state_dir, &versions))
+            .host(move |tx| remove_unreferenced_versions(tx, &state_dir, &download, &versions))
             .await;
         match removed {
             Ok(Ok(())) => {}
@@ -92,7 +86,7 @@ fn remove_cancelled_handoff(
     db_path: &Path,
     target_version: Option<&str>,
 ) -> Result<(), DaemonError> {
-    let _lock = acquire_desktop_handoff_lock(state_dir)?;
+    let _lock = acquire_desktop_handoff_lock_for_daemon(state_dir)?;
     let pending = read_committed_state_from_path(db_path)?.pending_desktop_handoff;
     let updates_dir = state_dir.join(UPDATES_DIR_NAME);
     // Cancelling everything owes no file a parse, so a corrupt one cannot survive.
