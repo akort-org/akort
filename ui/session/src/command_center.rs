@@ -1,10 +1,13 @@
 //! Pure Command Center projection types shared by trigger, drawer, page, and session.
 
 mod needs;
-mod ongoing;
-mod pulse;
-mod recent;
+pub mod ongoing;
+pub mod pulse;
+pub mod recent;
 mod scope;
+
+pub use pulse::{PulseCache, pulse, pulse_cached};
+pub use recent::{RecentFilter, RecentQuery, RecentView};
 
 pub const SECTION_ORDER: [Section; 3] = [Section::NeedsYou, Section::Ongoing, Section::Recent];
 
