@@ -86,7 +86,6 @@ struct PageRecentCache {
 /// Cached header and sidebar counts, avoiding scans when snapshot Arcs did not change.
 #[derive(Default)]
 pub(crate) struct OpenRequests {
-    all: ArcMemo<Requests, usize>,
     pulse: RefCell<PulseCache>,
     tab: RefCell<Option<TabCountCache>>,
     page_needs: RefCell<Option<PageNeedsCache>>,
@@ -95,16 +94,6 @@ pub(crate) struct OpenRequests {
 }
 
 impl OpenRequests {
-    pub(crate) fn count(&self, session: &DesktopSession) -> usize {
-        if session.capture_home_zero {
-            return 0;
-        }
-        let open = self.all.get(&session.snapshot.requests, |requests| {
-            requests.values().filter(|r| r.resolution.is_none()).count()
-        });
-        open - session.requests_settled_at_host()
-    }
-
     pub(crate) fn pulse(&self, session: &DesktopSession) -> Pulse {
         let mut cache = self.pulse.borrow_mut();
         pulse_cached(session, &mut cache).clone()

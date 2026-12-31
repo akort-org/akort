@@ -92,7 +92,7 @@ impl ShellUiState {
         self.pause_menu_open
     }
 
-    fn close_menus(&mut self) -> bool {
+    pub(crate) fn close_menus(&mut self) -> bool {
         let was_open = self.pause_menu_open;
         self.pause_menu_open = false;
         self.stop_all_armed = false;

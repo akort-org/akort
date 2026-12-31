@@ -36,9 +36,20 @@ const PAGE_TITLE_GAP: f32 = 12.0;
 const SEGMENTS_FULL_W: f32 = 340.0;
 const SEGMENTS_MIN_W: f32 = 120.0;
 
+/// The view, title and width the strip was last scrolled for.
+type RevealedSegment = (CommandCenterView, bool, f32);
+
+/// View, element id, label and count of one segment.
+type SegmentDef = (
+    CommandCenterView,
+    &'static str,
+    &'static str,
+    Option<(usize, Tone)>,
+);
+
 #[derive(Default)]
 struct PageSegmentScrolls {
-    sessions: HashMap<EntityId, (ScrollHandle, Option<CommandCenterView>)>,
+    sessions: HashMap<EntityId, (ScrollHandle, Option<RevealedSegment>)>,
 }
 
 impl Global for PageSegmentScrolls {}
@@ -322,23 +333,21 @@ fn render_page_segments(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let scroll_handle = {
+        let session_id = cx.entity_id();
         let store = cx.default_global::<PageSegmentScrolls>();
-        let (handle, last_view) = store
+        let (handle, revealed) = store
             .sessions
-            .entry(cx.entity_id())
+            .entry(session_id)
             .or_insert_with(|| (ScrollHandle::new(), None));
-        if *last_view != Some(segments.view) {
-            *last_view = Some(segments.view);
+        // A resize can push the selected segment out of view just like a new selection.
+        let shown = (segments.view, after_title, min_w);
+        if *revealed != Some(shown) {
+            *revealed = Some(shown);
             handle.scroll_to_item(segment_index(segments.view));
         }
         handle.clone()
     };
-    let defs: [(
-        CommandCenterView,
-        &'static str,
-        &'static str,
-        Option<(usize, Tone)>,
-    ); 4] = [
+    let defs: [SegmentDef; 4] = [
         (
             CommandCenterView::Overview,
             "cc-seg-overview",
