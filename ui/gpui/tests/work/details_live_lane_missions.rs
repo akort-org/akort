@@ -153,12 +153,19 @@ fn details_action_retry_clears_last_error_after_visiting_another_mission() {
     const CONFIRM: &str = "details-files-confirm-grant-fresh";
     let mut h = open(true);
     show(&mut h, "details-tab-Ownership");
-    h.scripts.release_files.fail("blocked");
+    h.scripts.release_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::OwnershipUncertain as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
     h.click(RELEASE);
     h.click(CONFIRM);
     h.redraw();
     let error = h.session.read_with(&h.vcx, |s, _| s.last_error.clone());
-    assert!(error.as_deref().is_some_and(|e| e.contains("blocked")));
+    assert_eq!(error.as_deref(), Some("release files: ownership uncertain"));
 
     // Visiting another mission drops `slot.action_error` for MISSION_LIVE.
     h.change(|s| s.active_mission_id = "mission-other".to_owned());
@@ -167,7 +174,7 @@ fn details_action_retry_clears_last_error_after_visiting_another_mission() {
     h.redraw();
 
     h.scripts.release_files.settle(v1::Receipt {
-        phase: Some(v1::ReceiptPhase::Accepted as i32),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
         ..Default::default()
     });
     h.click(RELEASE);
