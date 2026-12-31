@@ -20,15 +20,15 @@ const AGENTS: usize = 200;
 const THREADS: usize = 100;
 const PROJECTS: usize = 10;
 
-/// Rail, Header, Chat, Panel, Status and Overlays each rendered once.
-const EVERY_REGION_ONCE: [usize; REGIONS] = [1; REGIONS];
+// Closed drawer does not render; lane 6b sets the final value when it wires Center.
+const EVERY_REGION_ONCE: [usize; REGIONS] = [1, 1, 1, 1, 1, 1, 0];
 /// Another thread or agent is on screen; the status strip shows neither.
-const ALL_BUT_STATUS: [usize; REGIONS] = [1, 1, 1, 1, 0, 1];
+const ALL_BUT_STATUS: [usize; REGIONS] = [1, 1, 1, 1, 0, 1, 0];
 /// Home replaces the chat and the panel.
-const HOME_REGIONS: [usize; REGIONS] = [1, 1, 0, 0, 0, 1];
+const HOME_REGIONS: [usize; REGIONS] = [1, 1, 0, 0, 0, 1, 0];
 /// Chat and Panel, which show the visible thread: the chat its rows, the Tree its latest line.
-const ROW_READERS: [usize; REGIONS] = [0, 0, 1, 1, 0, 0];
-const PANEL_ONLY: [usize; REGIONS] = [0, 0, 0, 1, 0, 0];
+const ROW_READERS: [usize; REGIONS] = [0, 0, 1, 1, 0, 0, 0];
+const PANEL_ONLY: [usize; REGIONS] = [0, 0, 0, 1, 0, 0, 0];
 /// Most short rows that fit in the viewport and the list's overdraw.
 const VISIBLE_AND_OVERDRAW: usize = 24;
 /// Most sidebar rows that fit in its part of the window and the list's overdraw.
@@ -111,10 +111,10 @@ impl Report {
         };
         println!("\nCells of the last columns are rows built / rows visited.\n");
         println!(
-            "| Rows | Scenario | Frames | Rail | Header | Chat | Panel | Status | Overlays \
+            "| Rows | Scenario | Frames | Rail | Header | Chat | Panel | Status | Overlays | Center \
              | Coordinator | Agent chat | Sidebar | Home | Tree facts visited | Turn rows read |"
         );
-        println!("|{}", "---|".repeat(15));
+        println!("|{}", "---|".repeat(16));
         TURN_ITEMS_READ.take();
         let mut report = Self {
             app: ScaleApp::open(scale, cx),
@@ -244,7 +244,7 @@ fn navigation_scenarios(rows: usize, cx: &mut TestAppContext) {
         assert!(session.open_agent_inline_by_id(&coordinator_id(0), cx));
     });
     let chat = report.step("agent chat opened");
-    chat.assert_one_frame([0, 1, 1, 1, 0, 1]);
+    chat.assert_one_frame([0, 1, 1, 1, 0, 1, 0]);
     chat.assert_sidebar_untouched();
     chat.assert_agent_chat_is_bounded();
 
