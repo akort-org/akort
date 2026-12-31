@@ -13,7 +13,7 @@ use akort_proto::v1::{self, ActivityAudience, ActivityKind, ActivitySeverity, Du
 use super::umcode_source::Source;
 use super::umcode_support::{Agent, Rig, item, within};
 use super::{cmd_meta, ref_of};
-use crate::daemon::Command;
+use crate::daemon::{Actor, Command};
 use crate::import::{MANIFESTS, list_items_with_cut};
 use crate::state::{Entity, NodeMeta};
 use crate::storage::{Tx, set_meta};
@@ -43,15 +43,17 @@ fn fail_agent(tx: &mut Tx, id: &str) {
     tx.put(agent);
 }
 
-/// An import that the device of `viewer` previewed, staged and committed.
+/// An import previewed, staged and committed under the principal of `viewer`.
 struct DeviceImport {
     id: String,
     mission: String,
     project: String,
 }
 
+/// Imports are Owner-only, so the viewer's principal submits as an Owner.
 async fn submit_as<R: Command + 'static>(rig: &Rig, viewer: &Viewer, request: R) -> v1::Ref {
-    let submitted = rig.daemon.submit(&viewer.actor, request);
+    let importer = Actor::owner_with(&*viewer.actor.principal, &*viewer.actor.device);
+    let submitted = rig.daemon.submit(&importer, request);
     let receipt = within("submit", submitted).await.expect("submit");
     assert_eq!(receipt.phase(), v1::ReceiptPhase::Completed, "{receipt:?}");
     receipt.result.expect("result")

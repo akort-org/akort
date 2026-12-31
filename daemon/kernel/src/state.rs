@@ -662,7 +662,7 @@ pub struct ResourceMeta {
     pub waiter_seq: u64,
 }
 
-/// Host-only scheduler, plan and federation state persisted as one `state_snapshots` row per commit.
+/// Host-only scheduler, plan and federation state; a commit rewrites only the `state_snapshots` rows of changed entries.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InternalState {
     pub seeded_atlas: bool,

@@ -1,9 +1,11 @@
 //! The open store: writer mailbox, SQL readers and shutdown.
 
+use std::any::Any;
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use chrono::{DateTime, Utc};
@@ -19,8 +21,10 @@ use super::projection::Projection;
 use super::readers::Readers;
 use super::staged::Flushed;
 use super::tx::{RollbackHooks, Tx};
-use super::writer::{Job, Writer};
-use super::writer_failure::{FailureReport, WriterContext, WriterFailure, WriterFailureHook};
+use super::writer::{CommitMark, Job, Writer};
+use super::writer_failure::{
+    FailureReport, WriterContext, WriterFailure, WriterFailureHook, panic_text,
+};
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 
@@ -28,10 +32,81 @@ const EVENT_FANOUT_DEPTH: usize = 1024;
 
 pub(super) const MAILBOX_DEPTH: usize = 256;
 
+type Admitted = (Job, OwnedSemaphorePermit);
+
 pub(super) struct WriterMailbox {
     /// Holds admitted jobs alongside their bounded semaphore permits plus the shutdown flag.
-    queue: StdMutex<(VecDeque<(Job, OwnedSemaphorePermit)>, bool)>,
+    queue: StdMutex<(VecDeque<Admitted>, bool)>,
     wake: Condvar,
+}
+
+impl WriterMailbox {
+    fn lock(&self) -> MutexGuard<'_, (VecDeque<Admitted>, bool)> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the next admitted job; `None` once the mailbox is closed and drained.
+    fn next(&self) -> Option<Admitted> {
+        let mut state = self.lock();
+        while state.0.is_empty() && !state.1 {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.0.pop_front()
+    }
+
+    /// Admits no more jobs; the admitted ones are still drained.
+    fn close(&self) {
+        self.lock().1 = true;
+        self.wake.notify_all();
+    }
+
+    /// Closes the mailbox and takes the jobs that will never run, for the caller to drop unlocked.
+    fn abandon(&self) -> VecDeque<Admitted> {
+        let mut state = self.lock();
+        state.1 = true;
+        std::mem::take(&mut state.0)
+    }
+}
+
+/// The writer thread's side of the store.
+struct WriterThread {
+    mailbox: Arc<WriterMailbox>,
+    permits: Arc<Semaphore>,
+    failure: Arc<FailureReport>,
+}
+
+impl WriterThread {
+    fn serve(self, writer: Writer) {
+        let _context = WriterContext::enter();
+        // Rebound so that the writer also drops inside the context.
+        let mut writer = writer;
+        while let Some((job, _permit)) = self.mailbox.next() {
+            writer.commits.reset();
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| job(&mut writer))) {
+                self.fail(&*panic, writer.commits.committed());
+                return;
+            }
+        }
+    }
+
+    /// Turns every waiting and later caller away before the hook runs, because the hook may end the process.
+    fn fail(&self, panic: &(dyn Any + Send), committed: bool) {
+        for job in self.mailbox.abandon() {
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(job))) {
+                tracing::error!(
+                    code = "writer_job_drop_panicked",
+                    panic = %panic_text(&*panic),
+                    "dropping a queued job panicked after the writer failed"
+                );
+            }
+        }
+        self.permits.close();
+        self.failure
+            .publish(WriterFailure::from_panic(panic, committed));
+    }
 }
 
 #[doc(hidden)]
@@ -140,10 +215,14 @@ impl Store {
             process_effects_notify: process_effects_notify.clone(),
             clock: options.clock,
             mesh: options.mesh,
+            commits: CommitMark::default(),
         };
         {
             let _context = WriterContext::enter();
-            prepare(&mut writer)?;
+            catch_unwind(AssertUnwindSafe(|| prepare(&mut writer))).unwrap_or_else(|panic| {
+                WriterFailure::from_panic(&*panic, writer.commits.committed());
+                Err(DaemonError::WriterPanicked)
+            })?;
         }
 
         let readers = Readers::open(&path)?;
@@ -153,34 +232,15 @@ impl Store {
             queue: StdMutex::new((VecDeque::with_capacity(MAILBOX_DEPTH), false)),
             wake: Condvar::new(),
         });
-        let worker_mailbox = mailbox.clone();
+        let failure = Arc::new(FailureReport::new());
+        let worker = WriterThread {
+            mailbox: mailbox.clone(),
+            permits: permits.clone(),
+            failure: failure.clone(),
+        };
         let thread = std::thread::Builder::new()
             .name(format!("akortd-writer-{env}"))
-            .spawn(move || {
-                let _context = WriterContext::enter();
-                // Rebound so that the writer also drops inside the context.
-                let mut writer = writer;
-                loop {
-                    let next = {
-                        let mut state = worker_mailbox
-                            .queue
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        while state.0.is_empty() && !state.1 {
-                            state = worker_mailbox
-                                .wake
-                                .wait(state)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        }
-                        match state.0.pop_front() {
-                            Some(entry) => entry,
-                            None => break,
-                        }
-                    };
-                    let (job, _permit) = next;
-                    job(&mut writer);
-                }
-            })?;
+            .spawn(move || worker.serve(writer))?;
         Ok(Self {
             env,
             epoch,
@@ -193,7 +253,7 @@ impl Store {
             mailbox,
             readers,
             thread: Mutex::new(Some(thread)),
-            failure: Arc::new(FailureReport::new()),
+            failure,
         })
     }
 
@@ -226,11 +286,7 @@ impl Store {
             .map_err(|_| DaemonError::WriterStopped)?;
         let (reply, response) = oneshot::channel();
         {
-            let mut state = self
-                .mailbox
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.mailbox.lock();
             if state.1 {
                 return Err(DaemonError::WriterStopped);
             }
@@ -268,15 +324,7 @@ impl Store {
     /// Stops accepting new jobs, drains every already-admitted one, then closes the readers; idempotent.
     pub fn shutdown(&self) {
         self.permits.close();
-        {
-            let mut state = self
-                .mailbox
-                .queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.1 = true;
-            self.mailbox.wake.notify_all();
-        }
+        self.mailbox.close();
         if let Some(thread) = self.thread.lock().take() {
             let _ = thread.join();
         }

@@ -306,11 +306,11 @@ async fn design_gate_reads_follow_mission_scope() {
 
 /// Counts every open, read or listing of `folder` and its files since the last call.
 #[cfg(target_os = "linux")]
-struct ReadWatch(std::os::fd::OwnedFd);
+pub(super) struct ReadWatch(std::os::fd::OwnedFd);
 
 #[cfg(target_os = "linux")]
 impl ReadWatch {
-    fn on(folder: &std::path::Path) -> Self {
+    pub(super) fn on(folder: &std::path::Path) -> Self {
         use rustix::fs::inotify::{CreateFlags, WatchFlags, add_watch, init};
 
         let watch = init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).expect("inotify");
@@ -318,7 +318,7 @@ impl ReadWatch {
         Self(watch)
     }
 
-    fn reads(&self) -> usize {
+    pub(super) fn reads(&self) -> usize {
         let mut buffer = [std::mem::MaybeUninit::uninit(); 4096];
         let mut events = rustix::fs::inotify::Reader::new(&self.0, &mut buffer);
         let mut seen = 0;

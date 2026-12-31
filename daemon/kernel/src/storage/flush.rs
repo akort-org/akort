@@ -1,23 +1,20 @@
 //! Writes one transaction's staged rows, events, receipts and intents to SQLite.
 
-use std::borrow::Cow;
-
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
 use chrono::{DateTime, Utc};
 use prost::Message;
-use rusqlite::{Connection, ToSql, params};
+use rusqlite::{Connection, params};
 
-use super::codec::{self, MIN_ROW_BYTES, MIN_SNAPSHOT_BYTES};
+use super::codec::{self, MIN_ROW_BYTES};
 use super::event_usage;
 use super::events::change_identity;
+use super::internal_rows;
 use super::staged::Staged;
 use super::tx::RowWrite;
 use crate::error::DaemonError;
 use crate::event_scope::{EventScope, receipt_scope};
 use crate::state::InternalState;
-
-pub(super) const INTERNAL_SNAPSHOT_KEY: &str = "internal";
 
 #[derive(Debug, Clone)]
 pub struct CommitBatch {
@@ -114,9 +111,14 @@ pub(super) fn flush(
     for write in staged.writes.drain(..) {
         persist_row(sql, &write, cursor)?;
     }
-    if staged.internal_backup.is_some() {
-        persist_snapshot(sql, cursor, internal)?;
-    }
+    internal_rows::persist(
+        sql,
+        cursor,
+        staged.internal_backup.as_ref(),
+        &mut staged.flushed.internal_keys,
+        0,
+        internal,
+    )?;
     for intent in staged.outbox.drain(..) {
         sql.prepare_cached("INSERT OR IGNORE INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)")?.execute(params![
                 intent.key,
@@ -132,26 +134,6 @@ pub(super) fn flush(
         events,
         head: cursor,
     })
-}
-
-pub(super) fn persist_snapshot(
-    sql: &Connection,
-    cursor: u64,
-    internal: &InternalState,
-) -> Result<(), DaemonError> {
-    let json = serde_json::to_string(internal)?;
-    let stored = codec::encode(json.as_bytes(), MIN_SNAPSHOT_BYTES)?;
-    // A raw snapshot is TEXT; only a frame is a BLOB.
-    let body: &dyn ToSql = match &stored.body {
-        Cow::Borrowed(_) => &json,
-        Cow::Owned(frame) => frame,
-    };
-    sql.prepare_cached(
-        "INSERT INTO state_snapshots (key, cursor, body, codec) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (key) DO UPDATE SET cursor = excluded.cursor, body = excluded.body, codec = excluded.codec",
-    )?
-    .execute(params![INTERNAL_SNAPSHOT_KEY, cursor as i64, body, stored.codec])?;
-    Ok(())
 }
 
 fn persist_row(sql: &Connection, write: &RowWrite, cursor: u64) -> Result<(), DaemonError> {

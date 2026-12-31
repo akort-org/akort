@@ -1,6 +1,6 @@
 //! Deletes the oldest logged events, one bounded transaction per call.
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, params};
 
 use super::event_usage::{self, LOGGED_BYTES};
 use super::events::LogBounds;
@@ -62,9 +62,7 @@ impl Writer {
         limits: &PruneLimits,
         now_ms: i64,
     ) -> Result<PrunedBatch, DaemonError> {
-        let sql = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = self.commits.begin(&mut self.conn)?;
         let bounds = log_bounds(&sql, &self.env, &self.epoch)?;
         let batch = due(&sql, &self.env, &self.epoch, limits, now_ms, bounds)?;
         let rows = batch.aged.rows + batch.oversize.rows;
@@ -83,7 +81,7 @@ impl Writer {
         sql.prepare_cached(RAISE_FLOOR)?
             .execute(params![self.env, self.epoch, through])?;
         event_usage::add(&sql, -(batch.aged.bytes + batch.oversize.bytes))?;
-        sql.commit()?;
+        self.commits.commit(sql)?;
         Ok(batch)
     }
 }

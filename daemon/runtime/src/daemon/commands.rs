@@ -20,20 +20,21 @@ fn requires_admission<R>(_tx: &mut Tx, _request: &R) -> Decision {
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)? $(, settled $settled:path)?;)*) => {
+    ($($ty:ident => $decide:path, auth |$req:ident, $id:ident| $auth:expr $(, peer_only $peer_only:literal)? $(, redact $secret:ident)? $(, validate $check:path)? $(, admit $admit:path => $admitted:path)? $(, settled $settled:path)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
+                $(const PEER_ONLY: bool = $peer_only;)?
                 fn identity(&self, env: &str) -> Result<CommandIdentity, Status> {
                     meta_identity(self.meta.as_ref(), env)
                 }
                 fn decide(tx: &mut Tx, request: &Self) -> Decision {
                     $decide(tx, request)
                 }
-                $(fn auth_action(&self, $id: &CommandIdentity) -> CommandAction {
+                fn auth_action(&self, $id: &CommandIdentity) -> CommandAction {
                     let $req = self;
                     $auth
-                })?
+                }
                 $(fn ledger_bytes(&self) -> Option<Vec<u8>> {
                     let mut redacted = self.clone();
                     LedgerRedact::redact(&mut redacted.$secret);
@@ -75,15 +76,15 @@ commands! {
             CommandAction::OwnerOrDeviceOnly("UpdateProjectRequest")
         }
     }, admit crate::bound::projects::admit_update_project => akort_daemon_workspace::projects::update_project_admitted;
-    PreviewImportRequest => requires_admission, admit crate::bound::import::admit_preview => akort_daemon_import::import::preview_import;
-    StageImportRequest => requires_admission, admit crate::bound::import::admit_stage => akort_daemon_import::import::stage_import;
-    CommitImportRequest => requires_admission, admit crate::bound::import::admit_commit => akort_daemon_import::import::commit_import;
-    CancelImportRequest => akort_daemon_import::import::cancel_import;
-    RemoveImportRequest => akort_daemon_import::import::remove_import;
-    CreateMissionRequest => mission::create_mission, admit crate::bound::mission::admit_create_mission => mission::create_mission_admitted;
-    ArchiveMissionRequest => mission::archive_mission;
-    RenameMissionRequest => mission::title::rename_mission, validate admit::rename_mission;
-    RegenerateMissionTitleRequest => mission::title::regenerate_mission_title, validate admit::regenerate_mission_title, admit title::admit_regenerate_mission_title => mission::title::regenerate_mission_title_admitted;
+    PreviewImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("PreviewImportRequest"), admit crate::bound::import::admit_preview => akort_daemon_import::import::preview_import;
+    StageImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageImportRequest"), admit crate::bound::import::admit_stage => akort_daemon_import::import::stage_import;
+    CommitImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CommitImportRequest"), admit crate::bound::import::admit_commit => akort_daemon_import::import::commit_import;
+    CancelImportRequest => akort_daemon_import::import::cancel_import, auth |_r, _id| CommandAction::OwnerOnly("CancelImportRequest");
+    RemoveImportRequest => akort_daemon_import::import::remove_import, auth |_r, _id| CommandAction::OwnerOnly("RemoveImportRequest");
+    CreateMissionRequest => mission::create_mission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("CreateMissionRequest"), admit crate::bound::mission::admit_create_mission => mission::create_mission_admitted;
+    ArchiveMissionRequest => mission::archive_mission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("ArchiveMissionRequest");
+    RenameMissionRequest => mission::title::rename_mission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("RenameMissionRequest"), validate admit::rename_mission;
+    RegenerateMissionTitleRequest => mission::title::regenerate_mission_title, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("RegenerateMissionTitleRequest"), validate admit::regenerate_mission_title, admit title::admit_regenerate_mission_title => mission::title::regenerate_mission_title_admitted;
     ClearContextRequest => mission::delivery::clear_context, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
         allow_thread_fallback: true,
@@ -148,7 +149,7 @@ commands! {
         rule_ref: r.rule_ref.clone(),
         action: r.action,
     };
-    KillProcessRequest => process::kill_process;
+    KillProcessRequest => process::kill_process, auth |_r, _id| CommandAction::OwnerOnly("KillProcessRequest");
     OpenWaveRequest => mission::waves::open_wave, auth |r, _id| CommandAction::OpenWave {
         parent_id: r.parent_id.clone(),
     };
@@ -204,7 +205,7 @@ commands! {
             ..Default::default()
         }),
     }, admit crate::design::gate::admit_adopt_agent => crate::design::gate::adopt_agent_command;
-    AttachDesignRequest => requires_admission, redact source, validate admit::attach_design, admit crate::design::gate::admit_attach_design => crate::design::gate::attach_design_command;
+    AttachDesignRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("AttachDesignRequest"), redact source, validate admit::attach_design, admit crate::design::gate::admit_attach_design => crate::design::gate::attach_design_command;
     ApproveDesignRequest => crate::design::gate::approve_design_command, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
     ReviseDesignRequest => crate::design::gate::revise_design_command, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), redact feedback, validate admit::revise_design;
     WaiveDesignGateRequest => crate::design::gate::waive_design_gate_command, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), redact reason, validate admit::waive_design_gate;
@@ -217,12 +218,12 @@ commands! {
     DocsRebuildIndexRequest => docs::rebuild_index, auth |_r, _id| CommandAction::DocsWrite;
     SetProjectRepoRequest => docs::set_project_repo, auth |_r, _id| CommandAction::OwnerOnly("SetProjectRepoRequest");
 
-    LinkPrRequest => pr_links::link_pr;
+    LinkPrRequest => pr_links::link_pr, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("LinkPrRequest");
     UnlinkPrRequest => pr_links::unlink_pr, auth |r, _id| CommandAction::PrMutate {
         pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
         thread_id: None,
     };
-    WatchPrRequest => plan_engine::watch_pr;
+    WatchPrRequest => plan_engine::watch_pr, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("WatchPrRequest");
     GenerateGuideRequest => mission::generate_guide, auth |r, _id| CommandAction::PrMutate {
         pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
         thread_id: None,
@@ -235,19 +236,19 @@ commands! {
         pr_id: None,
         thread_id: Some(r.thread_id.clone()),
     };
-    ApprovePrRequest => plan_engine::approve_pr;
+    ApprovePrRequest => plan_engine::approve_pr, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("ApprovePrRequest");
     WithdrawMergeRequest => pr_links::withdraw_merge, auth |r, _id| CommandAction::PrMutate {
         pr_id: r.meta.as_ref().and_then(|m| m.target.as_ref()).and_then(|t| t.entity_id.clone()),
         thread_id: None,
     };
 
-    RegisterHarnessRequest => harness::register_harness;
-    DiscoverModelsRequest => harness::discover_models;
-    SetFallbackPolicyRequest => scheduler::set_fallback_policy;
-    FailbackRequest => scheduler::failback;
+    RegisterHarnessRequest => harness::register_harness, auth |_r, _id| CommandAction::OwnerOnly("RegisterHarnessRequest");
+    DiscoverModelsRequest => harness::discover_models, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("DiscoverModelsRequest");
+    SetFallbackPolicyRequest => scheduler::set_fallback_policy, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("SetFallbackPolicyRequest");
+    FailbackRequest => scheduler::failback, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("FailbackRequest");
     UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");
-    SetMcpServerRequest => harness::set_mcp_server, redact config, validate harness::admit_set_mcp_server;
-    SetAgentRouteRequest => scheduler::set_agent_route;
+    SetMcpServerRequest => harness::set_mcp_server, auth |_r, _id| CommandAction::OwnerOnly("SetMcpServerRequest"), redact config, validate harness::admit_set_mcp_server;
+    SetAgentRouteRequest => scheduler::set_agent_route, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("SetAgentRouteRequest");
     SetModelApprovalPolicyRequest => crate::routing::governance::set_model_approval_policy, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest"), validate admit::set_model_approval_policy;
     ApproveModelRequest => crate::routing::governance::approve_model, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest"), validate admit::approve_model;
     DenyModelRequest => crate::routing::governance::deny_model, auth |_r, _id| CommandAction::OwnerOnly("DenyModelRequest");
@@ -268,13 +269,13 @@ commands! {
 
     RevokeDeviceRequest => mesh::devices::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LaunchLocalAccountLoginRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("LaunchLocalAccountLoginRequest"), validate admit::launch_local_account_login, admit remediation::admit_local_account_login => remediation::launch_local_account_login, settled crate::routing::accounts::local_login_settled;
-    LinkEnvironmentRequest => remote::link_environment;
-    UnlinkEnvironmentRequest => remote::unlink_environment;
-    DispatchBranchRequest => mesh_rpc::service::dispatch_branch;
-    RunRemoteCommandRequest => mesh::remote_command::reserve_exec;
-    HandoffMissionRequest => remote::handoff_mission;
-    PrepareTransferRequest => remote::prepare_transfer;
-    DeliverPeerMessageRequest => crate::bound::remote::deliver_peer_message;
+    LinkEnvironmentRequest => remote::link_environment, auth |_r, _id| CommandAction::OwnerOnly("LinkEnvironmentRequest"), peer_only true;
+    UnlinkEnvironmentRequest => remote::unlink_environment, auth |_r, _id| CommandAction::OwnerOnly("UnlinkEnvironmentRequest");
+    DispatchBranchRequest => mesh_rpc::service::dispatch_branch, auth |_r, _id| CommandAction::OwnerOnly("DispatchBranchRequest"), peer_only true;
+    RunRemoteCommandRequest => mesh::remote_command::reserve_exec, auth |_r, _id| CommandAction::OwnerOnly("RunRemoteCommandRequest"), peer_only true;
+    HandoffMissionRequest => remote::handoff_mission, auth |_r, _id| CommandAction::OwnerOnly("HandoffMissionRequest"), peer_only true;
+    PrepareTransferRequest => remote::prepare_transfer, auth |_r, _id| CommandAction::OwnerOnly("PrepareTransferRequest"), peer_only true;
+    DeliverPeerMessageRequest => crate::bound::remote::deliver_peer_message, auth |_r, _id| CommandAction::OwnerOnly("DeliverPeerMessageRequest"), peer_only true;
     AcquireLeaseRequest => process::acquire_lease, auth |r, _id| CommandAction::LeaseAcquire {
         holder_id: r.holder_id.clone(),
     };
@@ -357,6 +358,10 @@ impl Command for v1::SetAccountStatusRequest {
 
     fn decide(tx: &mut Tx, request: &Self) -> Decision {
         scheduler::set_account_status(tx, request, None)
+    }
+
+    fn auth_action(&self, _identity: &CommandIdentity) -> CommandAction {
+        CommandAction::OwnerOrDeviceOnly(Self::METHOD)
     }
 
     fn admit<'a>(&'a self, daemon: &'a AkortDaemon, _actor: &'a Actor) -> Option<AdmitFuture<'a>> {

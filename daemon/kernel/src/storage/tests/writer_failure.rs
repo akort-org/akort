@@ -6,7 +6,7 @@ use super::*;
 use crate::storage::writer_failure::WriterContext;
 use crate::test_support::TempDir;
 
-fn open(
+pub(super) fn open(
     dir: &TempDir,
     prepare: impl FnOnce(&mut Writer) -> Result<(), DaemonError>,
 ) -> Result<Store, DaemonError> {
@@ -53,13 +53,11 @@ fn a_failed_or_panicked_prepare_leaves_the_caller_unmarked() {
     assert!(!in_writer_context(), "after an error");
 
     let mut marked = false;
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        open(&dir, |_| {
-            marked = in_writer_context();
-            panic!("prepare panicked")
-        })
-    }));
-    assert!(panicked.is_err());
+    let panicked = open(&dir, |_| {
+        marked = in_writer_context();
+        panic!("prepare panicked")
+    });
+    assert!(matches!(panicked, Err(DaemonError::WriterPanicked)));
     assert!(marked);
     assert!(!in_writer_context(), "after a panic");
 }

@@ -171,6 +171,8 @@ impl From<crate::error::DaemonError> for McpError {
     fn from(error: crate::error::DaemonError) -> Self {
         match error {
             crate::error::DaemonError::Invalid(msg) => Self::InvalidArgument(msg),
+            stopped @ (crate::error::DaemonError::WriterStopped
+            | crate::error::DaemonError::WriterPanicked) => tonic::Status::from(stopped).into(),
             other => Self::Internal(other.to_string()),
         }
     }
@@ -190,4 +192,33 @@ impl From<serde_json::Error> for McpError {
 
 fn retry_id_suffix(id: Option<&str>) -> String {
     id.map_or_else(String::new, |id| format!(" {id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::DaemonError;
+
+    #[test]
+    fn a_stopped_or_panicked_writer_is_retryable_and_other_faults_stay_internal() {
+        for (error, message) in [
+            (
+                DaemonError::WriterStopped,
+                "the outcome is unknown; retry with the same request id",
+            ),
+            (DaemonError::WriterPanicked, "writer thread panicked"),
+        ] {
+            let mapped = McpError::from(error).with_request_id("request-1");
+            assert!(mapped.retryable());
+            assert_eq!(mapped.retry_request_id(), Some("request-1"));
+            assert!(
+                matches!(&mapped, McpError::Unavailable { message: found, .. } if found == message),
+                "{mapped}"
+            );
+        }
+        assert!(matches!(
+            McpError::from(DaemonError::ReadersStopped),
+            McpError::Internal(_)
+        ));
+    }
 }

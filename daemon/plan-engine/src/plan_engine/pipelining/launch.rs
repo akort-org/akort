@@ -208,6 +208,10 @@ pub(crate) fn compaction_blockers(tx: &Tx, ids: &BTreeSet<String>) -> Result<u64
 
 /// Runs after the fold removed its edges: drops the rows of folded nodes and the policies of removed edges.
 pub(crate) fn on_compacted(tx: &mut Tx, ids: &BTreeSet<String>) -> Result<(), Rejection> {
+    let specs = &mut tx.internal().node_specs;
+    for id in ids {
+        specs.remove(id);
+    }
     store::remove_nodes(tx, ids)?;
     let state = tx.state();
     let removed: BTreeSet<String> = state

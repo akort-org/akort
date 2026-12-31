@@ -46,6 +46,9 @@ impl AkortDaemon {
                 "authenticated device_id is required",
             ));
         }
+        if C::PEER_ONLY {
+            self.mesh().require_peer_daemons()?;
+        }
         if self.is_draining_for_update() && !admitted_while_draining(C::METHOD, actor) {
             return Err(Status::unavailable(DRAINING_FOR_UPDATE));
         }

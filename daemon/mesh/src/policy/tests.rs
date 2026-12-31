@@ -99,6 +99,34 @@ const NON_BROWSER: &[Rpc] = &[
 ];
 
 #[test]
+fn only_links_between_daemons_need_a_peer_daemon() {
+    let open = [
+        Rpc::ExistingRead,
+        Rpc::ExistingCommand,
+        Rpc::AnswerRequest,
+        Rpc::AcquireLease,
+        Rpc::ReleaseLease,
+        Rpc::SyncEvents,
+        Rpc::CreatePairingOffer,
+        Rpc::IssueReadChallenge,
+        Rpc::AttachDesktop,
+    ];
+    let (peer, rest): (Vec<Rpc>, Vec<Rpc>) =
+        NON_BROWSER.iter().partition(|rpc| rpc.needs_peer_daemon());
+    assert_eq!(rest, open);
+    assert_eq!(peer.len(), 19, "PeerMeshService and DeliverPeerMessage");
+    for rpc in [
+        Rpc::BrowserRead,
+        Rpc::BrowserCommand,
+        Rpc::PairStart,
+        Rpc::PairFinish,
+        Rpc::GetHostPins,
+    ] {
+        assert!(!rpc.needs_peer_daemon(), "{rpc:?}");
+    }
+}
+
+#[test]
 fn bridge_reaches_only_browser_rpcs_over_uds() {
     let bridge = bridge_actor();
     let uds = ctx(Transport::Uds);

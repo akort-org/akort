@@ -1,6 +1,5 @@
 //! Preflight, projection load and environment identity at open.
 
-use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,8 +7,7 @@ use chrono::Utc;
 use rusqlite::{Connection, params};
 use tokio::sync::Notify;
 
-use super::codec;
-use super::flush::INTERNAL_SNAPSHOT_KEY;
+use super::internal_rows;
 use super::meta::schema_version_conn;
 use super::migrations::LATEST_SCHEMA_VERSION;
 use super::store::Store;
@@ -47,28 +45,9 @@ pub(super) fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> 
             state.tables.load_row("recovery_leads", &body)?;
         }
     }
-    {
-        let mut stmt = conn.prepare("SELECT body, codec FROM state_snapshots WHERE key = ?1")?;
-        let mut rows = stmt.query([INTERNAL_SNAPSHOT_KEY])?;
-        if let Some(row) = rows.next()? {
-            let name = format_args!("state snapshot {INTERNAL_SNAPSHOT_KEY}");
-            let stored = row.get_ref(0)?.as_bytes().map_err(rusqlite::Error::from)?;
-            let body = codec::decode(&name, row.get(1)?, stored)?;
-            state.internal =
-                serde_json::from_slice(&body).map_err(|error| malformed(&name, &error))?;
-        }
-    }
+    state.internal = internal_rows::load(conn)?;
     state.internal.pipelining = std::sync::Arc::new(crate::pipelining::load(conn)?);
     Ok(state)
-}
-
-/// Never passes the error's own text on: it can quote the snapshot, and preflight prints it.
-fn malformed(row: &dyn Display, error: &serde_json::Error) -> DaemonError {
-    let (category, line, column) = (error.classify(), error.line(), error.column());
-    tracing::warn!(%row, ?category, line, column, "a stored snapshot is malformed");
-    DaemonError::Corrupt(format!(
-        "{row}: malformed JSON ({category:?}) at line {line} column {column}"
-    ))
 }
 
 #[doc(hidden)]

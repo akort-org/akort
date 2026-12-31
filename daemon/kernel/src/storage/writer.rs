@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use akort_proto::v1;
 use prost::Message;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use tokio::sync::{Notify, broadcast};
 
 use super::flush::{CommitBatch, flush};
@@ -80,6 +80,38 @@ pub struct Writer {
     pub(super) process_effects_notify: Arc<Notify>,
     pub(super) clock: Arc<dyn crate::clock::Clock>,
     pub(super) mesh: crate::mesh::MeshRuntime,
+    pub(super) commits: CommitMark,
+}
+
+/// Whether the latest write transaction is durable; every one on the writer begins and commits here.
+#[derive(Default)]
+pub(super) struct CommitMark {
+    committed: bool,
+}
+
+impl CommitMark {
+    pub(super) fn begin<'conn>(
+        &mut self,
+        conn: &'conn mut Connection,
+    ) -> Result<Transaction<'conn>, DaemonError> {
+        self.committed = false;
+        Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    pub(super) fn commit(&mut self, sql: Transaction<'_>) -> Result<(), DaemonError> {
+        sql.commit()?;
+        self.committed = true;
+        Ok(())
+    }
+
+    pub(super) fn committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Forgets the previous job, so one that commits nothing does not report its result.
+    pub(super) fn reset(&mut self) {
+        self.committed = false;
+    }
 }
 
 pub(super) type Job = Box<dyn FnOnce(&mut Writer) + Send>;
@@ -149,9 +181,7 @@ impl Writer {
         if envelope.device.is_empty() {
             return Err(DaemonError::Invalid("device_id is required".into()));
         }
-        let sql = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = self.commits.begin(&mut self.conn)?;
         if let Some(check) = guard {
             let state = self.state.read();
             let check_result = check(&sql, &state);
@@ -290,7 +320,7 @@ impl Writer {
             Ok(batch)
         })
         .and_then(|batch| {
-            sql.commit()?;
+            self.commits.commit(sql)?;
             Ok(batch)
         });
         match flushed {
@@ -325,9 +355,7 @@ impl Writer {
         #[cfg(any(test, feature = "test-support"))]
         let what = std::any::type_name_of_val(&decide);
         let now = self.clock.now();
-        let sql = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = self.commits.begin(&mut self.conn)?;
         let mut guard = self.state.write();
         let mut tx = Tx {
             state: &mut guard,
@@ -384,7 +412,7 @@ impl Writer {
             now,
         )
         .and_then(|batch| {
-            sql.commit()?;
+            self.commits.commit(sql)?;
             Ok(batch)
         });
         match flushed {

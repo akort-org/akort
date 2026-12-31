@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::Read;
 
+use rusqlite::types::ValueRef;
 use zstd::bulk::Compressor;
 use zstd::stream::read::Decoder;
 
@@ -20,7 +21,7 @@ const WINDOW_LOG_MAX: u32 = MAX_RAW_BYTES.ilog2();
 /// `min` for `transcript_items` and `event_log`.
 pub const MIN_ROW_BYTES: usize = 256;
 
-/// `min` for `state_snapshots`: its one row is rewritten by every commit that touches internal state.
+/// `min` for `state_snapshots`: a commit rewrites only the rows it changed, and few of them are this long.
 pub const MIN_SNAPSHOT_BYTES: usize = 16 * 1024;
 
 /// The most one zstd frame may inflate to; a longer body is stored raw.
@@ -66,11 +67,31 @@ pub fn decode<'a>(
         }
         _ => Err("unknown codec".to_owned()),
     };
-    decoded.map_err(|reason| {
-        let stored_bytes = stored.len();
-        tracing::warn!(%row, codec, stored_bytes, %reason, "a stored body is refused");
-        DaemonError::Corrupt(format!("{row}: codec {codec}: {reason}"))
-    })
+    decoded.map_err(|reason| refused(row, codec, stored.len(), &reason))
+}
+
+/// [`decode`] for a column that holds raw text as TEXT and a frame as a BLOB; any other pairing is refused.
+pub fn decode_text<'a>(
+    row: &dyn Display,
+    codec: i64,
+    stored: ValueRef<'a>,
+) -> Result<Cow<'a, [u8]>, DaemonError> {
+    match (codec, stored) {
+        (RAW, ValueRef::Text(body)) | (ZSTD, ValueRef::Blob(body)) => decode(row, codec, body),
+        _ => {
+            let reason = match codec {
+                RAW | ZSTD => format!("stored as {}", stored.data_type()),
+                _ => "unknown codec".to_owned(),
+            };
+            let stored_bytes = stored.as_bytes().map_or(0, <[u8]>::len);
+            Err(refused(row, codec, stored_bytes, &reason))
+        }
+    }
+}
+
+fn refused(row: &dyn Display, codec: i64, stored_bytes: usize, reason: &str) -> DaemonError {
+    tracing::warn!(%row, codec, stored_bytes, %reason, "a stored body is refused");
+    DaemonError::Corrupt(format!("{row}: codec {codec}: {reason}"))
 }
 
 /// Appends to an empty `raw`, which grows with real output only: the size a frame declares is untrusted.

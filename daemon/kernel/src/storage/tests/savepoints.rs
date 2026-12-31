@@ -23,8 +23,8 @@ pub(super) fn savepoint_store_with(
             writer.conn.execute_batch(
                 "CREATE TRIGGER refuse_bad BEFORE INSERT ON entities WHEN NEW.id LIKE 'bad%' BEGIN SELECT RAISE(ABORT, 'bad'); END;
                  CREATE TRIGGER refuse_bad_event BEFORE INSERT ON event_log WHEN NEW.aggregate_id = 'bad-event' BEGIN SELECT RAISE(ABORT, 'bad'); END;
-                 CREATE TRIGGER refuse_snapshot_insert BEFORE INSERT ON state_snapshots WHEN NEW.body LIKE '%snapfail%' BEGIN SELECT RAISE(ABORT, 'snap'); END;
-                 CREATE TRIGGER refuse_snapshot_update BEFORE UPDATE ON state_snapshots WHEN NEW.body LIKE '%snapfail%' BEGIN SELECT RAISE(ABORT, 'snap'); END;
+                 CREATE TRIGGER refuse_snapshot_insert BEFORE INSERT ON state_snapshots WHEN NEW.key LIKE '%snapfail%' BEGIN SELECT RAISE(ABORT, 'snap'); END;
+                 CREATE TRIGGER refuse_snapshot_update BEFORE UPDATE ON state_snapshots WHEN NEW.key LIKE '%snapfail%' BEGIN SELECT RAISE(ABORT, 'snap'); END;
                  CREATE TRIGGER rollback_all BEFORE INSERT ON entities WHEN NEW.id = 'rollback-all' BEGIN SELECT RAISE(ROLLBACK, 'gone'); END;",
             )?;
             Ok(())
@@ -550,7 +550,7 @@ async fn rolled_back_savepoints_never_publish_their_flushed_events() {
     assert_eq!(ids, ["early", "late"]);
     assert!(!store.state.read().internal.agents.contains_key("snapfail"));
 
-    // The refused snapshot under a name of the same length: the LIKE triggers match only TEXT.
+    // The same insert under a name the triggers let through.
     let kept = store.run(|w| {
         w.internal(|tx| {
             tx.internal()
@@ -560,14 +560,17 @@ async fn rolled_back_savepoints_never_publish_their_flushed_events() {
         })
     });
     kept.await.expect("run").expect("commit").expect("decided");
-    let stored: (String, i64, bool) = store
+    let stored: Vec<(String, String, i64)> = store
         .read_sql(|conn| {
-            let read = "SELECT typeof(body), codec, body LIKE '%snapkept%' FROM state_snapshots";
-            Ok(conn.query_row(read, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)
+            let read = "SELECT key, typeof(body), codec FROM state_snapshots ORDER BY key";
+            let mut stmt = conn.prepare(read)?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
         })
         .await
         .expect("snapshot");
-    assert_eq!(stored, ("text".into(), 0, true));
+    let text = |key: &str| (key.to_owned(), "text".to_owned(), 0);
+    assert_eq!(stored, [text("agents/snapkept"), text("scalars")]);
     store.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

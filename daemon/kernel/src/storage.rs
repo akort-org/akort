@@ -10,6 +10,7 @@ mod event_usage;
 mod events;
 mod flush;
 mod grants;
+mod internal_rows;
 mod meta;
 mod migrations;
 mod model_approval;

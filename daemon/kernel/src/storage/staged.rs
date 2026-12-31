@@ -4,6 +4,7 @@ use akort_proto::v1;
 use akort_proto::v1::event::Change;
 
 use super::flush::CommitBatch;
+use super::internal_rows::RowKey;
 use super::tx::{OutboxIntent, RollbackHooks, RowWrite, Undo};
 use crate::event_scope::EventScope;
 use crate::state::{DaemonState, InternalState};
@@ -15,36 +16,48 @@ pub(super) struct Flushed {
     pub(super) outbox_kinds: Vec<String>,
     pub(super) wakes: usize,
     pub(super) file_lock_writes: Vec<RowWrite>,
+    /// Internal state rows already in SQLite; each level end rewrites those recorded since it began.
+    pub(super) internal_keys: Vec<RowKey>,
 }
 
 /// How much of [`Flushed`] existed when a savepoint opened.
-type FlushedMark = (Option<u64>, usize, usize, usize, usize);
+#[derive(Clone, Copy)]
+pub(super) struct FlushedMark {
+    head: Option<u64>,
+    events: usize,
+    outbox_kinds: usize,
+    wakes: usize,
+    file_lock_writes: usize,
+    pub(super) internal_keys: usize,
+}
 
 impl Flushed {
     pub(super) fn mark(&self) -> FlushedMark {
-        (
-            self.batch.as_ref().map(|batch| batch.head),
-            self.batch.as_ref().map_or(0, |batch| batch.events.len()),
-            self.outbox_kinds.len(),
-            self.wakes,
-            self.file_lock_writes.len(),
-        )
+        FlushedMark {
+            head: self.batch.as_ref().map(|batch| batch.head),
+            events: self.batch.as_ref().map_or(0, |batch| batch.events.len()),
+            outbox_kinds: self.outbox_kinds.len(),
+            wakes: self.wakes,
+            file_lock_writes: self.file_lock_writes.len(),
+            internal_keys: self.internal_keys.len(),
+        }
     }
 
     /// Forgets what a rolled-back savepoint and its released children wrote, so none of it publishes.
-    pub(super) fn rewind(&mut self, (head, events, kinds, wakes, file_locks): FlushedMark) {
-        match head {
+    pub(super) fn rewind(&mut self, mark: FlushedMark) {
+        match mark.head {
             Some(head) => {
                 if let Some(batch) = self.batch.as_mut() {
-                    batch.events.truncate(events);
+                    batch.events.truncate(mark.events);
                     batch.head = head;
                 }
             }
             None => self.batch = None,
         }
-        self.outbox_kinds.truncate(kinds);
-        self.wakes = wakes;
-        self.file_lock_writes.truncate(file_locks);
+        self.outbox_kinds.truncate(mark.outbox_kinds);
+        self.wakes = mark.wakes;
+        self.file_lock_writes.truncate(mark.file_lock_writes);
+        self.internal_keys.truncate(mark.internal_keys);
     }
 }
 

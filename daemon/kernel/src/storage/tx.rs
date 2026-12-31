@@ -9,7 +9,8 @@ use prost::Message;
 use rusqlite::Connection;
 
 use super::events::change_identity;
-use super::flush::{flush, persist_snapshot};
+use super::flush::flush;
+use super::internal_rows;
 use super::staged::{Flushed, Staged};
 use crate::activity::Journal;
 use crate::error::DaemonError;
@@ -417,9 +418,15 @@ impl<'a> Tx<'a> {
         let outer_backup = self.internal_backup.take();
         let result = body(self).and_then(|value| {
             self.flush_staged()?;
-            if self.internal_backup.is_some() {
-                persist_snapshot(self.sql, self.flushed_head(), &self.state.internal)?;
-            }
+            let cursor = self.flushed_head();
+            internal_rows::persist(
+                self.sql,
+                cursor,
+                self.internal_backup.as_ref(),
+                &mut self.flushed.internal_keys,
+                flushed.internal_keys,
+                &self.state.internal,
+            )?;
             Ok(value)
         });
         let segment_backup = self.internal_backup.take();

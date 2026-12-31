@@ -245,12 +245,17 @@ impl Rig {
         });
     }
 
-    /// The hold's own savepoint succeeds, then the tick's final snapshot write fails, so the whole tx rolls back.
+    /// The hold's own savepoint succeeds, then COMMIT fails on a deferred foreign key, rolling back the whole tx.
     fn commit_after_hold_fails(&self, fail: bool) {
         self.exec_on_snapshot(if fail {
-            "CREATE TRIGGER fail_after_hold BEFORE UPDATE ON state_snapshots WHEN OLD.body LIKE '%SettleFailed%' BEGIN SELECT RAISE(ABORT, 'commit'); END;"
+            "CREATE TRIGGER fail_after_hold_insert AFTER INSERT ON state_snapshots WHEN NEW.body LIKE '%SettleFailed%' BEGIN \
+             INSERT OR IGNORE INTO effect_observations (effect_key, observation_id, outcome, archived, conflicting, observed_cursor) \
+             VALUES ('__fail_after_hold__', 'obs', 'fail', 0, 0, 0); END; \
+             CREATE TRIGGER fail_after_hold_update AFTER UPDATE ON state_snapshots WHEN NEW.body LIKE '%SettleFailed%' BEGIN \
+             INSERT OR IGNORE INTO effect_observations (effect_key, observation_id, outcome, archived, conflicting, observed_cursor) \
+             VALUES ('__fail_after_hold__', 'obs', 'fail', 0, 0, 0); END;"
         } else {
-            "DROP TRIGGER fail_after_hold;"
+            "DROP TRIGGER fail_after_hold_insert; DROP TRIGGER fail_after_hold_update;"
         });
     }
 

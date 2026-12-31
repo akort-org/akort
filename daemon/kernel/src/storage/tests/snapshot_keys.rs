@@ -1,11 +1,11 @@
-//! Every key of the stored internal state is written, read back, and required.
+//! Every field of the stored internal state is written, read back, and required.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::super::flush::persist_snapshot;
 use super::super::open::load_state;
+use super::internal_rows::save;
 use super::*;
 use crate::state::*;
 use crate::usage::UsageSample;
@@ -92,6 +92,42 @@ fn agent() -> AgentMeta {
         }),
         boot_absence: Some(attempt()),
         fresh_context_watermark: Some(3),
+        checkout: Some(AgentCheckout {
+            state: CheckoutState::Ready,
+            origin: CheckoutOrigin::Agent("a0".into()),
+            generation: 2,
+            path: "/w/a".into(),
+            cwd: "/w/a/sub".into(),
+            bound_root: "/w".into(),
+            branch: "akort/a".into(),
+            base_branch: Some("main".into()),
+            base_sha: Some("b1".into()),
+            tip_sha: Some("b2".into()),
+            adopted: true,
+            was_ready: true,
+            stale_sessions: vec![("s1".into(), 4)],
+            kept: Some("dirty".into()),
+            error: Some("why".into()),
+        }),
+        checkout_from: Some("a0".into()),
+        spawn_route: Some(SpawnRoute {
+            pool_hint: Some("pool".into()),
+        }),
+        last_turn_end: Some(TurnEnd {
+            turn_id: "t".into(),
+            turn_generation: 2,
+            completed: true,
+            reason: Some("done".into()),
+        }),
+        terminal_seq: 4,
+        open_results: vec![TerminalResult {
+            seq: 4,
+            state: 5,
+            turn_id: "t".into(),
+            turn_generation: 2,
+            reason: Some("done".into()),
+            artifact_id: "art".into(),
+        }],
         ..Default::default()
     }
 }
@@ -130,6 +166,8 @@ fn populated() -> InternalState {
         missions: one(MissionMeta {
             checkpoint: Some(MissionCheckpoint::default()),
             auto_title_pending: Some(PendingAutoTitle::default()),
+            worktree_policy: Some(2),
+            work_revision: 6,
             ..Default::default()
         }),
         review_slots: one(1),
@@ -144,6 +182,7 @@ fn populated() -> InternalState {
         removed_watcher_targets: one(RemovedWatcherTarget::default()),
         wave_meta: one(WaveMeta {
             wake_pending: Some(WakeRecord::default()),
+            consumed_results: vec![("a1".to_owned(), 4)],
             ..Default::default()
         }),
         lease_scopes: one(LeaseScope {
@@ -187,58 +226,108 @@ fn populated() -> InternalState {
     state
 }
 
-fn load_json(sql: &Connection, json: &Value) -> Result<InternalState, DaemonError> {
-    let update = "UPDATE state_snapshots SET body = ?1, codec = 0";
-    let changed = sql.execute(update, [json.to_string()]).expect("store");
-    assert_eq!(changed, 1);
+fn json(value: &impl serde::Serialize) -> Value {
+    serde_json::to_value(value).expect("json")
+}
+
+fn load(sql: &Connection) -> Result<InternalState, DaemonError> {
     load_state(sql).map(|state| state.internal)
+}
+
+/// Loads the state with `body` stored under `key`.
+fn load_with(sql: &Connection, key: &str, body: &Value) -> Result<InternalState, DaemonError> {
+    let update = "UPDATE state_snapshots SET body = ?1, codec = 0 WHERE key = ?2";
+    let changed = sql.execute(update, params![body.to_string(), key]);
+    assert_eq!(changed.expect("store"), 1, "{key}");
+    load(sql)
 }
 
 #[test]
 fn a_default_and_a_populated_state_round_trip() {
     let sql = ledger();
     let populated = populated();
-    let json = serde_json::to_value(&populated).expect("json");
-    for (key, value) in json.as_object().expect("an object") {
+    for (key, value) in json(&populated).as_object().expect("an object") {
         let empty = value.as_object().is_some_and(|map| map.is_empty());
         assert!(!empty, "populated() leaves {key} empty");
     }
-    for state in [InternalState::default(), populated] {
-        persist_snapshot(&sql, 1, &state).expect("persist");
-        assert_eq!(load_state(&sql).expect("load").internal, state);
+    let empty = InternalState::default();
+    for (before, now) in [(&empty, &empty), (&empty, &populated), (&populated, &empty)] {
+        save(&sql, before, now);
+        assert!(load(&sql).expect("load") == *now);
     }
 }
 
-/// Loads the stored snapshot once without each of `keys` of the object at `at`.
-fn assert_required(sql: &Connection, stored: &Value, at: &str, keys: &[String]) {
-    assert!(!keys.is_empty(), "no keys at {at:?}");
-    for key in keys {
-        let mut cut = stored.clone();
-        let object = cut.pointer_mut(at).and_then(Value::as_object_mut);
-        let removed = object.expect("an object").remove(key);
-        assert!(removed.is_some(), "{at}/{key} is not stored");
-        match load_json(sql, &cut) {
-            Err(DaemonError::Corrupt(_)) => {}
-            other => panic!("loaded without {at}/{key}: {other:?}"),
-        }
+/// Asserts that each of `fields` differs from its default, so that a round trip proves it is stored.
+fn assert_set<T: Default + serde::Serialize>(stored: &T, fields: &[&str]) {
+    let (stored, default) = (json(stored), json(&T::default()));
+    for field in fields {
+        let was = default.get(field).expect("a known field");
+        assert_ne!(stored.get(field), Some(was), "{field} is at its default");
     }
 }
 
 #[test]
-fn a_snapshot_missing_a_required_key_is_refused() {
+fn the_fields_added_for_checkouts_and_results_survive_a_reload() {
+    let sql = ledger();
+    save(&sql, &InternalState::default(), &populated());
+    let state = load(&sql).expect("load");
+    assert_set(
+        &state.agents["k"],
+        &[
+            "checkout",
+            "checkout_from",
+            "spawn_route",
+            "last_turn_end",
+            "terminal_seq",
+            "open_results",
+        ],
+    );
+    assert_set(&state.missions["k"], &["worktree_policy", "work_revision"]);
+    assert_set(&state.wave_meta["k"], &["consumed_results"]);
+    let sandboxes = &state.lease_scopes["k"].sandboxes;
+    assert_ne!(*sandboxes, HeldSandboxes::default());
+    assert!(matches!(sandboxes, HeldSandboxes::Known(held) if held.len() == 1));
+}
+
+/// Loads the state once without each of `fields` of the row `key`.
+fn assert_required(sql: &Connection, key: &str, stored: &Value, fields: &[String]) {
+    assert!(!fields.is_empty(), "no fields in {key}");
+    for field in fields {
+        let mut cut = stored.clone();
+        let removed = cut.as_object_mut().expect("an object").remove(field);
+        assert!(removed.is_some(), "{key}: {field} is not stored");
+        match load_with(sql, key, &cut) {
+            Err(DaemonError::Corrupt(_)) => {}
+            other => panic!("loaded {key} without {field}: {other:?}"),
+        }
+    }
+    load_with(sql, key, stored).expect("the whole row");
+}
+
+#[test]
+fn a_row_missing_a_required_field_is_refused() {
     let sql = ledger();
     let state = populated();
-    persist_snapshot(&sql, 1, &state).expect("persist");
-    let stored = serde_json::to_value(&state).expect("json");
-    assert_eq!(load_json(&sql, &stored).expect("the whole state"), state);
+    save(&sql, &InternalState::default(), &state);
 
-    let top: Vec<String> = stored.as_object().expect("state").keys().cloned().collect();
-    assert_required(&sql, &stored, "", &top);
+    let scalars = serde_json::json!({
+        "seeded_atlas": state.seeded_atlas,
+        "sequence": state.sequence,
+        "agent_ordinal": state.agent_ordinal,
+    });
+    let fields: Vec<String> = scalars
+        .as_object()
+        .expect("scalars")
+        .keys()
+        .cloned()
+        .collect();
+    assert_required(&sql, "scalars", &scalars, &fields);
 
-    // An absent `Option` still reads as `None`; those are the keys a default agent stores as null.
-    let agent = serde_json::to_value(AgentMeta::default()).expect("json");
-    let agent = agent.as_object().expect("agent").iter();
-    let required = agent.filter(|(_, value)| !value.is_null());
-    let required: Vec<String> = required.map(|(key, _)| key.clone()).collect();
-    assert_required(&sql, &stored, "/agents/k", &required);
+    // An absent `Option` still reads as `None`; those are the fields a default agent stores as null.
+    let default = json(&AgentMeta::default());
+    let required = default.as_object().expect("agent").iter();
+    let required = required.filter(|(_, value)| !value.is_null());
+    let required: Vec<String> = required.map(|(field, _)| field.clone()).collect();
+    assert_required(&sql, "agents/k", &json(&state.agents["k"]), &required);
+    assert!(load(&sql).expect("load") == state);
 }
