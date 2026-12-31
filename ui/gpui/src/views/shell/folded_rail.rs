@@ -112,7 +112,7 @@ pub(super) fn folded_needs(model: &RailModel, cx: &mut Context<DesktopSession>) 
                 .min_w(px(16.0))
                 .px(px(4.0))
         }))
-        .tooltip(components::tooltip_with_shortcut("Needs you", chord("5")))
+        .tooltip(components::text_tooltip("Needs you"))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.center.project = None;
             s.open_command_center(CommandCenterView::NeedsYou, cx);

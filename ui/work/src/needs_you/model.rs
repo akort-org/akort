@@ -4,18 +4,6 @@ use super::request_id;
 use crate::v1;
 use akort_ui_session::request_text::binding_id;
 
-pub fn request_matches_approvals_filter(req: &v1::OwnerRequest) -> bool {
-    matches!(
-        req.body,
-        Some(
-            v1::owner_request::Body::Approval(_)
-                | v1::owner_request::Body::Grant(_)
-                | v1::owner_request::Body::ModelApproval(_)
-                | v1::owner_request::Body::BrowserOrigin(_)
-        )
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserOriginCardView {
     pub tool_label: &'static str,

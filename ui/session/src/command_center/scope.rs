@@ -182,12 +182,27 @@ impl DesktopSession {
             .collect()
     }
 
+    pub fn request_in_scope(&self, request: &v1::OwnerRequest, scope: &NeedsScope) -> bool {
+        request_matches_scope(self, request, scope)
+    }
+
+    pub fn request_id_in_scope(&self, req_id: &str, scope: &NeedsScope) -> bool {
+        match scope {
+            NeedsScope::All => true,
+            NeedsScope::Project(_) | NeedsScope::Thread(_) => self
+                .snapshot
+                .requests
+                .get(req_id)
+                .is_some_and(|req| request_matches_scope(self, req, scope)),
+        }
+    }
+
     /// Open requests in the active Needs you scope that match `center.inbox_filter`.
     pub fn inbox_requests(&self) -> Vec<&v1::OwnerRequest> {
         let filter = self.center.inbox_filter;
         self.requests_in(&self.needs_scope())
             .into_iter()
-            .filter(|request| request.body.is_some() && filter.matches(request))
+            .filter(|request| filter.matches(request))
             .collect()
     }
 

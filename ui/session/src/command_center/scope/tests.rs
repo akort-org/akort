@@ -373,3 +373,60 @@ fn inbox_requests_hides_prompt_filtered_out_while_requests_in_keeps_it(cx: &mut 
         assert!(after_ids.contains(&"r-prompt"));
     });
 }
+
+#[gpui::test]
+fn answer_outcomes_and_resolved_requests_follow_scope(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![
+            make_mission("m1", "proj-a", false),
+            make_mission("m2", "proj-b", false),
+        ],
+        vec![
+            make_request("r1", Some("m1"), false, 10),
+            make_request("r2", Some("m2"), false, 20),
+        ],
+        vec![],
+    );
+
+    let answer = |key: &str| v1::RequestAnswer {
+        answer: Some(v1::request_answer::Answer::OptionKey(key.to_owned())),
+    };
+
+    session.update(cx, |s, cx| {
+        s.answer_request("r1", answer("sent"), cx);
+        s.answer_request("r2", answer("sent"), cx);
+        s.publish_edit_for_test(
+            |next| {
+                for id in ["r1", "r2"] {
+                    if let Some(req) = Arc::make_mut(&mut next.requests).get_mut(id) {
+                        req.resolution = Some(v1::RequestResolution {
+                            answer: Some(answer("other")),
+                            ..Default::default()
+                        });
+                    }
+                }
+            },
+            cx,
+        );
+
+        let ids = |scope: &NeedsScope| -> Vec<&str> {
+            s.answer_outcomes()
+                .into_iter()
+                .filter(|(id, _)| s.request_id_in_scope(id, scope))
+                .map(|(id, _)| id)
+                .collect()
+        };
+        assert_eq!(ids(&NeedsScope::All), vec!["r1", "r2"]);
+        assert_eq!(ids(&NeedsScope::Project("proj-a".to_owned())), vec!["r1"]);
+        assert_eq!(ids(&NeedsScope::Thread("m1".to_owned())), vec!["r1"]);
+        assert_eq!(ids(&NeedsScope::Thread("m2".to_owned())), vec!["r2"]);
+
+        let r1 = s.snapshot.requests.get("r1").unwrap();
+        let r2 = s.snapshot.requests.get("r2").unwrap();
+        assert!(s.request_in_scope(r1, &NeedsScope::Thread("m1".to_owned())));
+        assert!(!s.request_in_scope(r2, &NeedsScope::Thread("m1".to_owned())));
+        assert!(s.request_in_scope(r2, &NeedsScope::Project("proj-b".to_owned())));
+        assert!(!s.request_in_scope(r1, &NeedsScope::Project("proj-b".to_owned())));
+    });
+}

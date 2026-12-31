@@ -10,7 +10,7 @@ use super::settings_rail::{ProjectFaces, SettingsRailModel};
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::views::sidebar::{ContentMemo, ProjectsModel, RailScroll};
-use akort_ui_session::command_center::sidebar_needs_count;
+use akort_ui_session::command_center::{PulseCache, pulse_cached};
 use akort_ui_session::schedule_form;
 use akort_ui_session::session::{CommandCenterView, DesktopSession, ManagementView};
 
@@ -38,6 +38,7 @@ pub(crate) struct RailModel {
 struct Memo {
     content: ContentMemo,
     scroll: RailScroll,
+    pulse: PulseCache,
 }
 
 /// Builds one sidebar's model, reusing what did not change, and keeps its scroll position.
@@ -76,25 +77,21 @@ impl RailState {
         let on_home = session.visible_management() == Some(ManagementView::Home);
         let on_needs_page = on_home && session.center.view == CommandCenterView::NeedsYou;
         let ui = self.shell_ui.as_ref().map(|ui| ui.read(cx));
+        let mut memo = self.memo.borrow_mut();
+        let open_requests = pulse_cached(session, &mut memo.pulse).needs;
         RailModel {
             folded,
             in_drawer: self.in_drawer,
             home_active: on_home && !on_needs_page,
             needs_you_active: on_needs_page,
-            open_requests: sidebar_needs_count(session),
+            open_requests,
             import_active: session.import_modal_open,
             docs_active: management == Some(ManagementView::Docs),
             schedules_active: management == Some(ManagementView::Schedules),
             has_running_schedule,
             account_open: session.account_popover_open,
             settings_active: session.settings_open,
-            projects: ProjectsModel::of(
-                session,
-                ui,
-                folded,
-                &mut self.memo.borrow_mut().content,
-                cx,
-            ),
+            projects: ProjectsModel::of(session, ui, folded, &mut memo.content, cx),
             settings: SettingsRailModel::of(session, &self.settings_projects, cx),
         }
     }

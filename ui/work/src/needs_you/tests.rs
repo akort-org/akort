@@ -589,3 +589,46 @@ fn scope_change_restarts_selection_while_preserving_revealed_card(cx: &mut TestA
         );
     });
 }
+
+#[gpui::test]
+fn toolbar_summary_counts_shown_cards_under_each_filter(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a")],
+        vec![
+            make_request(
+                "r-block",
+                Some("m1"),
+                true,
+                10,
+                v1::owner_request::Body::Decision(v1::DecisionBody::default()),
+            ),
+            make_request(
+                "r-approval",
+                Some("m1"),
+                false,
+                20,
+                v1::owner_request::Body::Approval(v1::ApprovalBody::default()),
+            ),
+        ],
+    );
+
+    session.update(cx, |s, cx| {
+        s.open_command_center(CommandCenterView::NeedsYou, cx);
+        for (filter, expected_count, expected_summary) in [
+            (InboxFilter::All, 2, "2 requests · 1 blocking"),
+            (InboxFilter::Blocking, 1, "1 request · 1 blocking"),
+            (InboxFilter::Approvals, 1, "1 request"),
+            (InboxFilter::Ci, 0, "No open requests"),
+        ] {
+            s.set_inbox_filter(filter, cx);
+            let cards = visible_cards(s);
+            assert_eq!(cards.requests.len(), expected_count, "{filter:?}");
+            assert_eq!(
+                toolbar_summary(&cards.requests),
+                expected_summary,
+                "{filter:?}"
+            );
+        }
+    });
+}

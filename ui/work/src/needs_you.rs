@@ -295,7 +295,11 @@ struct VisibleCards<'a> {
 /// Cards on screen: matching requests, then agents that can leave a fallback route.
 fn visible_cards(session: &DesktopSession) -> VisibleCards<'_> {
     let scope = session.needs_scope();
-    let requests = session.inbox_requests();
+    let requests: Vec<_> = session
+        .inbox_requests()
+        .into_iter()
+        .filter(|r| r.body.is_some())
+        .collect();
     let failbacks = if session.center.inbox_filter == InboxFilter::All {
         session.failback_agents_in(&scope)
     } else {
@@ -402,25 +406,28 @@ fn set_filter(session: &mut DesktopSession, filter: InboxFilter, cx: &mut Contex
     session.set_inbox_filter(filter, cx);
 }
 
-fn render_toolbar(
-    session: &DesktopSession,
-    scope: &NeedsScope,
-    filter: InboxFilter,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let open = session.requests_in(scope);
-    let blocking = open.iter().filter(|r| r.blocking).count();
-    let noun = if open.len() == 1 {
+fn toolbar_summary(shown: &[&v1::OwnerRequest]) -> String {
+    let blocking = shown.iter().filter(|r| r.blocking).count();
+    let noun = if shown.len() == 1 {
         "request"
     } else {
         "requests"
     };
-    let summary = match (open.len(), blocking) {
+    match (shown.len(), blocking) {
         (0, _) => "No open requests".to_owned(),
         (total, 0) => format!("{total} {noun}"),
         (total, blocking) => format!("{total} {noun} · {blocking} blocking"),
-    };
+    }
+}
+
+fn render_toolbar(
+    session: &DesktopSession,
+    shown: &[&v1::OwnerRequest],
+    filter: InboxFilter,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let summary = toolbar_summary(shown);
     let hint = format!(
         "j / k or ↑ / ↓ to choose a request · 1–9 to pick an option · {} to confirm",
         shortcuts::chord("↵")
@@ -653,7 +660,7 @@ pub fn render_needs_you_tracked(
         })
         .on_key_down(cx.listener(handle_key))
         .child(focus_when_revealed(focus_handle))
-        .child(render_toolbar(session, &scope, filter, bump, cx))
+        .child(render_toolbar(session, &requests, filter, bump, cx))
         .child(body)
         .into_any_element()
 }
