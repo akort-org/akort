@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use crate::command_center::{Action, Headline, Jump, OngoingItem, OngoingKey, Progress};
 use crate::session::DesktopSession;
 
+pub(super) mod imports;
 #[cfg(test)]
 mod tests;
 
@@ -26,22 +27,9 @@ pub fn items(session: &DesktopSession, project: Option<&str>) -> Vec<OngoingItem
 /// Active background jobs alone: imports, then the update.
 pub fn jobs(session: &DesktopSession) -> Vec<OngoingItem> {
     let mut out = Vec::new();
-    push_import_items(session, &mut out);
+    imports::push_items(session, &mut out);
     out.extend(update_item(session));
     out
-}
-
-// Lane 8a replaces this stub with `ongoing/imports.rs`.
-fn push_import_items(_session: &DesktopSession, _out: &mut Vec<OngoingItem>) {}
-
-// Lane 8a replaces this stub with `ongoing/imports.rs`.
-pub(super) fn running_import_count(_session: &DesktopSession) -> usize {
-    0
-}
-
-// Lane 8a replaces this stub with `ongoing/imports.rs`.
-pub(super) fn active_import_headline(_session: &DesktopSession) -> Option<Headline> {
-    None
 }
 
 pub(super) fn running_update_count(session: &DesktopSession) -> usize {

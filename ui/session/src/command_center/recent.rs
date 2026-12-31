@@ -1,14 +1,14 @@
 //! The Recent section: journal rows and this device's failed actions.
 
-use std::collections::BTreeSet;
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Arc, OnceLock};
 
-use akort_client::v1;
+use akort_client::{ActivityFeed, ActivityMarks, v1};
 use parking_lot::Mutex;
 
+use crate::command_center::ongoing::imports;
 use crate::command_center::{EventClass, EventKey, Jump, ProjectLabel, RecentItem, Severity};
-use crate::session::{DesktopSession, DeviceLogEntry};
+use crate::session::{DesktopSession, DeviceLogEntry, HistoryImportState};
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +47,39 @@ pub struct RecentView {
     pub load_failed: bool,
     pub load_failed_label: Option<&'static str>,
     pub refused_note: Option<String>,
+}
+
+/// Everything in the session that Recent is built from. Copying and comparing it allocates nothing.
+#[derive(Debug, Clone)]
+pub struct RecentInputs {
+    activity: Arc<ActivityFeed>,
+    marks: Arc<ActivityMarks>,
+    log: Arc<Vec<DeviceLogEntry>>,
+    projects: Arc<BTreeMap<String, v1::Project>>,
+    gone_targets: Arc<HashSet<Jump>>,
+    imports: HistoryImportState,
+}
+
+impl PartialEq for RecentInputs {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.activity, &other.activity)
+            && Arc::ptr_eq(&self.marks, &other.marks)
+            && Arc::ptr_eq(&self.log, &other.log)
+            && Arc::ptr_eq(&self.projects, &other.projects)
+            && Arc::ptr_eq(&self.gone_targets, &other.gone_targets)
+            && self.imports.is_same(&other.imports)
+    }
+}
+
+pub fn inputs(session: &DesktopSession) -> RecentInputs {
+    RecentInputs {
+        activity: Arc::clone(&session.snapshot.activity),
+        marks: Arc::clone(&session.center.marks),
+        log: Arc::clone(&session.center.log),
+        projects: Arc::clone(&session.snapshot.projects),
+        gone_targets: Arc::clone(&session.center.gone_targets),
+        imports: session.history_import.clone(),
+    }
 }
 
 /// Filtered, folded, newest-first recent items, truncated to `query.limit`.
@@ -301,9 +334,6 @@ fn collect_entries(session: &DesktopSession, query: &RecentQuery) -> Vec<RawEntr
 
     if project_filter.is_none() && filter_matches(filter, EventClass::Failure) {
         for entry in session.center.log.iter() {
-            if !include_device_entry(session, entry) {
-                continue;
-            }
             entries.push(RawEntry::Device {
                 id: entry.id,
                 unread: entry.unread,
@@ -317,7 +347,7 @@ fn collect_entries(session: &DesktopSession, query: &RecentQuery) -> Vec<RawEntr
                     times: entry.times.max(1),
                     project: None,
                     jump: None,
-                    action: entry.action.clone(),
+                    action: imports::log_action(session, entry),
                     unread: entry.unread,
                 },
             });
@@ -326,11 +356,6 @@ fn collect_entries(session: &DesktopSession, query: &RecentQuery) -> Vec<RawEntr
 
     entries.sort_by(RawEntry::sort_cmp);
     entries
-}
-
-// Lane 8a matches import failures against committed host rows here.
-fn include_device_entry(_session: &DesktopSession, _entry: &DeviceLogEntry) -> bool {
-    true
 }
 
 fn fold_entries(entries: Vec<RawEntry>) -> Vec<FoldedEntry> {

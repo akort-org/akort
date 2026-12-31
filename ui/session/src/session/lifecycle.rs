@@ -288,6 +288,7 @@ impl DesktopSession {
         self.reconcile_backend_queued_handoffs(cx);
         self.sync_update_status_on_snapshot(seen_connections, cx);
         self.follow_activity(cx);
+        self.finish_open_imports(cx);
         self.restore_arrived_targets();
         self.settle_pending_agent_jump(cx);
         true

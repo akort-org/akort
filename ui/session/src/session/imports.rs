@@ -3,8 +3,12 @@
 use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
+use super::history_import::is_commit_recorded;
 use super::receipts::BackgroundCall;
-use super::{DesktopSession, ReceiptOutcome, classify_receipt, sorted_import_manifests};
+use super::{
+    DesktopSession, DeviceLogEntry, Failure, ReceiptOutcome, classify_receipt,
+    sorted_import_manifests,
+};
 use crate::v1;
 
 /// How a preview request ended, as far as the host said.
@@ -60,6 +64,12 @@ fn previewed_manifest(label: &str, receipt: v1::Receipt) -> Result<v1::Ref, Stri
             .ok_or_else(|| format!("{label}: the receipt names no import manifest")),
         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
     }
+}
+
+/// The manifest of a single commit that failed; a history import has Retry and stays until its source succeeds.
+fn failed_commit(entry: &DeviceLogEntry) -> Option<&str> {
+    let is_history = entry.action.is_some();
+    entry.manifest_id.as_deref().filter(|_| !is_history)
 }
 
 impl DesktopSession {
@@ -251,16 +261,38 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         self.run_receipt(label, rpc, cx, move |s, receipt, cx| {
-            s.refresh_imports(cx);
-            let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
-            if let Some(manifest_ref) = refresh_ref {
-                s.refresh_import_items(manifest_ref, cx);
-            }
-            if matches!(label, "commit import" | "remove import") {
-                s.refresh_projects(cx);
-                crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
-            }
+            s.read_back_import(label, manifest_ref, receipt, cx);
         });
+    }
+
+    fn read_back_import(
+        &mut self,
+        label: &'static str,
+        manifest_ref: Option<v1::Ref>,
+        receipt: v1::Receipt,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_imports(cx);
+        let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
+        if let Some(manifest_ref) = refresh_ref {
+            self.refresh_import_items(manifest_ref, cx);
+        }
+        if matches!(label, "commit import" | "remove import") {
+            self.refresh_projects(cx);
+            crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
+        }
+    }
+
+    /// The host's row about a commit replaces what this device logged when that commit failed here.
+    pub(super) fn drop_recorded_commit_failures(&mut self, cx: &mut Context<Self>) {
+        let journal = self.snapshot.activity.clone();
+        self.remove_log_entries(
+            |entry| {
+                let manifest = failed_commit(entry);
+                manifest.is_some_and(|id| is_commit_recorded(&journal, id))
+            },
+            cx,
+        );
     }
 
     pub fn preview_import(&mut self, source_ref: v1::Ref, cx: &mut Context<Self>) {
@@ -296,8 +328,24 @@ impl DesktopSession {
     }
 
     pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let label = "commit import";
         let rpc = self.store.commit_import(manifest_ref.clone());
-        self.run_import_receipt("commit import", Some(manifest_ref), rpc, cx);
+        let id = manifest_ref.id.clone();
+        let make_failure = {
+            let id = id.clone();
+            move |message| Failure::action(message, None).with_manifest(id)
+        };
+        self.run_receipt_with_result(label, rpc, make_failure, cx, move |s, result, cx| {
+            let Ok(receipt) = result else {
+                // The row can be there before the failure.
+                s.drop_recorded_commit_failures(cx);
+                return;
+            };
+            if matches!(classify_receipt(label, &receipt), ReceiptOutcome::Completed) {
+                s.remove_log_entries(|entry| failed_commit(entry) == Some(id.as_str()), cx);
+            }
+            s.read_back_import(label, Some(manifest_ref), receipt, cx);
+        });
     }
 
     pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {

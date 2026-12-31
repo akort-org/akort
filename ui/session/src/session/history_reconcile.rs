@@ -105,7 +105,7 @@ pub(super) fn everything_previewed(
 async fn check_committed(
     store: &AkortStore,
     op: &WorkspaceImportOp,
-    progress: &ImportProgress,
+    progress: &mut ImportProgress,
     current: v1::Ref,
 ) -> Result<(), String> {
     use WorkspaceImportOp::{CommitStaged, RestageAndCommit, StageAndCommit};
@@ -114,7 +114,7 @@ async fn check_committed(
     if matches!(op, CommitStaged { manifest_ref, .. } if !is_next(manifest_ref)) {
         return Err(CHANGED.to_owned());
     }
-    let items = committed_items(store, current).await?;
+    let items = committed_items(store, current, progress).await?;
     let imported = || items.iter().filter(|item| is_imported(item));
     let has_path = |path: &String| imported().any(|item| item.source_path == *path);
     let has_id =
@@ -168,7 +168,7 @@ fn replacement_to_finish(
         return Ok(None);
     };
     let staged = replacement.staged.clone();
-    let found = imports.get(&staged.id)?;
+    let found = imports.get(&staged.id, progress)?;
     let is_committed = match found.and_then(status_of) {
         Some(v1::ImportStatus::Committed) => true,
         Some(v1::ImportStatus::Staged) => false,
@@ -180,7 +180,7 @@ fn replacement_to_finish(
     if is_committed {
         progress.committed = Some(staged.id);
     }
-    let old = imports.get(&seen.id)?;
+    let old = imports.get(&seen.id, progress)?;
     let old = match (old.and_then(status_of), old.and_then(|m| m.r#ref.clone())) {
         (Some(v1::ImportStatus::Staged), Some(old)) if is_same_revision(&old, seen) => Some(old),
         (Some(v1::ImportStatus::Staged | v1::ImportStatus::Previewed), _) => {
@@ -201,8 +201,9 @@ struct Imports {
 }
 
 impl Imports {
-    async fn read(store: &AkortStore) -> Result<Self, String> {
+    async fn read(store: &AkortStore, progress: &mut ImportProgress) -> Result<Self, String> {
         let listed = store.refresh_imports().await;
+        progress.note_list(&listed);
         let listed =
             listed.map_err(|error| format!("the import could not be read again: {error}"))?;
         Ok(Self {
@@ -211,14 +212,18 @@ impl Imports {
         })
     }
 
-    /// `None` only if the host has no such manifest.
-    fn get(&self, id: &str) -> Result<Option<&v1::ImportManifest>, String> {
-        match self.snapshot.import_manifests.get(id) {
-            None if !self.is_complete => {
-                Err("the list of imports ended early and does not show this one".to_owned())
-            }
-            found => Ok(found),
+    /// `None` only if the host has no such manifest; a list that ended early still answers for those it shows.
+    fn get(
+        &self,
+        id: &str,
+        progress: &mut ImportProgress,
+    ) -> Result<Option<&v1::ImportManifest>, String> {
+        let found = self.snapshot.import_manifests.get(id);
+        progress.unanswered = found.is_none() && !self.is_complete;
+        if progress.unanswered {
+            return Err("the list of imports ended early and does not show this one".to_owned());
         }
+        Ok(found)
     }
 }
 
@@ -232,11 +237,11 @@ async fn reconcile(
         Some(manifest_ref) => manifest_ref.id.clone(),
         None => return Err("a folder has no history to import".to_owned()),
     };
-    let imports = Imports::read(store).await?;
+    let imports = Imports::read(store, progress).await?;
     if let Some(remaining) = replacement_to_finish(&op, &imports, progress)? {
         return Ok(remaining);
     }
-    let Some(manifest) = imports.get(&id)? else {
+    let Some(manifest) = imports.get(&id, progress)? else {
         return match op.is_cleanup() {
             true => Ok(Remaining::Nothing),
             false => {

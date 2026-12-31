@@ -1,12 +1,15 @@
 //! History imports that run in the background after setup opened the workspaces, one source at a time.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
-use gpui::Context;
+use akort_client::ActivityFeed;
+use gpui::{Context, SharedString};
 
 use super::history_reconcile::{everything_previewed, refresh_imported, run_history_op};
 use super::import_ops::ImportProgress;
-use super::{DesktopSession, WorkspaceImportOp};
+use super::{DesktopSession, Failure, WorkspaceImportOp};
+use crate::command_center::Action;
 use crate::v1;
 
 const PROJECTS_UNREAD: &str = "Couldn't refresh the project list";
@@ -36,8 +39,23 @@ pub struct HistoryImportSource {
     pub total: Option<u64>,
     /// The manifest the host committed for this import, also if a later step failed; a restage commits a new one.
     pub committed_manifest: Option<String>,
+    /// The manifest whose commit was sent, which the host's journal names; set even if the answer was lost.
+    pub sent_manifest: Option<String>,
+    title: SharedString,
     op: WorkspaceImportOp,
     progress: ImportProgress,
+    /// The load of the journal that last made it go on by itself.
+    resumed_at_load: Option<u64>,
+}
+
+/// What a running op is called.
+fn running_title(op: &WorkspaceImportOp) -> SharedString {
+    let label = op.label();
+    if op.is_cleanup() {
+        format!("Discarding unselected {label} history").into()
+    } else {
+        format!("Importing {label}").into()
+    }
 }
 
 impl HistoryImportSource {
@@ -50,9 +68,42 @@ impl HistoryImportSource {
             done: None,
             total: None,
             committed_manifest: None,
+            sent_manifest: None,
+            title: running_title(&op),
             op,
             progress: ImportProgress::default(),
+            resumed_at_load: None,
         }
+    }
+
+    /// What it does while it runs, for example "Importing Codex".
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn set_op(&mut self, op: WorkspaceImportOp) {
+        self.title = running_title(&op);
+        self.op = op;
+    }
+
+    fn set_progress(&mut self, progress: ImportProgress) {
+        self.committed_manifest = progress.committed.clone();
+        self.sent_manifest = progress.sent.clone();
+        self.progress = progress;
+    }
+
+    /// Its commit was sent, and the last call after that has no final answer.
+    fn is_unfinished(&self) -> bool {
+        self.phase == HistoryImportPhase::Failed
+            && self.sent_manifest.is_some()
+            && self.progress.unanswered
+    }
+
+    /// Whether the host is known to have made the commit that was sent.
+    fn is_commit_proven(&self, journal: &ActivityFeed) -> bool {
+        self.sent_manifest.as_deref().is_some_and(|sent| {
+            self.committed_manifest.as_deref() == Some(sent) || is_commit_recorded(journal, sent)
+        })
     }
 
     pub fn can_retry(&self) -> bool {
@@ -75,6 +126,15 @@ impl HistoryImportSource {
     }
 }
 
+/// Whether the host's journal tells that it committed this manifest.
+pub(super) fn is_commit_recorded(journal: &ActivityFeed, manifest_id: &str) -> bool {
+    let committed = Some(v1::ActivityKind::ImportCommitted as i32);
+    journal.rows.values().any(|row| {
+        let subject = row.subject.as_ref();
+        row.kind == committed && subject.is_some_and(|subject| subject.id == manifest_id)
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HistoryImportSummary {
     pub total: usize,
@@ -88,10 +148,20 @@ pub struct HistoryImportSummary {
 /// The sources of the latest history run, in the order they were added.
 #[derive(Debug, Clone, Default)]
 pub struct HistoryImportState {
-    sources: Vec<HistoryImportSource>,
+    /// Replaced with every change, so that caches can compare the pointer.
+    sources: Arc<Vec<HistoryImportSource>>,
 }
 
 impl HistoryImportState {
+    /// True for a copy taken since the last change.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.sources, &other.sources)
+    }
+
+    pub fn source(&self, id: &str) -> Option<&HistoryImportSource> {
+        self.sources.iter().find(|source| source.id == id)
+    }
+
     pub fn sources(&self) -> &[HistoryImportSource] {
         &self.sources
     }
@@ -101,7 +171,7 @@ impl HistoryImportState {
             total: self.sources.len(),
             ..Default::default()
         };
-        for source in &self.sources {
+        for source in self.sources.iter() {
             match source.phase {
                 HistoryImportPhase::Queued => summary.queued += 1,
                 HistoryImportPhase::Running => summary.running += 1,
@@ -132,7 +202,8 @@ impl HistoryImportState {
     }
 
     fn source_mut(&mut self, id: &str) -> Option<&mut HistoryImportSource> {
-        self.sources.iter_mut().find(|source| source.id == id)
+        let at = self.sources.iter().position(|source| source.id == id)?;
+        Arc::make_mut(&mut self.sources).get_mut(at)
     }
 
     fn active_source(&self, id: &str) -> Option<&HistoryImportSource> {
@@ -142,8 +213,38 @@ impl HistoryImportState {
 
     /// Adds `source` in place of an earlier one for the same manifest.
     fn put(&mut self, source: HistoryImportSource) {
-        self.sources.retain(|known| known.id != source.id);
-        self.sources.push(source);
+        let sources = Arc::make_mut(&mut self.sources);
+        sources.retain(|known| known.id != source.id);
+        sources.push(source);
+    }
+
+    /// Lists an import that no runner knows of, for captures and tests.
+    pub(crate) fn put_staged(
+        &mut self,
+        id: &str,
+        label: &str,
+        phase: HistoryImportPhase,
+    ) -> &mut HistoryImportSource {
+        let op = WorkspaceImportOp::CommitStaged {
+            label: label.to_owned(),
+            manifest_ref: v1::Ref {
+                kind: "imports".to_owned(),
+                id: id.to_owned(),
+                ..Default::default()
+            },
+        };
+        let mut source = HistoryImportSource::new(id.to_owned(), op);
+        source.phase = phase;
+        self.put(source);
+        Arc::make_mut(&mut self.sources)
+            .last_mut()
+            .expect("it was just added")
+    }
+
+    pub(super) fn remove(&mut self, id: &str) {
+        if self.source(id).is_some() {
+            Arc::make_mut(&mut self.sources).retain(|source| source.id != id);
+        }
     }
 }
 
@@ -371,13 +472,12 @@ impl DesktopSession {
             Queued => {
                 tracing::info!(manifest_id = %id, is_same, "a queued history import takes over the newer request");
                 if let Some(source) = self.history_import.source_mut(id) {
-                    source.op = accepted.op;
+                    source.set_op(accepted.op);
                     if !is_same {
-                        source.progress = ImportProgress {
+                        source.set_progress(ImportProgress {
                             everything: accepted.everything,
                             ..Default::default()
-                        };
-                        source.committed_manifest = None;
+                        });
                     }
                 }
             }
@@ -420,13 +520,17 @@ impl DesktopSession {
                 self.history_runner.drop_cleanup(&id);
                 let mut source = HistoryImportSource::new(id, op);
                 source.progress.everything = everything;
-                let mut ended = self.history_import.sources.iter().chain(&earlier.sources);
+                let mut ended = self
+                    .history_import
+                    .sources
+                    .iter()
+                    .chain(earlier.sources.iter());
                 // Asking again for the same goes on from where that import stopped, like a retry.
                 if let Some(known) = ended.find(|known| known.id == source.id)
                     && asks_same(&known.op, &source.op, &self.import_items(&source.id))
                 {
-                    source.progress = known.progress.clone();
-                    source.committed_manifest = known.committed_manifest.clone();
+                    source.set_progress(known.progress.clone());
+                    source.resumed_at_load = known.resumed_at_load;
                 }
                 self.history_import.put(source);
             } else if !self.history_runner.has_cleanup(&id) {
@@ -486,32 +590,65 @@ impl DesktopSession {
             Some(source) => {
                 source.phase = phase;
                 source.error = error.clone();
-                source.progress = work.progress.clone();
-                source.committed_manifest = work.progress.committed.clone();
+                source.set_progress(work.progress.clone());
             }
             None => {
                 tracing::warn!(manifest_id = %work.id, "a finished history import is no longer listed");
             }
         }
+        if phase == HistoryImportPhase::Succeeded {
+            self.remove_manifest_failures(&work.id, cx);
+        }
         if let Some(reason) = error {
-            self.toast_history_failure(&work.op, reason, cx);
+            self.toast_history_failure(work, reason, cx);
         }
         cx.notify();
     }
 
+    /// Goes on with every import that lost an answer after a commit the host is known to have made, at most once per source and load of the journal.
+    pub(super) fn finish_open_imports(&mut self, cx: &mut Context<Self>) {
+        self.drop_recorded_commit_failures(cx);
+        let journal = &self.snapshot.activity;
+        let load = Some(journal.loads);
+        let open = self.history_import.sources.iter().filter(|source| {
+            source.is_unfinished()
+                && source.resumed_at_load != load
+                && source.is_commit_proven(journal)
+        });
+        let ids: Vec<String> = open.map(|source| source.id.clone()).collect();
+        for id in ids {
+            tracing::info!(manifest_id = %id, "finishing an import whose last answer was lost");
+            if let Some(source) = self.history_import.source_mut(&id) {
+                source.resumed_at_load = load;
+            }
+            self.retry_history_import(&id, cx);
+        }
+    }
+
+    /// The failure of an import keeps one entry, which tells the newest reason.
     fn toast_history_failure(
         &mut self,
-        op: &WorkspaceImportOp,
+        work: &HistoryWork,
         reason: String,
         cx: &mut Context<Self>,
     ) {
-        let label = op.label();
-        let title = if op.is_cleanup() {
+        let label = work.op.label();
+        let title = if work.op.is_cleanup() {
             format!("Couldn't discard unselected {label} history")
         } else {
             format!("Couldn't import {label} history")
         };
-        self.push_error_toast(title, Some(reason.into()), cx);
+        let failure = Failure::action(title, Some(reason))
+            .with_manifest(work.id.as_str())
+            .with_action(Action::RetryImport(work.id.clone()));
+        self.remove_log_entries(
+            |entry| {
+                entry.action == failure.action
+                    && (&entry.title, &entry.detail) != (&failure.title, &failure.detail)
+            },
+            cx,
+        );
+        self.report_failure(failure, cx);
     }
 
     fn start_history_runner(&mut self, cx: &mut Context<Self>) {
@@ -563,12 +700,13 @@ impl DesktopSession {
             tracing::warn!(run, "an outdated history import task stopped");
             return None;
         }
-        while let Some(source) = self
+        while let Some(at) = self
             .history_import
             .sources
-            .iter_mut()
-            .find(|source| source.can_cancel())
+            .iter()
+            .position(|source| source.can_cancel())
         {
+            let source = &mut Arc::make_mut(&mut self.history_import.sources)[at];
             source.phase = HistoryImportPhase::Running;
             let work = HistoryWork {
                 id: source.id.clone(),
@@ -639,7 +777,7 @@ impl DesktopSession {
             // The user chose this manifest again meanwhile, so its own import is still to come.
             if self.history_import.active_source(id).is_some() {
                 if let HistoryImportEnd::Failed(reason) = end {
-                    self.toast_history_failure(&work.op, reason, cx);
+                    self.toast_history_failure(&work, reason, cx);
                 }
                 return;
             }
@@ -647,6 +785,7 @@ impl DesktopSession {
             self.history_import.put(source);
         }
         self.end_history_import(&work, end, cx);
+        self.finish_open_imports(cx);
     }
 
     /// One toast at the end of a run whose every source is imported.

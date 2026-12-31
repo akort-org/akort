@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use akort_client::AkortStore;
+use akort_client::{AkortStore, ClientError, PagedList};
 use akort_host_fs::discovery::normalize_workspace_key;
 use akort_host_fs::worktree::{
     ResolvedWorkspace, collect_known_workspace_roots, deterministic_cwd_project_key,
@@ -21,10 +21,30 @@ pub(super) struct ImportProgress {
     pub(super) own_stage: Option<v1::Ref>,
     /// What a restage staged in place of its old manifest.
     pub(super) replacement: Option<Replacement>,
+    /// The manifest whose commit was sent last, whether or not an answer came.
+    pub(super) sent: Option<String>,
     /// The manifest whose commit the host completed.
     pub(super) committed: Option<String>,
+    /// The last commit, read or cancel of the original ended without a final answer.
+    pub(super) unanswered: bool,
     /// For an import of everything: the source paths that were not skipped at preview, which no later listing tells.
     pub(super) everything: Option<BTreeSet<String>>,
+}
+
+impl ImportProgress {
+    fn note_receipt(&mut self, answer: &Result<v1::Receipt, ClientError>) {
+        self.unanswered = match answer {
+            Ok(receipt) => receipt.phase == Some(v1::ReceiptPhase::Accepted as i32),
+            Err(error) => error.is_transport(),
+        };
+    }
+
+    pub(super) fn note_list<T>(&mut self, answer: &Result<PagedList<T>, ClientError>) {
+        self.unanswered = match answer {
+            Ok(listed) => !listed.complete,
+            Err(error) => error.is_transport(),
+        };
+    }
 }
 
 /// True when a committed manifest's item is in Akort. The host deselects duplicates itself, so a verified copy counts anyway.
@@ -45,11 +65,12 @@ pub(super) fn is_imported(item: &v1::ImportItem) -> bool {
 pub(super) async fn committed_items(
     store: &AkortStore,
     manifest_ref: v1::Ref,
+    progress: &mut ImportProgress,
 ) -> Result<Vec<v1::ImportItem>, String> {
-    let listed = store
-        .import_items(manifest_ref)
-        .await
-        .map_err(|error| format!("the imported items could not be read: {error}"))?;
+    let answer = store.import_items(manifest_ref).await;
+    progress.note_list(&answer);
+    let listed =
+        answer.map_err(|error| format!("the imported items could not be read: {error}"))?;
     match listed.complete {
         true => Ok(listed.rows),
         false => Err("the list of imported items ended early".to_owned()),
@@ -303,10 +324,10 @@ async fn commit_staged(
     staged_ref: v1::Ref,
     progress: &mut ImportProgress,
 ) -> Result<(), String> {
-    let committed = store
-        .commit_import(staged_ref.clone())
-        .await
-        .map_err(|e| format!("{label}: {e}"))?;
+    progress.sent = Some(staged_ref.id.clone());
+    let answer = store.commit_import(staged_ref.clone()).await;
+    progress.note_receipt(&answer);
+    let committed = answer.map_err(|e| format!("{label}: {e}"))?;
     require_completed_receipt(label, &committed)?;
     progress.committed = Some(staged_ref.id.clone());
     let committed_ref = manifest_ref_from_receipt(label, "commit", &committed, Some(&staged_ref))?;
@@ -338,7 +359,7 @@ pub(super) async fn finish_restage(
         }
         return Err(reason);
     }
-    let items = committed_items(store, staged)
+    let items = committed_items(store, staged, progress)
         .await
         .map_err(|error| format!("{label}: {error}; original staged import was preserved"))?;
     let confirmed = items.iter().filter(|item| is_imported(item));
@@ -353,10 +374,9 @@ pub(super) async fn finish_restage(
     let Some(old) = old else {
         return Ok(());
     };
-    let cancelled = store
-        .cancel_import(old.clone())
-        .await
-        .map_err(|e| format!("{label}: {e}"))?;
+    let answer = store.cancel_import(old.clone()).await;
+    progress.note_receipt(&answer);
+    let cancelled = answer.map_err(|e| format!("{label}: {e}"))?;
     require_completed_receipt(label, &cancelled)?;
     let cancelled_ref = manifest_ref_from_receipt(label, "cancel", &cancelled, Some(&old))?;
     progress.touched.push(cancelled_ref);

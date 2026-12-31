@@ -86,8 +86,8 @@ pub fn pulse_cached<'a>(session: &DesktopSession, cache: &'a mut PulseCache) -> 
         cache.log = Some(Arc::clone(&session.center.log));
     }
 
-    let import_running = ongoing::running_import_count(session);
-    let import_headline = ongoing::active_import_headline(session);
+    let import_running = ongoing::imports::running_count(session);
+    let import_headline = ongoing::imports::headline(session);
 
     cache.pulse.needs = cache
         .open_requests
