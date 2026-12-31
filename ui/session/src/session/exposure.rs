@@ -52,7 +52,7 @@ impl RecentOnScreen {
         }
         let row_top = first + self.row_stride * index as f32;
         let shown = (row_top + self.row_height).min(bottom) - row_top.max(top);
-        shown * 2.0 >= self.row_height.min(bottom - top)
+        shown * 2.0 >= self.row_height
     }
 }
 

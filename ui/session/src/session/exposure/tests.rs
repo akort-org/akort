@@ -62,7 +62,7 @@ fn session_with(cx: &mut TestAppContext, rows: Vec<v1::ActivityEvent>) -> Entity
     session
 }
 
-/// Four whole rows fit: 0 to 192, with 44 px rows 48 px apart.
+/// Four whole rows fit: 44 px high, 48 px apart.
 fn list() -> RecentOnScreen {
     RecentOnScreen {
         surface: RecentSurface::Drawer,
@@ -114,6 +114,11 @@ fn a_row_is_shown_when_half_of_its_place_is_inside() {
     assert!(!at(77.0, 0));
     assert!(at(270.0, 0), "exactly half below");
     assert!(!at(271.0, 0));
+    let low = RecentOnScreen {
+        visible: Some((px(100.0), px(121.0))),
+        ..list()
+    };
+    assert!(!low.shows_row(0), "a scroll area lower than half a row");
 }
 
 #[gpui::test]
