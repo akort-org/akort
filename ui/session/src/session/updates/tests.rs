@@ -31,13 +31,16 @@ struct InterceptingClient {
     control: Arc<UpdateControl>,
 }
 
-macro_rules! forward_extended_except_update {
+macro_rules! forward_extended {
     ($( $module:ident :: $client:ident { $( $method:ident => $rpc:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         $($(
-            forward_extended_except_update!(@one $method, $req, $resp);
+            forward!($method, $req, $resp);
         )*)*
     };
-    (@one get_update_status, $req:ident, $resp:ident) => {
+}
+
+macro_rules! forward {
+    (get_update_status, $req:ident, $resp:ident) => {
         fn get_update_status(&self, request: v1::$req) -> Rpc<v1::$resp> {
             let control = self.control.clone();
             let inner = self.inner.clone();
@@ -60,7 +63,7 @@ macro_rules! forward_extended_except_update {
             })
         }
     };
-    (@one $method:ident, $req:ident, $resp:ident) => {
+    ($method:ident, $req:ident, $resp:ident) => {
         fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
             self.inner.$method(request)
         }
@@ -71,12 +74,10 @@ macro_rules! impl_intercepting_client {
     ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         impl AkortClient for InterceptingClient {
             $($(
-                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
-                    self.inner.$method(request)
-                }
+                forward!($method, $req, $resp);
             )*)*
 
-            for_each_extended_unary_rpc!(forward_extended_except_update);
+            for_each_extended_unary_rpc!(forward_extended);
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
                 self.inner.sync_events(outbound)
