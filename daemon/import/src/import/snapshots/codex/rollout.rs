@@ -270,8 +270,9 @@ impl Head {
         }
         let payload = payload_of(record);
         if is_meta(record) {
-            if self.meta.is_some() {
-                return Some(());
+            if let Some(own) = &self.meta {
+                // Metadata after a nameless one is the replay of another session: this file is a fork.
+                return own.id.is_some().then_some(());
             }
             self.meta = Some(Meta::parse(payload)?);
             if self.created_at.is_none() {
