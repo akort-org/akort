@@ -50,6 +50,8 @@ pub enum Rpc {
     ListCredentialGrants,
     /// `AttachDesktop`: the Owner on local IPC only, which loopback TCP is not.
     AttachDesktop,
+    /// `StoreAccountSecret`: the Owner on local IPC only, which loopback TCP is not.
+    StoreAccountSecret,
 }
 
 impl Rpc {
@@ -115,7 +117,8 @@ impl Rpc {
             | Rpc::PairFinish
             | Rpc::GetHostPins
             | Rpc::IssueReadChallenge
-            | Rpc::AttachDesktop => false,
+            | Rpc::AttachDesktop
+            | Rpc::StoreAccountSecret => false,
         }
     }
 
@@ -257,10 +260,12 @@ pub fn check(rpc: Rpc, actor: &Actor, ctx: &ConnCtx, grant: Option<&DeviceGrant>
             Rpc::BrowserRead | Rpc::BrowserCommand => Verdict::Delegate,
             _ => Verdict::Deny,
         },
-        Caller::Owner if rpc == Rpc::AttachDesktop => match ctx.transport {
-            Transport::Uds => Verdict::Allow,
-            _ => Verdict::Deny,
-        },
+        Caller::Owner if matches!(rpc, Rpc::AttachDesktop | Rpc::StoreAccountSecret) => {
+            match ctx.transport {
+                Transport::Uds => Verdict::Allow,
+                _ => Verdict::Deny,
+            }
+        }
         Caller::Owner => owner(rpc),
         Caller::PairedDevice(grant) => paired_device(rpc, grant),
         Caller::Peer => peer(rpc),

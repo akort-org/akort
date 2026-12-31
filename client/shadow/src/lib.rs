@@ -1,5 +1,6 @@
 //! Deterministic in-memory peer implementing every `AkortClient` method against the Atlas fixture.
 
+mod account_secrets;
 pub mod atlas;
 mod chat_ux;
 mod commands;

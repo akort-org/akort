@@ -287,7 +287,18 @@ async fn drive_routing(live: &Live, m: &mut Matrix) {
         update_account_source(cmd!(UpdateAccountSourceRequest)),
         remove_account_source(cmd!(RemoveAccountSourceRequest)),
         reorder_account_sources(cmd!(ReorderAccountSourcesRequest)),
+        store_account_secret(v1::StoreAccountSecretRequest {
+            provider_key: "claude".into(),
+            source_id: "rpc-matrix".into(),
+            kind: Some(v1::AccountSecretKind::Client as i32),
+            secret: b"rpc-matrix-secret".to_vec(),
+        }),
     });
+    let refused = m.0["RoutingService/StoreAccountSecret"].as_ref();
+    assert_eq!(
+        refused.expect_err("local IPC only").code(),
+        Code::PermissionDenied
+    );
 }
 
 pub(super) fn continue_login(code: Option<&str>) -> v1::ContinueAccountLoginRequest {
@@ -534,7 +545,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 16, "public services: {services:?}");
-    assert_eq!(declared.len(), 207, "public RPC count drifted");
+    assert_eq!(declared.len(), 208, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

@@ -184,6 +184,14 @@ service! {
                 .await
                 .map(Response::new)
         }
+        async fn store_account_secret(&self, request: Request<v1::StoreAccountSecretRequest>) -> Result<Response<v1::StoreAccountSecretResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::StoreAccountSecret)?;
+            self.daemon.refuse_while_updating()?;
+            crate::bound::accounts::secrets::store(&self.daemon, request.into_inner())
+                .await
+                .map(Response::new)
+        }
     }
 }
 

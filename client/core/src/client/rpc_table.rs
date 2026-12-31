@@ -252,6 +252,9 @@ macro_rules! for_each_extended_unary_rpc {
             activity_service_client::ActivityServiceClient {
                 get_activity => get_activity(GetActivityRequest) -> ActivityJournal;
             }
+            routing_service_client::RoutingServiceClient {
+                store_account_secret => store_account_secret(StoreAccountSecretRequest) -> StoreAccountSecretResponse;
+            }
         }
     };
 }

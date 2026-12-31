@@ -448,6 +448,11 @@ fn wave4_model_governance_and_account_sources() {
             "ReorderAccountSourcesRequest",
             "Receipt",
         ),
+        (
+            "StoreAccountSecret",
+            "StoreAccountSecretRequest",
+            "StoreAccountSecretResponse",
+        ),
     ] {
         assert_rpc("RoutingService", method, input, output);
     }

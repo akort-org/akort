@@ -42,6 +42,7 @@ service RoutingService {
   rpc UpdateAccountSource(UpdateAccountSourceRequest) returns (Receipt);
   rpc RemoveAccountSource(RemoveAccountSourceRequest) returns (Receipt);
   rpc ReorderAccountSources(ReorderAccountSourcesRequest) returns (Receipt);
+  rpc StoreAccountSecret(StoreAccountSecretRequest) returns (StoreAccountSecretResponse);
 }
 
 enum RouteExecutionMode {

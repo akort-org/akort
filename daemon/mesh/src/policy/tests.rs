@@ -96,6 +96,7 @@ const NON_BROWSER: &[Rpc] = &[
     Rpc::ActivateCredentialOwner,
     Rpc::ListCredentialGrants,
     Rpc::AttachDesktop,
+    Rpc::StoreAccountSecret,
 ];
 
 #[test]
@@ -110,6 +111,7 @@ fn only_links_between_daemons_need_a_peer_daemon() {
         Rpc::CreatePairingOffer,
         Rpc::IssueReadChallenge,
         Rpc::AttachDesktop,
+        Rpc::StoreAccountSecret,
     ];
     let (peer, rest): (Vec<Rpc>, Vec<Rpc>) =
         NON_BROWSER.iter().partition(|rpc| rpc.needs_peer_daemon());
@@ -174,13 +176,11 @@ fn bridge_is_denied_pre_auth_rpcs_that_stay_open_to_pairing() {
     }
 }
 
-#[test]
-fn only_the_owner_on_local_ipc_attaches_a_desktop() {
-    let attach = |actor: &Actor, conn: &ConnCtx, grant: Option<&DeviceGrant>| {
-        check(Rpc::AttachDesktop, actor, conn, grant)
-    };
+fn assert_owner_uds_only(rpc: Rpc) {
+    let call =
+        |actor: &Actor, conn: &ConnCtx, grant: Option<&DeviceGrant>| check(rpc, actor, conn, grant);
     let uds = ctx(Transport::Uds);
-    assert_eq!(attach(&Actor::owner(), &uds, None), Verdict::Allow);
+    assert_eq!(call(&Actor::owner(), &uds, None), Verdict::Allow);
     for transport in [
         Transport::Loopback,
         Transport::Tls,
@@ -189,24 +189,34 @@ fn only_the_owner_on_local_ipc_attaches_a_desktop() {
         Transport::MeshNoise,
     ] {
         assert_eq!(
-            attach(&Actor::owner(), &ctx(transport), None),
+            call(&Actor::owner(), &ctx(transport), None),
             Verdict::Deny,
-            "owner over {transport:?}"
+            "{rpc:?} owner over {transport:?}"
         );
     }
     let phone = Actor::device("owner", "phone");
     for actor in [agent(), bridge_actor(), phone.clone(), peer_actor()] {
-        assert_eq!(attach(&actor, &uds, None), Verdict::Deny, "{actor:?}");
+        assert_eq!(call(&actor, &uds, None), Verdict::Deny, "{rpc:?} {actor:?}");
     }
     let full = grant(&Scope::ALL);
     assert_eq!(
-        attach(&phone, &ctx(Transport::Tls), Some(&full)),
+        call(&phone, &ctx(Transport::Tls), Some(&full)),
         Verdict::Deny
     );
     assert_eq!(
-        attach(&peer_actor(), &peer_ctx(Transport::MeshNoise), None),
+        call(&peer_actor(), &peer_ctx(Transport::MeshNoise), None),
         Verdict::Deny
     );
+}
+
+#[test]
+fn only_the_owner_on_local_ipc_attaches_a_desktop() {
+    assert_owner_uds_only(Rpc::AttachDesktop);
+}
+
+#[test]
+fn only_the_owner_on_local_ipc_stores_an_account_secret() {
+    assert_owner_uds_only(Rpc::StoreAccountSecret);
 }
 
 #[test]
