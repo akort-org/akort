@@ -170,15 +170,19 @@ fn overlapping_bundles_share_per_credential_identities() {
     );
     let ids_single = LoginAccount.identify(&single, None).unwrap();
     let ids_multi = LoginAccount.identify(&multi, None).unwrap();
-    assert!(ids_single.iter().any(|id| {
-        id.strength == IdentityStrength::Account && ids_multi.contains(id)
-    }));
+    assert!(
+        ids_single
+            .iter()
+            .any(|id| { id.strength == IdentityStrength::Account && ids_multi.contains(id) })
+    );
 
     let api_only = auth_files(br#"{"anthropic":{"type":"api","key":"sk-ant-k2"}}"#);
     let ids_api = LoginAccount.identify(&api_only, None).unwrap();
-    assert!(ids_api.iter().any(|id| {
-        id.strength == IdentityStrength::ApiKey && ids_multi.contains(id)
-    }));
+    assert!(
+        ids_api
+            .iter()
+            .any(|id| { id.strength == IdentityStrength::ApiKey && ids_multi.contains(id) })
+    );
 
     let same_refresh = auth_files(
         br#"{
@@ -187,9 +191,11 @@ fn overlapping_bundles_share_per_credential_identities() {
         }"#,
     );
     let ids_refresh = LoginAccount.identify(&same_refresh, None).unwrap();
-    assert!(ids_single.iter().any(|id| {
-        id.strength == IdentityStrength::Token && ids_refresh.contains(id)
-    }));
+    assert!(
+        ids_single
+            .iter()
+            .any(|id| { id.strength == IdentityStrength::Token && ids_refresh.contains(id) })
+    );
 }
 
 #[test]
@@ -270,10 +276,19 @@ fn multi_provider_identity_is_key_order_invariant_and_ordered_strongest_first() 
     assert_eq!(ids_first, ids_second);
 
     let mut expected = LoginKeys::new("opencode");
-    expected.add("acct", Some(&encode_parts(&["anthropic", "", "acct", "a1"])));
+    expected.add(
+        "acct",
+        Some(&encode_parts(&["anthropic", "", "acct", "a1"])),
+    );
     expected.add("key", Some(&encode_parts(&["openai", "api", "ok"])));
-    expected.add("key", Some(&encode_parts(&["zeta", "wellknown", "zk", "zt"])));
-    expected.add("token", Some(&encode_parts(&["anthropic", "", "oauth", "ar"])));
+    expected.add(
+        "key",
+        Some(&encode_parts(&["zeta", "wellknown", "zk", "zt"])),
+    );
+    expected.add(
+        "token",
+        Some(&encode_parts(&["anthropic", "", "oauth", "ar"])),
+    );
     assert_eq!(ids_first, expected.into_vec());
     assert_eq!(
         ids_first.iter().map(|id| id.strength).collect::<Vec<_>>(),

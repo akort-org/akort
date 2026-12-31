@@ -2545,7 +2545,10 @@ impl OpenCodeServe {
         let Some(pid) = pid else {
             return Ok(None);
         };
-        if !matches!(launcher.backend.liveness(pid), Liveness::Exited | Liveness::Reused) {
+        if !matches!(
+            launcher.backend.liveness(pid),
+            Liveness::Exited | Liveness::Reused
+        ) {
             return Ok(None);
         }
         let Some(has_active_bindings) =
@@ -2598,10 +2601,8 @@ impl OpenCodeServe {
                 Ok(())
             }
             Err(connect_err) => {
-                let Some((lease, lease_pid)) = self
-                    .launcher()
-                    .oauth_leases
-                    .lease_record_for_runtime(
+                let Some((lease, lease_pid)) =
+                    self.launcher().oauth_leases.lease_record_for_runtime(
                         acct_home,
                         &host.record.runtime_home,
                         &host.instance_id,
@@ -3061,7 +3062,8 @@ impl RuntimeAdapter for OpenCodeServe {
                     .control_channel_uri
                     .as_deref()
                     .and_then(|uri| {
-                        parse_host_uri(uri).map(|(endpoint, instance_id)| (uri, endpoint, instance_id))
+                        parse_host_uri(uri)
+                            .map(|(endpoint, instance_id)| (uri, endpoint, instance_id))
                     })
                     .and_then(|(uri, endpoint, instance_id)| {
                         let dir = self.launcher().config.state_dir.join(&instance_id);
@@ -3086,9 +3088,7 @@ impl RuntimeAdapter for OpenCodeServe {
                     None => None,
                 };
                 if let Some(host) = &meta
-                    && let Some(outcome) = self
-                        .try_terminate_exited_detached(host, launch)
-                        .await?
+                    && let Some(outcome) = self.try_terminate_exited_detached(host, launch).await?
                 {
                     return Ok(outcome);
                 }
@@ -3117,14 +3117,9 @@ impl RuntimeAdapter for OpenCodeServe {
                     slot.binding.session_bind_token
                 )));
             }
-            let has_other_sessions = self
-                .shared
-                .sessions
-                .lock()
-                .iter()
-                .any(|(id, other)| {
-                    id != &launch.external_session_id && Arc::ptr_eq(&other.host, &slot.host)
-                });
+            let has_other_sessions = self.shared.sessions.lock().iter().any(|(id, other)| {
+                id != &launch.external_session_id && Arc::ptr_eq(&other.host, &slot.host)
+            });
             let release_oauth_host = slot.host.handle.oauth_lease.is_some()
                 && !has_other_sessions
                 && !self.launcher().has_active_bindings(&slot.host.handle.dir)?;
@@ -4150,8 +4145,7 @@ mod tests {
             },
             Arc::new(ProcfsHost),
         );
-        let runtime_home =
-            home::prepare_agent_runtime_home(&state_dir, "a1", "acct", &[]).unwrap();
+        let runtime_home = home::prepare_agent_runtime_home(&state_dir, "a1", "acct", &[]).unwrap();
         let env = BTreeMap::new();
         let listener = serve
             .start_for_agent(&AgentServe {

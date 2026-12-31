@@ -738,10 +738,8 @@ fn reap_browser_child_sync_kills_and_reaps_when_thread_spawn_fails() {
         .spawn()
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let err = reap_browser_child_sync(child, |_| {
-        Err(std::io::Error::other("reaper spawn failed"))
-    })
-    .unwrap_err();
+    let err = reap_browser_child_sync(child, |_| Err(std::io::Error::other("reaper spawn failed")))
+        .unwrap_err();
     assert_eq!(err, "the browser launcher could not be tracked");
 
     let (eof_tx, eof_rx) = std::sync::mpsc::channel();
@@ -828,6 +826,10 @@ exit 0"#;
     assert_eq!(browser_env["XDG_CONFIG_HOME"], "/it's/config");
     assert!(!browser_env.contains_key("XDG_DATA_HOME"));
     assert!(!browser_env.contains_key("TWO_HOME"));
-    assert!(SECRET_VARS.iter().all(|key| !browser_env.contains_key(*key)));
+    assert!(
+        SECRET_VARS
+            .iter()
+            .all(|key| !browser_env.contains_key(*key))
+    );
     assert!(browser_env.values().all(|value| value != SECRET));
 }

@@ -139,21 +139,21 @@ mod unix {
                 let path = Path::new(name);
                 single_name(path).map_err(bad_import)?;
                 let depth = self.folders.len();
-                let created =
-                    match rustix::fs::mkdirat(self.dir_at(depth).file(), path, Mode::RWXU) {
-                        Ok(()) => {
-                            self.created_folders.push(CreatedFolder {
-                                depth,
-                                name,
-                                id: None,
-                            });
-                            true
-                        }
-                        Err(Errno::EXIST) => false,
-                        Err(error) => {
-                            return Err(bad_import(format!("cannot create {name}: {error}")));
-                        }
-                    };
+                let created = match rustix::fs::mkdirat(self.dir_at(depth).file(), path, Mode::RWXU)
+                {
+                    Ok(()) => {
+                        self.created_folders.push(CreatedFolder {
+                            depth,
+                            name,
+                            id: None,
+                        });
+                        true
+                    }
+                    Err(Errno::EXIST) => false,
+                    Err(error) => {
+                        return Err(bad_import(format!("cannot create {name}: {error}")));
+                    }
+                };
                 let folder = self
                     .dir_at(depth)
                     .open_child(path)

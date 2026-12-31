@@ -1157,7 +1157,10 @@ mod tests {
         );
         assert!(newer.handle.alive.load(Ordering::SeqCst));
         assert_eq!(supervisor.launcher().stops.load(Ordering::SeqCst), 1);
-        assert!(Arc::ptr_eq(&supervisor.ensure("acct").await.unwrap(), &newer));
+        assert!(Arc::ptr_eq(
+            &supervisor.ensure("acct").await.unwrap(),
+            &newer
+        ));
         assert_eq!(
             supervisor
                 .remove_if_uri("acct", &newer.control_channel_uri)

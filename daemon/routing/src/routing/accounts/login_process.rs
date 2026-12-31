@@ -191,10 +191,7 @@ fn is_safe_login_url(url: &str) -> bool {
         && !url.chars().any(char::is_whitespace)
 }
 
-fn browser_open_command(
-    env: &LoginEnv,
-    url: &str,
-) -> Result<std::process::Command, &'static str> {
+fn browser_open_command(env: &LoginEnv, url: &str) -> Result<std::process::Command, &'static str> {
     #[cfg(target_os = "linux")]
     {
         super::browser_launcher::open_url_command(env, url)

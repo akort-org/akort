@@ -639,6 +639,11 @@ async fn open_printed_link_reports_read_error() {
         }
     }
 
-    let result = within(open_printed_link(&["opencode.ai"], BrokenReader, |_| Ok(()))).await;
+    let result = within(open_printed_link(
+        &["opencode.ai"],
+        BrokenReader,
+        |_| Ok(()),
+    ))
+    .await;
     assert_eq!(result, Err(READ_FAILED));
 }
