@@ -16,10 +16,10 @@ use super::*;
 use crate::event_scope::{ACTIVITY_FLOOR_KEY, EventScope};
 use crate::storage::Tx;
 use crate::storage::{EventPage, read_events, set_meta};
-use host::{AGENT, Host, PROJECT, Seen, THREAD, ids, row};
+use host::{AGENT, Counts, Host, PROJECT, Seen, THREAD, counts, ids, row};
 
 /// [`assert_written_seen_four_ways`] for given `rows` and a target of the whole host.
-async fn assert_seen_four_ways(rows: Vec<v1::ActivityEvent>, expected: [BTreeSet<String>; 5]) {
+async fn assert_seen_four_ways(rows: Vec<v1::ActivityEvent>, expected: [Counts; 5]) {
     let write = |tx: &mut Tx| rows.into_iter().for_each(|row| tx.put(row));
     assert_written_seen_four_ways(None, write, |_| expected).await;
 }
@@ -28,7 +28,7 @@ async fn assert_seen_four_ways(rows: Vec<v1::ActivityEvent>, expected: [BTreeSet
 async fn assert_written_seen_four_ways(
     thread: Option<&str>,
     write: impl FnOnce(&mut Tx) + Send + 'static,
-    expected: impl FnOnce(&[v1::ActivityEvent]) -> [BTreeSet<String>; 5],
+    expected: impl FnOnce(&[v1::ActivityEvent]) -> [Counts; 5],
 ) {
     let host = Host::open().await;
     let mut target = host.target();
@@ -140,8 +140,8 @@ async fn a_stored_scope_without_an_audience_reaches_only_the_owner_whatever_the_
             .subscribe(&viewer, "activity", host.target(), Some(start))
             .await;
         let both = Seen {
-            rows: expected.clone(),
-            deleted: expected,
+            deleted: expected.keys().cloned().collect(),
+            rows: expected,
         };
         assert_eq!(replayed, both, "{who}");
     }
@@ -317,9 +317,9 @@ fn visible_with_events(
     rows: &[v1::ActivityEvent],
     thread: Option<&str>,
     events: [u32; 5],
-) -> [BTreeSet<String>; 5] {
+) -> [Counts; 5] {
     let principals = [None, Some("alice"), Some("bob")];
-    let mut visible: [BTreeSet<String>; 5] = Default::default();
+    let mut visible: [Counts; 5] = Default::default();
     for (at, principal) in principals.into_iter().enumerate() {
         let of_viewer = rows.iter().filter(|row| {
             let is_in_target = thread.is_none() || row.mission_id.as_deref() == thread;
@@ -332,7 +332,7 @@ fn visible_with_events(
         let of_viewer: Vec<_> = of_viewer.collect();
         let counted: u32 = of_viewer.iter().map(|row| row.count).sum();
         assert_eq!(counted, events[at], "viewer {at} in {thread:?}");
-        visible[at] = of_viewer.into_iter().map(Entity::key).collect();
+        visible[at] = counts(of_viewer);
     }
     assert_eq!(events[3..], [0, 0], "an agent and a bridge see nothing");
     visible
@@ -394,7 +394,7 @@ async fn lost_events_are_told_to_the_owner_alone() {
     ] {
         let expected = |rows: &[_]| {
             let visible = visible_with_events(rows, thread, events);
-            assert_eq!(visible.each_ref().map(BTreeSet::len), seen, "{thread:?}");
+            assert_eq!(visible.each_ref().map(Counts::len), seen, "{thread:?}");
             visible
         };
         assert_written_seen_four_ways(thread, write, expected).await;
@@ -444,11 +444,16 @@ async fn each_response_is_one_cut_while_rows_are_written_and_evicted() {
             floors.insert(answer.evicted_through);
             calls += 1;
         }
+        full
     };
     let done = tokio::time::timeout(Duration::from_secs(50), read).await;
     stop.store(true, Ordering::Relaxed);
-    writer.await.expect("the writer");
-    done.expect("1,000 responses, over several evictions, in time");
+    let joined = tokio::time::timeout(Duration::from_secs(10), writer).await;
+    joined
+        .expect("the writer stops in time")
+        .expect("the writer");
+    let full = done.expect("1,000 responses, over several evictions, in time");
+    assert!(full > 0, "a response held a full journal");
 }
 
 #[tokio::test]

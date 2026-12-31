@@ -4,13 +4,11 @@ use std::sync::Mutex;
 
 use akort_proto::{
     MAX_ACTIVITY_DRAFTS_PER_BUCKET, MAX_ACTIVITY_DRAFTS_PER_TX, MAX_ACTIVITY_ROW_BYTES,
-    MAX_ACTIVITY_ROWS,
 };
 use prost::Message;
 
 use super::*;
 use crate::activity::collector::Bucket;
-use crate::activity::row::cursor_of;
 
 #[tokio::test]
 async fn one_bucket_that_overflows_keeps_an_exact_count() {
@@ -165,69 +163,6 @@ fn the_collector_is_bounded_after_every_push() {
     assert_eq!(counted + lost.values().sum::<u32>(), 10_000);
 }
 
-async fn record_in_new_projects(host: &Host, from: usize, count: usize) {
-    host.write(move |tx| {
-        for n in from..from + count {
-            tx.record_activity(ActivityDraft {
-                project_id: Some(format!("project-{n}")),
-                ..ActivityDraft::new(ActivityKind::AgentFailed, ActivitySeverity::Error)
-            });
-        }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn the_floor_moves_only_with_an_eviction_and_outlives_everything_else() {
-    let host = Host::open();
-    for batch in 0..20 {
-        record_in_new_projects(&host, batch * 50, 50).await;
-    }
-    let rows = host.rows();
-    assert_eq!((rows.len(), host.floor()), (MAX_ACTIVITY_ROWS, 0));
-    assert!(rows.iter().all(|row| row.evicted_through == 0));
-    let oldest = rows[0].key();
-    assert_eq!(oldest.len(), 53, "20 digits, a hyphen and a simple UUID");
-    let floor = cursor_of(&oldest).expect("a cursor");
-
-    record_in_new_projects(&host, 1_000, 1).await;
-    let rows = host.rows();
-    assert_eq!((rows.len(), host.floor()), (MAX_ACTIVITY_ROWS, floor));
-    assert!(rows.iter().all(|row| row.key() != oldest));
-    let newest = rows.last().expect("rows");
-    assert_eq!(newest.evicted_through, floor);
-    assert_eq!(
-        cursor_of(&newest.key()).expect("a cursor") + 1,
-        host.store.head(),
-        "a row's id starts with its own cursor; its eviction follows"
-    );
-
-    let host = host.reopen();
-    assert_eq!((host.rows(), host.floor()), (rows.clone(), floor));
-
-    let refused = host.decide(|tx| {
-        tx.record_activity(failed_in("mission"));
-        Err(invalid())
-    });
-    assert!(refused.await.is_err());
-    assert_eq!((host.rows(), host.floor()), (rows.clone(), floor));
-
-    let newest = newest.key();
-    host.write(move |tx| assert!(tx.remove::<v1::ActivityEvent>(&newest).is_some()))
-        .await;
-    assert_eq!(host.floor(), floor);
-    host.write(|tx| {
-        let ids: Vec<String> = tx.rows::<v1::ActivityEvent>().keys().cloned().collect();
-        for id in ids {
-            tx.remove::<v1::ActivityEvent>(&id);
-        }
-    })
-    .await;
-    assert_eq!((host.rows().len(), host.floor()), (0, floor));
-    record_in_new_projects(&host, 0, 1).await;
-    assert_eq!(host.rows()[0].evicted_through, floor);
-}
-
 /// 80 bytes, more than a row keeps.
 const LONG_DETAIL: &str =
     "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
@@ -285,4 +220,57 @@ async fn a_row_always_fits_and_one_that_cannot_is_skipped() {
         .contains_key(&"i".repeat(1_100));
     assert!(committed, "the transaction commits");
     assert_eq!(host.kinds()[2..], [ActivityKind::EventsNotRecorded]);
+}
+
+#[tokio::test]
+async fn a_host_whose_own_id_fills_a_row_records_nothing_and_still_commits() {
+    let dir = TempDir::new("journal");
+    let store = open_store(&dir, &"e".repeat(2_000));
+    let host = Host { store, dir };
+    host.write(seed_quiet).await;
+    host.write(|tx| {
+        set_state(tx, "root", AgentState::Failed);
+        tx.record_activity(failed_in("mission"));
+    })
+    .await;
+    assert_eq!(host.kinds(), []);
+    let state = host.store.state.read();
+    let failed = state.tables.agents.get("root").and_then(agent_state);
+    assert_eq!(failed, Some(AgentState::Failed), "the transaction commits");
+}
+
+#[test]
+fn two_events_share_a_count_only_if_every_field_of_the_bucket_is_equal() {
+    type Change = fn(&mut v1::ActivityEvent);
+    let fields: [(&str, Change); 7] = [
+        ("audience", |row| row.audience = Some(1)),
+        ("principal", |row| row.principal_id = "bob".into()),
+        ("project", |row| row.project_id = Some("other".into())),
+        ("thread", |row| row.mission_id = Some("other".into())),
+        ("kind", |row| row.kind = Some(1)),
+        ("severity", |row| row.severity = Some(1)),
+        ("owner", |row| row.owning_manifest_id = Some("other".into())),
+    ];
+    let base = v1::ActivityEvent {
+        kind: Some(3),
+        severity: Some(3),
+        audience: Some(2),
+        ..Default::default()
+    };
+    for (field, change) in fields {
+        let mut other = base.clone();
+        change(&mut other);
+        let mut collector = Collector::default();
+        for _ in 0..20 {
+            collector.push(base.clone());
+            collector.push(other.clone());
+        }
+        let (rows, lost) = collector.finish();
+        assert!(lost.is_empty(), "{field}");
+        let mut sums: BTreeMap<Bucket, u32> = BTreeMap::new();
+        for row in &rows {
+            *sums.entry(Bucket::of(row)).or_default() += row.count;
+        }
+        assert_eq!(sums.into_values().collect::<Vec<_>>(), [20, 20], "{field}");
+    }
 }

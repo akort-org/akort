@@ -117,3 +117,42 @@ async fn a_thread_is_finished_only_with_a_noted_turn_and_the_final_state() {
     .await;
     assert_eq!(host.kinds(), [ActivityKind::ThreadFinished]);
 }
+
+#[tokio::test]
+async fn many_finished_threads_cost_one_pass_over_the_agents() {
+    use crate::state::test_support::{reset_visited, visited};
+    const AGENTS: usize = 20_000;
+    let host = Host::open();
+    host.write(|tx| {
+        for n in 0..AGENTS {
+            let (thread, id) = (format!("mission-{:03}", n % 200), format!("agent-{n:05}"));
+            let parent = (n >= 200).then(|| format!("agent-{:05}", n % 200));
+            put_agent(tx, &id, &thread, parent.as_deref(), AgentState::Waiting);
+            if n < 200 {
+                put_mission(tx, &thread, "project");
+                let meta = tx.internal().agents.get_mut(&id).expect("meta");
+                meta.turn_id = "turn".into();
+                meta.turn_settled = true;
+            }
+        }
+        set_state(tx, "agent-19999", AgentState::Running);
+    })
+    .await;
+    let done = host.store.run(|writer| {
+        writer.internal(|tx| {
+            for n in 100..200 {
+                tx.note_turn_completed(&format!("agent-{n:05}"), "turn");
+            }
+            reset_visited();
+            tx.write_journal();
+            Ok(visited())
+        })
+    });
+    let visits = done.await.expect("run").expect("no storage error");
+    assert_eq!(visits.expect("accepted"), AGENTS, "one pass");
+    let finished = host.rows();
+    let is_marker = |row: &v1::ActivityEvent| row.known() == ActivityKind::EventsNotRecorded;
+    assert_eq!(finished.iter().filter(|row| !is_marker(row)).count(), 63);
+    let is_busy = |row: &v1::ActivityEvent| row.mission_id.as_deref() == Some("mission-199");
+    assert!(!finished.iter().any(is_busy), "a running child");
+}

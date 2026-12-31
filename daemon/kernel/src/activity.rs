@@ -6,7 +6,7 @@ mod row;
 mod tests;
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
 use akort_proto::v1::{ActivityKind, ActivitySeverity};
@@ -72,20 +72,30 @@ enum Before {
     Present(Option<ActivityKind>),
 }
 
+/// What watched rows meant before, by entity kind, then row id.
+type Noted = BTreeMap<&'static str, BTreeMap<String, Before>>;
+
 /// What a transaction has to say to the journal so far.
 #[derive(Default)]
 pub(crate) struct Journal {
-    /// By entity kind, then row id; a rolled-back savepoint may leave a note, which then shows no difference.
-    noted: BTreeMap<&'static str, BTreeMap<String, Before>>,
+    noted: Noted,
+    /// The keys of `noted` in the order they came, so a savepoint can take its own back.
+    order: Vec<(&'static str, String)>,
     pushed: Pushed,
 }
 
-/// The part of [`Journal`] a rolled-back savepoint takes back.
+/// The events of [`Journal`] that were reported, not seen.
 #[derive(Default, Clone)]
 pub(crate) struct Pushed {
     collector: Collector,
     /// Agent id to the turn its provider completed.
     turns: BTreeMap<String, String>,
+}
+
+/// A [`Journal`] as it was when a savepoint opened.
+pub(crate) struct JournalMark {
+    noted: usize,
+    pushed: Pushed,
 }
 
 impl Journal {
@@ -98,15 +108,29 @@ impl Journal {
         if !rows.contains_key(key) {
             let before = previous.map_or(Before::Absent, |row| Before::Present(outcome_of(row)));
             rows.insert(key.to_owned(), before);
+            self.order.push((T::KIND, key.to_owned()));
         }
     }
 
-    pub(crate) fn mark(&self) -> Pushed {
-        self.pushed.clone()
+    pub(crate) fn mark(&self) -> JournalMark {
+        JournalMark {
+            noted: self.order.len(),
+            pushed: self.pushed.clone(),
+        }
     }
 
-    pub(crate) fn rewind(&mut self, mark: Pushed) {
-        self.pushed = mark;
+    /// Forgets what a rolled-back savepoint noted and reported.
+    pub(crate) fn rewind(&mut self, mark: JournalMark) {
+        for (kind, key) in self.order.drain(mark.noted..) {
+            if let Some(rows) = self.noted.get_mut(kind) {
+                rows.remove(&key);
+            }
+        }
+        self.pushed = mark.pushed;
+    }
+
+    fn is_idle(&self) -> bool {
+        self.order.is_empty() && self.pushed.turns.is_empty() && self.pushed.collector.is_empty()
     }
 }
 
@@ -172,12 +196,16 @@ impl Tx<'_> {
     ///   resumed leads and disconnected accounts. For a finished thread call [`Self::note_turn_completed`].
     /// - Titles, the project and the import that owns the event are read now, so write the thread, the project and the
     ///   import origin first.
-    /// - It never fails the caller. An event with an unreadable import origin, with ids too long for a row, or beyond
-    ///   the per-transaction limit is logged, and the owner gets one `EVENTS_NOT_RECORDED` row instead.
+    /// - An empty `mission_id`, or an `agent_id` whose thread is unknown, is never shown to host readers: that event
+    ///   is lost. Leave both `None` for an event without a thread.
+    /// - It never fails the caller. An event that is lost, has an unreadable import origin or ids too long for a row, or
+    ///   is beyond the per-transaction limit is logged, and the owner gets one `EVENTS_NOT_RECORDED` row instead.
     /// - Texts are cut to their limits; ids never are.
     /// - `run_detached` never writes journal rows, so test a producer on an open `Store`.
     pub fn record_activity(&mut self, draft: ActivityDraft) {
-        self.push_activity(draft, &mut Origins::new());
+        let kind = draft.kind;
+        let row = self.activity_row(draft, self.rows::<v1::Agent>(), &mut Origins::new());
+        self.journal.pushed.collector.take(kind, row);
     }
 
     /// Notes that the provider completed `turn_id` of `agent_id`; call it only where a turn settles as completed.
@@ -193,46 +221,79 @@ impl Tx<'_> {
         turns.insert(agent_id.to_owned(), turn_id.to_owned());
     }
 
-    fn push_activity(&mut self, draft: ActivityDraft, origins: &mut Origins) {
-        let kind = draft.kind;
-        let row = self.activity_row(draft, origins);
-        let collector = &mut self.journal.pushed.collector;
-        match row {
-            Some(row) => collector.push(row),
-            None => collector.lose(Some(kind as i32), 1),
-        }
-    }
-
-    /// Whether the noted turn left its thread finished.
-    fn has_finished(&self, agent_id: &str, turn_id: &str) -> bool {
+    /// The agents among the noted `turns` that left their thread finished; `agents` is walked at most once.
+    fn finished(
+        &self,
+        turns: BTreeMap<String, String>,
+        agents: &BTreeMap<String, v1::Agent>,
+    ) -> Vec<String> {
         let state = self.state();
-        let (Some(agent), Some(meta)) = (
-            state.tables.agents.get(agent_id),
-            state.internal.agents.get(agent_id),
-        ) else {
-            return false;
-        };
-        let is_root = agent.parent_id.as_deref().is_none_or(str::is_empty);
-        let is_settled = meta.turn_id == turn_id && meta.turn_settled;
-        let is_free =
-            meta.hold.is_none() && meta.session_holds.is_empty() && meta.pending_route.is_none();
-        if !is_root
-            || !is_settled
-            || !is_free
-            || agent_state(agent) != Some(v1::AgentState::Waiting)
-        {
-            return false;
+        let metas = &state.internal.agents;
+        let mut candidates = Vec::new();
+        for (agent_id, turn_id) in turns {
+            let (Some(agent), Some(meta)) = (agents.get(&agent_id), metas.get(&agent_id)) else {
+                continue;
+            };
+            let is_root = agent.parent_id.as_deref().is_none_or(str::is_empty);
+            let is_settled = meta.turn_id == turn_id && meta.turn_settled;
+            let is_free = meta.hold.is_none()
+                && meta.session_holds.is_empty()
+                && meta.pending_route.is_none();
+            let is_waiting = agent_state(agent) == Some(v1::AgentState::Waiting);
+            let mission = state.tables.missions.get(&meta.mission_id);
+            let is_live = mission.is_some_and(|m| pause_phase(m) == v1::PausePhase::Live);
+            if is_root && is_settled && is_free && is_waiting && is_live {
+                candidates.push((agent_id, meta.mission_id.as_str()));
+            }
         }
-        let mission = state.tables.missions.get(&meta.mission_id);
-        if mission.is_none_or(|mission| pause_phase(mission) != v1::PausePhase::Live) {
-            return false;
+        if candidates.is_empty() {
+            return Vec::new();
         }
-        let counts = state.agent_counts(&meta.mission_id);
-        counts.running == 0 && counts.queued == 0
+        let mut quiet: BTreeSet<&str> = candidates.iter().map(|(_, mission)| *mission).collect();
+        for (id, agent) in agents {
+            let is_busy = matches!(
+                agent_state(agent),
+                Some(v1::AgentState::Running | v1::AgentState::Queued)
+            );
+            if is_busy && let Some(meta) = metas.get(id) {
+                quiet.remove(meta.mission_id.as_str());
+            }
+        }
+        candidates.retain(|(_, mission)| quiet.contains(mission));
+        candidates
+            .into_iter()
+            .map(|(agent_id, _)| agent_id)
+            .collect()
     }
 
-    /// The draft of a change this transaction made to the row `id`.
-    fn net_draft(&self, kind: ActivityKind, id: String) -> ActivityDraft {
+    /// The thread of a pull request's lane, compacted or not; `None` when it cannot be told.
+    fn lane_mission(&self, lane_id: &str) -> Option<String> {
+        if let Some(meta) = self.state().internal.nodes.get(lane_id) {
+            return Some(meta.mission_id.clone());
+        }
+        let archived = "SELECT DISTINCT mission_id FROM archived_plan_nodes WHERE node_id = ?1";
+        let missions = self.sql().prepare_cached(archived).and_then(|mut query| {
+            let rows = query.query_map([lane_id], |row| row.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()
+        });
+        match missions {
+            Ok(missions) => match <[String; 1]>::try_from(missions) {
+                Ok([only]) => Some(only),
+                Err(missions) => {
+                    let found = missions.len();
+                    tracing::error!(%lane_id, found, "the lane of a pull request names no single thread");
+                    None
+                }
+            },
+            Err(error) => {
+                tracing::error!(%lane_id, %error, "the archived lanes cannot be read");
+                None
+            }
+        }
+    }
+
+    /// The draft of a change this transaction made to the row `id`; `None` when its thread cannot be told.
+    fn net_draft(&self, kind: ActivityKind, id: String) -> Option<ActivityDraft> {
         let mut draft = ActivityDraft::new(kind, net_severity(kind));
         match kind {
             ActivityKind::RouteRollover
@@ -244,8 +305,9 @@ impl Tx<'_> {
             }
             ActivityKind::PrMerged | ActivityKind::PrMergeFailed => {
                 if let Some(pr) = self.get::<v1::PullRequest>(&id) {
-                    let lane = self.state().internal.nodes.get(&pr.lane_id);
-                    draft.mission_id = lane.map(|meta| meta.mission_id.clone());
+                    if !pr.lane_id.is_empty() {
+                        draft.mission_id = Some(self.lane_mission(&pr.lane_id)?);
+                    }
                     draft.subject_title = format!("#{} {}", pr.number, pr.branch);
                 }
                 draft.subject = Some(self.make_ref(v1::PullRequest::KIND, &id, 0));
@@ -260,38 +322,38 @@ impl Tx<'_> {
             }
             _ => draft.agent_id = Some(id),
         }
-        draft
+        Some(draft)
     }
 
     /// Decides what this transaction changed and writes its journal rows; the last step before it may commit.
     pub(crate) fn write_journal(&mut self) {
-        let noted = std::mem::take(&mut self.journal.noted);
-        let turns = std::mem::take(&mut self.journal.pushed.turns);
-        let mut changes = Vec::new();
-        self.net_changes::<v1::Agent>(&noted, &mut changes);
-        self.net_changes::<v1::PullRequest>(&noted, &mut changes);
-        self.net_changes::<v1::Account>(&noted, &mut changes);
-        self.net_changes::<v1::RecoveryBatch>(&noted, &mut changes);
-        self.net_changes::<v1::RouteEvent>(&noted, &mut changes);
-        for (agent_id, turn_id) in turns {
-            if self.has_finished(&agent_id, &turn_id) {
-                changes.push((ActivityKind::ThreadFinished, agent_id));
-            }
-        }
-        if changes.is_empty() && self.journal.pushed.collector.is_empty() {
+        if self.journal.is_idle() {
             return;
+        }
+        let Journal { noted, pushed, .. } = std::mem::take(&mut self.journal);
+        let mut collector = pushed.collector;
+        let agents = self.rows::<v1::Agent>();
+        let mut changes = Vec::new();
+        net_changes(&noted, agents, &mut changes);
+        net_changes(&noted, self.rows::<v1::PullRequest>(), &mut changes);
+        net_changes(&noted, self.rows::<v1::Account>(), &mut changes);
+        net_changes(&noted, self.rows::<v1::RecoveryBatch>(), &mut changes);
+        net_changes(&noted, self.rows::<v1::RouteEvent>(), &mut changes);
+        for agent_id in self.finished(pushed.turns, agents) {
+            changes.push((ActivityKind::ThreadFinished, agent_id));
         }
         changes.sort_by_key(|(kind, _)| std::cmp::Reverse(net_severity(*kind) as i32));
         let mut origins = Origins::new();
         for (kind, id) in changes {
             let draft = self.net_draft(kind, id);
-            self.push_activity(draft, &mut origins);
+            let row = draft.and_then(|draft| self.activity_row(draft, agents, &mut origins));
+            collector.take(kind, row);
         }
-        let (mut rows, lost) = std::mem::take(&mut self.journal.pushed.collector).finish();
-        if !lost.is_empty() {
-            rows.push(self.lost_row(&lost));
+        if collector.is_empty() {
+            return;
         }
-        if let Err(error) = self.store_journal(rows) {
+        let (rows, lost) = collector.finish();
+        if let Err(error) = self.store_journal(rows, lost) {
             if self.sql().is_autocommit() {
                 self.fail_row(v1::ActivityEvent::KIND, "", error);
             } else {
@@ -299,29 +361,25 @@ impl Tx<'_> {
             }
         }
     }
+}
 
-    fn net_changes<T: TableEntity>(
-        &self,
-        noted: &BTreeMap<&'static str, BTreeMap<String, Before>>,
-        changes: &mut Vec<(ActivityKind, String)>,
-    ) {
-        let Some(noted) = noted.get(T::KIND) else {
-            return;
+/// Adds the event of every noted row in `rows` that means another one now than before.
+fn net_changes<T: TableEntity>(
+    noted: &Noted,
+    rows: &BTreeMap<String, T>,
+    changes: &mut Vec<(ActivityKind, String)>,
+) {
+    for (id, before) in noted.get(T::KIND).into_iter().flatten() {
+        let Some(after) = rows.get(id).and_then(outcome_of) else {
+            continue;
         };
-        let rows = self.rows::<T>();
-        for (id, before) in noted {
-            let Some(after) = rows.get(id).and_then(outcome_of) else {
-                continue;
-            };
-            let is_change = match before {
-                Before::Absent => T::KIND == v1::RouteEvent::KIND,
-                Before::Present(before) => {
-                    T::KIND != v1::RouteEvent::KIND && *before != Some(after)
-                }
-            };
-            if is_change {
-                changes.push((after, id.clone()));
-            }
+        let is_route = T::KIND == v1::RouteEvent::KIND;
+        let is_change = match before {
+            Before::Absent => is_route,
+            Before::Present(before) => !is_route && *before != Some(after),
+        };
+        if is_change {
+            changes.push((after, id.clone()));
         }
     }
 }

@@ -1,4 +1,6 @@
+mod audience;
 mod finished;
+mod floor;
 mod limits;
 
 use std::sync::Arc;
@@ -23,14 +25,14 @@ struct Host {
 impl Host {
     fn open() -> Self {
         let dir = TempDir::new("journal");
-        let store = open_store(&dir);
+        let store = open_store(&dir, "env");
         Self { store, dir }
     }
 
     fn reopen(self) -> Self {
         self.store.shutdown();
         drop(self.store);
-        let store = open_store(&self.dir);
+        let store = open_store(&self.dir, "env");
         Self {
             store,
             dir: self.dir,
@@ -78,10 +80,10 @@ impl ActivityEventKind for v1::ActivityEvent {
     }
 }
 
-fn open_store(dir: &TempDir) -> Store {
+fn open_store(dir: &TempDir, env: &str) -> Store {
     let options = OpenOptions {
         state_dir: &dir.0,
-        environment_id: Some("env"),
+        environment_id: Some(env),
         clock: Arc::new(crate::clock::SystemClock),
         outbox_notify: Arc::new(Notify::new()),
         mesh: Default::default(),
@@ -291,54 +293,58 @@ async fn a_rolled_back_transaction_or_savepoint_leaves_no_row() {
 }
 
 #[tokio::test]
-async fn an_import_origin_decides_the_audience_and_an_unreadable_one_hides_the_event() {
+async fn a_row_removed_and_added_again_counts_from_its_state_before() {
     let host = Host::open();
     host.write(|tx| {
-        for (mission, project) in [("native", "imported"), ("migrated", "imported")] {
-            put_mission(tx, mission, project);
-        }
-        set_origin(tx, "projects", "imported", &origin("import-p", "bob"));
-        set_origin(tx, "missions", "migrated", &origin("import-t", "alice"));
-        tx.record_activity(failed_in("native"));
-        tx.record_activity(failed_in("migrated"));
+        seed_quiet(tx);
+        put_agent(tx, "failed", "mission", None, AgentState::Failed);
+        put_pr(tx, "merged", MergeQueueState::Merged);
     })
     .await;
-    let seen: Vec<_> = host
+    host.write(|tx| {
+        for id in ["root", "failed"] {
+            tx.remove::<v1::Agent>(id).expect("removed");
+            put_agent(tx, id, "mission", None, AgentState::Failed);
+        }
+        for id in ["good", "merged"] {
+            tx.remove::<v1::PullRequest>(id).expect("removed");
+            put_pr(tx, id, MergeQueueState::Merged);
+        }
+    })
+    .await;
+    let of: Vec<_> = host
         .rows()
         .into_iter()
-        .map(|row| {
-            (
-                row.audience,
-                row.principal_id,
-                row.owning_manifest_id.expect("an owner"),
-            )
-        })
+        .map(|row| (row.agent_id, row.subject.map(|pr| pr.id)))
         .collect();
-    let readers = Some(ActivityAudience::HostReaders as i32);
-    let principal = Some(ActivityAudience::Principal as i32);
-    assert_eq!(
-        seen,
-        [
-            (readers, String::new(), "import-p".to_owned()),
-            (principal, "alice".to_owned(), "import-t".to_owned()),
-        ]
-    );
+    let changed = [(Some("root".into()), None), (None, Some("good".into()))];
+    assert_eq!(of, changed, "only a state that differs is an event");
+    host.write(|tx| {
+        tx.remove::<v1::Agent>("root").expect("removed");
+        put_agent(tx, "root", "mission", None, AgentState::Running);
+        tx.remove::<v1::PullRequest>("good").expect("removed");
+        put_pr(tx, "good", MergeQueueState::Merging);
+    })
+    .await;
+    assert_eq!(host.rows().len(), 2, "the way back is no event");
+}
 
-    for unreadable in ["", "{}", r#"{"import_id":"i","creator":""}"#] {
-        let host = Host::open();
-        host.write(move |tx| {
-            put_mission(tx, "migrated", "project");
-            let key = import_origin_key("missions", "migrated");
-            set_meta(tx.sql(), &key, unreadable).expect("meta");
-            tx.record_activity(failed_in("migrated"));
-        })
-        .await;
-        assert_eq!(
-            host.kinds(),
-            [ActivityKind::EventsNotRecorded],
-            "{unreadable:?}"
-        );
-        let stored = host.store.state.read().tables.missions.len();
-        assert_eq!(stored, 1, "the transaction commits");
-    }
+#[tokio::test]
+async fn a_savepoint_takes_back_only_the_notes_it_made_first() {
+    let host = Host::open();
+    host.write(seed_quiet).await;
+    host.write(|tx| {
+        set_state(tx, "root", AgentState::Failed);
+        let refused = tx.savepoint(|tx| {
+            set_state(tx, "root", AgentState::Running);
+            put_pr(tx, "good", MergeQueueState::Merged);
+            Err::<(), _>(DaemonError::Invalid("refused".into()))
+        });
+        assert!(refused.expect("rolled back").is_err());
+        let noted = |kind| tx.journal.noted.get(kind).map_or(0, BTreeMap::len);
+        assert_eq!((noted("agents"), noted("prs")), (1, 0));
+        assert_eq!(tx.journal.order.len(), 1);
+    })
+    .await;
+    assert_eq!(host.kinds(), [ActivityKind::AgentFailed]);
 }

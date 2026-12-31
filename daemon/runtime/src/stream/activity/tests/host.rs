@@ -1,6 +1,6 @@
 //! A host with every kind of journal viewer, and what an interest of one gets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,16 +123,16 @@ impl Host {
         }
     }
 
-    /// The ids `GetActivity` answers; an agent and a bridge must be refused, which counts as none.
-    pub(super) async fn listed(&self, viewer: &Actor, target: v1::Target) -> BTreeSet<String> {
+    /// The rows `GetActivity` answers; an agent and a bridge must be refused, which counts as none.
+    pub(super) async fn listed(&self, viewer: &Actor, target: v1::Target) -> Counts {
         let answer = journal(&self.daemon, viewer, Some(target)).await;
         if matches!(viewer.kind, ActorKind::Owner | ActorKind::Device) {
             let journal = answer.expect("journal");
-            return journal.rows.iter().map(Entity::key).collect();
+            return counts(&journal.rows);
         }
         let refused = answer.expect_err("no host read");
         assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
-        BTreeSet::new()
+        Counts::new()
     }
 
     /// An open interest of `viewer`, past its first `CaughtUp`, with what it replayed until then.
@@ -166,24 +166,27 @@ impl Host {
     }
 }
 
-/// Ids an interest got as rows, and ids it got as deletions.
+/// Journal row ids with the `count` each row says.
+pub(super) type Counts = BTreeMap<String, u32>;
+
+/// The rows an interest got, each once, and the ids it got as deletions, which carry no count.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Seen {
-    pub(super) rows: BTreeSet<String>,
+    pub(super) rows: Counts,
     pub(super) deleted: BTreeSet<String>,
 }
 
 impl Seen {
-    pub(super) fn rows(ids: &BTreeSet<String>) -> Self {
+    pub(super) fn rows(rows: &Counts) -> Self {
         Self {
-            rows: ids.clone(),
+            rows: rows.clone(),
             ..Default::default()
         }
     }
 
-    pub(super) fn deleted(ids: &BTreeSet<String>) -> Self {
+    pub(super) fn deleted(rows: &Counts) -> Self {
         Self {
-            deleted: ids.clone(),
+            deleted: rows.keys().cloned().collect(),
             ..Default::default()
         }
     }
@@ -215,10 +218,11 @@ impl Subscription {
             match queued.frame.expect("no error").frame {
                 Some(Frame::Delta(delta)) => match delta.event.and_then(|event| event.change) {
                     Some(Change::Activity(row)) => {
-                        seen.rows.insert(row.key());
+                        let again = seen.rows.insert(row.key(), row.count);
+                        assert_eq!(again, None, "a row came twice: {row:?}");
                     }
                     Some(Change::Deleted(gone)) if gone.kind == v1::ActivityEvent::KIND => {
-                        seen.deleted.insert(gone.id);
+                        assert!(seen.deleted.insert(gone.id), "deleted twice");
                     }
                     _ => {}
                 },
@@ -285,6 +289,12 @@ pub(super) fn row(id: &str, audience: Option<v1::ActivityAudience>) -> v1::Activ
     }
 }
 
-pub(super) fn ids(ids: &[&str]) -> BTreeSet<String> {
-    ids.iter().map(|id| (*id).to_owned()).collect()
+pub(super) fn counts<'a>(rows: impl IntoIterator<Item = &'a v1::ActivityEvent>) -> Counts {
+    let rows = rows.into_iter();
+    rows.map(|row| (row.key(), row.count)).collect()
+}
+
+/// What [`row`]s with these ids say: one event each.
+pub(super) fn ids(ids: &[&str]) -> Counts {
+    ids.iter().map(|id| ((*id).to_owned(), 1)).collect()
 }

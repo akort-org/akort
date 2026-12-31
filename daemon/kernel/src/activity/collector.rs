@@ -60,6 +60,14 @@ impl Collector {
         self.groups.is_empty() && self.lost.is_empty()
     }
 
+    /// Takes the row of one event of `kind`, or counts the event as lost when it has none.
+    pub(super) fn take(&mut self, kind: v1::ActivityKind, row: Option<v1::ActivityEvent>) {
+        match row {
+            Some(row) => self.push(row),
+            None => self.lose(Some(kind as i32), 1),
+        }
+    }
+
     pub(super) fn push(&mut self, draft: v1::ActivityEvent) {
         let bucket = Bucket::of(&draft);
         let has_room = self.stored < MAX_ACTIVITY_DRAFTS_PER_TX;
