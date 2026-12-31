@@ -16,13 +16,14 @@ use akort_ui_chat::agent_chat;
 use akort_ui_chat::coordinator::{CoordinatorUiState, render_coordinator_with_state};
 use akort_ui_docs::docs;
 use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_kit::shortcuts::DismissTarget;
 use akort_ui_onboarding::onboarding;
 use akort_ui_plan::details;
 use akort_ui_plan::plan;
 use akort_ui_session::session::{AgentPresentation, DesktopSession, ManagementView, PanelTab};
 use akort_ui_settings::settings;
 use akort_ui_work::grid;
-use akort_ui_work::needs_you;
+use akort_ui_work::needs_you::{self, request_id};
 use akort_ui_work::prs;
 use akort_ui_work::schedules;
 use akort_ui_work::tree;
@@ -141,16 +142,22 @@ pub(crate) struct Overlays {
 }
 
 impl Overlays {
-    /// True when `render` draws anything; it must name every layer that `render_overlays_for_window` has.
+    /// True when `render` draws anything; it must name every layer that `render_overlays_for_window` has, and no other.
     fn is_showing(&self, session: &DesktopSession, cx: &App) -> bool {
         let menu_in_window = session.context_menu.as_ref().is_some_and(|menu| {
             self.window_id
                 .is_none_or(|window_id| menu.matches_window(window_id, true))
         });
-        let recovery_banner = session.active_recovery_banner().is_some();
+        let recovery_banner = session.active_recovery_banner().is_some_and(|banner| {
+            session.open_recovery_drawer_id() == Some(banner.recovery_id.as_str())
+                || !session.request_is_listed(&banner.recovery_id)
+        });
+        let prompt_banner = session
+            .active_action_prompt_banner()
+            .is_some_and(|(request, _)| !session.request_is_listed(&request_id(&request)));
         menu_in_window
             || recovery_banner
-            || session.active_action_prompt_banner().is_some()
+            || prompt_banner
             || session.active_action_prompt_modal().is_some()
             || session.import_modal_open
             || session.command_palette_open
@@ -170,7 +177,11 @@ impl RegionBody for Overlays {
     type Key = OverlayKey;
 
     fn key(&self, session: &DesktopSession, cx: &App) -> OverlayKey {
-        OverlayKey::of(session, self.is_showing(session, cx))
+        let menu_open = self
+            .shell_ui
+            .as_ref()
+            .is_some_and(|ui| ui.read(cx).has_open_menu());
+        OverlayKey::of(session, self.is_showing(session, cx), menu_open)
     }
 
     fn render(
@@ -193,9 +204,12 @@ impl RegionBody for Overlays {
             self.palette_focus.as_ref(),
             cx,
         );
-        // Without an open overlay the host is not focusable, so clicks fall through.
+        let draws_top = session
+            .top_overlay()
+            .is_some_and(|top| top != DismissTarget::CommandCenterDrawer);
+        // Without an overlay of its own the host is not focusable, so clicks fall through, also to the drawer.
         let host = match &self.overlay_focus {
-            Some(focus) if session.main_window_overlay_open() => div()
+            Some(focus) if draws_top => div()
                 .absolute()
                 .inset_0()
                 .track_focus(focus)

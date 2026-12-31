@@ -20,7 +20,7 @@ const AGENTS: usize = 200;
 const THREADS: usize = 100;
 const PROJECTS: usize = 10;
 
-// Closed drawer does not render; lane 6b sets the final value when it wires Center.
+/// The Command Center drawer, last, is closed and draws nothing.
 const EVERY_REGION_ONCE: [usize; REGIONS] = [1, 1, 1, 1, 1, 1, 0];
 /// Another thread or agent is on screen; the status strip shows neither.
 const ALL_BUT_STATUS: [usize; REGIONS] = [1, 1, 1, 1, 0, 1, 0];

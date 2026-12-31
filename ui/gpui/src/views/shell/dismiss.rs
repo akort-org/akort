@@ -30,6 +30,9 @@ impl RootView {
                     cx.notify();
                 }
             }),
+            // With Stop or Clear armed, the first Escape only takes that back.
+            Some(DismissTarget::CommandCenterDrawer)
+                if self.center_ui.update(cx, |ui, cx| ui.disarm(cx)) => {}
             Some(target) => self.session.update(cx, |session, cx| {
                 if target == DismissTarget::ManagementView
                     && onboarding::dismiss_inside_step(session, cx)

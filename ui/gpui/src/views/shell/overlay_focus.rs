@@ -37,8 +37,19 @@ impl RootView {
     fn handle_for(&self, overlay: DismissTarget) -> FocusHandle {
         match overlay {
             DismissTarget::CommandPalette => self.palette_focus.clone(),
+            DismissTarget::CommandCenterDrawer => self.center_focus.clone(),
             DismissTarget::SidebarDrawer => self.focus.clone(),
             _ => self.overlay_focus.clone(),
+        }
+    }
+
+    /// Whether `overlay` or a control inside it has the keyboard.
+    fn holds_focus(&self, overlay: DismissTarget, window: &Window, cx: &Context<Self>) -> bool {
+        let handle = self.handle_for(overlay);
+        match overlay {
+            // Its handle is the root's, which also contains the page beside it.
+            DismissTarget::SidebarDrawer => handle.is_focused(window),
+            _ => handle.contains_focused(window, cx),
         }
     }
 
@@ -76,9 +87,7 @@ impl RootView {
             }
             (Some(previous), None) => {
                 self.focused_overlay = None;
-                let inside = focused.is_none()
-                    || focused.as_ref() == Some(&self.handle_for(previous))
-                    || self.overlay_focus.contains_focused(window, cx);
+                let inside = focused.is_none() || self.holds_focus(previous, window, cx);
                 if surface_transitioned {
                     if !keeps_focus && focused.as_ref() != Some(&self.focus) {
                         self.focus.focus(window, cx);

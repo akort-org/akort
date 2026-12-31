@@ -39,17 +39,6 @@ pub(crate) struct RequestCallbacks {
     pub on_review: Option<ClickCallback>,
 }
 
-pub(crate) fn recommended_option_label(req: &v1::OwnerRequest) -> Option<&str> {
-    match req.body.as_ref()? {
-        Body::Decision(decision) => decision
-            .options
-            .iter()
-            .find(|o| o.recommended && !o.option_key.is_empty() && !o.label.trim().is_empty())
-            .map(|o| o.label.trim()),
-        _ => None,
-    }
-}
-
 fn request_kind(req: &v1::OwnerRequest) -> (&'static str, Tone) {
     match &req.body {
         Some(Body::FailedCi(_)) => ("Failed check", Tone::Danger),
@@ -101,7 +90,6 @@ pub(crate) fn request_row(
                 (theme::MUTED, theme::BODY)
             };
             let age = compact_age(request.created_at.as_ref().map(|t| t.seconds), now_secs);
-            let primary = primary_label.or_else(|| recommended_option_label(request));
             (
                 request.blocking,
                 kind_label,
@@ -110,7 +98,7 @@ pub(crate) fn request_row(
                 thread_title,
                 request_question(request),
                 age,
-                primary,
+                primary_label,
                 answering,
             )
         }

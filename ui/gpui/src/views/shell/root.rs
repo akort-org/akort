@@ -7,19 +7,20 @@ use gpui::{
     MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, Styled, Window, div,
 };
 
-use crate::views::popout;
+use crate::views::command_center::keys::{self as center_keys, CenterUi};
+use crate::views::{overlays, popout};
 use akort_ui_chat::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use akort_ui_design::design_inspector::open;
 use akort_ui_kit::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
 use akort_ui_kit::repaint;
-use akort_ui_kit::shortcuts::ROOT_KEY_CONTEXT;
+use akort_ui_kit::shortcuts::{DismissTarget, ROOT_KEY_CONTEXT};
 use akort_ui_kit::theme;
 use akort_ui_session::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
 use akort_ui_settings::settings::search_field;
 
 use super::{
-    Regions, RootModel, RootView, ShellRegion, ShellUiState, Splitter, arrange, layout_for,
-    should_start_setup,
+    Regions, Reporters, RootModel, RootView, SharedUi, ShellRegion, ShellUiState, Splitter,
+    arrange, layout_for, should_start_setup,
 };
 
 /// How often relative ages such as "4m ago" are drawn again.
@@ -45,6 +46,8 @@ impl RootView {
     ) -> Self {
         let shell_ui = cx.new(|_| ShellUiState::default());
         let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
+        let center_ui = CenterUi::open(&session, cx);
+        let center_focus = center_ui.read(cx).focus.clone();
         let observe_session = cx.observe(&session, |this, session, cx| {
             if !this.setup_decided {
                 this.setup_decided = session.update(cx, decide_setup);
@@ -73,6 +76,19 @@ impl RootView {
             }
         });
         let main_window_id = window.window_handle().window_id();
+        // Runs before the key is handled, and Escape decides in `handle_dismiss_top_layer`.
+        let armed_ui = center_ui.downgrade();
+        let watch_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let ks = &event.keystroke;
+            let is_ours = window.window_handle().window_id() == main_window_id;
+            if is_ours && ks.key != "escape" && !ks.is_modifier_key() {
+                armed_ui
+                    .update(cx, |ui, cx| {
+                        ui.disarm(cx);
+                    })
+                    .ok();
+            }
+        });
         let setup_decided = session.update(cx, |s, cx| {
             s.main_window_id = Some(main_window_id);
             s.set_popout_opener(popout::open_popout_window);
@@ -95,8 +111,11 @@ impl RootView {
         }
         let regions = Regions::open(
             &session,
-            &shell_ui,
-            &coordinator_ui,
+            &SharedUi {
+                shell: &shell_ui,
+                coordinator: &coordinator_ui,
+                center: &center_ui,
+            },
             &palette_focus,
             &overlay_focus,
             window,
@@ -121,9 +140,11 @@ impl RootView {
         Self {
             session,
             shell_ui,
+            center_ui,
             focus,
             palette_focus,
             overlay_focus,
+            center_focus,
             prior_focus: None,
             focused_overlay: None,
             drawn_model: model.clone(),
@@ -139,7 +160,23 @@ impl RootView {
             _observe_store: observe_store,
             _observe_activation: observe_activation,
             _observe_focus_lost: observe_focus_lost,
+            _watch_keys: watch_keys,
             _age_ticks: age_ticks,
+        }
+    }
+
+    /// What lets the drawer and the page report which rows are on screen, or that something covers them.
+    fn reporters(&self, model: &RootModel, window: &Window, cx: &Context<Self>) -> Reporters {
+        let window_id = window.window_handle().window_id();
+        // Layers that `top_overlay` does not name.
+        let is_covered = overlays::is_lightbox_open_for_window(Some(window_id), true, cx)
+            || self.shell_ui.read(cx).has_open_menu();
+        let drawer_on_top = model.top_overlay == Some(DismissTarget::CommandCenterDrawer);
+        Reporters {
+            page_covered: is_covered || self.page_overlay(window, cx).is_some(),
+            center: model
+                .center_open
+                .then(|| center_keys::reporter(&self.center_ui, is_covered || !drawer_on_top, cx)),
         }
     }
 
@@ -273,9 +310,15 @@ impl Render for RootView {
             dragging: self.splitter_dragging,
             hovered: self.splitter_hovered,
         };
-        let body = arrange(&model, &layout, &splitter, &self.session, |part| {
-            self.regions.element(part)
-        });
+        let reporters = self.reporters(&model, window, cx);
+        let body = arrange(
+            &model,
+            &layout,
+            &splitter,
+            &self.session,
+            reporters,
+            |part| self.regions.element(part),
+        );
 
         let mut root = div()
             .id("akort-root")

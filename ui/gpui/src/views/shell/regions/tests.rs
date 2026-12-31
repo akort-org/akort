@@ -14,6 +14,7 @@ use gpui::{Quad, TestAppContext, px, size};
 use super::frame::header_rect;
 use super::{Part, layout_for};
 use crate::v1;
+use crate::views::command_center::drawer::drawer_rect;
 use crate::window_tests::scale::ScaleApp;
 use akort_ui_chat::agent_chat::overlays::MediaPreviewItem;
 use akort_ui_kit::layout::{LayoutRects, Rect};
@@ -70,6 +71,7 @@ fn rect_of(part: Part, layout: &LayoutRects) -> Rect {
         Part::Chat => layout.coordinator,
         Part::Panel => layout.panel,
         Part::Status => layout.status,
+        Part::Center => drawer_rect(layout),
         Part::Drawer | Part::Overlays => layout.window,
     }
 }

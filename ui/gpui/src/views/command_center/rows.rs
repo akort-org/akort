@@ -14,13 +14,8 @@ use akort_ui_kit::format::relative_age;
 use akort_ui_kit::theme::{self, Token, radius};
 use akort_ui_session::command_center::{Action, EventKey, NeedsKey, OngoingKey, RecentItem};
 
-// Lane 6b removes these two allows once drawer and page import from rows.
-#[allow(unused_imports)]
 pub(crate) use items::{EventCallbacks, event_row, job_row, thread_row};
-#[allow(unused_imports)]
-pub(crate) use request::{
-    RequestCallbacks, RequestCardContent, recommended_option_label, request_row,
-};
+pub(crate) use request::{RequestCallbacks, RequestCardContent, request_row};
 
 pub(crate) const DRAWER_WIDTH: f32 = 420.0;
 pub(crate) const DRAWER_WIDE_WIDTH: f32 = 480.0;
@@ -87,13 +82,6 @@ pub(crate) fn compact_age_ms(at_ms: i64, now_ms: i64) -> Option<String> {
         return None;
     }
     compact_age(Some(at_ms / 1_000), now_ms / 1_000)
-}
-
-pub(crate) fn format_since_date(at_ms: i64) -> Option<String> {
-    if at_ms <= 0 {
-        return None;
-    }
-    chrono::DateTime::from_timestamp_millis(at_ms).map(|dt| dt.format("%-d %b").to_string())
 }
 
 pub(crate) fn needs_element_id(key: &NeedsKey) -> String {
@@ -255,13 +243,14 @@ pub(crate) fn more_line(
     line.into_any_element()
 }
 
-pub(crate) fn since_line(id: impl Into<SharedString>, since_ms: i64, bump: f32) -> AnyElement {
+/// A quiet line of text below or above the events.
+pub(crate) fn note_line(
+    id: impl Into<SharedString>,
+    copy: impl Into<SharedString>,
+    bump: f32,
+) -> AnyElement {
     let id = id.into();
     let selector = id.to_string();
-    let copy = match format_since_date(since_ms) {
-        Some(date) => format!("Showing events since {date}"),
-        None => "Showing older events".to_owned(),
-    };
     row_flex()
         .id(id)
         .debug_selector(move || selector.clone())
@@ -354,13 +343,6 @@ mod tests {
         assert_eq!(compact_age(None, 1_000), None);
         assert_eq!(compact_age_ms(0, 10_000), None);
         assert_eq!(compact_age_ms(1_000_000, 1_240_000).as_deref(), Some("4m"));
-    }
-
-    #[test]
-    fn format_since_date_formats_day_and_month() {
-        let may_12_2026_ms = 1_778_544_000_000_i64;
-        assert_eq!(format_since_date(may_12_2026_ms).as_deref(), Some("12 May"));
-        assert_eq!(format_since_date(0), None);
     }
 
     #[test]
