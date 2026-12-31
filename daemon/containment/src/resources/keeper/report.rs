@@ -32,6 +32,34 @@ pub(super) fn states(
     states
 }
 
+/// Nobody moves a limit any more, but the kernel still enforces what was last read back.
+pub(super) fn after_crash(
+    last: &BTreeMap<String, ProjectState>,
+    wishes: &BTreeMap<String, ProjectLimit>,
+) -> BTreeMap<String, ProjectState> {
+    let wished = wishes
+        .iter()
+        .filter(|(_, wish)| wish.max_bytes.is_some())
+        .map(|(project, _)| project);
+    let enforced = last
+        .iter()
+        .filter(|(_, state)| state.max_bytes.is_some() || state.high_bytes.is_some())
+        .map(|(project, _)| project);
+    wished
+        .chain(enforced)
+        .map(|project| {
+            let last = last.get(project);
+            let state = ProjectState {
+                limit: LimitState::Failed,
+                detail: "Memory limits stopped working. Restart Akort to continue.".to_owned(),
+                max_bytes: last.and_then(|last| last.max_bytes),
+                high_bytes: last.and_then(|last| last.high_bytes),
+            };
+            (project.clone(), state)
+        })
+        .collect()
+}
+
 fn state(world: &World, project: &str, wish: ProjectLimit) -> ProjectState {
     let unread = world.unread.get(project).or(world.shared_unread.as_ref());
     let Some(now) = world.projects.get(project) else {

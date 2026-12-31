@@ -54,3 +54,31 @@ fn a_keeper_that_ended_with_its_runtime_says_that_akort_is_shutting_down() {
     let refused = runtime().block_on(rig.permit("p-1")).unwrap_err();
     assert!(refused.to_string().contains("shutting down"), "{refused}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn after_a_crash_every_limit_is_failed_with_the_values_read_back() {
+    let rig = Rig::started(&[("p", 26)]).await;
+    rig.launch("q-1").await;
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+    assert_eq!(rig.state("q").limit, LimitState::None);
+
+    *rig.host.projects_panic.lock() = true;
+    rig.permit("p-1").await.unwrap_err();
+    rig.wish(&[("p", 20), ("r", 4)]);
+    let failed = |max_bytes| ProjectState {
+        limit: LimitState::Failed,
+        detail: "Memory limits stopped working. Restart Akort to continue.".to_owned(),
+        max_bytes,
+        high_bytes: None,
+    };
+    let told = |states: [(&str, Option<u64>); 2]| {
+        BTreeMap::from(states.map(|(project, max)| (project.to_owned(), failed(max))))
+    };
+    let expected = told([("p", Some(26 * GIB)), ("r", None)]);
+    assert_eq!(rig.resources.project_states(), expected);
+
+    // A removed limit is still enforced, so it is still told.
+    rig.wish(&[("r", 4)]);
+    assert_eq!(rig.resources.project_states(), expected);
+}

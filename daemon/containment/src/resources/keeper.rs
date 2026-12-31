@@ -330,5 +330,11 @@ pub(super) fn ended(resources: &Resources) {
 }
 
 pub(super) fn project_states(resources: &Resources) -> BTreeMap<String, ProjectState> {
-    resources.keeper.states.lock().clone()
+    let states = resources.keeper.states.lock().clone();
+    match resources.keeper.started.get() {
+        Some(started) if *started.crashed.borrow() => {
+            report::after_crash(&states, &started.host.wishes())
+        }
+        _ => states,
+    }
 }
