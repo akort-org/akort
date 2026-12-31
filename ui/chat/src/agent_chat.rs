@@ -25,6 +25,7 @@ pub mod selectable_text;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+mod tool_row;
 mod transcript;
 mod verification;
 
