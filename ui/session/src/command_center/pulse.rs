@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use crate::command_center::{Headline, Pulse, ongoing, recent};
+use crate::command_center::scope::has_paused_leads;
+use crate::command_center::{Headline, NeedsScope, Pulse, ongoing, recent};
 use crate::session::DesktopSession;
 
 #[cfg(test)]
@@ -35,8 +36,7 @@ pub fn pulse_cached<'a>(session: &DesktopSession, cache: &'a mut PulseCache) -> 
         session.capture_home_zero,
     );
     if cache.requests_key != Some(requests_key) {
-        // Switch to `session.requests_in(&NeedsScope::All).len()` once lane 1a lands.
-        cache.open_requests = session.owner_requests().len();
+        cache.open_requests = session.requests_in(&NeedsScope::All).len();
         cache.requests_key = Some(requests_key);
     }
 
@@ -81,14 +81,4 @@ pub fn pulse_cached<'a>(session: &DesktopSession, cache: &'a mut PulseCache) -> 
         cache.pulse.job = cache.update_headline.clone();
     }
     &cache.pulse
-}
-
-fn has_paused_leads(session: &DesktopSession) -> bool {
-    session.snapshot.recovery_batches.values().any(|batch| {
-        batch.unresolved_count > 0
-            && !session
-                .snapshot
-                .dismissed_recoveries
-                .contains(&batch.recovery_id)
-    })
 }

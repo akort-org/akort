@@ -198,7 +198,7 @@ fn paused_leads_add_one_item_under_all_only(cx: &mut TestAppContext) {
         ],
     );
 
-    session.update(cx, |s, cx| {
+    session.update(cx, |s, _| {
         let all = items(s, &NeedsScope::All, 5);
         assert_eq!(all.total, 2);
         assert_eq!(
@@ -223,8 +223,14 @@ fn paused_leads_add_one_item_under_all_only(cx: &mut TestAppContext) {
         assert_eq!(thread.total, 1);
         assert_eq!(thread.items, vec![NeedsKey::Request("r1".to_owned())]);
 
-        // Dismissing rec-new surfaces rec-old immediately.
-        s.dismiss_recovery_banner("rec-new", cx);
+        // A seen banner is hidden, but its leads are still paused.
+        s.center.seen_recoveries.insert("rec-new".to_owned());
+        assert_eq!(items(s, &NeedsScope::All, 5), all);
+
+        // Dismissing rec-new surfaces rec-old.
+        let mut snapshot = (*s.snapshot).clone();
+        Arc::make_mut(&mut snapshot.dismissed_recoveries).insert("rec-new".to_owned());
+        s.snapshot = Arc::new(snapshot);
         let next = items(s, &NeedsScope::All, 5);
         assert_eq!(
             next.items,

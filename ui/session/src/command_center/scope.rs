@@ -37,8 +37,15 @@ pub(crate) fn request_id(request: &v1::OwnerRequest) -> &str {
     request.r#ref.as_ref().map_or("", |r| r.id.as_str())
 }
 
-pub(crate) fn has_paused_leads(session: &DesktopSession) -> bool {
-    session.active_recovery_banner().is_some()
+/// Paused leads count until their batch is dismissed or resolved. A seen banner is only hidden.
+pub(super) fn has_paused_leads(session: &DesktopSession) -> bool {
+    session.snapshot.recovery_batches.values().any(|batch| {
+        batch.unresolved_count > 0
+            && !session
+                .snapshot
+                .dismissed_recoveries
+                .contains(&batch.recovery_id)
+    })
 }
 
 fn request_matches_scope(

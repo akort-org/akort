@@ -37,7 +37,8 @@ pub fn items(session: &DesktopSession, scope: &NeedsScope, limit: usize) -> Need
     let recovery_id = (*scope == NeedsScope::All)
         .then(|| {
             session
-                .active_recovery_banner()
+                .snapshot
+                .recovery_banner()
                 .map(|banner| banner.recovery_id)
         })
         .flatten();
