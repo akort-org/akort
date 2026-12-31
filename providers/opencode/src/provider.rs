@@ -129,6 +129,10 @@ impl Provider for OpenCodeProvider {
         Arc::new(self.adapter(wiring))
     }
 
+    fn keyless(&self) -> Option<akort_providers::provider::KeylessAccount> {
+        None
+    }
+
     fn auth_import(&self) -> Option<&dyn AuthImport> {
         Some(&LoginAccount)
     }
@@ -323,6 +327,7 @@ mod tests {
             host: Arc::new(ProcfsHost),
             observer: None,
             endpoints: None,
+            permissions: Arc::new(akort_providers::permission::FakeBroker),
         };
         assert!(provider.adapter(&wiring).observer().is_none());
         wiring.observer = Some(Arc::new(Silent));

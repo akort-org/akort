@@ -116,6 +116,8 @@ fn every_fact_of_an_entry_reaches_its_descriptor() {
     full.capabilities = ProviderCapabilities::from_hooks(false, true, false, true, false);
     full.endpoint = Some(EndpointRules {
         accepts_stored_key: true,
+        custom: true,
+        cliproxy: false,
     });
     let rows = list(vec![full, entry("second"), entry("pasted")], None);
     let row = &rows[0];

@@ -142,6 +142,8 @@ impl AcpLauncher {
             };
             let bytes = serde_json::to_vec(&record)
                 .map_err(|error| PoolError::Launch(format!("acp: encode host record: {error}")))?;
+            write_durably(&dir.join(BINDINGS_FILE), b"[]")
+                .map_err(|error| PoolError::Launch(format!("acp: write bindings: {error}")))?;
             write_durably(&dir.join(HOST_FILE), &bytes)
                 .map_err(|error| PoolError::Launch(format!("acp: write host record: {error}")))?;
             Ok(record)
@@ -327,6 +329,21 @@ impl HostLauncher for AcpLauncher {
                 .map_or(HostLookup::Unknown, |record| {
                     HostLookup::Held(record.host_binding())
                 }))
+        })
+    }
+
+    /// An unbind deletes its record, so every record left is open.
+    fn open_bindings<'a>(
+        &'a self,
+        handle: &'a Arc<AcpHost>,
+    ) -> Io<'a, Result<Vec<SessionBinding>, PoolError>> {
+        Box::pin(async move {
+            Ok(handle
+                .conn
+                .read_bindings()?
+                .iter()
+                .map(|record| record.host_binding().binding)
+                .collect())
         })
     }
 

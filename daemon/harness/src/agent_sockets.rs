@@ -435,6 +435,10 @@ impl RuntimeAdapter for WithAgentSockets {
         self.inner.steer_turn(launch, attempt, text)
     }
 
+    fn attachments_readable(&self, launch: &SessionLaunch) -> Result<(), String> {
+        self.inner.attachments_readable(launch)
+    }
+
     fn probe<'a>(&'a self, target: &'a super::pool::ProbeTarget) -> Io<'a, ProbeOutcome> {
         self.inner.probe(target)
     }

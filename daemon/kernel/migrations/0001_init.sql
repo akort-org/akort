@@ -4,7 +4,6 @@
 -- Protected tables are WITHOUT ROWID, as REPLACE on a rowid deletes its holder unseen; update_resume_list and import_sessions guard theirs.
 
 -- ===== Environment, events, receipts and effects =====
-
 CREATE TABLE environment (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1), environment_id TEXT NOT NULL, stream_epoch TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -75,7 +74,6 @@ CREATE TABLE staged_batches (
   sealed_at_ms INTEGER NOT NULL, consumed_at_ms INTEGER);
 
 -- ===== Plans, recovery and speculative pipelining =====
-
 CREATE TABLE archived_plan_nodes (
   mission_id TEXT NOT NULL, node_id TEXT NOT NULL, milestone_id TEXT NOT NULL, range_ordinal INTEGER NOT NULL,
   final_revision INTEGER NOT NULL, body BLOB NOT NULL, archived_cursor INTEGER NOT NULL, PRIMARY KEY (mission_id, node_id));
@@ -134,7 +132,6 @@ CREATE TABLE node_reconcile_moves (
   plan_json TEXT NOT NULL, CHECK (old_tip != new_tip));
 
 -- ===== Transcript =====
-
 -- `import_scope` is the raw imported author a row verifies.
 CREATE TABLE transcript_items (
   id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, turn_id TEXT NOT NULL DEFAULT '',
@@ -161,9 +158,16 @@ CREATE TABLE transcript_attachments (
   sha256 TEXT NOT NULL CHECK (typeof(sha256) = 'text' AND length(CAST(sha256 AS BLOB)) = 64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
   created_at_ms INTEGER NOT NULL CHECK (typeof(created_at_ms) = 'integer' AND created_at_ms >= 0), PRIMARY KEY (item_id, ordinal));
 CREATE INDEX transcript_attachments_artifact_idx ON transcript_attachments (artifact_id);
+CREATE TABLE tool_outputs (intent_key TEXT NOT NULL, turn_generation INTEGER NOT NULL, call_id TEXT NOT NULL, item_id TEXT NOT NULL,
+  thread_id TEXT NOT NULL, artifact_id TEXT NOT NULL UNIQUE, ended INTEGER NOT NULL DEFAULT 0 CHECK (ended IN (0,1)),
+  state TEXT NOT NULL CHECK (state IN ('open','succeeded','failed','ambiguous')), sha256 TEXT, size_bytes INTEGER NOT NULL DEFAULT 0,
+  body BLOB CHECK (body IS NULL OR length(body) <= 16384), created_at_ms INTEGER NOT NULL, PRIMARY KEY (intent_key, turn_generation, call_id));
+CREATE INDEX tool_outputs_body_idx ON tool_outputs (ended DESC, created_at_ms) WHERE body IS NOT NULL;
+CREATE INDEX tool_outputs_row_idx ON tool_outputs (ended DESC, created_at_ms) WHERE state <> 'open';
+CREATE TABLE tool_output_totals (id INTEGER PRIMARY KEY CHECK (id = 1), body_bytes INTEGER NOT NULL CHECK (body_bytes BETWEEN 0 AND 536870912),
+  row_count INTEGER NOT NULL CHECK (row_count BETWEEN 0 AND 200000)); INSERT INTO tool_output_totals VALUES (1, 0, 0);
 
 -- ===== Sessions, MCP tokens, watchers and handoff =====
-
 CREATE TABLE session_handles (
   agent_id TEXT NOT NULL, harness_key TEXT NOT NULL, provider_key TEXT NOT NULL, account_key TEXT NOT NULL, external_session_id TEXT,
   state TEXT NOT NULL CHECK (state IN ('warm', 'hibernating', 'hibernated', 'resuming', 'recovery_hold', 'closed')),
@@ -196,7 +200,6 @@ CREATE TABLE handoff_packets (
   covered_from INTEGER NOT NULL, covered_to INTEGER NOT NULL, artifact_ref TEXT NOT NULL);
 
 -- ===== Mesh peers, devices and signed reads =====
-
 CREATE TABLE mesh_peer_pins (
   env_id TEXT PRIMARY KEY, ed25519_pub BLOB NOT NULL CHECK (length(ed25519_pub) = 32),
   noise_x25519_pub BLOB NOT NULL CHECK (length(noise_x25519_pub) = 32),
@@ -245,7 +248,6 @@ CREATE TRIGGER peer_outbox_payload_immutable BEFORE UPDATE OF payload, owner_epo
 BEGIN SELECT RAISE(ABORT, 'peer outbox payload is immutable'); END;
 
 -- ===== Remote dispatch =====
-
 CREATE TABLE remote_dispatches (
   dispatch_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, lane_id TEXT NOT NULL, agent_id TEXT NOT NULL, peer_env_id TEXT NOT NULL,
   owner_epoch INTEGER NOT NULL CHECK (owner_epoch >= 1), dispatch_fence INTEGER NOT NULL, base_sha TEXT NOT NULL,
@@ -337,7 +339,6 @@ CREATE TABLE dispatch_tombstones (
   tombstoned_at_ms INTEGER NOT NULL);
 
 -- ===== Shared credentials =====
-
 -- `token_revision` rises whenever the owner's upstream token changes; `activated_transfer_id` survives re-auth, so a redelivered proof is acked, not reapplied.
 CREATE TABLE credential_accounts (
   account_key TEXT PRIMARY KEY, owner_env_id TEXT NOT NULL, owner_epoch INTEGER NOT NULL CHECK (owner_epoch >= 1),
@@ -368,7 +369,6 @@ CREATE TABLE credential_revocations (
   grant_generation INTEGER NOT NULL, revoked_at_ms INTEGER NOT NULL, PRIMARY KEY (account_key, peer_env_id, owner_epoch, grant_generation));
 
 -- ===== Telemetry =====
-
 CREATE TABLE usage_calls (
   event_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, agent_id TEXT NOT NULL, parent_agent_id TEXT, plan_node_id TEXT,
   role_key TEXT NOT NULL, is_coordinator INTEGER NOT NULL CHECK (is_coordinator IN (0, 1)), account_key TEXT NOT NULL,
@@ -406,7 +406,6 @@ CREATE TABLE scope_ledgers (
 CREATE INDEX scope_ledgers_node_idx ON scope_ledgers (plan_node_id) WHERE plan_node_id IS NOT NULL;
 
 -- ===== Projects, docs and pull requests =====
-
 CREATE TABLE project_settings (
   project_id TEXT PRIMARY KEY CHECK (typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) > 0),
   icon_kind TEXT CHECK (icon_kind IS NULL OR icon_kind IN ('lucide', 'emoji', 'monogram')),
@@ -490,7 +489,6 @@ CREATE UNIQUE INDEX pr_hunks_file_ordinal_idx ON pr_hunks (file_id, ordinal);
 CREATE INDEX pr_hunks_pr_idx ON pr_hunks (pr_id, file_id, ordinal);
 
 -- ===== Read grants, accounts and model approvals =====
-
 -- Owner-issued, read-only grants checked against the canonical target thread id.
 CREATE TABLE thread_read_grants (
   grant_id TEXT NOT NULL PRIMARY KEY, grantor_principal TEXT NOT NULL,
@@ -533,6 +531,9 @@ CREATE TABLE account_sources (
   home_chain_pins TEXT CONSTRAINT account_sources_home_chain_pins CHECK (home_chain_pins IS NULL OR (typeof(home_chain_pins) = 'text'
     AND json_valid(home_chain_pins) AND json_type(home_chain_pins) = 'array' AND length(CAST(home_chain_pins AS BLOB)) <= 4096)),
   label TEXT NOT NULL DEFAULT '' CHECK (typeof(label) = 'text' AND length(CAST(label AS BLOB)) <= 256),
+  client_secret_ref TEXT CONSTRAINT account_sources_client_secret_ref CHECK (client_secret_ref IS NULL OR
+    (length(CAST(client_secret_ref AS BLOB)) <= 512 AND (client_secret_ref GLOB 'keychain:?*' OR client_secret_ref GLOB 'vault:?*'))),
+  credential_epoch INTEGER NOT NULL DEFAULT 1 CHECK (typeof(credential_epoch) = 'integer' AND credential_epoch >= 1), rejected_epoch INTEGER,
   CONSTRAINT account_sources_local_owner CHECK ((source_kind = 'local') = (refresh_owner = 'local_harness')),
   CONSTRAINT account_sources_proxy_owner CHECK ((source_kind = 'cliproxy') = (refresh_owner = 'cliproxy')),
   CONSTRAINT account_sources_local_home CHECK ((source_kind = 'local') = (home_path IS NOT NULL)),
@@ -591,8 +592,8 @@ BEGIN SELECT RAISE(ABORT, 'account generation never decreases'); END;
 -- Approvals bind account_generation, so any change to what the account reaches must stale them.
 CREATE TRIGGER account_sources_binding_change_bumps_generation BEFORE UPDATE ON account_sources WHEN NEW.generation <= OLD.generation
   AND (NEW.provider IS NOT OLD.provider OR NEW.provider_account_id IS NOT OLD.provider_account_id OR NEW.source_kind IS NOT OLD.source_kind
-  OR NEW.refresh_owner IS NOT OLD.refresh_owner OR NEW.home_path IS NOT OLD.home_path OR NEW.base_url IS NOT OLD.base_url
-  OR NEW.secret_ref IS NOT OLD.secret_ref) BEGIN SELECT RAISE(ABORT, 'an account binding change must bump its generation'); END;
+  OR NEW.refresh_owner IS NOT OLD.refresh_owner OR NEW.home_path IS NOT OLD.home_path OR NEW.base_url IS NOT OLD.base_url OR NEW.secret_ref
+  IS NOT OLD.secret_ref OR NEW.client_secret_ref IS NOT OLD.client_secret_ref) BEGIN SELECT RAISE(ABORT, 'an account binding change must bump its generation'); END;
 CREATE TRIGGER account_sources_never_replaced BEFORE INSERT ON account_sources WHEN EXISTS (SELECT 1 FROM account_sources
   WHERE account_id = NEW.account_id
   OR (NEW.enabled = 1 AND enabled = 1 AND provider = NEW.provider AND provider_account_id = NEW.provider_account_id))
@@ -795,7 +796,6 @@ CREATE TRIGGER model_approval_grants_never_deleted BEFORE DELETE ON model_approv
 BEGIN SELECT RAISE(ABORT, 'model_approval_grants rows are never deleted'); END;
 
 -- ===== Updates, imports, design gate, browser bindings and lane witnesses =====
-
 -- Activation commit and each resume are one-way, so a replay never runs a turn twice.
 CREATE TABLE update_activations (
   update_id TEXT NOT NULL PRIMARY KEY, listed_at_ms INTEGER NOT NULL,

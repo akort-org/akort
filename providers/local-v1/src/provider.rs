@@ -78,6 +78,8 @@ impl EndpointProvider for KeylessEndpoint {
     fn rules(&self) -> EndpointRules {
         EndpointRules {
             accepts_stored_key: false,
+            custom: true,
+            cliproxy: false,
         }
     }
 }
@@ -125,6 +127,10 @@ impl Provider for LocalV1Provider {
 
     fn runtime(&self, wiring: &RuntimeWiring) -> Arc<dyn RuntimeAdapter> {
         Arc::new(self.adapter(wiring))
+    }
+
+    fn keyless(&self) -> Option<akort_providers::provider::KeylessAccount> {
+        None
     }
 
     fn auth_import(&self) -> Option<&dyn AuthImport> {
@@ -235,7 +241,9 @@ mod tests {
         assert_eq!(
             rules,
             Some(EndpointRules {
-                accepts_stored_key: false
+                accepts_stored_key: false,
+                custom: true,
+                cliproxy: false,
             })
         );
     }
@@ -254,6 +262,7 @@ mod tests {
             endpoints: Some(Arc::new(StaticEndpoints(
                 [("known".to_owned(), known)].into(),
             ))),
+            permissions: Arc::new(akort_providers::permission::FakeBroker),
         };
         let adapter = provider.adapter(&wiring);
         assert!(adapter.observer().is_some());

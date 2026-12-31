@@ -385,9 +385,10 @@ impl AkortDaemon {
                         false => Err(revision_conflict(pin.generation)),
                     };
                 }
-                if !governance::effort_enforceable(&candidate.route) {
-                    return Err(issue(IssueCode::GateBlocked)
-                        .with_reason("its reasoning effort cannot be enforced"));
+                if let Some(why) =
+                    governance::effort_refusal(tx.state(), &candidate.route, &execution_env)
+                {
+                    return Err(issue(IssueCode::GateBlocked).with_reason(why));
                 }
                 let in_flight = scheduler::InFlight::read(tx, &agent)?;
                 let ranked =

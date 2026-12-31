@@ -36,6 +36,7 @@ async fn without_bubblewrap_antigravity_offers_nothing_and_says_why() {
         host: Arc::new(ProcfsHost),
         observer: None,
         endpoints: None,
+        permissions: Arc::new(akort_providers::permission::FakeBroker),
     });
     let runtime = runtimes.get(PROVIDER).expect("listed, but held");
     let key = SessionKey {

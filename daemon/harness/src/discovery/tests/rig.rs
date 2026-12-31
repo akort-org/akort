@@ -49,6 +49,10 @@ impl Provider for Listing {
     fn runtime(&self, wiring: &RuntimeWiring) -> Arc<dyn RuntimeAdapter> {
         self.fake.runtime(wiring)
     }
+    fn keyless(&self) -> Option<akort_providers::provider::KeylessAccount> {
+        None
+    }
+
     fn auth_import(&self) -> Option<&dyn AuthImport> {
         None
     }

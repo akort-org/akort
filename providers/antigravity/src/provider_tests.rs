@@ -34,6 +34,7 @@ fn wiring() -> RuntimeWiring {
         host: Arc::new(ProcfsHost),
         observer: None,
         endpoints: None,
+        permissions: Arc::new(akort_providers::permission::FakeBroker),
     }
 }
 

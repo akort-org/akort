@@ -56,9 +56,14 @@ pub fn would_admit(
     ))
 }
 
-/// No runtime adapter can enforce a reasoning effort yet, so a route that names one never dispatches.
-pub fn effort_enforceable(route: &v1::RouteTarget) -> bool {
-    route.effort_key.as_deref().is_none_or(str::is_empty)
+/// Why the route's effort cannot be honoured; `None` only when it names none, as no adapter can enforce one yet.
+pub fn effort_refusal(
+    _state: &DaemonState,
+    route: &v1::RouteTarget,
+    _execution_env: &str,
+) -> Option<&'static str> {
+    let effort = route.effort_key.as_deref().unwrap_or_default();
+    (!effort.is_empty()).then_some("its reasoning effort cannot be enforced")
 }
 
 /// The single governance gate for every new pin; records a pending binding when the owner must decide.

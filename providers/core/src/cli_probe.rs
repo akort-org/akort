@@ -406,6 +406,7 @@ pub fn live_or_table(
         models.push(DiscoveredModel {
             model_key: key.to_owned(),
             label: label.to_owned(),
+            efforts: Vec::new(),
         });
     }
     if models.is_empty() {

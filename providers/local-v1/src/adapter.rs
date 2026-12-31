@@ -201,7 +201,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 return Err(match rejection_signal(&response) {
                     Some(signal) => PoolError::Refused {
                         error: Box::new(error),
-                        signal: Box::new(signal),
+                        signal,
                     },
                     None => error,
                 });

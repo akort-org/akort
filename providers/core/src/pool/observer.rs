@@ -78,7 +78,17 @@ pub trait TurnObserver: Send + Sync {
         Box::pin(async {})
     }
 
-    /// Reported exactly once per accepted attempt, after its last `on_text` / `on_tool_call`.
+    /// The result of a tool call of `attempt`, under the same attempt gating as [`Self::on_text`].
+    fn on_tool_result<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _result: ToolResultEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Reported exactly once per accepted attempt, after its last `on_text` / `on_tool_call` / `on_tool_result`.
     fn on_turn_settled<'a>(
         &'a self,
         _agent_id: &'a str,
@@ -100,6 +110,14 @@ pub struct ToolCallEvent {
     pub id: String,
     pub name: String,
     pub arguments_json: String,
+}
+
+/// How the call with the same `id` as its [`ToolCallEvent`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResultEvent {
+    pub id: String,
+    pub succeeded: bool,
+    pub output: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

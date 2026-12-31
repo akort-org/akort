@@ -175,10 +175,14 @@ pub(super) async fn run(
             turn_ledger.clone(),
         ),
     );
+    let permissions = Arc::new(akort_daemon_harness::permissions::PermissionHub::new(
+        daemon.clone(),
+    ));
     let adapters = providers.runtimes(&RuntimeWiring {
         host: Arc::new(akort_daemon_containment::process::ProcfsHost),
         observer: Some(turn_observer),
         endpoints: Some(endpoints.clone()),
+        permissions,
     });
     let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(

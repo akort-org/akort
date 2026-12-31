@@ -96,6 +96,8 @@ pub fn two_made_up_providers() -> Arc<ProviderCatalog> {
         home: HomeContract::None,
         endpoint: Some(EndpointRules {
             accepts_stored_key: false,
+            custom: true,
+            cliproxy: false,
         }),
         held: None,
         preferred_models: &[],

@@ -132,6 +132,10 @@ impl ProviderCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointRules {
     pub accepts_stored_key: bool,
+    /// Accounts may name an endpoint of their own.
+    pub custom: bool,
+    /// Accounts may run through a CLIProxy.
+    pub cliproxy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +154,8 @@ pub struct CatalogEntry {
 pub struct DiscoveredModel {
     pub model_key: String,
     pub label: String,
+    /// Reasoning efforts the provider itself advertised, in its order; empty when it advertised none.
+    pub efforts: Vec<String>,
 }
 
 /// What one account said about the models it serves, by model key.

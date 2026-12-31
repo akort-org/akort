@@ -170,6 +170,10 @@ impl Provider for ClaudeProvider {
         Arc::new(self.adapter(wiring))
     }
 
+    fn keyless(&self) -> Option<akort_providers::provider::KeylessAccount> {
+        None
+    }
+
     fn auth_import(&self) -> Option<&dyn AuthImport> {
         Some(&LoginAccount)
     }

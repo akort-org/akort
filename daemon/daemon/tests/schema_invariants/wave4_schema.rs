@@ -29,14 +29,19 @@ pub(crate) fn assert_wave4_schema(conn: &Connection) {
     let secret_like: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM pragma_table_info('account_sources')
-             WHERE name <> 'secret_ref'
+             WHERE name NOT IN ('secret_ref', 'client_secret_ref')
                AND (name LIKE '%secret%' OR name LIKE '%key%' OR name LIKE '%token%' OR name LIKE '%password%')",
             [],
             |row| row.get(0),
         )
         .expect("pragma");
-    assert_eq!(secret_like, 0, "account_sources holds a secret_ref only");
-    assert!(has_column(conn, "account_sources", "secret_ref"));
+    assert_eq!(
+        secret_like, 0,
+        "account_sources holds only references in secret_ref and client_secret_ref"
+    );
+    for column in ["secret_ref", "client_secret_ref"] {
+        assert!(has_column(conn, "account_sources", column), "{column}");
+    }
     let failures: Vec<String> = wave4_cases()
         .into_iter()
         .chain(hardening_cases())

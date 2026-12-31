@@ -141,11 +141,12 @@ pub(crate) fn assess(
     route: &v1::RouteTarget,
 ) -> Result<Assessed, Rejection> {
     let refused = |why: &str| Ok(Assessed::Refused(why.to_owned()));
-    let Ok(mode) = validate_route(route, &execution_env(tx, agent_id)) else {
+    let exec_env = execution_env(tx, agent_id);
+    let Ok(mode) = validate_route(route, &exec_env) else {
         return refused("the route is not valid on this host");
     };
-    if !governance::effort_enforceable(route) {
-        return refused("its reasoning effort cannot be enforced");
+    if let Some(why) = governance::effort_refusal(tx.state(), route, &exec_env) {
+        return refused(why);
     }
     let foreign_pool = tx
         .get::<v1::Pool>(&route.pool_key)

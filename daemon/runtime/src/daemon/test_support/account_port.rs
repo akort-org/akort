@@ -45,6 +45,8 @@ impl FakeAccountPort {
         let claude_home = HomeContract::Env("CLAUDE_CONFIG_DIR");
         let keyless = EndpointRules {
             accepts_stored_key: false,
+            custom: true,
+            cliproxy: false,
         };
         let catalog = ProviderCatalog::new(vec![
             entry("claude", "claude", login_hooks, claude_home, None),

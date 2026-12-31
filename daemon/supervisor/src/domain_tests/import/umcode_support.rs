@@ -75,6 +75,7 @@ fn put_route(tx: &mut Tx) {
     let model = DiscoveredModel {
         model_key: "claude-opus".into(),
         label: "Claude Opus".into(),
+        efforts: Vec::new(),
     };
     let env = tx.env.to_owned();
     let _ = install_models(tx, "claude", &env, &[model]);

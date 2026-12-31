@@ -20,6 +20,8 @@ pub struct ProviderSignal {
     pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
     pub session_missing: bool,
     pub credential_rejected: bool,
+    /// The account's credential epoch the failed turn was dispatched under; `None` when nobody recorded it.
+    pub credential_epoch: Option<u64>,
     pub unknown_model: bool,
     pub invalid_route: bool,
     pub reason_code: String,

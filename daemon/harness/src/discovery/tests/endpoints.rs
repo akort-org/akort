@@ -81,6 +81,7 @@ async fn send(rig: &Rig, agent: &str, account: &str) {
         host: Arc::new(crate::process::ProcfsHost),
         observer: None,
         endpoints: Some(Arc::new(Ungated(rig.endpoints()))),
+        permissions: Arc::new(akort_providers::permission::FakeBroker),
     });
     let key = SessionKey {
         agent_id: agent.into(),

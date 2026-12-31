@@ -12,6 +12,7 @@ pub mod memory;
 #[doc(hidden)]
 pub mod observers;
 pub mod outage;
+pub mod permissions;
 #[doc(hidden)]
 pub mod provider_wiring;
 pub mod restart;
@@ -22,6 +23,8 @@ pub mod settle;
 #[doc(hidden)]
 pub mod test_support;
 pub mod transcript;
+#[cfg(test)]
+mod wrapper_forwarding_tests;
 
 use akort_daemon_containment::{containment, process};
 #[cfg(windows)]

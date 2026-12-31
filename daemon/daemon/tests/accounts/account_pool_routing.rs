@@ -972,6 +972,7 @@ exit 0
                 config_home.to_string_lossy().into_owned(),
             )]),
             scope_join: None,
+            ..Default::default()
         };
         let launch = claude
             .spawn(

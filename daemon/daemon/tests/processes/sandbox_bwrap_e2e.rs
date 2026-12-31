@@ -408,6 +408,7 @@ async fn claude_launch_runs_the_egress_forwarder_and_exports_the_proxy() {
         ]
         .into(),
         scope_join: None,
+        ..Default::default()
     };
     let binding = SessionBinding::fresh(Prepared {
         control_channel_uri: None,

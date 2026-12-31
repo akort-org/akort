@@ -201,6 +201,7 @@ fn runtime_answers_to_the_harness_key_and_keeps_the_observer() {
         host: Arc::new(ProcfsHost),
         observer: None,
         endpoints: None,
+        permissions: Arc::new(akort_providers::permission::FakeBroker),
     };
     assert!(provider.adapter(&wiring).observer().is_none());
     wiring.observer = Some(Arc::new(Silent));

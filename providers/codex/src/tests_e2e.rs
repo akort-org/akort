@@ -487,6 +487,66 @@ async fn an_unverified_host_binding_reads_absent_only_once_its_host_exited() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn open_bindings_are_read_from_the_records_and_a_lost_or_bad_one_is_an_error() {
+    let dir = short_root();
+    let (app, _config) = codex_fixture(&dir, []);
+    let launcher = app.supervisor.launcher();
+    let (dirs, uri) = contained_instance(launcher, "a1", "inst");
+    let home = fallback_home(launcher, &dirs);
+    write_host_record(&dirs, std::process::id(), &home, "a1");
+    let listener = tokio::net::UnixListener::bind(&dirs.address.socket).unwrap();
+    let connected = async { tokio::join!(launcher.connect(&uri), accept_ws(&listener)) };
+    let (host, _peer) = tokio::time::timeout(Duration::from_secs(10), connected)
+        .await
+        .expect("the host answered the handshake");
+    let host = host.unwrap();
+    assert_eq!(launcher.open_bindings(&host).await, Ok(Vec::new()));
+
+    let binding = |token: &str| SessionBinding {
+        resume_attempt_id: "resume".into(),
+        session_gen: 1,
+        session_bind_token: token.into(),
+        control_channel_uri: Some(uri.clone()),
+    };
+    let (gone, open) = (binding("bind:1"), binding("bind:2"));
+    launcher.write_binding(&host, &gone).await.unwrap();
+    write_binding_record(&dirs.meta, &open, "thr-2");
+    let record = host.read_record("bind:1").unwrap().unwrap();
+    host.write_record(&BindingRecord {
+        unbound: true,
+        ..record
+    })
+    .unwrap();
+    let records = dirs.meta.join(BINDINGS_DIR);
+    std::fs::write(records.join(".bind_3.json.tmp.1"), "{").unwrap();
+    assert_eq!(launcher.open_bindings(&host).await, Ok(vec![open.clone()]));
+
+    let path = records.join(binding_file("bind:2"));
+    let good = std::fs::read(&path).unwrap();
+    for bad in ["", "{}", "["] {
+        std::fs::write(&path, bad).unwrap();
+        let read = launcher.open_bindings(&host).await;
+        assert!(matches!(read, Err(PoolError::Launch(_))), "{bad}: {read:?}");
+    }
+    std::fs::write(&path, &good).unwrap();
+    let copy = records.join("other.json");
+    std::fs::copy(&path, &copy).unwrap();
+    let misnamed = launcher.open_bindings(&host).await;
+    assert!(
+        matches!(misnamed, Err(PoolError::Unverified(_))),
+        "{misnamed:?}"
+    );
+    std::fs::remove_file(&copy).unwrap();
+    assert_eq!(launcher.open_bindings(&host).await, Ok(vec![open.clone()]));
+
+    std::fs::remove_dir_all(&records).unwrap();
+    assert!(launcher.open_bindings(&host).await.is_err());
+    assert!(launcher.write_binding(&host, &open).await.is_err());
+    assert!(!records.exists(), "a lost folder is not recreated");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn a_detached_terminate_unbinds_the_exact_binding_on_an_unverified_host() {
     let dir = short_root();
     let (app, _config) = codex_fixture(&dir, []);

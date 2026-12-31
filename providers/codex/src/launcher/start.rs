@@ -351,6 +351,13 @@ impl HostLauncher for CodexLauncher {
         })
     }
 
+    fn open_bindings<'a>(
+        &'a self,
+        handle: &'a CodexHost,
+    ) -> Io<'a, Result<Vec<SessionBinding>, PoolError>> {
+        Box::pin(async move { handle.open_bindings() })
+    }
+
     fn remove_binding<'a>(
         &'a self,
         handle: &'a CodexHost,

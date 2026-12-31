@@ -148,6 +148,8 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
             "revoked_at_ms IS NULL",
         ),
     ),
+    ("tool_output_totals", Unrelated),
+    ("tool_outputs", any(&["thread_id"])),
     ("tool_results", any(&["agent_id"])),
     ("transcript_attachments", Owned),
     // Foreign rows on a created thread are `verify::extra_transcripts`, which reads by thread index.

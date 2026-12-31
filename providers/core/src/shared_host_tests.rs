@@ -184,6 +184,19 @@ impl HostLauncher for FakeLauncher {
         })
     }
 
+    fn open_bindings<'a>(
+        &'a self,
+        handle: &'a Arc<FakeHost>,
+    ) -> Io<'a, Result<Vec<SessionBinding>, PoolError>> {
+        Box::pin(async move {
+            if self.fail_bindings.load(Ordering::SeqCst) {
+                return Err(PoolError::Launch("host did not answer".into()));
+            }
+            let held = handle.bindings.lock();
+            Ok(held.iter().map(|held| held.binding.clone()).collect())
+        })
+    }
+
     fn remove_binding<'a>(
         &'a self,
         handle: &'a Arc<FakeHost>,

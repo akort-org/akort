@@ -210,7 +210,12 @@ fn named_models<'a>(
     models: &'a [DiscoveredModel],
 ) -> BTreeMap<&'a str, &'a str> {
     let mut named = BTreeMap::new();
-    for DiscoveredModel { model_key, label } in models {
+    for DiscoveredModel {
+        model_key,
+        label,
+        efforts: _,
+    } in models
+    {
         if model_key.trim().is_empty() {
             tracing::warn!(harness_key, "a listed model without a key was skipped");
             continue;

@@ -1,3 +1,4 @@
+use super::host::recorded_bindings_in_dir;
 use super::*;
 
 /// A free loopback port; never the egress forwarder's, which a sandbox's private netns already binds.
@@ -66,9 +67,18 @@ impl OpenCodeLauncher {
         }
     }
 
-    pub(super) fn has_active_bindings(&self, dir: &Path) -> Result<bool, PoolError> {
+    /// Every binding the sidecar in `dir` does not record as unbound.
+    fn open_bindings_in_dir(&self, dir: &Path) -> Result<Vec<SessionBinding>, PoolError> {
         let _sidecar = self.sidecar.lock();
-        Ok(read_bindings_in_dir(dir)?.iter().any(|b| !b.unbound))
+        Ok(recorded_bindings_in_dir(dir)?
+            .into_iter()
+            .filter(|stored| !stored.unbound)
+            .map(SessionBinding::from)
+            .collect())
+    }
+
+    pub(super) fn has_active_bindings(&self, dir: &Path) -> Result<bool, PoolError> {
+        Ok(!self.open_bindings_in_dir(dir)?.is_empty())
     }
 
     pub(super) fn has_matching_binding(
@@ -200,12 +210,14 @@ impl OpenCodeLauncher {
         }
     }
 
-    /// A fresh daemon-private instance dir holding the host's password; never mounted into any sandbox.
+    /// A fresh daemon-private instance dir holding the host's password and empty sidecar; never mounted into any sandbox.
     fn new_instance(&self, instance_id: &str) -> Result<(PathBuf, String), PoolError> {
         let dir = self.config.state_dir.join(instance_id);
         create_private_dir(&dir)?;
         let password = hex::encode(rand::random::<[u8; 32]>());
-        if let Err(err) = write_durably(&dir, PASSWORD_FILE, password.as_bytes()) {
+        let written = write_durably(&dir, PASSWORD_FILE, password.as_bytes())
+            .and_then(|()| write_durably(&dir, BINDINGS_FILE, b"[]"));
+        if let Err(err) = written {
             remove_instance(&dir, None, None);
             return Err(err);
         }
@@ -647,7 +659,7 @@ impl HostLauncher for OpenCodeLauncher {
         Box::pin(async move {
             let stored = StoredBinding::from(binding);
             let _sidecar = self.sidecar.lock();
-            let mut held = handle.read_bindings()?;
+            let mut held = handle.recorded_bindings()?;
             if held.contains(&stored) {
                 return Ok(());
             }
@@ -712,6 +724,13 @@ impl HostLauncher for OpenCodeLauncher {
         })
     }
 
+    fn open_bindings<'a>(
+        &'a self,
+        handle: &'a Arc<OpenCodeHost>,
+    ) -> Io<'a, Result<Vec<SessionBinding>, PoolError>> {
+        Box::pin(async move { self.open_bindings_in_dir(&handle.dir) })
+    }
+
     fn remove_binding<'a>(
         &'a self,
         handle: &'a Arc<OpenCodeHost>,
@@ -720,7 +739,7 @@ impl HostLauncher for OpenCodeLauncher {
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
             let _sidecar = self.sidecar.lock();
-            let mut held = handle.read_bindings()?;
+            let mut held = handle.recorded_bindings()?;
             held.retain(|held| held.session_bind_token != binding.session_bind_token);
             held.push(StoredBinding {
                 unbound: true,
@@ -730,3 +749,7 @@ impl HostLauncher for OpenCodeLauncher {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "open_bindings_tests.rs"]
+mod open_bindings_tests;

@@ -6,7 +6,9 @@ pub mod cli_probe;
 #[doc(hidden)]
 pub mod failure;
 pub mod listing;
+pub mod permission;
 pub mod pool;
+pub mod private_dir;
 pub mod probe;
 pub mod provider;
 pub mod registry;

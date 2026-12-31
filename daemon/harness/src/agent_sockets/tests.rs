@@ -97,6 +97,7 @@ async fn a_claude_launch_provisions_and_serves_the_agents_sockets() {
         ]
         .into(),
         scope_join: None,
+        ..Default::default()
     };
 
     let prepared = adapter.prepare(&key, &spec).await.expect("prepare");

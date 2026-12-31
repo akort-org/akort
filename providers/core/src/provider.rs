@@ -19,6 +19,7 @@ use akort_daemon_kernel::provider_catalog::{
 use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey};
 use akort_daemon_kernel::state::AccountEndpoint;
 
+use crate::permission::PermissionBroker;
 use crate::pool::{RuntimeAdapter, TerminateOutcome, TurnObserver};
 use crate::shim::McpBridge;
 
@@ -34,6 +35,8 @@ pub trait Provider: Send + Sync + 'static {
     fn lifecycle(&self) -> Option<&dyn Lifecycle>;
     /// Why this machine cannot use the provider's accounts, in words for the owner; `None` when it can.
     fn held(&self) -> Option<&str>;
+    /// The account that works without any login; `None` when the provider has none.
+    fn keyless(&self) -> Option<KeylessAccount>;
     fn models(&self) -> &dyn ModelCatalog;
 }
 
@@ -75,6 +78,7 @@ impl ModelListing {
         let model = |&(model_key, label): &(&str, &str)| DiscoveredModel {
             model_key: model_key.to_owned(),
             label: label.to_owned(),
+            efforts: Vec::new(),
         };
         Self {
             models: table.iter().map(model).collect(),
@@ -89,6 +93,23 @@ impl ModelListing {
 #[error("{0}")]
 pub struct DiscoveryError(pub String);
 
+/// An account the owner can add without signing in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeylessAccount {
+    /// The account's id, e.g. "opencode-free".
+    pub account_id: &'static str,
+    pub label: &'static str,
+}
+
+/// A login a provider worked out from more than its plain files.
+#[derive(Debug)]
+pub struct DerivedLogin {
+    /// Under the names of [`AuthImport::layout`].
+    pub files: LoginFiles,
+    /// Changes with every sign-in, one with the same key included.
+    pub mark: [u8; 32],
+}
+
 /// Describes a login that can be copied from a folder; the account engine does the copying.
 pub trait AuthImport: Send + Sync {
     fn layout(&self) -> &'static LoginLayout;
@@ -96,6 +117,14 @@ pub trait AuthImport: Send + Sync {
     fn candidates(&self) -> &'static [CandidateFolder];
     /// The reason never quotes file bytes.
     fn check(&self, files: &LoginFiles) -> Result<(), &'static str>;
+    /// The login in `folder` when its files alone do not decide it; `Ok(None)` when they do, as for most providers.
+    #[cfg(unix)]
+    fn derived(
+        &self,
+        _folder: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<DerivedLogin>, &'static str> {
+        Ok(None)
+    }
 }
 
 pub trait IdentityExtractor: Send + Sync {
@@ -155,6 +184,7 @@ pub struct RuntimeWiring {
     pub host: Arc<dyn ProcessHost>,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub endpoints: Option<Arc<dyn EndpointSource>>,
+    pub permissions: Arc<dyn PermissionBroker>,
 }
 
 /// The account's endpoint is not the one the dispatch gate admitted the turn to.

@@ -199,6 +199,60 @@ async fn default_turn_methods_are_not_wired_and_reconcile_unknown() {
     );
 }
 
+#[test]
+fn an_adapter_that_says_nothing_cannot_open_attachments() {
+    let launch = in_process_launch("s".into(), &bare_binding());
+    let refused = Bare.attachments_readable(&launch).unwrap_err();
+    assert!(refused.contains("bare"), "{refused}");
+}
+
+/// Implements only the required methods, and counts them.
+#[derive(Default)]
+struct BareObserver(std::sync::atomic::AtomicU32);
+
+impl BareObserver {
+    fn seen(&self) -> Io<'_, ()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+impl TurnObserver for BareObserver {
+    fn on_usage<'a>(
+        &'a self,
+        _: &'a str,
+        _: akort_daemon_kernel::usage::UsageSample,
+    ) -> Io<'a, ()> {
+        self.seen()
+    }
+
+    fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+        self.seen()
+    }
+
+    fn on_command<'a>(
+        &'a self,
+        _: &'a str,
+        _: akort_daemon_kernel::usage::CommandSample,
+    ) -> Io<'a, ()> {
+        self.seen()
+    }
+}
+
+#[tokio::test]
+async fn a_tool_result_is_no_other_event_to_an_observer_that_ignores_it() {
+    let observer = BareObserver::default();
+    let result = ToolResultEvent {
+        id: "call-1".into(),
+        succeeded: false,
+        output: "boom".into(),
+    };
+    observer
+        .on_tool_result("agent-1", &attempt("i", 1), result)
+        .await;
+    assert_eq!(observer.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn seam_methods_default_to_unsupported_unknown_and_none() {
     let launch = in_process_launch("s".into(), &bare_binding());

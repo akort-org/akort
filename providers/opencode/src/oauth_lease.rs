@@ -400,8 +400,11 @@ fn sync_rotated_oauth_to_account_home(
     {
         use crate::home::{
             MAX_AUTH_FILE_BYTES, OPENCODE_DATA_COMPONENTS, open_account_opencode_dir,
-            open_pinned_private_dir, publish_staged_file_at, read_account_auth_at,
-            read_db_credentials_at, read_private_file_at, stage_private_file_at,
+            read_account_auth_at, read_db_credentials_at,
+        };
+        use akort_providers::private_dir::{
+            open_pinned_private_dir, publish_staged_file_at, read_private_file_at,
+            stage_private_file_at,
         };
         use rustix::fs::{AtFlags, Mode, fchmod, unlinkat};
         use std::os::fd::{AsFd, BorrowedFd};

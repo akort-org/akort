@@ -1224,7 +1224,9 @@ dependencies = [
  "akort-daemon-containment",
  "akort-daemon-kernel",
  "akort-proto",
+ "parking_lot",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

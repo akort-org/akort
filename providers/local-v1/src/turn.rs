@@ -37,7 +37,7 @@ impl ToolLoop {
 }
 
 /// How a round of the turn ended when it did not hand back tool calls to run.
-type RoundEnd = (TurnOutcome, Option<ProviderSignal>);
+type RoundEnd = (TurnOutcome, Option<Box<ProviderSignal>>);
 
 pub(super) struct TurnTask {
     pub(super) session: Arc<Session>,
@@ -176,7 +176,7 @@ impl TurnTask {
         mut response: http::Response<Incoming>,
         stream: &mut TurnStream,
         tool_loop: Option<&ToolLoop>,
-    ) -> (TurnOutcome, Option<ProviderSignal>, Vec<ToolCallEvent>) {
+    ) -> (TurnOutcome, Option<Box<ProviderSignal>>, Vec<ToolCallEvent>) {
         let mut tool_events = Vec::new();
         let json_body = response
             .headers()
@@ -339,7 +339,7 @@ impl TurnTask {
         stream: TurnStream,
         tool_events: Vec<ToolCallEvent>,
         outcome: TurnOutcome,
-        signal: Option<ProviderSignal>,
+        signal: Option<Box<ProviderSignal>>,
     ) {
         let usage = stream.total_usage();
         let context = stream.latest_usage.unwrap_or_default();
@@ -386,7 +386,7 @@ impl TurnTask {
         }
         if let Some(signal) = signal {
             observer
-                .on_provider_error(agent_id, &self.attempt, signal)
+                .on_provider_error(agent_id, &self.attempt, *signal)
                 .await;
         }
         observer

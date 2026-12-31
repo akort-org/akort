@@ -1,14 +1,17 @@
 use std::os::unix::fs::symlink;
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::process::ProcfsHost;
-use akort_providers::pool::{ReattachRefused, RuntimeAdapter, SessionBinding};
+use akort_providers::pool::{Prepared, ReattachRefused, RuntimeAdapter, SessionBinding};
 use akort_providers::provider::Lifecycle;
+use akort_providers::shared_host::{HostLauncher, SharedHostSupervisor};
+use parking_lot::Mutex;
 
 use super::*;
 use crate::lifecycle::AbandonedHosts;
 use crate::test_support::{ACCOUNT, World, dir_of, key};
-use crate::{STDIN_FIFO, STDOUT_FIFO, shared_slot};
+use crate::{AcpConfig, AcpLauncher, STDIN_FIFO, STDOUT_FIFO, shared_slot};
 
 #[test]
 fn only_the_exact_path_of_a_host_is_parsed() {
@@ -160,4 +163,58 @@ async fn a_host_uri_with_anything_extra_is_neither_adopted_nor_retired() {
     }
     let exact = forged(&old, &real);
     assert!(same.reattach(&key("a"), &exact).await.is_ok());
+}
+
+#[tokio::test]
+async fn open_bindings_are_read_from_the_file_and_a_lost_one_is_an_error() {
+    let world = World::new();
+    let supervisor = SharedHostSupervisor::new(AcpLauncher {
+        config: AcpConfig {
+            binary: world.agent(true),
+            ..world.config()
+        },
+        process_host: Arc::new(ProcfsHost),
+        observer: None,
+        specs: Mutex::default(),
+        managed: None,
+    });
+    let instance = supervisor.ensure("slot").await.unwrap();
+    let (launcher, host) = (supervisor.launcher(), &instance.handle);
+    assert_eq!(
+        launcher.open_bindings(host).await,
+        Ok(Vec::new()),
+        "a new host records that it has none"
+    );
+
+    let prepared = Prepared {
+        control_channel_uri: Some(instance.control_channel_uri.clone()),
+    };
+    let (first, second) = (
+        SessionBinding::fresh(prepared.clone()),
+        SessionBinding::fresh(prepared),
+    );
+    launcher.write_binding(host, &first).await.unwrap();
+    launcher.write_binding(host, &second).await.unwrap();
+    host.conn
+        .accept_binding(&first.session_bind_token, "s-1")
+        .unwrap();
+    assert_eq!(
+        launcher.open_bindings(host).await,
+        Ok(vec![first.clone(), second.clone()])
+    );
+    assert!(supervisor.unbind("slot", &first, "s-1").await.unwrap());
+    assert_eq!(launcher.open_bindings(host).await, Ok(vec![second.clone()]));
+
+    let path = dir_of(&second).join(BINDINGS_FILE);
+    let good = std::fs::read(&path).unwrap();
+    for bad in ["", "{}", "[{}]", "["] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(launcher.open_bindings(host).await.is_err(), "{bad}");
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(launcher.open_bindings(host).await.is_err());
+    assert!(launcher.write_binding(host, &second).await.is_err());
+    assert!(!path.exists(), "a lost file is not recreated");
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(launcher.open_bindings(host).await, Ok(vec![second]));
 }

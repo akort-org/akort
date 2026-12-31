@@ -409,6 +409,7 @@ impl Rig {
             ]
             .into(),
             scope_join: None,
+            ..Default::default()
         };
         Self {
             _root: root,

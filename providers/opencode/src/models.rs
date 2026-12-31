@@ -195,6 +195,7 @@ pub(crate) fn parse(answer: &Value) -> Result<Option<Served>, String> {
         models.push(DiscoveredModel {
             label: label.unwrap_or(&model_key).to_owned(),
             model_key,
+            efforts: Vec::new(),
         });
     }
     if models.is_empty() && unusable > 0 {

@@ -89,6 +89,10 @@ impl Provider for FakeProvider {
             RuntimeClass::Multiplexed,
         ))
     }
+    fn keyless(&self) -> Option<akort_providers::provider::KeylessAccount> {
+        None
+    }
+
     fn auth_import(&self) -> Option<&dyn AuthImport> {
         self.candidates.is_some().then_some(self as _)
     }

@@ -26,6 +26,7 @@ fn model() -> DiscoveredModel {
     DiscoveredModel {
         model_key: "m".into(),
         label: "M".into(),
+        efforts: Vec::new(),
     }
 }
 

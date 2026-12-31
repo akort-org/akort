@@ -197,7 +197,11 @@ fn gate_in_tx(
             "agent {agent_id} has no complete route identity (model, role, mission, account)"
         )));
     };
-    if !governance::effort_enforceable(&route) {
+    let execution_env = match agent.execution_environment_id.as_str() {
+        "" => tx.env,
+        env => env,
+    };
+    if governance::effort_refusal(tx.state(), &route, execution_env).is_some() {
         return Err(refused(
             "reasoning effort cannot be enforced by the runtime adapter",
         ));

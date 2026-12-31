@@ -26,6 +26,7 @@ pub fn production_runtimes(host: Arc<dyn ProcessHost>) -> RuntimeTable {
         host,
         observer: None,
         endpoints: None,
+        permissions: Arc::new(akort_providers::permission::FakeBroker),
     })
 }
 

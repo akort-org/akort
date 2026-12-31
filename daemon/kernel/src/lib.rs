@@ -41,6 +41,7 @@ pub mod telemetry;
 pub mod test_support;
 #[doc(hidden)]
 pub mod tokens;
+pub mod tool_outputs;
 pub mod transcript;
 #[doc(hidden)]
 pub mod transcript_work;

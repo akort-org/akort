@@ -169,13 +169,14 @@ impl Conn {
         self.dir.join(BINDINGS_FILE)
     }
 
+    /// Every recorded binding. The file is written before the host's record, so a missing one is lost, not empty.
     pub(super) fn read_bindings(&self) -> Result<Vec<BindingRecord>, PoolError> {
-        match host_files::read(&self.bindings_path()) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| PoolError::Launch(format!("acp: corrupt bindings: {error}"))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(error) => Err(PoolError::Launch(format!("acp: read bindings: {error}"))),
-        }
+        host_files::read(&self.bindings_path())
+            .map_err(|error| PoolError::Launch(format!("acp: read bindings: {error}")))
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| PoolError::Launch(format!("acp: corrupt bindings: {error}")))
+            })
     }
 
     /// Read-modify-fsync-rename of `bindings.json` under one lock per connection.

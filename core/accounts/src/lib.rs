@@ -9,5 +9,7 @@ pub mod upstream_identity;
 
 mod account_health;
 pub use account_health::account_health_admits;
+mod cliproxy;
+pub use cliproxy::runs_through_cliproxy;
 mod model_rank;
 pub use model_rank::{DefaultModelRank, default_model_rank};

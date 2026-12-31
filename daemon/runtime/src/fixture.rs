@@ -1741,6 +1741,7 @@ fn seed_routing(tx: &mut Tx) {
             &[DiscoveredModel {
                 model_key: model_key.to_owned(),
                 label: label.to_owned(),
+                efforts: Vec::new(),
             }],
         );
     }

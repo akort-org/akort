@@ -154,6 +154,7 @@ fn parse(body: &[u8]) -> Result<Served, String> {
     let named = |id: String| DiscoveredModel {
         label: id.clone(),
         model_key: id,
+        efforts: Vec::new(),
     };
     Ok(Served {
         models: ids.into_iter().map(named).collect(),

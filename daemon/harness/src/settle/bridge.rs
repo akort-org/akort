@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{ProviderSignal, TurnAttempt, TurnLedger, TurnOutcome, UsageSample, Watermark};
 use crate::Io;
 use crate::mcp::advisories::CommandSample;
-use crate::pool::{QuotaWindowSample, ToolCallEvent, TurnObserver};
+use crate::pool::{QuotaWindowSample, ToolCallEvent, ToolResultEvent, TurnObserver};
 
 /// Feeds runtime terminal events and attempt-keyed usage to the [`TurnLedger`].
 pub struct SettlementBridge {
@@ -209,6 +209,21 @@ impl TurnObserver for FanOut {
         Box::pin(async move {
             for observer in &self.0 {
                 observer.on_tool_call(agent_id, attempt, call.clone()).await;
+            }
+        })
+    }
+
+    fn on_tool_result<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        result: ToolResultEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer
+                    .on_tool_result(agent_id, attempt, result.clone())
+                    .await;
             }
         })
     }

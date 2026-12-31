@@ -102,33 +102,54 @@ impl CodexHost {
     }
 
     pub(super) fn write_record(&self, record: &BindingRecord) -> Result<(), PoolError> {
+        let dir = self.bindings_dir();
+        // The write would recreate a lost folder without the other bindings.
+        if !dir.is_dir() {
+            return Err(PoolError::Unverified(format!(
+                "codex: binding records missing at {}",
+                dir.display()
+            )));
+        }
         let bytes = serde_json::to_vec(record)
             .map_err(|error| PoolError::Launch(format!("codex: binding record: {error}")))?;
-        write_durably(
-            &self.bindings_dir(),
-            &binding_file(&record.session_bind_token),
-            &bytes,
-        )
+        write_durably(&dir, &binding_file(&record.session_bind_token), &bytes)
     }
 
+    /// Every binding record. `start` makes the folder before the host runs, so a missing one is lost, not empty.
     fn records(&self) -> Result<Vec<BindingRecord>, PoolError> {
-        let entries = match std::fs::read_dir(self.bindings_dir()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(PoolError::Launch(format!("codex: bindings: {error}"))),
+        let dir = self.bindings_dir();
+        let failed = |error: std::io::Error| {
+            PoolError::Launch(format!("codex: bindings in {}: {error}", dir.display()))
         };
         let mut records = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let visible = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".json") && !name.starts_with('.'));
-            if visible && let Some(record) = read_record(&path)? {
-                records.push(record);
+        for entry in std::fs::read_dir(&dir).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name();
+            // A staged write that was never published bound nothing.
+            if name.as_encoded_bytes().starts_with(b".") {
+                continue;
             }
+            let path = entry.path();
+            let record = read_record(&path)?
+                .filter(|record| name == *binding_file(&record.session_bind_token))
+                .ok_or_else(|| {
+                    PoolError::Unverified(format!(
+                        "codex: {} is not the record of its binding",
+                        path.display()
+                    ))
+                })?;
+            records.push(record);
         }
         Ok(records)
+    }
+
+    pub(super) fn open_bindings(&self) -> Result<Vec<SessionBinding>, PoolError> {
+        Ok(self
+            .records()?
+            .iter()
+            .filter(|record| !record.unbound)
+            .map(BindingRecord::binding)
+            .collect())
     }
 
     pub(super) async fn lookup_binding(

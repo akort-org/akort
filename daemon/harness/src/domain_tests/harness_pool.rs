@@ -41,6 +41,7 @@ fn adapters() -> RuntimeTable {
         endpoints: Some(Arc::new(StaticEndpoints(
             [("a".to_owned(), endpoint)].into(),
         ))),
+        permissions: Arc::new(akort_providers::permission::FakeBroker),
     })
 }
 

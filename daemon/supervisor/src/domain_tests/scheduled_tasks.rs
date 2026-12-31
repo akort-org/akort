@@ -61,6 +61,7 @@ impl TestEnv {
                         &[akort_daemon_mission::harness::DiscoveredModel {
                             model_key: "claude-opus".to_owned(),
                             label: "Claude Opus".to_owned(),
+                            efforts: Vec::new(),
                         }],
                     );
                     akort_daemon_mission::harness::project_capabilities(tx, "claude");

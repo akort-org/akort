@@ -358,7 +358,7 @@ pub use executed_model::{
     ExecutedModelCheck, ExecutedModelMismatch, executed_model_check, record_executed_model_check,
     verify_executed_model,
 };
-pub use gate::{effort_enforceable, evaluate, recheck_before_dispatch, would_admit};
+pub use gate::{effort_refusal, evaluate, recheck_before_dispatch, would_admit};
 use live::live_account;
 #[cfg(test)]
 use live::remaining_quota;

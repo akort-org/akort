@@ -160,6 +160,7 @@ fn model(key: &str, label: &str) -> DiscoveredModel {
     DiscoveredModel {
         model_key: key.into(),
         label: label.into(),
+        efforts: Vec::new(),
     }
 }
 

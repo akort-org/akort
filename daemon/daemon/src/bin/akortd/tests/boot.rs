@@ -492,6 +492,7 @@ async fn wrap_adapters_with_agent_sockets_ensures_sockets_for_every_adapter_on_p
         model: None,
         env: BTreeMap::new(),
         scope_join: None,
+        ..Default::default()
     };
 
     let mut sockets = Vec::new();

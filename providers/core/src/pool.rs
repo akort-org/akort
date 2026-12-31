@@ -13,14 +13,17 @@ pub use akort_daemon_kernel::session::{
     SessionLaunch, StrayProcess, new_bind_token, process_group_token,
 };
 pub use akort_provider_types::launch::{
-    ENV_AGENT_ROLE, HandoffReplay, LaunchSpec, ReplayMessage, ReplayRole, TurnAttempt,
+    AccountStamp, ENV_AGENT_ROLE, HandoffReplay, LaunchSpec, LaunchTicket, ReplayMessage,
+    ReplayRole, TicketHold, TurnAttempt, UpstreamGrant,
 };
 
 mod fake;
 mod observer;
 
 pub use fake::{FakeAdapter, FakeCall};
-pub use observer::{ToolCallEvent, TurnAccepted, TurnObserver, TurnOutcome, TurnRequest};
+pub use observer::{
+    ToolCallEvent, ToolResultEvent, TurnAccepted, TurnObserver, TurnOutcome, TurnRequest,
+};
 
 pub const fn role_is_read_only(role: CanonicalRole) -> bool {
     matches!(
@@ -205,6 +208,14 @@ pub trait RuntimeAdapter: Send + Sync {
         _text: &'a str,
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async { Err(PoolError::Unsupported("steer_turn")) })
+    }
+
+    /// Whether the agent behind `launch` can open the files in its attachments folder; the error is the reason, shown to the owner.
+    fn attachments_readable(&self, _launch: &SessionLaunch) -> Result<(), String> {
+        Err(format!(
+            "{} cannot show that its agents can open attachments",
+            self.adapter_key()
+        ))
     }
 
     /// Reachability of `target`; an adapter that cannot reach a configured endpoint answers `Unsupported`.

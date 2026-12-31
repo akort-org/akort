@@ -101,7 +101,7 @@ pub(super) struct TurnStream {
     /// Every distinct `model` the server reported executing, in first-seen order; never the requested model.
     reported_models: Vec<String>,
     pub(super) error: Option<String>,
-    pub(super) error_signal: Option<ProviderSignal>,
+    pub(super) error_signal: Option<Box<ProviderSignal>>,
 }
 
 /// The only provider-error reasons local-v1 reports; fixed codes, so provider text never reaches evidence or logs.
@@ -152,28 +152,28 @@ fn stream_error_reason(error: &Value) -> Option<(ErrorReason, u16)> {
     }
 }
 
-fn stream_error_signal(reason: ErrorReason, status: u16) -> ProviderSignal {
-    ProviderSignal {
+fn stream_error_signal(reason: ErrorReason, status: u16) -> Box<ProviderSignal> {
+    Box::new(ProviderSignal {
         http_status: Some(status),
         credential_rejected: matches!(reason, ErrorReason::Credential),
         unknown_model: matches!(reason, ErrorReason::UnknownModel),
         reason_code: reason.code().to_owned(),
         ..ProviderSignal::default()
-    }
+    })
 }
 
 /// Evidence of a rejected request, from its status and `Retry-After` (delta seconds) only: the body may reflect the bearer.
-pub(super) fn rejection_signal(response: &http::Response<Incoming>) -> Option<ProviderSignal> {
+pub(super) fn rejection_signal(response: &http::Response<Incoming>) -> Option<Box<ProviderSignal>> {
     let status = response.status().as_u16();
     if status != 429 && !(500..600).contains(&status) {
         return None;
     }
-    Some(ProviderSignal {
+    Some(Box::new(ProviderSignal {
         http_status: Some(status),
         retry_after_ms: retry_after_ms(response.headers(), chrono::Utc::now()),
         reason_code: format!("local-v1:http_{status}"),
         ..ProviderSignal::default()
-    })
+    }))
 }
 
 /// `Retry-After` as delta-seconds or an HTTP-date; a header that is present but unusable is never read as absent.
@@ -200,12 +200,12 @@ pub(super) fn retry_after_ms(
 }
 
 /// A transport failure of an accepted stream: nothing the provider said, so only the network class applies.
-pub(super) fn network_signal(reason: &str) -> ProviderSignal {
-    ProviderSignal {
+pub(super) fn network_signal(reason: &str) -> Box<ProviderSignal> {
+    Box::new(ProviderSignal {
         network_failure: true,
         reason_code: format!("local-v1:{reason}"),
         ..ProviderSignal::default()
-    }
+    })
 }
 
 impl TurnStream {

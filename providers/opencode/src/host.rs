@@ -597,6 +597,11 @@ impl OpenCodeHost {
         read_bindings_in_dir(&self.dir)
     }
 
+    /// The set a rewrite starts from; a missing one is never recreated without the bindings it held.
+    pub(super) fn recorded_bindings(&self) -> Result<Vec<StoredBinding>, PoolError> {
+        recorded_bindings_in_dir(&self.dir)
+    }
+
     pub(super) fn write_bindings(&self, bindings: &[StoredBinding]) -> Result<(), PoolError> {
         let bytes = serde_json::to_vec(bindings)
             .map_err(|err| PoolError::Launch(format!("encoding bindings: {err}")))?;
@@ -604,13 +609,29 @@ impl OpenCodeHost {
     }
 }
 
-pub(super) fn read_bindings_in_dir(dir: &Path) -> Result<Vec<StoredBinding>, PoolError> {
+fn read_sidecar(dir: &Path) -> Result<Option<Vec<StoredBinding>>, PoolError> {
     match std::fs::read(dir.join(BINDINGS_FILE)) {
         Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
             .map_err(|err| PoolError::Launch(format!("corrupt binding sidecar: {err}"))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(PoolError::Launch(format!("reading binding sidecar: {err}"))),
     }
+}
+
+/// For lookups of one token, where a missing sidecar just proves nothing about it.
+pub(super) fn read_bindings_in_dir(dir: &Path) -> Result<Vec<StoredBinding>, PoolError> {
+    Ok(read_sidecar(dir)?.unwrap_or_default())
+}
+
+/// The whole set; every host gets its sidecar before it starts, so a missing one is lost, not empty.
+pub(super) fn recorded_bindings_in_dir(dir: &Path) -> Result<Vec<StoredBinding>, PoolError> {
+    read_sidecar(dir)?.ok_or_else(|| {
+        PoolError::Unverified(format!(
+            "opencode: binding sidecar missing in {}",
+            dir.display()
+        ))
+    })
 }
 
 /// Writes `name` in `dir` atomically through an exclusive, no-follow temp file.

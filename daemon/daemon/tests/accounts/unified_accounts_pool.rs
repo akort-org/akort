@@ -3477,6 +3477,7 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
         ]
         .into(),
         scope_join: None,
+        ..Default::default()
     };
     let launch1 = claude
         .spawn(&key1, &spec1, &binding1)
@@ -3539,6 +3540,7 @@ async fn f211_failover_launches_a_fresh_runner_without_reusing_old_session_ids()
         model: Some("claude-haiku-5-5".into()),
         env: env2,
         scope_join: None,
+        ..Default::default()
     };
     let launch2 = claude
         .spawn(&failover.session_key, &spec2, &failover.session_binding)

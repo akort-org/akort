@@ -71,6 +71,12 @@ pub trait HostLauncher: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Every binding the host's durable records hold as not unbound; records that cannot be read are an error, never an empty list.
+    fn open_bindings<'a>(
+        &'a self,
+        handle: &'a Self::Handle,
+    ) -> Io<'a, Result<Vec<SessionBinding>, PoolError>>;
+
     /// Drops `binding` once `prove_unbound` confirmed it; a launcher with `stored_binding` keeps a durable record of this exact unbind.
     fn remove_binding<'a>(
         &'a self,

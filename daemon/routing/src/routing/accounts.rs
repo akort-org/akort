@@ -348,6 +348,7 @@ impl ProxyReads {
 type ProxyTarget = (String, String, String);
 
 mod admission;
+mod credential_epoch;
 mod live_home;
 mod local_login;
 mod moves;
@@ -365,6 +366,7 @@ pub use admission::{
 pub use admission::{
     RotationAttemptRecord, assert_session_account_key, list_rotation_attempts, mint_account_secret,
 };
+pub use credential_epoch::{confirm_credential, reject_credential};
 #[doc(hidden)]
 pub use live_home::env_user_home;
 use live_home::overlaps_live;

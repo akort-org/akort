@@ -12,15 +12,18 @@ use akort_daemon_kernel::session::{PoolError, SessionBinding, SessionKey, Sessio
 use akort_proto::v1::CapabilitySupport;
 
 use super::*;
+use crate::permission::FakeBroker;
 use crate::pool::{LaunchSpec, ReattachRefused, Reattached, RuntimeClass, TerminateOutcome};
 use crate::provider::{
     AuthImport, BrowserLogin, DiscoveryError, DiscoveryRequest, EndpointProvider,
-    IdentityExtractor, Lifecycle, ModelCatalog, ModelListing, ProviderUnavailable,
+    IdentityExtractor, KeylessAccount, Lifecycle, ModelCatalog, ModelListing, ProviderUnavailable,
 };
 
 const HOME: HomeContract = HomeContract::Env("QUILL_HOME");
 const RULES: EndpointRules = EndpointRules {
     accepts_stored_key: true,
+    custom: true,
+    cliproxy: false,
 };
 
 /// Answers every hook itself, and shows only the ones switched on.
@@ -98,6 +101,9 @@ impl Provider for Fake {
     }
     fn held(&self) -> Option<&str> {
         self.held
+    }
+    fn keyless(&self) -> Option<KeylessAccount> {
+        None
     }
     fn models(&self) -> &dyn ModelCatalog {
         self
@@ -229,6 +235,7 @@ fn wiring() -> RuntimeWiring {
         host: Arc::new(NoHost),
         observer: None,
         endpoints: None,
+        permissions: Arc::new(FakeBroker),
     }
 }
 

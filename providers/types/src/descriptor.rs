@@ -67,6 +67,11 @@ pub fn describe(providers: &ProviderCatalog, adapter_key: &str) -> AdapterDescri
 /// A supplied but malformed or oversized wait: no deadline can be derived, so a timer hold on it is Owner-only.
 pub const UNUSABLE_RETRY_AFTER_MS: u64 = u64::MAX;
 
+/// Whether `signal` proves the provider refused the login itself; a 403 alone does not.
+pub fn rejects_credential(signal: &ProviderSignal) -> bool {
+    signal.credential_rejected || signal.http_status == Some(401)
+}
+
 pub fn classify(signal: &ProviderSignal) -> ErrorClass {
     if signal.credential_rejected || signal.unknown_model || signal.invalid_route {
         return ErrorClass::FatalConfig;
@@ -93,6 +98,25 @@ mod tests {
     use akort_daemon_kernel::test_support::two_made_up_providers;
 
     use super::*;
+
+    #[test]
+    fn only_a_401_or_a_named_rejection_rejects_the_login() {
+        for (http_status, credential_rejected, rejected) in [
+            (Some(401), false, true),
+            (None, true, true),
+            (Some(403), true, true),
+            (Some(403), false, false),
+            (Some(429), false, false),
+            (None, false, false),
+        ] {
+            let signal = ProviderSignal {
+                http_status,
+                credential_rejected,
+                ..ProviderSignal::default()
+            };
+            assert_eq!(rejects_credential(&signal), rejected, "{signal:?}");
+        }
+    }
 
     #[test]
     fn an_installed_provider_is_described_by_its_own_meta() {

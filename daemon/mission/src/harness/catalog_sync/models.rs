@@ -171,6 +171,8 @@ pub(super) fn model_edits(
                 model: DiscoveredModel {
                     model_key: (*model_key).to_owned(),
                     label: (*label).to_owned(),
+                    // The catalog does not store efforts yet.
+                    efforts: Vec::new(),
                 },
                 host: host.to_owned(),
             });
