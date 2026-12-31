@@ -103,7 +103,7 @@ async fn settles_after_close(liveness: Liveness, remote: bool) -> Vec<TurnOutcom
         turn_id: "turn".into(),
         turn_generation: 1,
     };
-    inbox.control(Inbound::Claim("t1".into(), attempt));
+    inbox.control(Inbound::Claim("t1".into(), attempt, ClaimOrigin::Delivered));
     inbox.control(Inbound::Closed {
         reason: "closed".into(),
         remote,
@@ -291,7 +291,7 @@ async fn unclaimed_turn_events_are_held_only_up_to_their_byte_bound() {
         turn_id: "turn".into(),
         turn_generation: 1,
     };
-    inbox.control(Inbound::Claim("t1".into(), attempt));
+    inbox.control(Inbound::Claim("t1".into(), attempt, ClaimOrigin::Delivered));
     inbox.control(Inbound::Closed {
         reason: "done".into(),
         remote: false,

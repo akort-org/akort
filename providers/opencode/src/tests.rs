@@ -207,6 +207,8 @@ async fn a_host_that_never_got_ready_is_over_only_once_its_exit_is_proven() {
             mcp_endpoint: None,
             role: None,
             folder_env: BTreeMap::new(),
+            checkout_dirs: Vec::new(),
+            start: HostStart::shared(None, false),
         };
         let failed = launcher.start_contained(&agent, "instance").await.err();
         assert_eq!(failed, Some(expected));
@@ -361,6 +363,7 @@ fn slot_with_active(message_id: &str) -> SessionSlot {
             ..TurnState::default()
         }),
         delivering: tokio::sync::Mutex::new(()),
+        permissions: Permissions::opened(),
     }
 }
 
@@ -653,6 +656,7 @@ async fn contained_host_is_supervised_by_shim() {
             password: "secret-password",
             env: &env,
             mcp_endpoint: None,
+            checkout_dirs: &[],
         })
         .await
         .expect("contained opencode host starts under akort-shim");

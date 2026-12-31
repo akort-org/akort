@@ -108,7 +108,6 @@ pub(super) struct RingState {
     pub(super) next_seq: u64,
     pub(super) exited_seq: Option<u64>,
     pub(super) exited: Option<ExitStatusInfo>,
-    pub(super) stdin_tags: VecDeque<String>,
 }
 
 impl RingState {
@@ -121,7 +120,6 @@ impl RingState {
             next_seq: 1,
             exited_seq: None,
             exited: None,
-            stdin_tags: VecDeque::new(),
         }
     }
 
@@ -174,25 +172,5 @@ impl RingState {
         }
         self.exited_seq
             .is_some_and(|exited_seq| self.acked_seq >= exited_seq)
-    }
-
-    pub(super) fn has_stdin_tag(&self, tag: &str) -> bool {
-        self.stdin_tags.iter().any(|existing| existing == tag)
-    }
-
-    pub(super) fn record_stdin_tag(&mut self, tag: String) {
-        if self.has_stdin_tag(&tag) {
-            return;
-        }
-        if self.stdin_tags.len() >= MAX_STDIN_TAGS {
-            self.stdin_tags.pop_front();
-        }
-        self.stdin_tags.push_back(tag);
-    }
-
-    pub(super) fn remove_stdin_tag(&mut self, tag: &str) {
-        if let Some(pos) = self.stdin_tags.iter().position(|existing| existing == tag) {
-            self.stdin_tags.remove(pos);
-        }
     }
 }

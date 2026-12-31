@@ -201,11 +201,12 @@ impl Scanner<'_> {
 
     fn login(&mut self, provider: &'static str, layout: &'static LoginLayout, folder: CheckedDir) {
         let path = folder.path().to_path_buf();
-        let found = match FoundLogin::read(provider, layout, folder, &mut self.login_budget) {
-            Ok(Some(found)) => found,
-            Ok(None) => return,
-            Err(refused) => return self.issue(provider, &path, refused),
-        };
+        let found =
+            match FoundLogin::read(self.port, provider, layout, folder, &mut self.login_budget) {
+                Ok(Some(found)) => found,
+                Ok(None) => return,
+                Err(refused) => return self.issue(provider, &path, refused),
+            };
         if let Err(reason) = self.port.check_login(provider, found.files()) {
             return self.issue(provider, &path, reason);
         }

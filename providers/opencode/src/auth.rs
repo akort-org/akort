@@ -6,6 +6,8 @@ use akort_accounts::upstream_identity::{LoginKeys, UpstreamIdentity, jwt_claims}
 use akort_daemon_kernel::login_files::{
     CandidateFolder, LoginConflict, LoginFile, LoginFiles, LoginLayout, SideFile,
 };
+#[cfg(unix)]
+use akort_providers::provider::DerivedLogin;
 use akort_providers::provider::{AuthImport, IdentityExtractor};
 use serde_json::{Map, Value};
 
@@ -175,6 +177,27 @@ impl AuthImport for LoginAccount {
             return Err(MISSING_CREDENTIAL);
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn derived(
+        &self,
+        folder: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<DerivedLogin>, &'static str> {
+        let login = crate::login_store::read_db_decided(folder).map_err(|error| {
+            tracing::warn!(code = "opencode_login_unreadable", %error, "an OpenCode login could not be read");
+            error.reason
+        })?;
+        Ok(login.map(|login| DerivedLogin {
+            files: LoginFiles::new(
+                login
+                    .auth
+                    .map(|bytes| (LOGIN_FILE, bytes.into()))
+                    .into_iter()
+                    .collect(),
+            ),
+            mark: login.mark,
+        }))
     }
 }
 

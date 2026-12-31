@@ -37,7 +37,7 @@ impl RuntimeAdapter for CodexAppServer {
             )?;
             let context = launcher.host_context(key, spec)?;
             launcher.contexts.lock().insert(slot.clone(), context);
-            let instance = self.supervisor.ensure(&slot).await?;
+            let instance = self.host_for_launch(&slot, spec).await?;
             instance.handle.check_cwd(&spec.cwd)?;
             Ok(Prepared {
                 control_channel_uri: Some(instance.control_channel_uri.clone()),
@@ -72,7 +72,7 @@ impl RuntimeAdapter for CodexAppServer {
         Box::pin(self.reattach_live(key, binding))
     }
 
-    /// Unbinds the session only; the agent's host keeps serving its other sessions.
+    /// Unbinds the session, then stops the agent's host unless another session or launch needs it.
     fn terminate<'a>(
         &'a self,
         launch: &'a SessionLaunch,
@@ -80,25 +80,7 @@ impl RuntimeAdapter for CodexAppServer {
         Box::pin(async move {
             let owned = self.sessions.lock().remove(&launch.session_bind_token);
             let Some(session) = owned else {
-                // Detached teardown masks connect errors as unproven, so a host without the transport says so first.
-                transport::supported()?;
-                let launcher = self.supervisor.launcher();
-                if let Some(uri) = launch.control_channel_uri.as_deref()
-                    && let Ok(dirs) = launcher.locate(uri)
-                    && matches!(
-                        launcher.verify_reattach_dir(&dirs, None),
-                        Err(PoolError::LaunchRefused(_))
-                    )
-                {
-                    return launcher
-                        .retire_detached_unverified_binding(
-                            uri,
-                            &launch.session_bind_token,
-                            &launch.external_session_id,
-                        )
-                        .await;
-                }
-                return terminate_detached(&self.supervisor, launch, "codex").await;
+                return self.terminate_unattached(launch).await;
             };
             self.detach(&session, "codex session terminated");
             let pump = session.pump.lock().take();
@@ -115,7 +97,12 @@ impl RuntimeAdapter for CodexAppServer {
                 .unbind(&session.slot, &session.binding, &session.core.thread_id)
                 .await?
             {
-                true => Ok(TerminateOutcome::NotRunning),
+                true => {
+                    let uri = &session.instance.control_channel_uri;
+                    let retired = self.supervisor.retire_if_idle(&session.slot, uri).await;
+                    report_retired(uri, retired);
+                    Ok(TerminateOutcome::NotRunning)
+                }
                 false => Err(PoolError::BindingMismatch(format!(
                     "codex: no host proof that binding {} is gone",
                     session.binding.session_bind_token
@@ -252,6 +239,14 @@ impl RuntimeAdapter for CodexAppServer {
         })
     }
 
+    fn attachments_readable(&self, launch: &SessionLaunch) -> Result<(), String> {
+        self.supervisor.launcher().attachments_visible_to(launch)
+    }
+
+    fn launched_account(&self, launch: &SessionLaunch) -> Option<AccountStamp> {
+        self.supervisor.launcher().account_of(launch)
+    }
+
     fn turn_identity<'a>(
         &'a self,
         launch: &'a SessionLaunch,
@@ -324,9 +319,11 @@ impl RuntimeAdapter for CodexAppServer {
                     },
                 );
                 if !ended
-                    && !session
-                        .events
-                        .control(Inbound::Claim(turn_id.to_owned(), attempt.clone()))
+                    && !session.events.control(Inbound::Claim(
+                        turn_id.to_owned(),
+                        attempt.clone(),
+                        ClaimOrigin::Resumed,
+                    ))
                 {
                     book.delivered.remove(&attempt.intent_key);
                     return Err(PoolError::Launch("codex session closed".into()));

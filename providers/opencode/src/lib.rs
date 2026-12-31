@@ -8,19 +8,39 @@ mod home;
 #[cfg(test)]
 mod home_tests;
 mod host;
+mod host_start;
+#[cfg(all(test, unix))]
+mod keyless_tests;
 mod launcher;
+mod lifecycle;
+#[cfg(unix)]
+mod login_store;
+#[cfg(all(test, unix))]
+mod login_store_tests;
 mod models;
 #[cfg(all(test, unix))]
 mod models_tests;
 mod oauth_lease;
 #[cfg(test)]
 mod oauth_lease_tests;
+mod permissions;
+#[cfg(test)]
+mod permissions_restart_tests;
+#[cfg(test)]
+mod permissions_test_support;
+#[cfg(test)]
+mod permissions_tests;
 pub mod provider;
+mod records;
 mod serve;
 mod server;
 mod session;
 #[cfg(test)]
+mod session_model_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_result_tests;
 
 pub use adapter::opencode_disabled_tools;
 #[cfg(any(test, feature = "test-support"))]
@@ -34,15 +54,15 @@ pub(crate) use host::{
 };
 #[cfg(test)]
 pub(crate) use host::{HttpReply, query_escape};
+pub(crate) use host_start::{HostStart, checkout_mounts};
 pub use launcher::OpenCodeLauncher;
-pub(crate) use launcher::{
-    AgentHost, cleanup_host_instance, create_private_dir, free_port, read_record,
-};
+pub(crate) use launcher::{AgentHost, create_private_dir, free_port};
+pub(crate) use permissions::Permissions;
 #[cfg(test)]
-pub(crate) use launcher::{binding_matches_launch, write_record};
+pub(crate) use records::write_record;
+pub(crate) use records::{agent_slot, binding_matches_launch, read_record};
 pub use serve::ProcessServe;
 pub(crate) use serve::{HttpClient, launch_error, launch_io_error, new_client, resolve_program};
-pub(crate) use server::DetachedHost;
 pub use server::OpenCodeServe;
 #[cfg(test)]
 pub(crate) use session::Effect;
@@ -81,17 +101,20 @@ use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::agent_mcp_endpoint;
 use akort_providers::failure::{Failure, provider_signal, wait_ms};
-use akort_providers::launch_env::{ENV_FOLDERS_MANIFEST, launch_folder_env};
+use akort_providers::launch_env::{
+    ENV_CHECKOUT_RW_DIRS, ENV_FOLDERS_MANIFEST, checkout_rw_dirs, launch_folder_env,
+};
+use akort_providers::permission::PermissionBroker;
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
-    CancelOutcome, HandoffReplay, LaunchSpec, NotRun, PoolError, Prepared, ReattachRefused,
-    Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
-    StrayProcess, TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver,
-    TurnOutcome, TurnReconcile, TurnRequest, terminate_verified,
+    AccountStamp, CancelOutcome, HandoffReplay, LaunchSpec, NotRun, PoolError, Prepared,
+    ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
+    SessionLaunch, StrayProcess, TerminateOutcome, ToolCallEvent, ToolResultEvent, TurnAccepted,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, terminate_verified,
 };
 use akort_providers::sandbox_launch::{contained_launch_error, refuse_hidden_program};
 use akort_providers::shared_host::{
-    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
+    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof, Retired,
     SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use akort_providers::shim::{EGRESS_SOCKET_FILE, McpBridge};
@@ -291,6 +314,8 @@ pub struct AgentServe<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// The agent's canonical MCP socket when the launch resolved one.
     pub mcp_endpoint: Option<&'a str>,
+    /// More folders of its checkout that it may write.
+    pub checkout_dirs: &'a [PathBuf],
 }
 
 /// The OS-process half of a host; the HTTP protocol stays in this module.
@@ -318,6 +343,16 @@ pub trait ServeBackend: Send + Sync + 'static {
                 .await
                 .map(|()| ServeListener::Tcp { pid: None })
         })
+    }
+
+    /// Whether its hosts run without a sandbox and so see every file the daemon's user sees; false when that is not known.
+    fn unsandboxed(&self) -> bool {
+        false
+    }
+
+    /// Whether `serve`'s host will see its agent's socket folder, attachments included.
+    fn shows_socket_dir(&self, _serve: &AgentServe<'_>) -> bool {
+        self.unsandboxed()
     }
 
     /// The identity of `pid` (as the host reports it from `/api/info`) if it is running now.

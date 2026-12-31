@@ -32,7 +32,7 @@ mod unix {
     use akort_shim::proto::{self, ClientFrame, ShimFrame, ct_eq_token};
     use akort_shim::{
         DEFAULT_RING_BYTES, ExitStatusInfo, MAX_SUN_PATH_BYTES, PROTOCOL_VERSION, STDIN_CLOSED,
-        SignalKind, StdioMode, StreamKind,
+        SignalKind, StdinFailure, StdioMode, StreamKind,
     };
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use nix::sys::signal::{Signal, kill};
@@ -61,6 +61,8 @@ mod unix {
     mod ring;
     mod socket;
     mod stdin;
+    #[cfg(test)]
+    mod stdin_tests;
     mod supervisor;
     #[cfg(test)]
     mod tests;
@@ -78,6 +80,8 @@ mod unix {
     use log::ShimLogger;
     use ring::{LineReader, RingState};
     use socket::{SocketGuard, bind_socket};
-    use stdin::{StdinCommand, StdinResult, spawn_stdin_worker};
+    use stdin::StdinPort;
+    #[cfg(test)]
+    use stdin::{StdinResult, StdinWrite};
     use supervisor::run_supervisor;
 }

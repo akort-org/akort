@@ -369,11 +369,11 @@ pub fn warn_unlabelled(provider: &str, model_keys: &[String]) {
     }
 }
 
-/// The `(model_key, label)` rows a CLI listed, or all of `table` marked degraded. The table's label wins, and a row without a label shows its key.
+/// The rows a CLI listed, or all of `table`, which advertises no efforts, marked degraded. The table's label wins, and a row without a label shows its key.
 pub fn live_or_table(
     provider: &str,
     table: &[(&str, &str)],
-    found: Result<Vec<(String, String)>, ProbeError>,
+    found: Result<Vec<DiscoveredModel>, ProbeError>,
 ) -> ModelListing {
     let from_table = |problem: String| ModelListing {
         degraded: vec![format!("built-in model list used: {problem}")],
@@ -385,8 +385,8 @@ pub fn live_or_table(
     };
     let mut models: Vec<DiscoveredModel> = Vec::new();
     let (mut unlabelled, mut unusable) = (Vec::new(), 0_usize);
-    for (key, label) in rows {
-        let (key, label) = (key.trim(), label.trim());
+    for row in rows {
+        let (key, label) = (row.model_key.trim(), row.label.trim());
         if !usable_model_text(key) {
             unusable += 1;
             continue;
@@ -406,7 +406,7 @@ pub fn live_or_table(
         models.push(DiscoveredModel {
             model_key: key.to_owned(),
             label: label.to_owned(),
-            efforts: Vec::new(),
+            efforts: row.efforts,
         });
     }
     if models.is_empty() {

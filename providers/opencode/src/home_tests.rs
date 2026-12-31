@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use akort_daemon_containment::containment::ensure_agent_home_dir;
 use akort_daemon_containment::process::{Liveness, ProcfsHost};
@@ -25,8 +25,8 @@ use crate::home::{
 };
 use crate::oauth_lease::OAuthLeaseTable;
 use crate::{
-    AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, OpenCodeConfig, OpenCodeServe,
-    ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
+    AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, HostStart, OpenCodeConfig,
+    OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
 };
 
 type CapturedLaunch = (Option<PathBuf>, BTreeMap<String, String>);
@@ -97,6 +97,7 @@ pub(crate) struct LiveMockBackend {
     live: Mutex<BTreeSet<u32>>,
     unknown: Mutex<BTreeSet<u32>>,
     fail_stops: Mutex<u32>,
+    unsandboxed: AtomicBool,
 }
 impl LiveMockBackend {
     pub(crate) fn new() -> Self {
@@ -105,6 +106,7 @@ impl LiveMockBackend {
             live: Mutex::new(BTreeSet::new()),
             unknown: Mutex::new(BTreeSet::new()),
             fail_stops: Mutex::new(0),
+            unsandboxed: AtomicBool::new(false),
         }
     }
     pub(crate) fn kill_pid(&self, pid: u32) {
@@ -114,12 +116,15 @@ impl LiveMockBackend {
         self.live.lock().remove(&pid);
         self.unknown.lock().insert(pid);
     }
+    pub(crate) fn set_unsandboxed(&self) {
+        self.unsandboxed.store(true, Ordering::SeqCst);
+    }
     pub(crate) fn fail_next_stops(&self, count: u32) {
         *self.fail_stops.lock() = count;
     }
 }
 
-async fn read_http_req(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+pub(crate) async fn read_http_req(sock: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
     let (mut buf, mut tmp) = (Vec::with_capacity(1024), [0u8; 1024]);
     let end = loop {
         let n = sock.read(&mut tmp).await.ok()?;
@@ -206,6 +211,9 @@ impl ServeBackend for LiveMockBackend {
                                 sessions.lock().push(ses.clone());
                                 json!({ "data": ses }).to_string()
                             }
+                            ("GET", p) if p.ends_with("/permission") => {
+                                json!({ "data": [] }).to_string()
+                            }
                             ("GET", p) if p.starts_with("/api/session") => {
                                 json!({ "data": *sessions.lock() }).to_string()
                             }
@@ -226,6 +234,9 @@ impl ServeBackend for LiveMockBackend {
                 }),
             })
         })
+    }
+    fn unsandboxed(&self) -> bool {
+        self.unsandboxed.load(Ordering::SeqCst)
     }
     fn identify(&self, pid: u32) -> Option<HostPid> {
         self.live.lock().contains(&pid).then(|| HostPid {
@@ -423,15 +434,16 @@ fn agent_serve<'a>(
         password: "pw",
         env,
         mcp_endpoint: None,
+        checkout_dirs: &[],
     }
 }
 pub(crate) fn write_opencode_db_cred(home: &Path, rows: &[(i64, &str, &str, i64)]) {
     let conn = rusqlite::Connection::open(home.join(".xdg/data/opencode/opencode.db")).unwrap();
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY, integration_id TEXT NOT NULL, value TEXT NOT NULL, active INTEGER NOT NULL); DELETE FROM credential;").unwrap();
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL, value TEXT NOT NULL, connector_id TEXT, method_id TEXT, active INTEGER, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL); DELETE FROM credential;").unwrap();
     for &(id, integ, val, active) in rows {
         conn.execute(
-            "INSERT INTO credential (id, integration_id, value, active) VALUES (?1, ?2, ?3, ?4)",
-            (id, integ, val, active),
+            "INSERT INTO credential (id, integration_id, label, value, active, time_created, time_updated) VALUES (?1, ?2, 'default', ?3, ?4, ?5, ?5)",
+            (format!("cred_{id}"), integ, val, active, id),
         )
         .unwrap();
     }
@@ -617,10 +629,10 @@ fn credentials_seed_from_db_allow_0755_leaf_and_refuse_symlinks_or_writable_leaf
             (
                 2,
                 "opencode",
-                r#"{"type":"oauth","access":"acc","refresh":"ref","expires":1700000000,"accountId":"a1","enterpriseUrl":"https://ent.example"}"#,
+                r#"{"type":"oauth","access":"acc","refresh":"ref","expires":1700000000,"metadata":{"accountID":"a1","enterpriseUrl":"https://ent.example"}}"#,
                 1,
             ),
-            (3, "inactive", r#"{"type":"key","key":"sk-inactive"}"#, 0),
+            (3, "openai", r#"{"type":"key","key":"sk-inactive"}"#, 0),
         ],
     );
     seed_runtime_credentials(Some(&acct_home), &runtime_home).unwrap();
@@ -630,7 +642,7 @@ fn credentials_seed_from_db_allow_0755_leaf_and_refuse_symlinks_or_writable_leaf
         json!({"type": "api", "key": "sk-from-db"})
     );
     assert_eq!(seeded["opencode"]["refresh"], "ref");
-    assert!(seeded.get("inactive").is_none());
+    assert_eq!(seeded["opencode"]["accountId"], "a1");
 
     #[cfg(unix)]
     {
@@ -736,6 +748,7 @@ async fn reattach_refuses_a_host_record_naming_another_account_home() {
             isolation_version: HOST_ISOLATION_VERSION,
             runtime_home,
             account_home: Some(registered.with_file_name("other-account")),
+            start: HostStart::shared(None, false),
         },
     )
     .unwrap();
@@ -845,6 +858,7 @@ async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
         ("agent_id", without("agent_id")),
         ("worktree", without("worktree")),
         ("launcher", without("launcher")),
+        ("start", without("start")),
         ("isolation version 1", old_version),
         ("names no worktree", unscoped),
     ] {
@@ -912,6 +926,7 @@ async fn a_stored_binding_missing_a_key_is_refused() {
         "session_bind_token",
         "control_channel_uri",
         "unbound",
+        "effort",
     ] {
         let mut partial = whole.clone();
         assert!(

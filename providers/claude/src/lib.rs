@@ -4,14 +4,27 @@ mod adapter;
 #[cfg(all(test, unix))]
 mod delivery_tests;
 mod launch;
+mod launched;
 mod models;
+mod permissions;
+#[cfg(all(test, unix))]
+mod permissions_restart_tests;
+#[cfg(all(test, unix))]
+mod permissions_test_support;
+#[cfg(all(test, unix))]
+mod permissions_tests;
 pub mod provider;
+#[cfg(all(test, unix))]
+mod reattach_tests;
 mod session;
 mod settle;
+#[cfg(all(test, unix))]
+mod settle_tests;
 mod shim_io;
 mod stream;
 #[cfg(all(test, unix))]
 mod tests;
+mod upstream;
 
 pub use adapter::CLAUDE_API_BASE;
 #[cfg(any(test, feature = "test-support"))]
@@ -19,14 +32,18 @@ pub(crate) use launch::{CLAUDE_COMPETING_ORCHESTRATION_TOOLS, CLAUDE_WRITE_TOOLS
 #[cfg(all(test, unix))]
 use launch::{build_sandbox_spec, launch_args};
 pub use launch::{claude_disallowed_tools, claude_disallowed_tools_arg};
-use session::{Enqueued, Evidence, Session, SessionTransport, TurnBook};
+#[cfg(unix)]
+use permissions::{EarlierReplies, REPLY_TAG_PREFIX, recover};
+use permissions::{Permissions, Wiring, on_control};
 #[cfg(unix)]
 use session::{
-    PendingStdinAcks, PendingStdinCloseGuard, PendingStdinMap, Queued, ReaderGate, ShimExit,
-    ShimStreamEvent, ShimTransport,
+    EarlierInput, PendingStdinAcks, PendingStdinCloseGuard, PendingStdinMap, Queued, ReaderGate,
+    ShimExit, ShimStreamEvent, ShimTransport, StdinWaiter,
 };
+use session::{Enqueued, Evidence, Session, SessionTransport, TurnBook};
 use settle::{
-    main_loop_context, note_evidence, note_turn_models, parse_rate_limit_telemetry, settle, str_at,
+    ToolCalls, main_loop_context, note_evidence, note_tool_call, note_turn_models,
+    parse_rate_limit_telemetry, report_tool_results, settle, str_at,
 };
 use shim_io::own_process_group;
 #[cfg(all(test, unix))]
@@ -36,8 +53,8 @@ use shim_io::{build_shim_session, connect_shim_with_retry, wait_shim_exit};
 #[cfg(unix)]
 use stream::handle_event;
 use stream::{
-    drain_io_tasks, drain_stderr, read_stream, runtime_ack_id, send_interrupt, user_message,
-    write_counted,
+    drain_io_tasks, drain_stderr, read_stream, runtime_ack_id, send_control, send_interrupt,
+    user_message, write_counted,
 };
 
 #[cfg(unix)]
@@ -72,14 +89,15 @@ use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::MCP_SOCKET_FILE;
 use akort_providers::launch_env::ENV_FOLDERS_MANIFEST;
+use akort_providers::permission::PermissionBroker;
 #[cfg(unix)]
 use akort_providers::pool::StrayProcess;
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
     LaunchSpec, NotRun, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
-    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, redact_bearers, terminate_verified,
+    ToolCallEvent, ToolResultEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
+    TurnReconcile, TurnRequest, redact_bearers, terminate_verified,
 };
 use akort_providers::replay::render_replay;
 use akort_providers::sandbox_launch::{
@@ -98,7 +116,6 @@ const SHIM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LAST_WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const SHIM_STREAM_CHANNEL_CAPACITY: usize = 256;
-#[cfg(unix)]
 const SHIM_INTERRUPT_TAG_PREFIX: &str = "__akort_interrupt:";
 
 /// Launch settings for the `claude` CLI; spawn refuses without `state_dir` and `mcp_bridge`.
@@ -143,7 +160,10 @@ pub struct ClaudeCli {
     host: Arc<dyn ProcessHost>,
     config: ClaudeConfig,
     observer: Option<Arc<dyn TurnObserver>>,
+    permissions: Option<Arc<dyn PermissionBroker>>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    /// Sessions without a shim, by bind token; they end with this daemon, so memory is enough.
+    direct: Mutex<BTreeMap<String, launched::Launched>>,
 }
 
 impl Drop for ClaudeCli {
@@ -166,13 +186,28 @@ impl ClaudeCli {
             host,
             config,
             observer: None,
+            permissions: None,
             sessions: Mutex::new(BTreeMap::new()),
+            direct: Mutex::new(BTreeMap::new()),
         }
     }
 
     pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// Who decides claude's permission asks; without one every ask is denied.
+    pub fn with_permissions(mut self, permissions: Arc<dyn PermissionBroker>) -> Self {
+        self.permissions = Some(permissions);
+        self
+    }
+
+    fn wiring(&self) -> Wiring {
+        Wiring {
+            observer: self.observer.clone(),
+            permissions: self.permissions.clone(),
+        }
     }
 
     pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {

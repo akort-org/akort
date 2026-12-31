@@ -36,29 +36,43 @@ pub(super) async fn forward_update(conn: &Conn, params: &Value) {
                     .get("rawInput")
                     .map_or_else(|| "{}".to_owned(), Value::to_string),
             };
+            session.book.lock().tools.called(&call);
             observer
                 .on_tool_call(&session.agent_id, &attempt, call)
                 .await;
+            tool_results::report(&session, &attempt, observer.as_ref(), update).await;
+        }
+        Some("tool_call_update") => {
+            tool_results::report(&session, &attempt, observer.as_ref(), update).await;
         }
         _ => {}
     }
 }
 
-/// Records `attempt`'s outcome and takes it off the queue; `true` only for the call that settles it, which must then [`announce`] it.
-pub(super) fn finish(session: &AcpSession, attempt: &TurnAttempt, evidence: Evidence) -> bool {
-    let settled_now = {
+/// Records `attempt`'s outcome, takes it off the queue and withdraws its open asks; `true` only for the call that settles it, which must then [`announce`] it.
+pub(super) fn finish(
+    conn: &Arc<Conn>,
+    session: &AcpSession,
+    attempt: &TurnAttempt,
+    evidence: Evidence,
+) -> bool {
+    let (settled_now, asks) = {
         let mut book = session.book.lock();
         let before = book.queue.len();
         book.queue
             .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
+        let mut asks = Vec::new();
         if book.running.as_ref() == Some(attempt) {
             book.running = None;
+            book.tools = ToolBook::default();
+            asks = permissions::take_open(&mut book);
         }
         if let Some(delivered) = book.delivered.get_mut(&attempt.intent_key) {
             delivered.evidence.get_or_insert(evidence);
         }
-        book.queue.len() != before
+        (book.queue.len() != before, asks)
     };
+    permissions::withdraw(conn, asks);
     session.settled.notify_waiters();
     settled_now
 }
@@ -77,7 +91,7 @@ pub(super) async fn announce(
 }
 
 /// Settles every still-queued attempt, for a session being removed.
-pub(super) async fn settle_all(conn: &Conn, session: &AcpSession, outcome: TurnOutcome) {
+pub(super) async fn settle_all(conn: &Arc<Conn>, session: &AcpSession, outcome: TurnOutcome) {
     let pending: Vec<TurnAttempt> = session
         .book
         .lock()
@@ -86,7 +100,7 @@ pub(super) async fn settle_all(conn: &Conn, session: &AcpSession, outcome: TurnO
         .map(|queued| queued.attempt.clone())
         .collect();
     for attempt in pending {
-        if finish(session, &attempt, Evidence::Unproven) {
+        if finish(conn, session, &attempt, Evidence::Unproven) {
             announce(conn, session, &attempt, outcome.clone()).await;
         }
     }
@@ -135,7 +149,7 @@ pub(super) async fn pump(
         };
         let answered = match started {
             None => {
-                if finish(&session, &attempt, Evidence::NeverSent) {
+                if finish(&conn, &session, &attempt, Evidence::NeverSent) {
                     announce(&conn, &session, &attempt, TurnOutcome::Cancelled).await;
                 }
                 continue;
@@ -206,7 +220,7 @@ pub(super) async fn pump(
                 true => Evidence::Provider(outcome.clone()),
                 false => Evidence::Unproven,
             };
-            finish(&session, &attempt, evidence)
+            finish(&conn, &session, &attempt, evidence)
         };
         if settled_now {
             announce(&conn, &session, &attempt, outcome).await;

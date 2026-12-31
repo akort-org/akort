@@ -39,7 +39,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
-use self::mcp_client::{McpBinding, Toolset, error_content};
+use self::mcp_client::{McpBinding, ToolReply, Toolset, error_content};
 use self::route::Route;
 pub use self::runtime::LocalOpenAiV1;
 use self::runtime::{
@@ -62,8 +62,8 @@ use akort_providers::descriptor::UNUSABLE_RETRY_AFTER_MS;
 use akort_providers::pool::{
     HandoffReplay, LaunchSpec, PoolError, ProbeOutcome, ProbeTarget, ReattachRefused, Reattached,
     ReplayRole, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
-    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
-    TurnReconcile, TurnRequest, in_process_launch,
+    TerminateOutcome, ToolCallEvent, ToolResultEvent, TurnAccepted, TurnAttempt, TurnObserver,
+    TurnOutcome, TurnReconcile, TurnRequest, in_process_launch,
 };
 
 mod adapter;
@@ -78,6 +78,8 @@ mod runtime;
 mod stream;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_result_tests;
 mod turn;
 
 pub mod secret_ref {

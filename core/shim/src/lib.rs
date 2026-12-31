@@ -12,7 +12,7 @@ pub mod client;
 
 pub use proto::{ClientFrame, ShimFrame, ct_eq_token};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const SHIMS_DIR: &str = "shims";
 pub const BINARY_NAME: &str = "akort-shim";
 /// The `StdinError` reason of a frame the shim refused without writing any of it.
@@ -248,6 +248,22 @@ impl From<StatusInfo> for ShimFrame {
     }
 }
 
+/// Input that will never be written; with [`STDIN_CLOSED`] as reason, none of it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StdinFailure {
+    pub tag: String,
+    pub reason: String,
+}
+
+impl From<StdinFailure> for ShimFrame {
+    fn from(failure: StdinFailure) -> Self {
+        Self::StdinError {
+            tag: failure.tag,
+            reason: failure.reason,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeInfo {
     pub version: u32,
@@ -258,7 +274,11 @@ pub struct WelcomeInfo {
     pub label: String,
     pub acked_seq: u64,
     pub next_seq: u64,
+    /// Input written and flushed to the child.
     pub stdin_tags: Vec<String>,
+    /// Input whose result is still to come, on this connection.
+    pub stdin_queued: Vec<String>,
+    pub stdin_failed: Vec<StdinFailure>,
     pub exited: Option<ExitStatusInfo>,
 }
 
@@ -274,6 +294,8 @@ impl From<WelcomeInfo> for ShimFrame {
             acked_seq: info.acked_seq,
             next_seq: info.next_seq,
             stdin_tags: info.stdin_tags,
+            stdin_queued: info.stdin_queued,
+            stdin_failed: info.stdin_failed,
             exited: info.exited,
         }
     }

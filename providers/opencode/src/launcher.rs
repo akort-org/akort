@@ -1,4 +1,5 @@
 use super::host::{read_own_file, recorded_bindings_in_dir};
+use super::records::{cleanup_host_instance, prune_tombstones, remove_instance, write_record};
 use super::*;
 
 /// A free loopback port; never the egress forwarder's, which a sandbox's private netns already binds.
@@ -40,6 +41,9 @@ pub(super) struct AgentHost {
     pub(super) mcp_endpoint: Option<String>,
     pub(super) role: Option<CanonicalRole>,
     pub(super) folder_env: BTreeMap<String, String>,
+    /// `AKORT_CHECKOUT_RW_DIRS`.
+    pub(super) checkout_dirs: Vec<PathBuf>,
+    pub(super) start: HostStart,
 }
 
 /// Starts, reconnects and tracks bindings for `opencode serve` hosts.
@@ -48,9 +52,11 @@ pub struct OpenCodeLauncher {
     pub(super) backend: Arc<dyn ServeBackend>,
     client: HttpClient,
     /// Serialises sidecar read-modify-writes, since detached unbinds bypass the supervisor's slot lock.
-    sidecar: Mutex<()>,
+    pub(super) sidecar: Mutex<()>,
     /// The agent each contained host slot starts for, by slot key.
     pub(super) staged: Mutex<BTreeMap<String, AgentHost>>,
+    /// The account numbers of the latest launch on each shared host slot.
+    pub(super) staged_accounts: Mutex<BTreeMap<String, Option<AccountStamp>>>,
     pub(super) oauth_leases: oauth_lease::OAuthLeaseTable,
 }
 
@@ -63,12 +69,16 @@ impl OpenCodeLauncher {
             client: new_client(),
             sidecar: Mutex::new(()),
             staged: Mutex::new(BTreeMap::new()),
+            staged_accounts: Mutex::new(BTreeMap::new()),
             oauth_leases,
         }
     }
 
     /// Every binding the sidecar in `dir` does not record as unbound.
-    fn open_bindings_in_dir(&self, dir: &Path) -> Result<Vec<SessionBinding>, PoolError> {
+    pub(super) fn open_bindings_in_dir(
+        &self,
+        dir: &Path,
+    ) -> Result<Vec<SessionBinding>, PoolError> {
         let _sidecar = self.sidecar.lock();
         Ok(recorded_bindings_in_dir(dir)?
             .into_iter()
@@ -77,43 +87,37 @@ impl OpenCodeLauncher {
             .collect())
     }
 
-    pub(super) fn has_active_bindings(&self, dir: &Path) -> Result<bool, PoolError> {
-        Ok(!self.open_bindings_in_dir(dir)?.is_empty())
-    }
-
-    pub(super) fn has_matching_binding(
+    /// Records the effort `binding`'s session is opened with.
+    pub(super) fn record_effort(
         &self,
-        dir: &Path,
-        uri: &str,
-        launch: &SessionLaunch,
-    ) -> Result<bool, PoolError> {
+        host: &OpenCodeHost,
+        binding: &SessionBinding,
+        effort: Option<&str>,
+    ) -> Result<(), PoolError> {
         let _sidecar = self.sidecar.lock();
-        Ok(read_bindings_in_dir(dir)?
-            .iter()
-            .any(|b| binding_matches_launch(b, uri, launch)))
-    }
-
-    pub(super) fn mark_binding_unbound_in_dir(
-        &self,
-        dir: &Path,
-        uri: &str,
-        launch: &SessionLaunch,
-    ) -> Result<Option<bool>, PoolError> {
-        let _sidecar = self.sidecar.lock();
-        let mut bindings = read_bindings_in_dir(dir)?;
-        let Some(idx) = bindings
-            .iter()
-            .position(|b| binding_matches_launch(b, uri, launch))
-        else {
-            return Ok(None);
-        };
-        if !bindings[idx].unbound {
-            bindings[idx].unbound = true;
-            let bytes = serde_json::to_vec(&bindings)
-                .map_err(|err| PoolError::Launch(format!("encoding bindings: {err}")))?;
-            write_durably(dir, BINDINGS_FILE, &bytes)?;
+        let mut held = host.recorded_bindings()?;
+        let stored = held
+            .iter_mut()
+            .find(|stored| stored.is_open_for(binding))
+            .ok_or_else(|| not_recorded(binding))?;
+        if stored.effort.as_deref() == effort {
+            return Ok(());
         }
-        Ok(Some(bindings.iter().any(|b| !b.unbound)))
+        stored.effort = effort.map(str::to_owned);
+        host.write_bindings(&held)
+    }
+
+    pub(super) fn recorded_effort(
+        &self,
+        host: &OpenCodeHost,
+        binding: &SessionBinding,
+    ) -> Result<Option<String>, PoolError> {
+        let _sidecar = self.sidecar.lock();
+        host.recorded_bindings()?
+            .into_iter()
+            .find(|stored| stored.is_open_for(binding))
+            .map(|stored| stored.effort)
+            .ok_or_else(|| not_recorded(binding))
     }
 
     fn acquire_oauth_lease(
@@ -212,13 +216,14 @@ impl OpenCodeLauncher {
 
     /// A fresh daemon-private instance dir holding the host's password and empty sidecar; never mounted into any sandbox.
     fn new_instance(&self, instance_id: &str) -> Result<(PathBuf, String), PoolError> {
+        prune_tombstones(&self.config.state_dir);
         let dir = self.config.state_dir.join(instance_id);
         create_private_dir(&dir)?;
         let password = hex::encode(rand::random::<[u8; 32]>());
         let written = write_durably(&dir, PASSWORD_FILE, password.as_bytes())
             .and_then(|()| write_durably(&dir, BINDINGS_FILE, b"[]"));
         if let Err(err) = written {
-            remove_instance(&dir, None, None);
+            remove_instance(Some(&dir), None, None);
             return Err(err);
         }
         Ok((dir, password))
@@ -242,6 +247,7 @@ impl OpenCodeLauncher {
                     "no registered local opencode account home; launching shared host with empty XDG runtime home"
                 );
             }
+            home::refuse_keyless_with_login(account_key, account_home.as_deref())?;
             let (runtime_home, external_cleanup) = home::prepare_shared_runtime_home(
                 self.config.daemon_state_dir.as_deref(),
                 &dir,
@@ -260,19 +266,19 @@ impl OpenCodeLauncher {
             let control_channel_uri = endpoint.uri(instance_id);
             let mut host = self.host(endpoint, dir.clone(), &password)?;
             host.shared_runtime_home = external_cleanup;
-            write_record(
-                &dir,
-                &HostRecord {
-                    control_channel_uri: control_channel_uri.clone(),
-                    account_key: account_key.to_owned(),
-                    agent_id: None,
-                    worktree: None,
-                    launcher: None,
-                    isolation_version: HOST_ISOLATION_VERSION,
-                    runtime_home: runtime_home.clone(),
-                    account_home,
-                },
-            )?;
+            let account = self.staged_accounts.lock().get(account_key).copied();
+            let mut record = HostRecord {
+                control_channel_uri: control_channel_uri.clone(),
+                account_key: account_key.to_owned(),
+                agent_id: None,
+                worktree: None,
+                launcher: None,
+                isolation_version: HOST_ISOLATION_VERSION,
+                runtime_home: runtime_home.clone(),
+                account_home,
+                start: HostStart::shared(account.flatten(), self.backend.unsandboxed()),
+            };
+            write_record(&dir, &record)?;
             let mut env = self.config.env.clone();
             home::apply_isolated_env(&mut env, &runtime_home);
             let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
@@ -283,6 +289,8 @@ impl OpenCodeLauncher {
             if let Some(lease) = &pending_lease {
                 self.oauth_leases.bind_pid(lease, &host.pid)?;
             }
+            record.launcher = Some(host.pid.clone());
+            write_record(&dir, &record)?;
             host.oauth_lease = pending_lease.take();
             Ok(StartedHost {
                 handle: Arc::new(host),
@@ -294,7 +302,7 @@ impl OpenCodeLauncher {
             if let Some(lease) = pending_lease.as_ref() {
                 self.oauth_leases.abort_lease(lease);
             }
-            remove_instance(&dir, None, shared_cleanup.as_deref());
+            remove_instance(Some(&dir), None, shared_cleanup.as_deref());
         }
         started
     }
@@ -306,15 +314,25 @@ impl OpenCodeLauncher {
         instance_id: &str,
     ) -> Result<StartedHost<Arc<OpenCodeHost>>, PoolError> {
         let (dir, password) = self.new_instance(instance_id)?;
-        let slot_key = format!("{}\u{0}{}", agent.account_key, agent.agent_id);
+        let slot_key = records::agent_slot(&agent.account_key, &agent.agent_id);
         let mut pending_lease: Option<oauth_lease::OAuthLease> = None;
         let staged = async {
+            home::refuse_keyless_with_login(&agent.account_key, agent.account_home.as_deref())?;
             pending_lease = self.acquire_oauth_lease(
                 &slot_key,
                 instance_id,
                 agent.account_home.as_deref(),
                 &agent.runtime_home,
             )?;
+            match self.other_host_on(&agent.runtime_home, instance_id)? {
+                None => home::forget_imported_login(&agent.runtime_home)?,
+                Some(other) => tracing::warn!(
+                    code = "opencode_login_not_refreshed",
+                    agent_id = %agent.agent_id,
+                    %other,
+                    "another host may still use this agent's home, so its old login stays in the database"
+                ),
+            }
             home::seed_runtime_credentials(agent.account_home.as_deref(), &agent.runtime_home)?;
             let port = free_port()?;
             let mut env = self.config.env.clone();
@@ -338,17 +356,22 @@ impl OpenCodeLauncher {
                 password: &password,
                 env: &env,
                 mcp_endpoint: agent.mcp_endpoint.as_deref(),
+                checkout_dirs: &agent.checkout_dirs,
             };
+            let start = agent
+                .start
+                .clone()
+                .with_attachments(self.backend.shows_socket_dir(&serve));
             let listener = self.backend.start_for_agent(&serve).await?;
-            Ok::<_, PoolError>((port, listener))
+            Ok::<_, PoolError>((port, listener, start))
         };
-        let (port, listener) = match staged.await {
+        let (port, listener, start) = match staged.await {
             Ok(staged) => staged,
             Err(err) => {
                 if let Some(lease) = pending_lease.as_ref() {
                     self.oauth_leases.abort_lease(lease);
                 }
-                remove_instance(&dir, None, None);
+                remove_instance(Some(&dir), None, None);
                 return Err(err);
             }
         };
@@ -372,7 +395,7 @@ impl OpenCodeLauncher {
             if let (Some(lease), Some(pid)) = (&pending_lease, &spawned) {
                 self.oauth_leases.bind_pid(lease, pid)?;
             }
-            let record = HostRecord {
+            let mut record = HostRecord {
                 control_channel_uri: control_channel_uri.clone(),
                 account_key: agent.account_key.clone(),
                 agent_id: Some(agent.agent_id.clone()),
@@ -381,11 +404,16 @@ impl OpenCodeLauncher {
                 isolation_version: HOST_ISOLATION_VERSION,
                 runtime_home: agent.runtime_home.clone(),
                 account_home: agent.account_home.clone(),
+                start,
             };
             write_record(&dir, &record)?;
             self.await_ready(&mut host).await?;
             if let Some(lease) = &pending_lease {
                 self.oauth_leases.bind_pid(lease, &host.pid)?;
+            }
+            if record.launcher.is_none() {
+                record.launcher = Some(host.pid.clone());
+                write_record(&dir, &record)?;
             }
             Ok::<_, PoolError>(())
         };
@@ -406,7 +434,7 @@ impl OpenCodeLauncher {
             if let Some(lease) = pending_lease.as_ref() {
                 self.oauth_leases.abort_lease(lease);
             }
-            remove_instance(&dir, host.socket_dir.as_deref(), None);
+            remove_instance(Some(&dir), host.socket_dir.as_deref(), None);
             return Err(err);
         }
         host.oauth_lease = pending_lease;
@@ -414,26 +442,6 @@ impl OpenCodeLauncher {
             handle: Arc::new(host),
             control_channel_uri,
         })
-    }
-
-    fn record_matches_owner(
-        record: &HostRecord,
-        uri: &str,
-        account_key: &str,
-        agent_id: Option<&str>,
-    ) -> bool {
-        record.control_channel_uri == uri
-            && record.account_key == account_key
-            && record.agent_id.as_deref() == agent_id
-    }
-
-    /// Whether `uri` names a host this daemon started for exactly this account and, per-agent, this agent.
-    pub(super) fn owned_by(&self, uri: &str, account_key: &str, agent_id: Option<&str>) -> bool {
-        let Some((_, instance_id)) = parse_host_uri(uri) else {
-            return false;
-        };
-        read_record(&self.config.state_dir.join(instance_id))
-            .is_ok_and(|record| Self::record_matches_owner(&record, uri, account_key, agent_id))
     }
 
     pub(super) fn verify_reattach_homes(
@@ -467,86 +475,11 @@ impl OpenCodeLauncher {
     }
 }
 
-pub(super) fn write_record(dir: &Path, record: &HostRecord) -> Result<(), PoolError> {
-    let bytes = serde_json::to_vec(record)
-        .map_err(|err| PoolError::Launch(format!("encoding host record: {err}")))?;
-    write_durably(dir, HOST_FILE, &bytes)
-}
-
-/// Reads a host's record, refusing one that is incomplete or of another isolation version.
-pub(super) fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
-    let bytes = read_own_file(dir, HOST_FILE)?
-        .ok_or_else(|| PoolError::Launch(format!("no host record in {}", dir.display())))?;
-    serde_json::from_slice::<HostRecord>(&bytes)
-        .map_err(|err| err.to_string())
-        .and_then(|record| match record.isolation_version {
-            HOST_ISOLATION_VERSION if record.agent_id.is_some() && record.worktree.is_none() => {
-                Err("per-agent host names no worktree".to_owned())
-            }
-            HOST_ISOLATION_VERSION => Ok(record),
-            found => Err(format!(
-                "isolation version {found}, expected {HOST_ISOLATION_VERSION}"
-            )),
-        })
-        .map_err(|reason| {
-            tracing::warn!(
-                code = "opencode_host_record_refused",
-                dir = %dir.display(),
-                %reason,
-                "refusing an opencode host whose record is not usable"
-            );
-            PoolError::Launch(format!(
-                "unusable host record in {}: {reason}",
-                dir.display()
-            ))
-        })
-}
-
-/// Removes a host's private instance dir, control-socket dir, and any external shared runtime home.
-fn remove_instance(
-    dir: &Path,
-    socket_dir: Option<&Path>,
-    shared_runtime_home: Option<&Path>,
-) -> Option<std::io::Error> {
-    std::iter::once(dir)
-        .chain(socket_dir)
-        .chain(shared_runtime_home)
-        .filter_map(|dir| std::fs::remove_dir_all(dir).err())
-        .find(|err| err.kind() != std::io::ErrorKind::NotFound)
-}
-
-pub(super) fn cleanup_host_instance(
-    dir: &Path,
-    socket_dir: Option<&Path>,
-    shared_runtime_home: Option<&Path>,
-    preserve_runtime_home: Option<&Path>,
-) -> Option<std::io::Error> {
-    let keep_dir = preserve_runtime_home.is_some_and(|rt| rt.starts_with(dir));
-    let keep_shared = preserve_runtime_home
-        .is_some_and(|rt| shared_runtime_home.is_some_and(|shared| rt.starts_with(shared)));
-    if keep_dir {
-        return socket_dir
-            .and_then(|d| std::fs::remove_dir_all(d).err())
-            .filter(|err| err.kind() != std::io::ErrorKind::NotFound);
-    }
-    remove_instance(
-        dir,
-        socket_dir,
-        (!keep_shared).then_some(shared_runtime_home).flatten(),
-    )
-}
-
-pub(super) fn binding_matches_launch(
-    stored: &StoredBinding,
-    uri: &str,
-    launch: &SessionLaunch,
-) -> bool {
-    stored.control_channel_uri.as_deref() == Some(uri)
-        && stored.session_bind_token == launch.session_bind_token
-        && stored
-            .external_session_id
-            .as_deref()
-            .is_none_or(|id| id == launch.external_session_id)
+fn not_recorded(binding: &SessionBinding) -> PoolError {
+    PoolError::Unverified(format!(
+        "opencode: the host has no open record of binding {}",
+        binding.session_bind_token
+    ))
 }
 
 impl HostLauncher for OpenCodeLauncher {
@@ -627,6 +560,13 @@ impl HostLauncher for OpenCodeLauncher {
         })
     }
 
+    fn proven_gone<'a>(&'a self, uri: &'a str) -> Io<'a, Result<bool, PoolError>> {
+        Box::pin(async move {
+            let (_, record) = self.recorded_host(uri)?;
+            Ok(self.process_gone(&record))
+        })
+    }
+
     fn is_alive(&self, handle: &Arc<OpenCodeHost>) -> bool {
         self.backend.is_alive(&handle.pid)
     }
@@ -664,7 +604,7 @@ impl HostLauncher for OpenCodeLauncher {
             let stored = StoredBinding::from(binding);
             let _sidecar = self.sidecar.lock();
             let mut held = handle.recorded_bindings()?;
-            if held.contains(&stored) {
+            if held.iter().any(|held| held.is_open_for(binding)) {
                 return Ok(());
             }
             held.retain(|held| held.session_bind_token != stored.session_bind_token);

@@ -97,6 +97,15 @@ pub(super) struct StoredBinding {
     pub(super) unbound: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) external_session_id: Option<String>,
+    /// Written before the session RPC, so that a reattach can check what the session runs with.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub(super) effort: Option<String>,
+}
+
+impl StoredBinding {
+    pub(super) fn is_open_for(&self, binding: &SessionBinding) -> bool {
+        !self.unbound && SessionBinding::from(self.clone()) == *binding
+    }
 }
 
 impl From<&SessionBinding> for StoredBinding {
@@ -108,6 +117,7 @@ impl From<&SessionBinding> for StoredBinding {
             control_channel_uri: binding.control_channel_uri.clone(),
             unbound: false,
             external_session_id: None,
+            effort: None,
         }
     }
 }
@@ -168,7 +178,7 @@ pub(super) struct HostRecord {
     /// Always set for a per-agent host.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) worktree: Option<PathBuf>,
-    /// The sandbox launcher behind a control socket, since the sandboxed host reports a namespace-local pid.
+    /// The process that a stop signals: the sandbox launcher behind a control socket, else the host itself once it answered.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) launcher: Option<HostPid>,
     pub(super) isolation_version: u32,
@@ -176,6 +186,7 @@ pub(super) struct HostRecord {
     /// `null` for an account without a registered home; a record that omits it is refused.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(super) account_home: Option<PathBuf>,
+    pub(super) start: HostStart,
 }
 
 /// Where a prompt sits on the host: in history (`Delivered`), waiting in the inbox, or unknown to it.

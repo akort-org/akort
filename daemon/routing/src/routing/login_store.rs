@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads a CLI login from a folder of the user and copies it into an isolated account home.
 
+#[cfg(all(test, unix))]
+mod derived_tests;
 mod folder;
 #[cfg(all(test, unix))]
 mod path_tests;
@@ -34,7 +36,15 @@ pub struct FoundLogin {
     layout: &'static LoginLayout,
     folder: CheckedDir,
     files: LoginFiles,
-    ids: Vec<(&'static str, FileId)>,
+    origin: Origin,
+}
+
+/// What tells this login from an earlier one in the same folder.
+#[derive(Debug)]
+enum Origin {
+    Files(Vec<(&'static str, FileId)>),
+    /// The provider's own mark of the sign-in.
+    Derived([u8; 32]),
 }
 
 /// Every key a login yields, strongest first, and the side files that could not add to them.
@@ -45,28 +55,39 @@ pub(super) struct LoginKeys {
 }
 
 impl FoundLogin {
-    /// `None` when the folder holds none of the provider's login files.
+    /// `None` when the folder holds no login of the provider.
     pub(super) fn read(
+        port: &dyn AccountProviders,
         provider: &str,
         layout: &'static LoginLayout,
         folder: CheckedDir,
         budget: &mut usize,
     ) -> Result<Option<Self>, Refused> {
-        let (mut files, mut ids) = (Vec::new(), Vec::new());
-        for file in layout.files {
-            let read = folder.read_identified(Path::new(file.name), file.max_bytes, budget)?;
-            if let Some((id, bytes)) = read {
-                files.push((file.name, bytes));
-                ids.push((file.name, id));
+        let (files, origin) = match folder.derived_login(port, provider)? {
+            Some((files, mark)) => {
+                charge_derived(layout, &files, budget)?;
+                (files, Origin::Derived(mark))
             }
-        }
+            None => {
+                let (mut files, mut ids) = (Vec::new(), Vec::new());
+                for file in layout.files {
+                    let name = Path::new(file.name);
+                    let read = folder.read_identified(name, file.max_bytes, budget)?;
+                    if let Some((id, bytes)) = read {
+                        files.push((file.name, bytes));
+                        ids.push((file.name, id));
+                    }
+                }
+                (LoginFiles::new(files), Origin::Files(ids))
+            }
+        };
         Ok((!files.is_empty()).then(|| Self {
             provider: provider.to_owned(),
             #[cfg(unix)]
             layout,
             folder,
-            files: LoginFiles::new(files),
-            ids,
+            files,
+            origin,
         }))
     }
 
@@ -135,6 +156,29 @@ impl FoundLogin {
     }
 }
 
+/// Holds a derived login to the same limits as the files it stands for.
+fn charge_derived(
+    layout: &LoginLayout,
+    files: &LoginFiles,
+    budget: &mut usize,
+) -> Result<(), Refused> {
+    for (name, bytes) in files.iter() {
+        let file = layout
+            .files
+            .iter()
+            .find(|file| file.name == name)
+            .ok_or_else(|| Refused::new(name, Problem::BadName))?;
+        if bytes.len() > file.max_bytes {
+            let max = file.max_bytes;
+            return Err(Refused::new(name, Problem::TooLarge { max }));
+        }
+        *budget = budget
+            .checked_sub(bytes.len())
+            .ok_or_else(|| Refused::new(name, Problem::OverBudget))?;
+    }
+    Ok(())
+}
+
 fn bad_import(reason: impl ToString) -> AccountError {
     AccountError::Invalid {
         field: "import_source_path",
@@ -157,7 +201,7 @@ pub fn stage_login(
     })?;
     let source = plain_absolute(source, "import_source_path")?;
     let folder = open_source(state_dir, &source, user_home, uid)?;
-    let found = FoundLogin::read(provider, layout, folder, &mut { usize::MAX })
+    let found = FoundLogin::read(port, provider, layout, folder, &mut { usize::MAX })
         .map_err(bad_import)?
         .ok_or_else(|| bad_import("no usable credentials found in source home"))?;
     port.check_login(provider, &found.files)
@@ -193,7 +237,7 @@ pub fn read_home_login(
     let read = || {
         let home = CheckedDir::open_exact(&home, uid, FolderRule::OwnedByUser)?;
         match home.open_below(layout.folder)? {
-            Some(folder) => FoundLogin::read(provider, layout, folder, &mut { usize::MAX }),
+            Some(folder) => FoundLogin::read(port, provider, layout, folder, &mut { usize::MAX }),
             None => Ok(None),
         }
     };

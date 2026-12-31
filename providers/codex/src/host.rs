@@ -1,3 +1,4 @@
+use super::bindings::BindingRecord;
 use super::*;
 #[cfg(unix)]
 use std::os::fd::AsFd;
@@ -15,36 +16,14 @@ pub(super) struct HostRecord {
     pub(super) agent_id: String,
     pub(super) contained: bool,
     pub(super) worktree: PathBuf,
+    /// Read before the process started.
+    #[cfg(unix)]
+    pub(super) launch: akort_providers::launch_record::LaunchRecord,
 }
 
 impl HostRecord {
     pub(super) fn slot(&self) -> String {
         host_slot(&self.account_key, &self.agent_id)
-    }
-}
-
-/// A binding as recorded in the host's instance directory; `thread_id` is set once the session RPC returned.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct BindingRecord {
-    pub(super) resume_attempt_id: String,
-    pub(super) session_gen: i64,
-    pub(super) session_bind_token: String,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub(super) control_channel_uri: Option<String>,
-    #[serde(deserialize_with = "Option::deserialize")]
-    pub(super) thread_id: Option<String>,
-    /// Kept after an exact unbind as durable proof the binding was dropped.
-    pub(super) unbound: bool,
-}
-
-impl BindingRecord {
-    pub(super) fn binding(&self) -> SessionBinding {
-        SessionBinding {
-            resume_attempt_id: self.resume_attempt_id.clone(),
-            session_gen: self.session_gen,
-            session_bind_token: self.session_bind_token.clone(),
-            control_channel_uri: self.control_channel_uri.clone(),
-        }
     }
 }
 
@@ -92,53 +71,8 @@ impl CodexHost {
         }
     }
 
-    pub(super) fn read_record(
-        &self,
-        session_bind_token: &str,
-    ) -> Result<Option<BindingRecord>, PoolError> {
-        read_record(&self.dirs.meta, session_bind_token)
-    }
-
-    pub(super) fn write_record(&self, record: &BindingRecord) -> Result<(), PoolError> {
-        let bytes = serde_json::to_vec(record)
-            .map_err(|error| PoolError::Launch(format!("codex: binding record: {error}")))?;
-        // Never recreates a lost folder, which would lack the other bindings.
-        RecordDir::bindings(&self.dirs.meta)?
-            .write(&binding_file(&record.session_bind_token), &bytes)
-    }
-
-    /// Every binding record. `start` makes the folder before the host runs, so a missing one is lost, not empty.
-    fn records(&self) -> Result<Vec<BindingRecord>, PoolError> {
-        let dir = RecordDir::bindings(&self.dirs.meta)?;
-        let mut records = Vec::new();
-        for name in dir.names()? {
-            // A staged write that was never published bound nothing.
-            if name.as_encoded_bytes().starts_with(b".") {
-                continue;
-            }
-            let record = match name.to_str() {
-                Some(name) => dir
-                    .binding(name)?
-                    .filter(|record| name == binding_file(&record.session_bind_token)),
-                None => None,
-            };
-            records.push(record.ok_or_else(|| {
-                PoolError::Unverified(format!(
-                    "codex: {name:?} in {} is not the record of its binding",
-                    self.dirs.meta.display()
-                ))
-            })?);
-        }
-        Ok(records)
-    }
-
-    pub(super) fn open_bindings(&self) -> Result<Vec<SessionBinding>, PoolError> {
-        Ok(self
-            .records()?
-            .iter()
-            .filter(|record| !record.unbound)
-            .map(BindingRecord::binding)
-            .collect())
+    pub(super) fn bindings(&self) -> Bindings<'_> {
+        Bindings(&self.dirs.meta)
     }
 
     pub(super) async fn lookup_binding(
@@ -147,18 +81,34 @@ impl CodexHost {
     ) -> Result<HostLookup, PoolError> {
         let rpc = |error: RpcError| error.into_pool("lookup");
         let token = &binding.session_bind_token;
-        let Some(mut record) = self.read_record(token)?.filter(|record| !record.unbound) else {
+        let Some(record) = self
+            .bindings()
+            .read(token)?
+            .filter(|record| !record.unbound)
+        else {
             return Ok(HostLookup::Unknown);
+        };
+        let recorded = record.binding();
+        // An unbind may land while a request below waits for its answer.
+        let held = |external_session_id| {
+            let current = self.bindings().read(token)?;
+            Ok(
+                match current.is_some_and(|now| now.is_open_for(&recorded)) {
+                    true => HostLookup::Held(HostBinding {
+                        binding: recorded.clone(),
+                        external_session_id,
+                    }),
+                    false => HostLookup::Unknown,
+                },
+            )
         };
         let loaded = self.loaded_threads().await.map_err(rpc)?;
         if let Some(thread_id) = &record.thread_id {
-            return Ok(HostLookup::Held(HostBinding {
-                binding: record.binding(),
-                external_session_id: loaded.contains(thread_id).then(|| thread_id.clone()),
-            }));
+            return held(loaded.contains(thread_id).then(|| thread_id.clone()));
         }
         let confirmed: BTreeSet<String> = self
-            .records()?
+            .bindings()
+            .all()?
             .into_iter()
             .filter_map(|record| record.thread_id)
             .collect();
@@ -176,13 +126,11 @@ impl CodexHost {
             }
         }
         if let Some(thread_id) = &found {
-            record.thread_id = Some(thread_id.clone());
-            self.write_record(&record)?;
+            self.bindings().update(&recorded, |record| {
+                record.thread_id.get_or_insert_with(|| thread_id.clone());
+            })?;
         }
-        Ok(HostLookup::Held(HostBinding {
-            binding: record.binding(),
-            external_session_id: found,
-        }))
+        held(found)
     }
 
     async fn loaded_threads(&self) -> Result<BTreeSet<String>, RpcError> {
@@ -225,47 +173,15 @@ pub(super) async fn unbind_over_teardown_conn(
             if held.binding == *binding
                 && held.external_session_id.as_deref() == Some(external_session_id) =>
         {
-            match host.read_record(&binding.session_bind_token) {
-                Ok(Some(current))
-                    if current.binding() == *binding
-                        && !current.unbound
-                        && current
-                            .thread_id
-                            .as_deref()
-                            .is_none_or(|thread_id| thread_id == external_session_id) =>
-                {
-                    host.write_record(&BindingRecord {
-                        thread_id: Some(external_session_id.to_owned()),
-                        unbound: true,
-                        ..current
-                    })
-                    .map(|()| TerminateOutcome::Unbound)
-                }
-                Ok(_) => Err(unproven("the binding record changed during teardown")),
-                Err(error) => Err(error),
-            }
+            host.bindings()
+                .unbind(binding, Some(external_session_id))
+                .map(|()| TerminateOutcome::Unbound)
         }
         Ok(_) => Err(unproven("the host does not hold it")),
         Err(error) => Err(error),
     };
     host.conn.close("codex teardown-only connection");
     outcome
-}
-
-/// The record of one binding of the host at `meta`; a missing folder proves nothing about it.
-pub(super) fn read_record(
-    meta: &Path,
-    session_bind_token: &str,
-) -> Result<Option<BindingRecord>, PoolError> {
-    let Some(dir) = RecordDir::open(meta, &[BINDINGS_DIR])? else {
-        tracing::warn!(
-            code = "codex_binding_records_missing",
-            dir = %meta.display(),
-            "a codex host has no binding records; its bindings are unknown"
-        );
-        return Ok(None);
-    };
-    dir.binding(&binding_file(session_bind_token))
 }
 
 /// A folder of daemon-private records, held open so nothing in it is reached through a link.
@@ -276,7 +192,7 @@ pub(super) struct RecordDir {
 }
 
 impl RecordDir {
-    fn bindings(meta: &Path) -> Result<Self, PoolError> {
+    pub(super) fn bindings(meta: &Path) -> Result<Self, PoolError> {
         Self::open(meta, &[BINDINGS_DIR])?.ok_or_else(|| {
             PoolError::Unverified(format!(
                 "codex: binding records missing in {}",
@@ -285,7 +201,7 @@ impl RecordDir {
         })
     }
 
-    fn binding(&self, name: &str) -> Result<Option<BindingRecord>, PoolError> {
+    pub(super) fn binding(&self, name: &str) -> Result<Option<BindingRecord>, PoolError> {
         self.read(name)?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(|error| self.failed(name, &error)))
             .transpose()
@@ -318,12 +234,12 @@ impl RecordDir {
             .map_err(|error| self.failed(name, &error))
     }
 
-    fn names(&self) -> Result<Vec<std::ffi::OsString>, PoolError> {
+    pub(super) fn names(&self) -> Result<Vec<std::ffi::OsString>, PoolError> {
         akort_providers::private_dir::list_names_at(self.fd.as_fd())
             .map_err(|error| self.failed("records", &error))
     }
 
-    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), PoolError> {
+    pub(super) fn write(&self, name: &str, bytes: &[u8]) -> Result<(), PoolError> {
         akort_providers::private_dir::write_private_file_at(self.fd.as_fd(), name, bytes)
             .map_err(|error| self.failed(name, &error))
     }
@@ -345,11 +261,11 @@ impl RecordDir {
         Err(NO_RECORDS)
     }
 
-    fn names(&self) -> Result<Vec<std::ffi::OsString>, PoolError> {
+    pub(super) fn names(&self) -> Result<Vec<std::ffi::OsString>, PoolError> {
         Err(NO_RECORDS)
     }
 
-    fn write(&self, _name: &str, _bytes: &[u8]) -> Result<(), PoolError> {
+    pub(super) fn write(&self, _name: &str, _bytes: &[u8]) -> Result<(), PoolError> {
         Err(NO_RECORDS)
     }
 }

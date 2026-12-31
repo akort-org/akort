@@ -110,6 +110,7 @@ impl AntigravityProvider {
             self.launch.clone(),
         )
         .observed(wiring.observer.as_ref())
+        .with_permissions(wiring.permissions.clone())
     }
 }
 

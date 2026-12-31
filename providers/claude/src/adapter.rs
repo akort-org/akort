@@ -176,10 +176,22 @@ impl RuntimeAdapter for ClaudeCli {
         &'a self,
         target: &'a akort_providers::pool::ProbeTarget,
     ) -> Io<'a, akort_providers::pool::ProbeOutcome> {
-        Box::pin(akort_providers::probe::probe_fixed_base(
-            target,
-            CLAUDE_API_BASE,
-        ))
+        let base = match &target.endpoint {
+            Some(endpoint) => endpoint.url.as_str(),
+            None => CLAUDE_API_BASE,
+        };
+        Box::pin(akort_providers::probe::probe_base(base))
+    }
+
+    fn attachments_readable(&self, launch: &SessionLaunch) -> Result<(), String> {
+        self.attachments_visible_to(launch)
+    }
+
+    fn launched_account(
+        &self,
+        launch: &SessionLaunch,
+    ) -> Option<akort_providers::pool::AccountStamp> {
+        self.launched(launch)?.account
     }
 
     fn runtime_class(&self) -> RuntimeClass {
@@ -295,18 +307,8 @@ impl RuntimeAdapter for ClaudeCli {
                 {
                     return Err(ReattachRefused::Mismatch);
                 }
+                let earlier = EarlierInput::of(&welcome);
                 let external_session_id = welcome.label;
-                let mut delivered = BTreeMap::new();
-                for tag in welcome.stdin_tags {
-                    if !tag.starts_with(SHIM_INTERRUPT_TAG_PREFIX) {
-                        delivered.insert(
-                            tag.clone(),
-                            TurnAccepted {
-                                runtime_ack_id: runtime_ack_id(&external_session_id, &tag),
-                            },
-                        );
-                    }
-                }
                 let launch = SessionLaunch {
                     pid: Some(welcome.shim_pid),
                     start_identity: ProcfsHost::start_identity(welcome.shim_pid),
@@ -324,8 +326,8 @@ impl RuntimeAdapter for ClaudeCli {
                     None,
                     None,
                     ReaderGate::Parked,
-                    delivered,
-                    self.observer.clone(),
+                    earlier,
+                    self.wiring(),
                 );
                 if let Some(previous) = self
                     .sessions
@@ -355,10 +357,20 @@ impl RuntimeAdapter for ClaudeCli {
     ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
         Box::pin(async move {
             let owned = self.sessions.lock().remove(&launch.session_bind_token);
-            match owned {
-                Some(session) => self.stop(session, launch).await,
+            let outcome = match owned {
+                Some(session) => {
+                    session.permissions.retire();
+                    self.stop(session, launch).await
+                }
                 None => terminate_verified(self.host.as_ref(), launch),
+            };
+            if matches!(
+                outcome,
+                Ok(TerminateOutcome::NotRunning | TerminateOutcome::Unbound)
+            ) {
+                self.forget_launch(launch);
             }
+            outcome
         })
     }
 
@@ -392,7 +404,7 @@ impl RuntimeAdapter for ClaudeCli {
                             None => Err(std::io::ErrorKind::BrokenPipe.into()),
                         };
                         match written {
-                            Ok(()) => Ok(session.delivered(&attempt)),
+                            Ok(()) => Ok(session.delivered(&attempt.intent_key)),
                             Err(_) if taken == 0 => Err(session.unwritten(&attempt).await),
                             Err(error) => Err(session
                                 .unacknowledged(&attempt, &format!("stdin write: {error}"))
@@ -415,7 +427,7 @@ impl RuntimeAdapter for ClaudeCli {
                         }
                         let sent = shim.send_stdin(attempt.intent_key.clone(), line).await;
                         match sent {
-                            Ok(_duplicate) => Ok(session.delivered(&attempt)),
+                            Ok(_duplicate) => Ok(session.delivered(&attempt.intent_key)),
                             Err(unsent) if unsent.unwritten => {
                                 Err(session.unwritten(&attempt).await)
                             }
@@ -527,11 +539,18 @@ impl RuntimeAdapter for ClaudeCli {
                                 cancel_requested: false,
                                 evidence: Evidence::default(),
                                 reported_models: Vec::new(),
+                                tools: ToolCalls::resumed(),
                             });
                         }
                     }
-                    shim.arm();
-                    Ok(())
+                    let shim = shim.clone();
+                    // Detached so a dropped caller cannot leave the turn tracked and its reader parked.
+                    tokio::spawn(async move {
+                        recover(&session).await;
+                        shim.arm();
+                    })
+                    .await
+                    .map_err(|error| PoolError::Launch(format!("claude: recovery task: {error}")))
                 }
             }
         })

@@ -18,10 +18,10 @@ impl CodexLauncher {
                     .into(),
             ));
         }
-        let worktree = std::fs::canonicalize(&context.worktree).map_err(|error| {
+        let worktree = std::fs::canonicalize(&context.start.cwd).map_err(|error| {
             PoolError::LaunchRefused(format!(
                 "codex: worktree {}: {error}",
-                context.worktree.display()
+                context.start.cwd.display()
             ))
         })?;
         let account_key = context.account_key.as_str();
@@ -83,6 +83,7 @@ impl CodexLauncher {
             &extra_user_homes,
         )
         .map_err(|reason| PoolError::LaunchRefused(format!("codex: {reason}")))?;
+        Bindings(&dirs.meta).create_list()?;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -130,6 +131,12 @@ impl CodexLauncher {
             &sandbox,
             &self.config.binary,
         )?;
+        // Containment shows the socket folder itself only when it grants both of its sockets.
+        #[cfg(unix)]
+        let mut started = akort_providers::launch_record::LaunchRecord::capture(
+            &context.start,
+            self.config.egress_proxy && context.mcp_sock.is_some(),
+        )?;
         let launched = spawn_contained(
             &self.config.containment,
             &sandbox,
@@ -153,6 +160,10 @@ impl CodexLauncher {
                 "codex: app-server has no verifiable identity".into(),
             ));
         };
+        #[cfg(unix)]
+        if launched.mode == ContainmentMode::UncontainedOverride {
+            started.attachments_readable = true;
+        }
         let record = HostRecord {
             socket,
             pid,
@@ -162,6 +173,8 @@ impl CodexLauncher {
             agent_id: context.agent_id.clone(),
             contained: launched.mode == ContainmentMode::Contained,
             worktree,
+            #[cfg(unix)]
+            launch: started,
         };
         tracing::info!(agent_id = %context.agent_id, pid, mode = ?launched.mode, "codex app-server launched");
         let pinned = {
@@ -290,6 +303,10 @@ impl HostLauncher for CodexLauncher {
         })
     }
 
+    fn proven_gone<'a>(&'a self, uri: &'a str) -> Io<'a, Result<bool, PoolError>> {
+        Box::pin(async move { Ok(self.host_exited(&self.recorded_host(uri)?)) })
+    }
+
     fn is_alive(&self, handle: &CodexHost) -> bool {
         handle.conn.is_open()
     }
@@ -315,16 +332,7 @@ impl HostLauncher for CodexLauncher {
         handle: &'a CodexHost,
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<(), PoolError>> {
-        Box::pin(async move {
-            handle.write_record(&BindingRecord {
-                resume_attempt_id: binding.resume_attempt_id.clone(),
-                session_gen: binding.session_gen,
-                session_bind_token: binding.session_bind_token.clone(),
-                control_channel_uri: binding.control_channel_uri.clone(),
-                thread_id: None,
-                unbound: false,
-            })
-        })
+        Box::pin(async move { handle.bindings().reserve(binding) })
     }
 
     /// Only a live binding record is ever held; its thread counts once loaded in the live host, and an unconfirmed one is matched against unconfirmed loaded threads' `threadSource` tags.
@@ -343,7 +351,8 @@ impl HostLauncher for CodexLauncher {
     ) -> Io<'a, Result<Option<DurableBinding>, PoolError>> {
         Box::pin(async move {
             Ok(handle
-                .read_record(session_bind_token)?
+                .bindings()
+                .read(session_bind_token)?
                 .map(|record| DurableBinding {
                     binding: record.binding(),
                     unbound: record.unbound,
@@ -355,7 +364,7 @@ impl HostLauncher for CodexLauncher {
         &'a self,
         handle: &'a CodexHost,
     ) -> Io<'a, Result<Vec<SessionBinding>, PoolError>> {
-        Box::pin(async move { handle.open_bindings() })
+        Box::pin(async move { handle.bindings().open() })
     }
 
     fn remove_binding<'a>(
@@ -364,18 +373,6 @@ impl HostLauncher for CodexLauncher {
         binding: &'a SessionBinding,
         _proof: &'a UnbindProof,
     ) -> Io<'a, Result<(), PoolError>> {
-        Box::pin(async move {
-            let thread_id = handle
-                .read_record(&binding.session_bind_token)?
-                .and_then(|record| record.thread_id);
-            handle.write_record(&BindingRecord {
-                resume_attempt_id: binding.resume_attempt_id.clone(),
-                session_gen: binding.session_gen,
-                session_bind_token: binding.session_bind_token.clone(),
-                control_channel_uri: binding.control_channel_uri.clone(),
-                thread_id,
-                unbound: true,
-            })
-        })
+        Box::pin(async move { handle.bindings().unbind(binding, None) })
     }
 }

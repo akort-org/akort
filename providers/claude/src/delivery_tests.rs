@@ -97,6 +97,8 @@ async fn session_answering(answers: Vec<ShimFrame>) -> (TempDir, ClaudeCli) {
             acked_seq: 0,
             next_seq: 1,
             stdin_tags: Vec::new(),
+            stdin_queued: Vec::new(),
+            stdin_failed: Vec::new(),
             exited: None,
         };
         write_shim_frame(&mut stream, &welcome).await.unwrap();
@@ -119,8 +121,8 @@ async fn session_answering(answers: Vec<ShimFrame>) -> (TempDir, ClaudeCli) {
         None,
         None,
         ReaderGate::Parked,
-        BTreeMap::new(),
-        None,
+        EarlierInput::default(),
+        Wiring::default(),
     );
     cli.sessions.lock().insert(TOKEN.into(), session);
     (dir, cli)

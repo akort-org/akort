@@ -12,8 +12,8 @@ use akort_providers::Observed;
 use akort_providers::cli_login::CliLogin;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::{
-    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, Lifecycle, ModelCatalog,
-    Provider, ProviderSettings, ProviderUnavailable, RuntimeWiring,
+    AuthImport, BrowserLogin, EndpointProvider, IdentityExtractor, KeylessAccount, Lifecycle,
+    ModelCatalog, Provider, ProviderSettings, ProviderUnavailable, RuntimeWiring,
 };
 
 use crate::auth::LoginAccount;
@@ -41,6 +41,12 @@ pub static META: ProviderMeta = ProviderMeta {
     )],
     seals_agent_bearer: true,
     uncopyable_traces: &[],
+};
+
+/// OpenCode serves some models of its own to anybody, so this account's home stays signed out.
+pub(crate) const KEYLESS: KeylessAccount = KeylessAccount {
+    account_id: "opencode-free",
+    label: "OpenCode free models",
 };
 
 struct OpenCodeLogin(CliLogin);
@@ -112,6 +118,7 @@ impl OpenCodeProvider {
 
     fn adapter(&self, wiring: &RuntimeWiring) -> OpenCodeServe {
         OpenCodeServe::new(wiring.host.clone(), self.config.clone())
+            .with_permissions(wiring.permissions.clone())
             .observed(wiring.observer.as_ref())
     }
 }
@@ -129,8 +136,8 @@ impl Provider for OpenCodeProvider {
         Arc::new(self.adapter(wiring))
     }
 
-    fn keyless(&self) -> Option<akort_providers::provider::KeylessAccount> {
-        None
+    fn keyless(&self) -> Option<KeylessAccount> {
+        Some(KEYLESS)
     }
 
     fn auth_import(&self) -> Option<&dyn AuthImport> {

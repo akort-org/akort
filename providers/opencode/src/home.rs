@@ -1,35 +1,36 @@
 //! Per-agent isolated XDG runtime homes, credential seeding, and environment sanitization for OpenCode.
 
+#[cfg(unix)]
+#[path = "home/unix.rs"]
+mod platform;
+#[cfg(not(unix))]
+#[path = "home/unsupported.rs"]
+mod platform;
+#[cfg(unix)]
+mod reimport;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::{
-    fs::File,
-    io::Read,
-    os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::fs::OpenOptionsExt,
-    },
-};
 
-#[cfg(unix)]
-use akort_daemon_containment::containment::{
-    DirChainMode, agent_home_dir, ensure_agent_home_dir, open_private_dir_chain,
-};
 use akort_daemon_routing::routing::accounts::{
     resolve_and_verify_launch_home, verify_isolated_cli_home,
 };
 use akort_providers::pool::PoolError;
-#[cfg(unix)]
-use akort_providers::private_dir::{
-    LeafPerm, open_pinned_dir_with_leaf, open_pinned_private_dir, open_regular_file_at,
-    read_private_file_at, remove_file_at, write_private_file_at,
-};
-use rusqlite::{Connection, OpenFlags};
-use serde_json::{Map, Value, json};
 
-use crate::auth::{LOGIN_FILE, is_valid_provider_id};
-use crate::{create_private_dir, launch_error};
+use crate::create_private_dir;
+use crate::provider::KEYLESS;
+
+#[cfg(not(unix))]
+pub(crate) use platform::forget_imported_login;
+#[cfg(unix)]
+pub(crate) use platform::open_account_opencode_dir;
+use platform::{account_holds_login, create_strict_private_subpath, ensure_runtime_xdg};
+pub(crate) use platform::{
+    ensure_xdg_home_dirs, expected_agent_runtime_home, prepare_agent_runtime_home,
+    read_account_auth_bytes, seed_runtime_credentials,
+};
+#[cfg(unix)]
+pub(crate) use reimport::forget_imported_login;
 
 pub(crate) const XDG_HOME_DIRS: [(&str, &str); 4] = [
     ("XDG_CONFIG_HOME", ".xdg/config"),
@@ -37,11 +38,9 @@ pub(crate) const XDG_HOME_DIRS: [(&str, &str); 4] = [
     ("XDG_STATE_HOME", ".xdg/state"),
     ("XDG_CACHE_HOME", ".xdg/cache"),
 ];
+#[cfg(any(unix, test))]
 pub(crate) const AGENT_RUNTIME_SUBDIR: &str = "opencode-xdg";
 pub(crate) const OPENCODE_DATA_COMPONENTS: [&str; 3] = [".xdg", "data", "opencode"];
-pub(crate) const OPENCODE_DB_FILE: &str = "opencode.db";
-pub(crate) const MAX_AUTH_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_OPENCODE_DB_BYTES: u64 = 64 * 1024 * 1024;
 const STRIPPED_CONFIG_ENV_VARS: [&str; 2] = ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"];
 const ISOLATED_HOME_ENV_VARS: [&str; 6] = [
     "HOME",
@@ -60,99 +59,9 @@ fn launch_err(msg: impl std::fmt::Display) -> PoolError {
     PoolError::Launch(format!("opencode: {msg}"))
 }
 
-#[cfg(not(unix))]
-fn unix_required() -> PoolError {
-    refuse("isolated runtime homes require Unix private directory enforcement")
-}
-
+#[cfg(any(unix, test))]
 pub(crate) fn account_dir_hash(account_key: &str) -> String {
     crate::digest_hex(&[account_key])[..16].to_owned()
-}
-
-fn create_strict_private_subpath(base: &Path, parts: &[&str]) -> Result<PathBuf, PoolError> {
-    #[cfg(unix)]
-    {
-        let os_parts: Vec<&std::ffi::OsStr> = parts.iter().map(std::ffi::OsStr::new).collect();
-        open_private_dir_chain(base, &os_parts, DirChainMode::CreateStrictPrivate)
-            .map_err(launch_error)?;
-    }
-    let path = parts.iter().fold(base.to_path_buf(), |acc, p| acc.join(p));
-    #[cfg(not(unix))]
-    create_private_dir(&path)?;
-    Ok(path)
-}
-
-#[cfg(unix)]
-pub(crate) fn open_account_opencode_dir(account_home: &Path) -> Result<Option<OwnedFd>, PoolError> {
-    open_pinned_dir_with_leaf(
-        account_home,
-        &OPENCODE_DATA_COMPONENTS,
-        false,
-        LeafPerm::ClosedToOthers,
-    )
-}
-
-#[cfg(unix)]
-struct TempDirGuard(PathBuf);
-#[cfg(unix)]
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Copies a pinned `opencode.db` (and optional `-wal`) into a private temp dir so SQLite never traverses untrusted paths.
-#[cfg(unix)]
-pub(crate) fn read_db_credentials_at(
-    dir_fd: BorrowedFd<'_>,
-) -> Result<Option<Map<String, Value>>, PoolError> {
-    let Some(db_file) = open_regular_file_at(dir_fd, OPENCODE_DB_FILE, MAX_OPENCODE_DB_BYTES)?
-    else {
-        return Ok(None);
-    };
-    let wal_file = open_regular_file_at(dir_fd, "opencode.db-wal", MAX_OPENCODE_DB_BYTES)?;
-    let scratch =
-        TempDirGuard(std::env::temp_dir().join(format!("akort-oc-db-{}", uuid::Uuid::now_v7())));
-    create_private_dir(&scratch.0)?;
-    let copy_bounded = |src: File, dst: &Path| -> Result<(), PoolError> {
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dst)
-            .map_err(|e| launch_err(format!("staging db snapshot: {e}")))?;
-        let n = std::io::copy(&mut src.take(MAX_OPENCODE_DB_BYTES + 1), &mut out)
-            .map_err(|e| launch_err(format!("copying db snapshot: {e}")))?;
-        (n <= MAX_OPENCODE_DB_BYTES)
-            .then_some(())
-            .ok_or_else(|| refuse("opencode.db exceeds size limit"))
-    };
-    let temp_db = scratch.0.join(OPENCODE_DB_FILE);
-    copy_bounded(db_file, &temp_db)?;
-    if let Some(wal) = wal_file {
-        copy_bounded(wal, &scratch.0.join("opencode.db-wal"))?;
-    }
-    Ok(read_credentials_from_opencode_db(&temp_db))
-}
-
-pub(crate) fn ensure_xdg_home_dirs(home: &Path) -> std::io::Result<()> {
-    let chains: [&[&str]; 4] = [
-        &[".xdg", "config"],
-        &OPENCODE_DATA_COMPONENTS,
-        &[".xdg", "state"],
-        &[".xdg", "cache"],
-    ];
-    #[cfg(unix)]
-    for parts in chains {
-        let os_parts: Vec<&std::ffi::OsStr> = parts.iter().map(std::ffi::OsStr::new).collect();
-        open_private_dir_chain(home, &os_parts, DirChainMode::CreateStrictPrivate)
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-    }
-    #[cfg(not(unix))]
-    for parts in chains {
-        std::fs::create_dir_all(parts.iter().fold(home.to_path_buf(), |acc, p| acc.join(p)))?;
-    }
-    Ok(())
 }
 
 pub(crate) fn apply_isolated_env(env: &mut BTreeMap<String, String>, runtime_home: &Path) {
@@ -200,31 +109,6 @@ pub(crate) fn resolve_account_home(
     .map_err(refuse)
 }
 
-pub(crate) fn expected_agent_runtime_home(
-    daemon_state_dir: &Path,
-    agent_id: &str,
-    account_key: &str,
-) -> Result<PathBuf, PoolError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (daemon_state_dir, agent_id, account_key);
-        Err(unix_required())
-    }
-    #[cfg(unix)]
-    {
-        let state = std::fs::canonicalize(daemon_state_dir).map_err(|e| {
-            refuse(format!(
-                "daemon state dir {}: {e}",
-                daemon_state_dir.display()
-            ))
-        })?;
-        Ok(agent_home_dir(&state, agent_id)
-            .map_err(launch_error)?
-            .join(AGENT_RUNTIME_SUBDIR)
-            .join(account_dir_hash(account_key)))
-    }
-}
-
 fn verify_runtime_home_bounds(
     runtime_home: &Path,
     allowed_root: &Path,
@@ -243,56 +127,6 @@ fn verify_runtime_home_bounds(
         )));
     }
     Ok(())
-}
-
-fn ensure_runtime_xdg(runtime_home: &Path) -> Result<(), PoolError> {
-    #[cfg(not(unix))]
-    {
-        let _ = runtime_home;
-        Err(unix_required())
-    }
-    #[cfg(unix)]
-    {
-        for parts in [
-            &[".xdg", "config"][..],
-            &OPENCODE_DATA_COMPONENTS[..],
-            &[".xdg", "state"][..],
-            &[".xdg", "cache"][..],
-        ] {
-            open_pinned_private_dir(runtime_home, parts, true)?;
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn prepare_agent_runtime_home(
-    daemon_state_dir: &Path,
-    agent_id: &str,
-    account_key: &str,
-    extra_user_homes: &[&Path],
-) -> Result<PathBuf, PoolError> {
-    #[cfg(not(unix))]
-    {
-        let _ = (daemon_state_dir, agent_id, account_key, extra_user_homes);
-        Err(unix_required())
-    }
-    #[cfg(unix)]
-    {
-        if std::fs::symlink_metadata(daemon_state_dir).is_err() {
-            create_private_dir(daemon_state_dir)?;
-        }
-        let agent_home = ensure_agent_home_dir(daemon_state_dir, agent_id).map_err(launch_error)?;
-        let acct_hash = account_dir_hash(account_key);
-        let runtime_home =
-            create_strict_private_subpath(&agent_home, &[AGENT_RUNTIME_SUBDIR, &acct_hash])?;
-        verify_runtime_home_bounds(
-            &runtime_home,
-            agent_home.parent().unwrap_or(daemon_state_dir),
-            extra_user_homes,
-        )?;
-        ensure_runtime_xdg(&runtime_home)?;
-        Ok(runtime_home)
-    }
 }
 
 pub(crate) fn prepare_shared_runtime_home(
@@ -321,139 +155,20 @@ pub(crate) fn prepare_shared_runtime_home(
     Ok((runtime_home, external_cleanup))
 }
 
-pub(crate) fn seed_runtime_credentials(
+/// Every launch of the account without a login asks this first: with a login in its home it would spend that login unasked.
+pub(crate) fn refuse_keyless_with_login(
+    account_key: &str,
     account_home: Option<&Path>,
-    runtime_home: &Path,
 ) -> Result<(), PoolError> {
-    ensure_runtime_xdg(runtime_home)?;
-    #[cfg(not(unix))]
-    {
-        let _ = account_home;
-        Err(unix_required())
-    }
-    #[cfg(unix)]
-    {
-        let target_fd = open_pinned_private_dir(runtime_home, &OPENCODE_DATA_COMPONENTS, true)?
-            .ok_or_else(|| refuse("runtime data directory missing"))?;
-        match account_home
-            .map(read_account_auth_bytes)
-            .transpose()?
-            .flatten()
-        {
-            Some(bytes) => write_private_file_at(target_fd.as_fd(), LOGIN_FILE, &bytes),
-            None => remove_file_at(target_fd.as_fd(), LOGIN_FILE),
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn read_account_auth_at(dir_fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, PoolError> {
-    if let Some(bytes) = read_private_file_at(dir_fd, LOGIN_FILE, MAX_AUTH_FILE_BYTES)? {
-        return Ok(Some(bytes));
-    }
-    Ok(read_db_credentials_at(dir_fd)?.and_then(|m| serde_json::to_vec(&Value::Object(m)).ok()))
-}
-
-pub(crate) fn read_account_auth_bytes(account_home: &Path) -> Result<Option<Vec<u8>>, PoolError> {
-    #[cfg(not(unix))]
-    {
-        let _ = account_home;
-        Err(unix_required())
-    }
-    #[cfg(unix)]
-    {
-        let Some(dir_fd) = open_account_opencode_dir(account_home)? else {
-            return Ok(None);
-        };
-        read_account_auth_at(dir_fd.as_fd())
-    }
-}
-
-fn read_credentials_from_opencode_db(db_path: &Path) -> Option<Map<String, Value>> {
-    let warn = |msg: &str| tracing::warn!(code = "opencode_db_seed_unreadable", "{msg}");
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .inspect_err(|_| warn("could not open opencode.db read-only for credential seeding"))
-    .ok()?;
-    let mut stmt = conn
-        .prepare("SELECT integration_id, value FROM credential WHERE active = 1 ORDER BY integration_id, id")
-        .inspect_err(|_| warn("could not query credential table in opencode.db for seeding")).ok()?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        .inspect_err(|_| warn("could not iterate credentials from opencode.db for seeding"))
-        .ok()?;
-    let mut out = Map::new();
-    for row in rows {
-        let Ok((id, raw)) = row else {
-            tracing::warn!(
-                code = "opencode_db_seed_row_skipped",
-                "skipped unreadable opencode.db row"
-            );
-            continue;
-        };
-        if !is_valid_provider_id(&id) {
-            continue;
-        }
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            tracing::warn!(
-                code = "opencode_db_seed_row_skipped",
-                "skipped non-JSON opencode.db row"
-            );
-            continue;
-        };
-        if let Some(converted) = convert_db_credential(&parsed) {
-            out.insert(id, converted);
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn convert_db_credential(parsed: &Value) -> Option<Value> {
-    let obj = parsed.as_object()?;
-    match obj.get("type").and_then(Value::as_str)? {
-        "key" | "api" => obj
-            .get("key")
-            .and_then(Value::as_str)
-            .filter(|k| !k.trim().is_empty())
-            .map(|k| json!({ "type": "api", "key": k })),
-        "oauth" => {
-            let (access, refresh) = (
-                obj.get("access").and_then(Value::as_str)?,
-                obj.get("refresh").and_then(Value::as_str)?,
-            );
-            let expires = obj
-                .get("expires")
-                .filter(|v| v.as_f64().is_some_and(f64::is_finite))?;
-            if access.trim().is_empty() || refresh.trim().is_empty() {
-                return None;
-            }
-            let mut entry = Map::from_iter([
-                ("type".into(), json!("oauth")),
-                ("access".into(), json!(access)),
-                ("refresh".into(), json!(refresh)),
-                ("expires".into(), expires.clone()),
-            ]);
-            for opt in ["accountId", "enterpriseUrl"] {
-                if let Some(v) = obj
-                    .get(opt)
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.trim().is_empty())
-                {
-                    entry.insert(opt.into(), json!(v));
-                }
-            }
-            Some(Value::Object(entry))
-        }
-        "wellknown" => {
-            let (k, t) = (
-                obj.get("key").and_then(Value::as_str)?,
-                obj.get("token").and_then(Value::as_str)?,
-            );
-            (!k.trim().is_empty() && !t.trim().is_empty())
-                .then(|| json!({ "type": "wellknown", "key": k, "token": t }))
-        }
-        _ => None,
+    let Some(home) = account_home.filter(|_| account_key == KEYLESS.account_id) else {
+        return Ok(());
+    };
+    match account_holds_login(home)? {
+        false => Ok(()),
+        true => Err(refuse(format!(
+            "{} must have no login, but somebody signed in to its home {}; add that login as an account of its own",
+            KEYLESS.label,
+            home.display()
+        ))),
     }
 }

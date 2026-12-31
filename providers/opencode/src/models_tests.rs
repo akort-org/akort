@@ -239,6 +239,24 @@ fn rows_without_a_usable_id_degrade() {
     assert!(parse(&json!({ "data": [{}] })).is_err());
 }
 
+#[test]
+fn a_models_variants_are_its_efforts() {
+    let mut rows = [
+        row("p", "many", "Many", true),
+        row("p", "none", "None", true),
+        row("p", "odd", "Odd", true),
+    ];
+    let variant = |id: &str| json!({ "id": id, "settings": { "reasoningEffort": id } });
+    rows[0]["variants"] = json!([variant("low"), variant("high"), variant("low")]);
+    rows[1]["variants"] = json!([]);
+    rows[2]["variants"] = json!([{ "settings": {} }, variant("max")]);
+    let served = parse(&json!({ "data": rows }))
+        .expect("a list")
+        .expect("models");
+    let efforts: Vec<_> = served.models.iter().map(|model| &model.efforts).collect();
+    assert_eq!(efforts, [&vec!["low", "high"], &vec![], &vec!["max"]]);
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
 

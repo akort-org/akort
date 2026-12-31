@@ -1,5 +1,141 @@
 use super::*;
 
+/// The tool calls one attempt reported, so that each gets at most one result.
+#[derive(Debug, Default)]
+pub(super) struct ToolCalls {
+    open: BTreeSet<String>,
+    ended: BTreeSet<String>,
+    /// An earlier daemon process may have reported calls of this attempt that are unknown here.
+    resumed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResultOwner {
+    Call,
+    /// Only the durable transcript can tell whether this call was reported.
+    MaybeBeforeRestart,
+    Repeated,
+    Unknown,
+}
+
+impl ToolCalls {
+    pub(super) fn resumed() -> Self {
+        Self {
+            resumed: true,
+            ..Self::default()
+        }
+    }
+
+    fn called(&mut self, id: &str) {
+        if !id.is_empty() && !self.ended.contains(id) {
+            self.open.insert(id.to_owned());
+        }
+    }
+
+    fn end(&mut self, id: &str) -> ResultOwner {
+        if self.ended.contains(id) {
+            return ResultOwner::Repeated;
+        }
+        let owner = match (self.open.remove(id), self.resumed && !id.is_empty()) {
+            (true, _) => ResultOwner::Call,
+            (false, true) => ResultOwner::MaybeBeforeRestart,
+            (false, false) => return ResultOwner::Unknown,
+        };
+        self.ended.insert(id.to_owned());
+        owner
+    }
+}
+
+fn with_tools<T>(
+    session: &Session,
+    attempt: &TurnAttempt,
+    act: impl FnOnce(&mut ToolCalls) -> T,
+) -> Option<T> {
+    let mut book = session.book.lock();
+    book.queue
+        .iter_mut()
+        .find(|queued| queued.attempt == *attempt)
+        .map(|queued| act(&mut queued.tools))
+}
+
+/// Records a call of `attempt` before it is reported, so that its result finds it.
+pub(super) fn note_tool_call(session: &Session, attempt: &TurnAttempt, id: &str) {
+    with_tools(session, attempt, |tools| tools.called(id));
+}
+
+/// Reports each `tool_result` block of a `user` message, subagent messages included, as their calls are.
+pub(super) async fn report_tool_results(
+    session: &Session,
+    event: &Value,
+    running: Option<&TurnAttempt>,
+    observer: Option<&dyn TurnObserver>,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let blocks = event
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for block in blocks {
+        if str_at(block, "type") != Some("tool_result") {
+            continue;
+        }
+        let id = str_at(block, "tool_use_id").unwrap_or_default();
+        let owned = running.and_then(|attempt| {
+            with_tools(session, attempt, |tools| tools.end(id)).map(|owner| (attempt, owner))
+        });
+        let Some((attempt, owner)) = owned else {
+            tracing::warn!(code = "claude_tool_result_without_turn", session = %session.external_session_id, call_id = id, "claude tool result with no running turn; not reported");
+            continue;
+        };
+        match owner {
+            ResultOwner::Call => {}
+            ResultOwner::MaybeBeforeRestart => {
+                tracing::warn!(code = "claude_tool_result_call_from_before_restart", session = %session.external_session_id, call_id = id, "claude tool result of a resumed turn whose call this process did not see; the transcript decides");
+            }
+            ResultOwner::Repeated => {
+                tracing::warn!(code = "claude_tool_result_repeated", session = %session.external_session_id, call_id = id, "second claude tool result for one call; not reported");
+                continue;
+            }
+            ResultOwner::Unknown => {
+                tracing::warn!(code = "claude_tool_result_without_call", session = %session.external_session_id, call_id = id, "claude tool result for a call this turn never reported; not reported");
+                continue;
+            }
+        }
+        let (output, left_out) = result_text(block.get("content"));
+        if left_out > 0 {
+            tracing::warn!(code = "claude_tool_result_not_text", session = %session.external_session_id, call_id = id, left_out, "claude tool result holds content that is not text; only its text is reported");
+        }
+        let result = ToolResultEvent {
+            id: id.to_owned(),
+            succeeded: block.get("is_error").and_then(Value::as_bool) != Some(true),
+            output,
+        };
+        observer
+            .on_tool_result(&session.agent_id, attempt, result)
+            .await;
+    }
+}
+
+/// The text of a `tool_result`'s `content`, and how many parts of it were not text.
+fn result_text(content: Option<&Value>) -> (String, usize) {
+    match content {
+        None | Some(Value::Null) => (String::new(), 0),
+        Some(Value::String(text)) => (text.clone(), 0),
+        Some(Value::Array(parts)) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter(|part| str_at(part, "type") == Some("text"))
+                .filter_map(|part| str_at(part, "text"))
+                .collect();
+            (texts.join("\n"), parts.len() - texts.len())
+        }
+        Some(_) => (String::new(), 1),
+    }
+}
+
 /// The real quota window a `rate_limit_event` reports, whatever its status; nothing when it carries no utilization, remaining/limit or rejection.
 pub(super) fn parse_rate_limit_telemetry(
     event: &Value,
@@ -301,10 +437,26 @@ fn code_status(code: &str) -> Option<u16> {
         "rate_limit" => Some(429),
         "authentication_failed" => Some(401),
         "billing_error" => Some(402),
+        "oauth_org_not_allowed" | "account_on_hold" => Some(403),
+        "model_not_found" => Some(404),
         "invalid_request" => Some(400),
         "server_error" => Some(500),
         _ => None,
     }
+}
+
+/// Whether claude named a refusal of the login itself; a 403 alone may only refuse this request.
+fn login_rejected(status: Option<u16>, code: Option<&str>) -> bool {
+    status == Some(401)
+        || matches!(
+            code,
+            Some(
+                "authentication_failed"
+                    | "oauth_org_not_allowed"
+                    | "account_on_hold"
+                    | "billing_error"
+            )
+        )
 }
 
 /// The provider evidence behind a failed `result`, structured fields first and message text last; `None` for failures claude itself reports (turn limits, tool errors).
@@ -324,7 +476,8 @@ fn provider_signal(event: &Value, evidence: &Evidence) -> Option<ProviderSignal>
     let mut signal = ProviderSignal {
         http_status: status,
         retry_after_ms: evidence.retry_delay_ms,
-        credential_rejected: matches!(status, Some(401 | 403)) || code == Some("billing_error"),
+        credential_rejected: login_rejected(status, code),
+        unknown_model: code == Some("model_not_found"),
         invalid_route: code == Some("invalid_request"),
         ..ProviderSignal::default()
     };

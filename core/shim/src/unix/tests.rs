@@ -62,7 +62,7 @@ async fn line_reader_splits_over_1mib_lines_with_more_flag() {
 }
 
 #[test]
-fn ring_state_backpressure_admits_one_frame_when_empty_and_caps_stdin_tags() {
+fn ring_state_backpressure_admits_one_frame_when_empty() {
     let mut state = RingState::new(4);
     assert!(state.can_read_child_output());
     let f1 = state.push_out(StreamKind::Stdout, false, b"0123456789".to_vec());
@@ -71,13 +71,6 @@ fn ring_state_backpressure_admits_one_frame_when_empty_and_caps_stdin_tags() {
     assert!(!state.ack(1));
     assert!(state.can_read_child_output());
     assert_eq!(state.ring_bytes_used, 0);
-
-    for i in 0..300 {
-        state.record_stdin_tag(format!("tag-{i}"));
-    }
-    assert_eq!(state.stdin_tags.len(), MAX_STDIN_TAGS);
-    assert!(!state.has_stdin_tag("tag-0"));
-    assert!(state.has_stdin_tag("tag-299"));
 }
 
 #[cfg(target_os = "linux")]

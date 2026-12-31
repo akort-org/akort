@@ -155,8 +155,13 @@ impl Drop for LaunchTicket {
                 continue;
             };
             // One failed release must not keep the other hosts reserved.
-            if std::panic::catch_unwind(AssertUnwindSafe(release)).is_err() {
-                tracing::error!(%uri, "releasing a launch reservation panicked; its host may stay reserved");
+            let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(release)) else {
+                continue;
+            };
+            tracing::error!(code = "launch_release_panicked", %uri, "releasing a launch reservation panicked; its host may stay reserved");
+            // A payload may panic in its own destructor, and so may that panic's payload: the second is leaked.
+            if let Err(second) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(second);
             }
         }
     }
@@ -337,6 +342,22 @@ mod tests {
         let releases = Arc::new(AtomicU32::new(0));
         let ticket = LaunchTicket::default();
         assert!(ticket.reserve("uds:///a", || panic!("release failed")));
+        assert!(ticket.reserve("uds:///b", counted(&releases)));
+        drop(ticket);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panic_payload_that_panics_when_dropped_does_not_skip_the_others() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                std::panic::panic_any(Bomb);
+            }
+        }
+        let releases = Arc::new(AtomicU32::new(0));
+        let ticket = LaunchTicket::default();
+        assert!(ticket.reserve("uds:///a", || std::panic::panic_any(Bomb)));
         assert!(ticket.reserve("uds:///b", counted(&releases)));
         drop(ticket);
         assert_eq!(releases.load(Ordering::SeqCst), 1);

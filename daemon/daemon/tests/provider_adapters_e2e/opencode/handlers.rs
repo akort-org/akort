@@ -1,0 +1,492 @@
+use super::*;
+
+fn authorized(host: &MockHost, headers: &HeaderMap) -> Result<(), Response> {
+    if !host.alive.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        Some(value) if value == host.authorization => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "_tag": "UnauthorizedError" })),
+        )
+            .into_response()),
+    }
+}
+
+fn refusal(host: &MockHost) -> Option<Response> {
+    match host.refuse_with.load(Ordering::SeqCst) {
+        0 => None,
+        code => Some(
+            (
+                StatusCode::from_u16(code).unwrap(),
+                axum::Json(json!({ "_tag": "Refused" })),
+            )
+                .into_response(),
+        ),
+    }
+}
+
+fn ok(value: Value) -> Response {
+    axum::Json(value).into_response()
+}
+
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(json!({ "_tag": "NotFound" })),
+    )
+        .into_response()
+}
+
+pub(super) async fn info(State(host): State<Host>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    ok(json!({ "version": "2.4.3", "pid": host.pid }))
+}
+
+pub(super) async fn create_session(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let id = body["id"].as_str().unwrap().to_owned();
+    let mut state = host.state.lock();
+    let session = state
+        .sessions
+        .entry(id.clone())
+        .or_insert_with(|| {
+            json!({
+                "id": id,
+                "title": body["title"],
+                "metadata": body["metadata"],
+                "location": body["location"],
+            })
+        })
+        .clone();
+    ok(json!({ "data": session }))
+}
+
+pub(super) async fn list_sessions(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    if let Some(reply) = host.list_reply.lock().clone() {
+        return ok(reply);
+    }
+    let search = query.get("search").map(|s| s.to_lowercase());
+    let data: Vec<Value> = host
+        .state
+        .lock()
+        .sessions
+        .values()
+        .filter(|session| {
+            search.as_deref().is_none_or(|search| {
+                session["title"]
+                    .as_str()
+                    .is_some_and(|title| title.to_lowercase().contains(search))
+            })
+        })
+        .cloned()
+        .collect();
+    ok(json!({ "data": data, "cursor": { "previous": null, "next": null } }))
+}
+
+pub(super) async fn get_session(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    match host.state.lock().sessions.get(&id) {
+        Some(session) => ok(json!({ "data": session })),
+        None => not_found(),
+    }
+}
+
+pub(super) async fn patch_session(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let mut state = host.state.lock();
+    let Some(session) = state.sessions.get_mut(&id) else {
+        return not_found();
+    };
+    for field in ["title", "metadata"] {
+        if !body[field].is_null() {
+            session[field] = body[field].clone();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn prompt(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    if let Some(refused) = refusal(&host) {
+        return refused;
+    }
+    let message_id = body["id"].as_str().unwrap().to_owned();
+    let text = body["text"].as_str().unwrap_or_default().to_owned();
+    let item = json!({ "data": { "id": message_id, "sessionID": id, "type": "user", "payload": { "text": text } } });
+    {
+        let mut state = host.state.lock();
+        if !state.sessions.contains_key(&id) {
+            return not_found();
+        }
+        let held = |list: Option<&Vec<(String, String)>>| {
+            list.is_some_and(|list| list.iter().any(|(m, _)| *m == message_id))
+        };
+        if held(state.inbox.get(&id)) || held(state.messages.get(&id)) {
+            return ok(item);
+        }
+        state
+            .prompts
+            .push((id.clone(), message_id.clone(), text.clone()));
+        state
+            .inbox
+            .entry(id.clone())
+            .or_default()
+            .push((message_id.clone(), text.clone()));
+    }
+    host.emit(
+        "session.inbox.enqueued",
+        json!({ "sessionID": id, "inboxID": message_id }),
+    );
+    if host.auto_deliver.load(Ordering::SeqCst) {
+        host.emit("session.execution.started", json!({ "sessionID": id }));
+        {
+            let mut state = host.state.lock();
+            state.deliver(&id, &message_id);
+            state.running.insert(id.clone());
+        }
+        host.emit(
+            "session.inbox.delivered",
+            json!({ "sessionID": id, "inboxID": message_id }),
+        );
+    }
+    if let Some(call) = text.strip_prefix("CALL_MCP:") {
+        tokio::spawn(run_mcp_turn(host.clone(), id.clone(), call.to_owned()));
+    }
+    host.changed.notify_waiters();
+    ok(item)
+}
+
+/// Runs the session directory's registered `akort` server the way opencode would, then ends the execution.
+async fn run_mcp_turn(host: Host, session: String, call: String) {
+    let config = {
+        let state = host.state.lock();
+        let directory = state.sessions[&session]["location"]["directory"].clone();
+        state
+            .mcp
+            .iter()
+            .rev()
+            .find(|(name, location, _)| name == "akort" && directory == location.as_str())
+            .map(|(_, _, config)| config.clone())
+    };
+    let (tool, arguments) = call.split_once(':').expect("CALL_MCP:<tool>:<json>");
+    let result = match config {
+        Some(config) => mcp_exchange(&config, tool, serde_json::from_str(arguments).unwrap()).await,
+        None => json!({ "error": "no akort server registered for the session's directory" }),
+    };
+    host.state.lock().mcp_results.push(result);
+    host.finish(&session, "succeeded", None);
+}
+
+/// `initialize`, `tools/list` and one `tools/call` against a local MCP server config, as an MCP client.
+async fn mcp_exchange(config: &Value, tool: &str, arguments: Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let command: Vec<String> = serde_json::from_value(config["command"].clone()).unwrap();
+    let environment: BTreeMap<String, String> =
+        serde_json::from_value(config["environment"].clone()).unwrap_or_default();
+    let mut child = tokio::process::Command::new(&command[0])
+        .args(&command[1..])
+        .envs(&environment)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the registered MCP server");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let exchange = async {
+        let mut results = Vec::new();
+        let requests = [
+            (
+                Some(1),
+                "initialize",
+                json!({ "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "mock-opencode", "version": "0" } }),
+            ),
+            (None, "notifications/initialized", json!({})),
+            (Some(2), "tools/list", json!({})),
+            (
+                Some(3),
+                "tools/call",
+                json!({ "name": tool, "arguments": arguments }),
+            ),
+        ];
+        for (id, method, params) in requests {
+            let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+            if let Some(id) = id {
+                message["id"] = json!(id);
+            }
+            stdin.write_all(format!("{message}\n").as_bytes()).await?;
+            stdin.flush().await?;
+            let Some(id) = id else { continue };
+            loop {
+                let line = lines
+                    .next_line()
+                    .await?
+                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+                let reply: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                if reply["id"] == id {
+                    results.push(reply);
+                    break;
+                }
+            }
+        }
+        std::io::Result::Ok(results)
+    };
+    match tokio::time::timeout(WAIT * 2, exchange).await {
+        Ok(Ok(results)) => {
+            let tools: Vec<Value> = results[1]["result"]["tools"]
+                .as_array()
+                .map(|tools| tools.iter().map(|tool| tool["name"].clone()).collect())
+                .unwrap_or_default();
+            json!({ "init": results[0], "tools": tools, "call": results[2] })
+        }
+        Ok(Err(error)) => json!({ "error": error.to_string() }),
+        Err(_) => json!({ "error": "MCP exchange timed out" }),
+    }
+}
+
+pub(super) async fn put_mcp(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(server): UrlPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let location = query.get("location").cloned().unwrap_or_default();
+    host.state
+        .lock()
+        .mcp
+        .push((server, location, body["config"].clone()));
+    host.changed.notify_waiters();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn interrupt(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    if let Some(refused) = refusal(&host) {
+        return refused;
+    }
+    let interrupted = {
+        let mut state = host.state.lock();
+        state.interrupts.push(id.clone());
+        state.running.contains(&id)
+    };
+    if interrupted {
+        host.finish(&id, "interrupted", None);
+    }
+    host.changed.notify_waiters();
+    ok(json!({ "interrupted": interrupted }))
+}
+
+pub(super) async fn active(State(host): State<Host>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    pass_gate(&host, "active", None).await;
+    let running: serde_json::Map<String, Value> = host
+        .state
+        .lock()
+        .running
+        .iter()
+        .map(|id| (id.clone(), json!({})))
+        .collect();
+    ok(json!({ "data": running }))
+}
+
+pub(super) async fn get_inbox(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let state = host.state.lock();
+    if state.malformed_inbox {
+        return ok(json!({ "data": null }));
+    }
+    let data: Vec<Value> = state
+        .inbox
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .map(|(message_id, _)| json!({ "id": message_id, "sessionID": id }))
+        .collect();
+    ok(json!({ "data": data }))
+}
+
+pub(super) async fn drop_inbox_item(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath((id, message_id)): UrlPath<(String, String)>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let mut state = host.state.lock();
+    if state.deliver_on_inbox_drop {
+        state.deliver_on_inbox_drop = false;
+        state.deliver(&id, &message_id);
+        state.running.insert(id);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let inbox = state.inbox.entry(id).or_default();
+    let before = inbox.len();
+    inbox.retain(|(m, _)| *m != message_id);
+    if inbox.len() == before {
+        return not_found();
+    }
+    drop(state);
+    host.changed.notify_waiters();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn get_message(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath((id, message_id)): UrlPath<(String, String)>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    pass_gate(&host, "history", Some(&id)).await;
+    let mut state = host.state.lock();
+    let held = state
+        .messages
+        .get(&id)
+        .and_then(|list| list.iter().find(|(m, _)| *m == message_id))
+        .cloned();
+    match held {
+        Some((m, text)) => {
+            let created = state.created.get(&m).copied();
+            ok(
+                json!({ "data": { "id": m, "type": "user", "text": text, "time": { "created": created } } }),
+            )
+        }
+        None => {
+            let queued = state
+                .inbox
+                .get(&id)
+                .is_some_and(|list| list.iter().any(|(m, _)| *m == message_id));
+            if state.deliver_after_history_miss && queued {
+                state.deliver_after_history_miss = false;
+                state.deliver(&id, &message_id);
+            }
+            not_found()
+        }
+    }
+}
+
+pub(super) async fn list_messages(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    assert_eq!(query.get("type").map(String::as_str), Some("idle"));
+    let state = host.state.lock();
+    let idles = state.idles.get(&id).cloned().unwrap_or_default();
+    let size = state.page_size.max(1);
+    let start: usize = query
+        .get("cursor")
+        .map(|cursor| cursor.parse().expect("a cursor this mock issued"))
+        .unwrap_or(0);
+    let end = (start + size).min(idles.len());
+    let data: Vec<Value> = idles[start..end]
+        .iter()
+        .map(|(created, outcome, error)| {
+            let mut marker = json!({ "id": format!("idl_{created}"), "type": "idle", "outcome": outcome, "time": { "created": created } });
+            if !error.is_null() {
+                marker["error"] = error.clone();
+            }
+            marker
+        })
+        .collect();
+    let next = (end < idles.len()).then(|| end.to_string());
+    ok(json!({ "data": data, "cursor": { "previous": null, "next": next } }))
+}
+
+pub(super) async fn events(State(host): State<Host>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let mut dead = host.dead.subscribe();
+    let mut cut = host.cut.subscribe();
+    let mut events = host.events.subscribe();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+    let _ = tx
+        .send(Ok(Bytes::from(
+            "data: {\"type\":\"server.connected\",\"data\":{}}\n\n: heartbeat\n\n",
+        )))
+        .await;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = async { dead.wait_for(|dead| *dead).await.is_ok() } => return,
+                _ = async { cut.wait_for(|cut| *cut).await.is_ok() } => return,
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if tx.send(Ok(Bytes::from(format!("data: {event}\n\n")))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            }
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
+}

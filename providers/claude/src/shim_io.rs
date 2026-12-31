@@ -89,11 +89,22 @@ pub(super) fn build_shim_session(
     child: Option<Child>,
     mode: Option<ContainmentMode>,
     initial_gate: ReaderGate,
-    delivered: BTreeMap<String, TurnAccepted>,
-    observer: Option<Arc<dyn TurnObserver>>,
+    earlier: EarlierInput,
+    wiring: Wiring,
 ) -> Arc<Session> {
     let (reader, writer) = client.split();
-    let pending_stdin: PendingStdinMap = Arc::new(Mutex::new(PendingStdinAcks::default()));
+    // The reader drops a result that nobody waits for, so every waiter exists before it starts.
+    let mut pending = PendingStdinAcks::default();
+    let queued: Vec<_> = earlier
+        .queued
+        .iter()
+        .map(|intent_key| (intent_key.clone(), pending.wait_for(intent_key.clone())))
+        .collect();
+    let observer = wiring.observer.clone();
+    let permissions = Permissions::resumed(wiring, session_gen, earlier.replies, &mut pending);
+    let mut unproven = earlier.failed;
+    unproven.extend(earlier.queued);
+    let pending_stdin: PendingStdinMap = Arc::new(Mutex::new(pending));
     let (gate_tx, gate_rx) = watch::channel(initial_gate);
     let (exited_tx, _exited_rx) = watch::channel(None);
     let (stream_tx, stream_rx) = mpsc::channel(SHIM_STREAM_CHANNEL_CAPACITY);
@@ -113,12 +124,14 @@ pub(super) fn build_shim_session(
         program,
         transport: SessionTransport::Shim(shim.clone()),
         book: Mutex::new(TurnBook {
-            delivered,
+            delivered: earlier.delivered,
+            unproven,
             ..TurnBook::default()
         }),
         io_tasks: Mutex::new(Vec::new()),
         mode,
         last_words: watch::Sender::default(),
+        permissions,
     });
     // Dedicated reader task ensures `ShimReader::next` is never cancelled mid-frame by a `select!`.
     let pump = tokio::spawn(shim_frame_pump(reader, pending_stdin, exited_tx, stream_tx));
@@ -129,7 +142,12 @@ pub(super) fn build_shim_session(
         stream_rx,
         observer,
     ));
-    session.io_tasks.lock().extend([pump, consumer]);
+    let settling = queued.into_iter().map(|(intent_key, written)| {
+        let session = session.clone();
+        tokio::spawn(async move { session.settle_queued(intent_key, written).await })
+    });
+    let tasks = [pump, consumer].into_iter().chain(settling);
+    session.io_tasks.lock().extend(tasks);
     session
 }
 
@@ -242,7 +260,12 @@ async fn read_shim_stream(
                     let raw = String::from_utf8_lossy(&full);
                     let line = raw.trim_end_matches(['\r', '\n']);
                     match serde_json::from_str::<Value>(line) {
-                        Ok(event) => handle_event(&session, &event, observer.as_deref()).await,
+                        // Acknowledged below, so an ask lost before its card is committed is replayed.
+                        Ok(event) => {
+                            if !on_control(&session, &event, Some(seq)).await {
+                                handle_event(&session, &event, observer.as_deref()).await;
+                            }
+                        }
                         Err(_) => {
                             tracing::debug!(
                                 session = %session.external_session_id,

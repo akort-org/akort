@@ -205,11 +205,19 @@ impl RpcError {
 }
 
 /// What a connection routes to the session that owns a thread, in arrival order.
+/// How this daemon came to own a claimed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClaimOrigin {
+    Delivered,
+    /// Adopted after a daemon restart: the old process may have reported some of its tool calls.
+    Resumed,
+}
+
 pub(super) enum Inbound {
     /// A notification and the bytes it occupied on the wire.
     Event(Value, usize),
     /// The daemon accepted `turn_id` for `attempt`; its earlier events were held until now.
-    Claim(String, TurnAttempt),
+    Claim(String, TurnAttempt, ClaimOrigin),
     /// The stream ended; `remote` when the host closed it, not this daemon.
     Closed { reason: String, remote: bool },
 }

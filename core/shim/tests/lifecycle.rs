@@ -18,6 +18,9 @@ use nix::unistd::{Pid, mkfifo};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
+#[path = "lifecycle/stdin_results.rs"]
+mod stdin_results;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SHIM_BIN: &str = env!("CARGO_BIN_EXE_akort-shim");
 

@@ -8,12 +8,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 #[cfg(target_os = "linux")]
-use super::{BINDINGS_DIR, BindingRecord, HOST_FILE, HostDirs, HostRecord, binding_file};
+use super::{BINDINGS_DIR, Bindings, HOST_FILE, HostDirs, HostRecord};
 use super::{MAX_FRAME_BYTES, ws};
 #[cfg(target_os = "linux")]
 use akort_daemon_containment::process::ProcfsHost;
 #[cfg(target_os = "linux")]
 use akort_daemon_kernel::test_support::TempDir;
+#[cfg(target_os = "linux")]
+use akort_providers::launch_record::LaunchRecord;
 #[cfg(target_os = "linux")]
 use akort_providers::pool::SessionBinding;
 
@@ -87,31 +89,29 @@ pub(super) fn write_host_record(dirs: &HostDirs, pid: u32, codex_home: &Path, ag
         agent_id: agent_id.to_owned(),
         contained: false,
         worktree: "/".into(),
+        launch: LaunchRecord {
+            attachments_readable: false,
+            checkout_fence: None,
+            folders: Vec::new(),
+            account_generation: None,
+            credential_epoch: None,
+        },
     };
     std::fs::write(
         instance.join(HOST_FILE),
         serde_json::to_vec(&record).unwrap(),
     )
     .unwrap();
+    Bindings(instance).create_list().unwrap();
 }
 
 #[cfg(target_os = "linux")]
 pub fn write_binding_record(instance: &Path, binding: &SessionBinding, thread_id: &str) {
-    let record = BindingRecord {
-        resume_attempt_id: binding.resume_attempt_id.clone(),
-        session_gen: binding.session_gen,
-        session_bind_token: binding.session_bind_token.clone(),
-        control_channel_uri: binding.control_channel_uri.clone(),
-        thread_id: Some(thread_id.into()),
-        unbound: false,
-    };
-    std::fs::write(
-        instance
-            .join(BINDINGS_DIR)
-            .join(binding_file(&binding.session_bind_token)),
-        serde_json::to_vec(&record).unwrap(),
-    )
-    .unwrap();
+    let bindings = Bindings(instance);
+    bindings.reserve(binding).unwrap();
+    bindings
+        .update(binding, |record| record.thread_id = Some(thread_id.into()))
+        .unwrap();
 }
 
 #[cfg(target_os = "linux")]

@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use super::*;
 use crate::lifecycle::AbandonedHosts;
 use crate::test_support::{ACCOUNT, World, dir_of, key};
-use crate::{AcpConfig, AcpLauncher, BindingRecord, STDIN_FIFO, STDOUT_FIFO, shared_slot};
+use crate::{AcpConfig, AcpLauncher, BindingRecord, STDIN_FIFO, STDOUT_FIFO, Wiring, shared_slot};
 
 #[test]
 fn only_the_exact_path_of_a_host_is_parsed() {
@@ -184,8 +184,8 @@ fn supervisor(world: &World, binary: PathBuf) -> SharedHostSupervisor<AcpLaunche
             ..world.config()
         },
         process_host: Arc::new(ProcfsHost),
-        observer: None,
-        specs: Mutex::default(),
+        wiring: Wiring::default(),
+        starts: Mutex::default(),
         managed: None,
     })
 }

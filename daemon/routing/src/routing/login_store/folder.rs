@@ -4,15 +4,20 @@ use std::ffi::OsString;
 #[cfg(unix)]
 use std::fs::{File, Metadata};
 #[cfg(unix)]
+use std::os::fd::AsFd;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use akort_daemon_kernel::login_files::LoginFiles;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 #[cfg(unix)]
 use rustix::io::Errno;
+
+use crate::routing::provider_port::AccountProviders;
 
 /// Every rule also demands that the entry belongs to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,8 @@ pub enum Problem {
     OverBudget,
     #[error("changed while it was read")]
     Changed,
+    #[error("holds a login that cannot be used: {0}")]
+    Login(&'static str),
     #[error("cannot be read: {0}")]
     Unreadable(std::io::ErrorKind),
     #[error("cannot be verified as private on this platform")]
@@ -335,6 +342,16 @@ impl CheckedDir {
         Ok(Some((FileId(meta.dev(), meta.ino()), bytes)))
     }
 
+    /// The login the provider works out for itself, with its sign-in mark; `None` when the plain files decide it.
+    pub(super) fn derived_login(
+        &self,
+        port: &dyn AccountProviders,
+        provider: &str,
+    ) -> Result<Option<(LoginFiles, [u8; 32])>, Refused> {
+        port.derived_login(provider, self.file.as_fd())
+            .map_err(|reason| Refused::new(&self.path, Problem::Login(reason)))
+    }
+
     fn try_clone(&self) -> Result<Self, Refused> {
         let cloned = self.file.try_clone();
         Ok(Self {
@@ -412,6 +429,14 @@ impl CheckedDir {
         _max: usize,
         _budget: &mut usize,
     ) -> Result<Option<IdentifiedBytes>, Refused> {
+        match self.never {}
+    }
+
+    pub(super) fn derived_login(
+        &self,
+        _port: &dyn AccountProviders,
+        _provider: &str,
+    ) -> Result<Option<(LoginFiles, [u8; 32])>, Refused> {
         match self.never {}
     }
 

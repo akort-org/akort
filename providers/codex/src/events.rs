@@ -202,6 +202,93 @@ fn tool_call(item: &Value) -> Option<ToolCallEvent> {
     })
 }
 
+/// Text parts as they are, any other part as its JSON.
+fn content_text(parts: Option<&Value>) -> String {
+    let parts = parts.and_then(Value::as_array).into_iter().flatten();
+    let texts: Vec<String> = parts
+        .map(
+            |part| match (str_at(part, "/type"), str_at(part, "/text")) {
+                (Some("text" | "inputText"), Some(text)) => text.to_owned(),
+                _ => part.to_string(),
+            },
+        )
+        .collect();
+    texts.join("\n")
+}
+
+/// Whether a finished tool item succeeded, and its output; `None` for the item types [`tool_call`] does not report.
+fn tool_outcome(item: &Value) -> Option<(bool, String)> {
+    let completed = str_at(item, "/status") == Some("completed");
+    Some(match str_at(item, "/type")? {
+        "commandExecution" => (
+            completed && item.get("exitCode").and_then(Value::as_i64) == Some(0),
+            str_at(item, "/aggregatedOutput")
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        "mcpToolCall" => (
+            completed,
+            str_at(item, "/error/message").map_or_else(
+                || content_text(item.pointer("/result/content")),
+                str::to_owned,
+            ),
+        ),
+        "dynamicToolCall" => (completed, content_text(item.get("contentItems"))),
+        // A patch item carries no output of its own.
+        "fileChange" => (completed, String::new()),
+        _ => return None,
+    })
+}
+
+/// Reports a finished tool item once: first its call if this turn never showed it, then its result.
+async fn finish_tool(
+    agent_id: &str,
+    turn_id: &str,
+    live: &mut LiveTurn,
+    item: &Value,
+    observer: &dyn TurnObserver,
+) {
+    let Some((succeeded, output)) = tool_outcome(item) else {
+        return;
+    };
+    let Some(call) = tool_call(item) else {
+        tracing::warn!(
+            code = "tool_result_without_call",
+            turn_id,
+            "codex finished a tool item without an id; its result is dropped"
+        );
+        return;
+    };
+    let id = call.id.clone();
+    match live.tools.insert(id.clone(), true) {
+        Some(true) => {
+            tracing::warn!(
+                code = "tool_result_repeated",
+                turn_id,
+                call_id = %id,
+                "codex finished a tool item twice; the later result is dropped"
+            );
+            return;
+        }
+        Some(false) => {}
+        None if live.origin == ClaimOrigin::Resumed => tracing::warn!(
+            code = "tool_result_of_resumed_turn",
+            turn_id,
+            call_id = %id,
+            "this daemon did not see the tool call start; the ledger decides on its result"
+        ),
+        None => observer.on_tool_call(agent_id, &live.attempt, call).await,
+    }
+    let result = ToolResultEvent {
+        id,
+        succeeded,
+        output,
+    };
+    observer
+        .on_tool_result(agent_id, &live.attempt, result)
+        .await;
+}
+
 pub(super) async fn apply(
     core: &Core,
     turns: &mut HashMap<String, LiveTurn>,
@@ -222,7 +309,9 @@ pub(super) async fn apply(
         }
         "item/started" => {
             if let (Some(observer), Some(call)) = (observer, params.get("item").and_then(tool_call))
+                && !live.tools.contains_key(&call.id)
             {
+                live.tools.insert(call.id.clone(), false);
                 observer.on_tool_call(agent_id, &live.attempt, call).await;
             }
         }
@@ -230,6 +319,7 @@ pub(super) async fn apply(
             let (Some(observer), Some(item)) = (observer, params.get("item")) else {
                 return;
             };
+            finish_tool(agent_id, turn_id, live, item, observer).await;
             match str_at(item, "/type") {
                 Some("commandExecution") => {
                     let sample = CommandSample {

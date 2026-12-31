@@ -17,6 +17,15 @@ pub trait AccountProviders: Send + Sync + 'static {
     fn login_layout(&self, provider: &str) -> Option<&'static LoginLayout>;
     fn login_candidates(&self, provider: &str) -> &'static [CandidateFolder];
     fn check_login(&self, provider: &str, files: &LoginFiles) -> Result<(), &'static str>;
+    /// The login in `folder` and its sign-in mark, when the files alone do not decide it; `Ok(None)` when they do.
+    #[cfg(unix)]
+    fn derived_login(
+        &self,
+        _provider: &str,
+        _folder: std::os::fd::BorrowedFd<'_>,
+    ) -> Result<Option<(LoginFiles, [u8; 32])>, &'static str> {
+        Ok(None)
+    }
     fn side_files(&self, provider: &str) -> &'static [SideFile];
     fn identify(
         &self,

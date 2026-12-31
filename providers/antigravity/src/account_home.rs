@@ -80,6 +80,18 @@ impl ManagedLaunch {
         home: &Path,
         launch: &LaunchPlace,
     ) -> Result<LocalLoginCommand, String> {
+        self.agent_under(binary, config, home, launch)
+            .map(|(command, _)| command)
+    }
+
+    /// `agent_on`, with the covers it runs under.
+    fn agent_under(
+        &self,
+        binary: PathBuf,
+        config: &AcpConfig,
+        home: &Path,
+        launch: &LaunchPlace,
+    ) -> Result<(LocalLoginCommand, Covers), String> {
         let covers = self.covers(config, home, launch)?;
         covers.check_visible(CLI, &binary)?;
         let shown = text(home)?;
@@ -89,7 +101,8 @@ impl ManagedLaunch {
             binary,
             args: args.chain(own.map(str::to_owned)).collect(),
         };
-        self.keyring.wrap(command, home, &covers)
+        let wrapped = self.keyring.wrap(command, home, &covers)?;
+        Ok((wrapped, covers))
     }
 }
 
@@ -193,13 +206,13 @@ impl ManagedHosts {
         Ok(home)
     }
 
-    /// The wrapped agent to start for `slot`, bubblewrap's own options first.
+    /// The wrapped agent to start for `slot`, bubblewrap's own options first, and the folders it will find empty.
     /// Called under the slot's lock right before the start, so an account disabled since `admit` is refused.
     pub(crate) fn command(
         &self,
         slot: &str,
         config: &AcpConfig,
-    ) -> Result<LocalLoginCommand, PoolError> {
+    ) -> Result<(LocalLoginCommand, Vec<PathBuf>), PoolError> {
         let admitted = self.admitted.lock().get(slot).cloned().ok_or_else(|| {
             PoolError::LaunchRefused(format!("acp: no verified account home for host {slot}"))
         })?;
@@ -207,7 +220,8 @@ impl ManagedHosts {
         let binary = resolve_binary(&self.launch.lookup)
             .map_err(|missing| PoolError::LaunchRefused(missing.0))?;
         self.launch
-            .agent_on(binary, config, &home, &admitted.place)
+            .agent_under(binary, config, &home, &admitted.place)
+            .map(|(command, covers)| (command, covers.into_folders()))
             .map_err(PoolError::LaunchRefused)
     }
 }

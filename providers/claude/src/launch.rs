@@ -1,5 +1,13 @@
 use super::*;
 
+use akort_providers::launch_env::checkout_rw_dirs;
+
+use crate::launched::Launched;
+#[cfg(unix)]
+use crate::launched::{RecordFile, sweep_leftovers};
+use crate::models::EFFORT_LEVELS;
+use crate::upstream::{check_account, write_settings};
+
 impl ClaudeCli {
     pub(super) async fn launch(
         &self,
@@ -27,6 +35,9 @@ impl ClaudeCli {
             (true, Some(path)) => Some(path),
             (false, _) => None,
         };
+        ensure_known_effort(spec)?;
+        let rw_dirs = checkout_rw_dirs(&spec.env)
+            .map_err(|reason| PoolError::LaunchRefused(format!("claude: {reason}")))?;
         let sock_dir = agent_socket_dir(state_dir, &key.agent_id).map_err(launch_error)?;
         let mcp_sock = sock_dir.join(MCP_SOCKET_FILE);
         let extra_user_homes: Vec<&Path> = spec
@@ -47,8 +58,11 @@ impl ClaudeCli {
                 explicit_home,
                 &extra_user_homes,
             )
-            .map_err(|reason| PoolError::LaunchRefused(format!("claude: {reason}")))?
-            {
+            .map_err(|reason| PoolError::LaunchRefused(format!("claude: {reason}")))
+            .and_then(|home| {
+                // Before a home or a key file is made for an account that may not launch.
+                check_account(state_dir, key, spec.upstream.as_deref()).map(|()| home)
+            })? {
                 Some(resolved) => resolved,
                 None => {
                     // claude keeps its session store under CLAUDE_CONFIG_DIR; it must outlive the process for `--resume`.
@@ -62,18 +76,24 @@ impl ClaudeCli {
                     home
                 }
             };
+        let settings = spec
+            .upstream
+            .as_deref()
+            .map(|grant| write_settings(&claude_home, grant))
+            .transpose()?;
         let external_session_id =
             resume.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
         let args = launch_args(
             config,
             bridge,
-            &mcp_sock,
+            &sock_dir,
             spec,
+            settings.as_deref(),
             resume,
             &external_session_id,
         );
 
-        let sandbox = build_sandbox_spec(
+        let mut sandbox = build_sandbox_spec(
             config,
             key,
             spec,
@@ -83,6 +103,14 @@ impl ClaudeCli {
             egress_bridge.map(PathBuf::as_path),
         );
 
+        for dir in rw_dirs {
+            sandbox = sandbox.with_allowed_rw_path(dir);
+        }
+        // Reads the folders before containment does, so an unusable one is refused by its variable's name.
+        #[cfg(unix)]
+        let record =
+            akort_providers::launch_record::LaunchRecord::capture(spec, self.socket_dir_visible())?;
+
         refuse_hidden_program("claude", &config.containment, &sandbox, &config.binary)?;
 
         #[cfg(unix)]
@@ -90,6 +118,7 @@ impl ClaudeCli {
             return self
                 .launch_via_shim(
                     key,
+                    spec,
                     binding,
                     resume.is_some(),
                     state_dir,
@@ -97,6 +126,7 @@ impl ClaudeCli {
                     external_session_id,
                     sandbox,
                     &args,
+                    record,
                 )
                 .await;
         }
@@ -106,6 +136,7 @@ impl ClaudeCli {
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
         };
+        check_account(state_dir, key, spec.upstream.as_deref())?;
         let contained = launch_contained(&config.containment, &sandbox, &config.binary, &args, io)
             .map_err(launch_error)?;
         let mut child = contained.child;
@@ -147,6 +178,7 @@ impl ClaudeCli {
             io_tasks: Mutex::new(Vec::new()),
             mode: Some(contained.mode),
             last_words: watch::Sender::default(),
+            permissions: Permissions::new(self.wiring(), binding.session_gen),
         });
         let reader = tokio::spawn(read_stream(session.clone(), stdout, self.observer.clone()));
         let drain = tokio::spawn(drain_stderr(session.clone(), stderr));
@@ -157,6 +189,13 @@ impl ClaudeCli {
             resumed = resume.is_some(),
             mode = ?contained.mode,
             "claude session launched"
+        );
+        self.remember_direct(
+            &launch,
+            Launched {
+                attachments_readable: visible_in(config, contained.mode),
+                account: spec.account,
+            },
         );
         self.sessions
             .lock()
@@ -169,6 +208,7 @@ impl ClaudeCli {
     async fn launch_via_shim(
         &self,
         key: &SessionKey,
+        spec: &LaunchSpec,
         binding: &SessionBinding,
         resumed: bool,
         state_dir: &Path,
@@ -176,8 +216,10 @@ impl ClaudeCli {
         external_session_id: String,
         sandbox: WorkerSandboxSpec,
         args: &[String],
+        record: akort_providers::launch_record::LaunchRecord,
     ) -> Result<SessionLaunch, PoolError> {
         let shims_dir = ensure_shims_dir(state_dir, "claude")?;
+        sweep_leftovers(&shims_dir);
         let (shim_id, control_channel_uri) = match binding.control_channel_uri.as_deref() {
             Some(uri) => (
                 akort_shim::parse_shim_uri(uri)
@@ -210,6 +252,8 @@ impl ClaudeCli {
             stdout: Stdio::null(),
             stderr: Stdio::null(),
         };
+        let mut record = RecordFile::write(&shims_dir, &shim_id, record)?;
+        check_account(state_dir, key, spec.upstream.as_deref())?;
         let mut contained = spawn_contained(
             &self.config.containment,
             &sandbox,
@@ -245,10 +289,13 @@ impl ClaudeCli {
                 contained.kill_process_group();
                 let exited = contained.child.wait().await.is_ok();
                 return Err(match (exited, error) {
-                    (false, _) => PoolError::MayStillRun(Some(StrayProcess {
-                        pid,
-                        start_identity,
-                    })),
+                    (false, _) => {
+                        record.keep();
+                        PoolError::MayStillRun(Some(StrayProcess {
+                            pid,
+                            start_identity,
+                        }))
+                    }
                     (true, PoolError::Launch(_)) => PoolError::NeverRan(NotRun::ExitedUnready {
                         adapter: "claude",
                         log: stderr_log,
@@ -270,6 +317,15 @@ impl ClaudeCli {
                 "claude: shim Welcome pid, token, or label mismatch".into(),
             ));
         }
+        if let Err(error) =
+            record.set_attachments_readable(visible_in(&self.config, contained.mode))
+        {
+            drop(client);
+            contained.kill_process_group();
+            let _ = contained.child.wait().await;
+            return Err(error);
+        }
+        record.keep();
 
         let launch = SessionLaunch {
             pid: Some(pid),
@@ -288,8 +344,8 @@ impl ClaudeCli {
             Some(contained.child),
             Some(contained.mode),
             ReaderGate::Armed,
-            BTreeMap::new(),
-            self.observer.clone(),
+            EarlierInput::default(),
+            self.wiring(),
         );
         tracing::info!(
             agent_id = %key.agent_id,
@@ -303,6 +359,22 @@ impl ClaudeCli {
             .lock()
             .insert(launch.session_bind_token.clone(), session);
         Ok(launch)
+    }
+}
+
+/// [`ClaudeCli::socket_dir_visible`], from how the session was in fact contained.
+fn visible_in(config: &ClaudeConfig, mode: ContainmentMode) -> bool {
+    config.egress_proxy || mode == ContainmentMode::UncontainedOverride
+}
+
+/// The CLI only warns about a level it does not know and runs with its default instead.
+fn ensure_known_effort(spec: &LaunchSpec) -> Result<(), PoolError> {
+    match spec.effort.as_deref() {
+        Some(level) if !EFFORT_LEVELS.contains(&level) => Err(PoolError::LaunchRefused(format!(
+            "claude: unknown reasoning effort {level:?}; it must be one of {}",
+            EFFORT_LEVELS.join(", ")
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -346,16 +418,25 @@ fn launch_error(error: ContainmentError) -> PoolError {
     contained_launch_error("claude", error)
 }
 
+/// The agent's attachments, inside its socket folder.
+const ATTACHMENTS_DIR: &str = "attachments";
+
 pub(super) fn launch_args(
     config: &ClaudeConfig,
     bridge: &McpBridge,
-    mcp_sock: &std::path::Path,
+    sock_dir: &Path,
     spec: &LaunchSpec,
+    settings: Option<&Path>,
     resume: Option<&str>,
     external_session_id: &str,
 ) -> Vec<String> {
     let mut bridge_args = bridge.args.clone();
-    bridge_args.push(mcp_sock.to_string_lossy().into_owned());
+    bridge_args.push(
+        sock_dir
+            .join(MCP_SOCKET_FILE)
+            .to_string_lossy()
+            .into_owned(),
+    );
     let mcp_config = json!({
         "mcpServers": {
             "akort": { "type": "stdio", "command": bridge.command, "args": bridge_args }
@@ -378,8 +459,36 @@ pub(super) fn launch_args(
         "--disallowedTools".to_owned(),
         claude_disallowed_tools_arg(spec.role()),
     ]);
+    args.extend(
+        [
+            "--permission-mode",
+            "manual",
+            "--permission-prompt-tool",
+            "stdio",
+            "--allowedTools",
+            "mcp__akort",
+        ]
+        .map(str::to_owned),
+    );
+    // The CLI accepts a folder that does not exist yet.
+    args.extend([
+        "--add-dir".to_owned(),
+        sock_dir
+            .join(ATTACHMENTS_DIR)
+            .to_string_lossy()
+            .into_owned(),
+    ]);
+    if let Some(settings) = settings {
+        args.extend([
+            "--settings".to_owned(),
+            settings.to_string_lossy().into_owned(),
+        ]);
+    }
     if let Some(model) = &spec.model {
         args.extend(["--model".to_owned(), model.clone()]);
+    }
+    if let Some(effort) = &spec.effort {
+        args.extend(["--effort".to_owned(), effort.clone()]);
     }
     // A pre-assigned id makes the session id known at spawn; the init event must then confirm it.
     let session_flag = if resume.is_some() {
@@ -404,6 +513,7 @@ pub(crate) const CLAUDE_COMPETING_ORCHESTRATION_TOOLS: &[&str] = &[
     "TodoWrite",
     "EnterPlanMode",
     "ExitPlanMode",
+    "AskUserQuestion",
     "EnterWorktree",
     "ExitWorktree",
     "CronCreate",
@@ -428,3 +538,7 @@ pub fn claude_disallowed_tools(role: Option<CanonicalRole>) -> Vec<&'static str>
 pub fn claude_disallowed_tools_arg(role: Option<CanonicalRole>) -> String {
     claude_disallowed_tools(role).join(",")
 }
+
+#[cfg(all(test, unix))]
+#[path = "launch_tests.rs"]
+mod tests;

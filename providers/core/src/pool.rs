@@ -218,6 +218,11 @@ pub trait RuntimeAdapter: Send + Sync {
         ))
     }
 
+    /// The account numbers `launch` was started under, from its durable record; `None` when it has none, and then the session must be relaunched before its next turn.
+    fn launched_account(&self, _launch: &SessionLaunch) -> Option<AccountStamp> {
+        None
+    }
+
     /// Reachability of `target`; an adapter that cannot reach a configured endpoint answers `Unsupported`.
     fn probe<'a>(&'a self, _target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         Box::pin(async { ProbeOutcome::Unsupported })
