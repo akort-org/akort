@@ -9,6 +9,8 @@ use crate::error::Rejection;
 use crate::state::{DaemonState, agent_state};
 use crate::storage::Tx;
 
+pub mod notice;
+
 /// Wakes the worktree worker after a commit that left it something to do; lane N3 waits on it.
 pub static WAKE: Notify = Notify::const_new();
 

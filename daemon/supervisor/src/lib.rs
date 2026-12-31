@@ -1,5 +1,6 @@
 //! Background workers of akortd: watchers, pollers, schedules, plan verification and pipelining.
 
+mod checkouts;
 #[doc(hidden)]
 pub mod cliproxy_refresh;
 #[doc(hidden)]

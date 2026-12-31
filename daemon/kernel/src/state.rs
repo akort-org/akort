@@ -130,6 +130,8 @@ pub struct AgentMeta {
     pub last_turn_end: Option<TurnEnd>,
     pub terminal_seq: u64,
     pub open_results: Vec<TerminalResult>,
+    /// When the agent's last ending was recorded; cleared when `reopen` brings it back.
+    pub ended_at_ms: Option<i64>,
 }
 
 /// One recorded terminal ending of a non-root agent.
@@ -397,6 +399,7 @@ impl Default for AgentMeta {
             last_turn_end: None,
             terminal_seq: 0,
             open_results: Vec::new(),
+            ended_at_ms: None,
         }
     }
 }

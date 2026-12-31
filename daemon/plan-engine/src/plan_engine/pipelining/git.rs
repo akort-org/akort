@@ -1,6 +1,8 @@
 //! Pinned git invocations of the reconciler against the bound repository.
 
 mod advance;
+#[doc(hidden)]
+pub mod checkout;
 mod exec;
 mod parse;
 

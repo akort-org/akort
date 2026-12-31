@@ -213,7 +213,19 @@ impl RepoGit {
         op: &'static str,
         input: &[u8],
     ) -> Result<Done, GitError> {
+        self.run_hookless_within(dir, command, op, input, LIMITS)
+            .await
+    }
+
+    pub(super) async fn run_hookless_within(
+        &self,
+        dir: &Path,
+        command: Command,
+        op: &'static str,
+        input: &[u8],
+        limits: Limits,
+    ) -> Result<Done, GitError> {
         let command = self.without_hooks(dir, command).await?;
-        exec(command, op, input, LIMITS).await
+        exec(command, op, input, limits).await
     }
 }
