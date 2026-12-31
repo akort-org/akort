@@ -1,5 +1,7 @@
 //! This device's log of failed actions.
 
+use std::sync::Arc;
+
 use gpui::Context;
 
 use super::{CommandCenter, DesktopSession, DeviceLogEntry, Failure};
@@ -18,13 +20,14 @@ impl CommandCenter {
     pub(super) fn log_failure(&mut self, failure: &Failure, at_ms: i64) -> Logged {
         self.next_log_id += 1;
         let id = self.next_log_id;
-        let earlier = self.log.iter().position(|entry| {
+        let log = Arc::make_mut(&mut self.log);
+        let earlier = log.iter().position(|entry| {
             entry.title == failure.title
                 && entry.detail == failure.detail
                 && entry.manifest_id == failure.manifest_id
         });
-        let earlier = earlier.map(|at| self.log.remove(at));
-        self.log.insert(
+        let earlier = earlier.map(|at| log.remove(at));
+        log.insert(
             0,
             DeviceLogEntry {
                 id,
@@ -37,12 +40,12 @@ impl CommandCenter {
                 unread: true,
             },
         );
-        if self.log.len() > MAX_LOG_ENTRIES {
+        if log.len() > MAX_LOG_ENTRIES {
             tracing::info!(
                 cap = MAX_LOG_ENTRIES,
                 "the device log is full; its oldest entries are dropped"
             );
-            self.log.truncate(MAX_LOG_ENTRIES);
+            log.truncate(MAX_LOG_ENTRIES);
         }
         Logged {
             id,
@@ -66,18 +69,17 @@ impl DesktopSession {
         is_removed: impl Fn(&DeviceLogEntry) -> bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let gone: Vec<u64> = self
-            .center
-            .log
+        if !self.center.log.iter().any(&is_removed) {
+            return false;
+        }
+        let gone: Vec<u64> = Arc::make_mut(&mut self.center.log)
             .extract_if(.., |entry| is_removed(entry))
             .map(|entry| entry.id)
             .collect();
-        for id in &gone {
-            self.drop_failure_toasts(*id, cx);
+        for id in gone {
+            self.drop_failure_toasts(id, cx);
         }
-        if !gone.is_empty() {
-            cx.notify();
-        }
-        !gone.is_empty()
+        cx.notify();
+        true
     }
 }

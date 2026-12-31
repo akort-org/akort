@@ -1,6 +1,7 @@
 //! Session-owned Command Center state: drawer, page view, project filter, device log, marks and exposure.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub use akort_client::ActivityMarks;
 use gpui::Context;
@@ -47,9 +48,10 @@ pub struct CommandCenter {
     pub view: CommandCenterView,
     pub project: Option<String>,
     pub reveal_request: Option<String>,
-    pub log: Vec<DeviceLogEntry>,
+    /// Replaced only when an entry changes, so that caches can compare the pointer; `marks` too.
+    pub log: Arc<Vec<DeviceLogEntry>>,
     pub next_log_id: u64,
-    pub marks: ActivityMarks,
+    pub marks: Arc<ActivityMarks>,
     pub seen_recoveries: BTreeSet<String>,
     pub exposed: ExposedRows,
     pub exposure: ExposureState,

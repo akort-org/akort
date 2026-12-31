@@ -42,7 +42,7 @@ pub(super) struct MarksSync {
 impl DesktopSession {
     /// Takes the marks `restore_outbox` has already read, without touching storage.
     pub(in crate::session) fn take_restored_marks(&mut self, cx: &mut Context<Self>) {
-        self.center.marks = self.store.activity_marks();
+        self.center.marks = Arc::new(self.store.activity_marks());
         self.tell_refused_marks(cx);
         self.prune_marks();
     }
@@ -67,11 +67,13 @@ impl DesktopSession {
         if feed.loads == 0 || is_pruned {
             return;
         }
-        let marks = &mut center.marks;
-        let before = marks.read.len() + marks.dismissed.len();
-        marks.read.retain(|id| feed.rows.contains_key(id));
-        marks.dismissed.retain(|id| feed.rows.contains_key(id));
-        sync.changed |= marks.read.len() + marks.dismissed.len() != before;
+        let mut ids = center.marks.read.iter().chain(&center.marks.dismissed);
+        if ids.any(|id| !feed.rows.contains_key(id)) {
+            let marks = Arc::make_mut(&mut center.marks);
+            marks.read.retain(|id| feed.rows.contains_key(id));
+            marks.dismissed.retain(|id| feed.rows.contains_key(id));
+            sync.changed = true;
+        }
         sync.pruned = PrunedFeed(Some(feed.clone()));
     }
 
@@ -106,10 +108,13 @@ impl DesktopSession {
 
     fn add_stored_marks(&mut self, cx: &mut Context<Self>) {
         let stored = self.store.activity_marks();
-        let marks = &mut self.center.marks;
+        let mut marks = (*self.center.marks).clone();
         marks.dismissed.extend(stored.dismissed);
         marks.read.extend(stored.read);
         marks.read.retain(|id| !marks.dismissed.contains(id));
+        if marks != *self.center.marks {
+            self.center.marks = Arc::new(marks);
+        }
         let sync = &mut self.center.exposure.marks;
         sync.loaded = true;
         sync.pruned = PrunedFeed::default();

@@ -1,11 +1,12 @@
 //! Which rows were on screen, and what follows: read marks, held-back toasts and banners.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{Context, Pixels};
 
-use super::{DesktopSession, ExposedRows, ToastKind};
+use super::{DesktopSession, DeviceLogEntry, ExposedRows, ToastKind};
 use crate::command_center::{EventKey, RecentQuery, pulse, recent};
 use crate::v1;
 
@@ -216,14 +217,23 @@ impl DesktopSession {
         for key in &rows.events {
             match key {
                 EventKey::Host(id) => {
-                    let marks = &mut self.center.marks;
-                    marked |= self.snapshot.activity.rows.contains_key(id)
+                    let marks = &self.center.marks;
+                    if self.snapshot.activity.rows.contains_key(id)
                         && !marks.dismissed.contains(id)
-                        && marks.read.insert(id.clone());
+                        && !marks.read.contains(id)
+                    {
+                        Arc::make_mut(&mut self.center.marks)
+                            .read
+                            .insert(id.clone());
+                        marked = true;
+                    }
                 }
                 EventKey::Device(id) => {
-                    let entry = self.center.log.iter_mut().find(|entry| entry.id == *id);
-                    is_news |= entry.is_some_and(|entry| std::mem::take(&mut entry.unread));
+                    let is_seen_now = |entry: &DeviceLogEntry| entry.id == *id && entry.unread;
+                    if let Some(at) = self.center.log.iter().position(is_seen_now) {
+                        Arc::make_mut(&mut self.center.log)[at].unread = false;
+                        is_news = true;
+                    }
                 }
             }
         }
@@ -276,18 +286,18 @@ impl DesktopSession {
         Ok(())
     }
 
-    fn dismiss_journal_rows(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
-        let marks = &mut self.center.marks;
-        let mut changed = false;
+    fn dismiss_journal_rows(&mut self, mut ids: Vec<String>, cx: &mut Context<Self>) {
+        let (rows, dismissed) = (&self.snapshot.activity.rows, &self.center.marks.dismissed);
+        ids.retain(|id| rows.contains_key(id) && !dismissed.contains(id));
+        if ids.is_empty() {
+            return;
+        }
+        let marks = Arc::make_mut(&mut self.center.marks);
         for id in ids {
-            if self.snapshot.activity.rows.contains_key(&id) {
-                marks.read.remove(&id);
-                changed |= marks.dismissed.insert(id);
-            }
+            marks.read.remove(&id);
+            marks.dismissed.insert(id);
         }
-        if changed {
-            self.marks_changed(cx);
-            cx.notify();
-        }
+        self.marks_changed(cx);
+        cx.notify();
     }
 }
