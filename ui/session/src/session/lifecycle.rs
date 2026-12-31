@@ -215,6 +215,7 @@ impl DesktopSession {
             .and_then(|thread| session.store.snapshot().drafts.get(&thread).cloned())
             .unwrap_or_default();
         session.load_setup_choice(cx);
+        session.take_restored_marks(cx);
         session
     }
 
@@ -286,6 +287,7 @@ impl DesktopSession {
         self.settle_resolved_answers(cx);
         self.reconcile_backend_queued_handoffs(cx);
         self.sync_update_status_on_snapshot(prev_connection, cx);
+        self.follow_activity(cx);
         true
     }
 }

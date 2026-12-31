@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+pub use akort_client::ActivityMarks;
 use gpui::Context;
 
 use super::exposure::ExposureState;
@@ -31,13 +32,6 @@ pub struct DeviceLogEntry {
     pub manifest_id: Option<String>,
     pub action: Option<Action>,
     pub unread: bool,
-}
-
-/// Journal row ids. An id is never used twice, so a mark can never apply to another event.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ActivityMarks {
-    pub read: BTreeSet<String>,
-    pub dismissed: BTreeSet<String>,
 }
 
 /// Rows painted on screen in the last frame, used to settle read state and banner suppression.

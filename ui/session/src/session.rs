@@ -98,7 +98,7 @@ pub use command_center::{
 };
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
-pub use exposure::ExposureState;
+pub use exposure::{ExposureState, RecentOnScreen, RecentSurface};
 pub use failures::{Failure, FailureToast};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,

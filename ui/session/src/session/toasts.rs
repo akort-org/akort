@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use gpui::{Context, SharedString};
 
-use super::{DesktopSession, ToastItem, ToastKind, ToastUndoAction};
+use super::{DesktopSession, Failure, ToastItem, ToastKind, ToastUndoAction};
 
 const TOAST_INFO_MS: u64 = 3_500;
 const TOAST_UNDO_MS: u64 = 5_000;
+const TOAST_ERROR_MS: u64 = 8_000;
 const MAX_VISIBLE_TOASTS: usize = 5;
 
 impl DesktopSession {
@@ -52,13 +53,16 @@ impl DesktopSession {
         self.push_toast(ToastKind::Info, title, detail, None, None, None, cx)
     }
 
+    /// Shorthand for `report_failure(Failure::action(…))`.
     pub fn push_error_toast(
         &mut self,
         title: impl Into<SharedString>,
         detail: Option<SharedString>,
         cx: &mut Context<Self>,
-    ) -> u64 {
-        self.push_toast(ToastKind::Error, title, detail, None, None, None, cx)
+    ) {
+        let title: SharedString = title.into();
+        let detail = detail.map(|detail| detail.to_string());
+        self.report_failure(Failure::action(title.to_string(), detail), cx);
     }
 
     pub fn push_undo_toast(
@@ -83,7 +87,7 @@ impl DesktopSession {
         let duration_ms = match kind {
             ToastKind::Info => TOAST_INFO_MS,
             ToastKind::Undo => TOAST_UNDO_MS,
-            ToastKind::Error => return,
+            ToastKind::Error => TOAST_ERROR_MS,
         };
         let entry = self.toast_timer_gen.entry(id).or_insert(0);
         *entry += 1;

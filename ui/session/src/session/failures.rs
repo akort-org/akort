@@ -1,6 +1,12 @@
 //! Failure values describing inline error, toast, and device-log behaviour for `report_failure`.
 
+use gpui::Context;
+
+use super::DesktopSession;
 use crate::command_center::Action;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureToast {
@@ -89,5 +95,41 @@ impl Failure {
             Some(detail) if !detail.is_empty() => format!("{}: {detail}", self.title),
             _ => self.title.clone(),
         }
+    }
+}
+
+impl DesktopSession {
+    /// The one entry point for failures: sets the inline error, writes the log and decides on the toast.
+    pub fn report_failure(&mut self, failure: Failure, cx: &mut Context<Self>) {
+        self.report_failure_at(failure, chrono::Utc::now().timestamp_millis(), cx);
+    }
+
+    pub(super) fn report_failure_at(
+        &mut self,
+        failure: Failure,
+        at_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if failure.inline_error {
+            self.status_notice = None;
+            self.last_error = Some(failure.inline_text());
+        }
+        let row = failure.log.then(|| {
+            let logged = self.center.log_failure(&failure, at_ms);
+            if let Some(earlier) = logged.replaced {
+                self.center.exposure.follow_row(earlier, logged.id);
+            }
+            logged.id
+        });
+        match (failure.toast, row) {
+            (FailureToast::None, _) => {}
+            (FailureToast::UnlessPainted, Some(row)) if self.lands_on_screen(row) => {
+                self.hold_failure_toast(row, failure.title, failure.detail, cx);
+            }
+            (FailureToast::UnlessPainted | FailureToast::Always, row) => {
+                self.show_failure_toast(row, failure.title, failure.detail, cx);
+            }
+        }
+        cx.notify();
     }
 }
