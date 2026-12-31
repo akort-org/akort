@@ -250,6 +250,8 @@ impl PermissionBroker for ScriptedBroker {
 
 pub(super) struct HostState {
     session: Value,
+    /// Child sessions on this host, keyed by session id.
+    pub(super) child_sessions: BTreeMap<String, Value>,
     /// The body of each session creation and of each model change.
     pub(super) created: Vec<Value>,
     pub(super) models: Vec<Value>,
@@ -258,10 +260,22 @@ pub(super) struct HostState {
     pub(super) lists: usize,
     /// Every reply it received, by request, whatever it answered.
     pub(super) replies: Vec<(String, Value)>,
+    /// Every reply with the session id from its URL path.
+    pub(super) reply_sessions: Vec<(String, String, Value)>,
     pub(super) interrupts: usize,
     /// The statuses of the next replies; an accepted one is the default.
     pub(super) reply_script: VecDeque<u16>,
     pub(super) list_status: u16,
+    /// Overrides `list_status` for `GET /api/permission/request` when set.
+    pub(super) host_list_status: Option<u16>,
+    /// Overrides `list_status` for `GET /api/session/{child}/permission` when set.
+    pub(super) child_list_status: Option<u16>,
+    /// Scripted statuses for `GET /api/session/{id}` lookups.
+    pub(super) session_get_script: VecDeque<u16>,
+    /// Session ids requested via `GET /api/session/{id}`.
+    pub(super) session_gets: Vec<String>,
+    /// While set, `GET /api/session/{id}` blocks until cleared.
+    pub(super) hold_session_get: bool,
     /// While set, a reply is received but not answered.
     pub(super) hold_replies: bool,
     /// Whether a prompt starts at once; otherwise it stays in the inbox.
@@ -282,14 +296,21 @@ impl FakeHost {
         Arc::new(Self {
             state: watch::Sender::new(HostState {
                 session: Value::Null,
+                child_sessions: BTreeMap::new(),
                 created: Vec::new(),
                 models: Vec::new(),
                 open: Vec::new(),
                 lists: 0,
                 replies: Vec::new(),
+                reply_sessions: Vec::new(),
                 interrupts: 0,
                 reply_script: VecDeque::new(),
                 list_status: 200,
+                host_list_status: None,
+                child_list_status: None,
+                session_get_script: VecDeque::new(),
+                session_gets: Vec::new(),
+                hold_session_get: false,
                 hold_replies: false,
                 deliver: true,
                 delivered: BTreeSet::new(),
@@ -318,11 +339,51 @@ impl FakeHost {
         let _ = self.cuts.send(());
     }
 
+    pub(super) fn emit_for(&self, session_id: &str, kind: &str, mut data: Value) {
+        data["sessionID"] = json!(session_id);
+        let _ = self
+            .events
+            .send(json!({ "type": kind, "data": data }).to_string());
+    }
+
     pub(super) fn emit(&self, kind: &str, mut data: Value) {
         data["sessionID"] = self.state.borrow().session["id"].clone();
         let _ = self
             .events
             .send(json!({ "type": kind, "data": data }).to_string());
+    }
+
+    pub(super) fn root_session_id(&self) -> String {
+        self.state.borrow().session["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    pub(super) fn add_child_session(&self, child_id: &str, parent_id: Option<&str>) {
+        let mut child = json!({ "id": child_id });
+        if let Some(parent_id) = parent_id {
+            child["parentID"] = json!(parent_id);
+        }
+        self.set(|state| {
+            state.child_sessions.insert(child_id.to_owned(), child);
+        });
+    }
+
+    pub(super) fn asks_for(&self, session_id: &str, ask: &Value) {
+        let mut stored = ask.clone();
+        stored["sessionID"] = json!(session_id);
+        self.set(|state| state.open.push(stored));
+        self.emit_for(session_id, "permission.asked", ask.clone());
+    }
+
+    pub(super) fn closes_for(&self, session_id: &str, id: &str, reply: &str) {
+        self.set(|state| state.open.retain(|ask| ask["id"] != id));
+        self.emit_for(
+            session_id,
+            "permission.replied",
+            json!({ "requestID": id, "reply": reply }),
+        );
     }
 
     pub(super) fn asks(&self, ask: &Value) {
@@ -339,8 +400,13 @@ impl FakeHost {
         );
     }
 
-    async fn reply(&self, id: &str, body: Value) -> (u16, Value) {
-        self.set(|state| state.replies.push((id.to_owned(), body.clone())));
+    async fn reply(&self, session_id: &str, id: &str, body: Value) -> (u16, Value) {
+        self.set(|state| {
+            state.replies.push((id.to_owned(), body.clone()));
+            state
+                .reply_sessions
+                .push((session_id.to_owned(), id.to_owned(), body.clone()));
+        });
         self.until("the held reply", |state| !state.hold_replies)
             .await;
         let mut status = 204;
@@ -352,7 +418,7 @@ impl FakeHost {
             }
         });
         if status == 204 {
-            self.closes(id, body["decision"].as_str().unwrap());
+            self.closes_for(session_id, id, body["decision"].as_str().unwrap());
         }
         (status, json!({}))
     }
@@ -377,9 +443,23 @@ impl FakeHost {
                 let id = self.state.borrow().session["id"].clone();
                 (200, json!({ "data": { (id.as_str().unwrap()): {} } }))
             }
-            ("GET", ["session", _]) => {
-                let session = self.state.borrow().session.clone();
-                (200, json!({ "data": session }))
+            ("GET", ["session", sid]) => {
+                self.set(|state| state.session_gets.push((*sid).to_owned()));
+                self.until("the held session get", |state| !state.hold_session_get)
+                    .await;
+                let mut scripted = None;
+                self.set(|state| scripted = state.session_get_script.pop_front());
+                if let Some(status) = scripted {
+                    return (status, json!({}));
+                }
+                let state = self.state.borrow();
+                if let Some(child) = state.child_sessions.get(*sid) {
+                    (200, json!({ "data": child }))
+                } else if state.session["id"].as_str() == Some(*sid) {
+                    (200, json!({ "data": state.session }))
+                } else {
+                    (404, json!({}))
+                }
             }
             ("PATCH", ["session", _]) => {
                 self.set(|state| state.session["metadata"] = body["metadata"].clone());
@@ -429,12 +509,46 @@ impl FakeHost {
                     false => (404, json!({})),
                 }
             }
-            ("GET", ["session", _, "permission"]) => {
+            ("GET", ["session", sid, "permission"]) => {
                 self.set(|state| state.lists += 1);
                 let state = self.state.borrow();
-                (state.list_status, json!({ "data": state.open }))
+                let root_id = state.session["id"].as_str();
+                let status = if root_id != Some(*sid) {
+                    state.child_list_status.unwrap_or(state.list_status)
+                } else {
+                    state.list_status
+                };
+                let open: Vec<Value> = state
+                    .open
+                    .iter()
+                    .filter(|ask| match ask["sessionID"].as_str() {
+                        Some(owner) => owner == *sid,
+                        None => root_id == Some(*sid),
+                    })
+                    .cloned()
+                    .collect();
+                (status, json!({ "data": open }))
             }
-            ("POST", ["session", _, "permission", id, "reply"]) => self.reply(id, body).await,
+            ("GET", ["permission", "request"]) => {
+                let state = self.state.borrow();
+                let status = state.host_list_status.unwrap_or(state.list_status);
+                let root_id = state.session["id"].clone();
+                let open: Vec<Value> = state
+                    .open
+                    .iter()
+                    .map(|ask| {
+                        let mut item = ask.clone();
+                        if item["sessionID"].is_null() {
+                            item["sessionID"] = root_id.clone();
+                        }
+                        item
+                    })
+                    .collect();
+                (status, json!({ "data": open }))
+            }
+            ("POST", ["session", sid, "permission", id, "reply"]) => {
+                self.reply(sid, id, body).await
+            }
             _ => panic!("the fake host has no {method} {path}"),
         }
     }

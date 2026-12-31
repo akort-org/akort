@@ -80,6 +80,44 @@ impl super::State {
     }
 }
 
+/// Refuses account-source commands whose secret reference fields carry raw secrets instead of `keychain:` or `vault:` refs.
+fn check_secret_ref(field: &'static str, value: Option<&str>) -> Result<(), ClientError> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    if value.len() > akort_proto::MAX_SECRET_REF_BYTES {
+        return Err(ClientError::InvalidArgument(format!(
+            "{field} is invalid: longer than {} bytes",
+            akort_proto::MAX_SECRET_REF_BYTES
+        )));
+    }
+    let named = akort_proto::SECRET_REF_SCHEMES.iter().any(|scheme| {
+        value
+            .strip_prefix(scheme)
+            .is_some_and(|name| !name.is_empty() && !name.chars().any(char::is_control))
+    });
+    if named {
+        Ok(())
+    } else {
+        Err(ClientError::InvalidArgument(format!(
+            "{field} is invalid: must be a keychain: or vault: reference"
+        )))
+    }
+}
+
+fn check_outbox_command(command: &Command) -> Result<(), ClientError> {
+    let source = match command {
+        Command::AddAccountSource(request) => request.source.as_ref(),
+        Command::UpdateAccountSource(request) => request.source.as_ref(),
+        _ => None,
+    };
+    if let Some(source) = source {
+        check_secret_ref("secret_ref", source.secret_ref.as_deref())?;
+        check_secret_ref("client_key_ref", source.client_key_ref.as_deref())?;
+    }
+    Ok(())
+}
+
 impl Inner {
     /// The pending row is visible when this returns, before the future is first polled.
     pub(super) fn submit(
@@ -87,6 +125,9 @@ impl Inner {
         mut command: Command,
         preview: PendingPreview,
     ) -> Rpc<v1::Receipt> {
+        if let Err(error) = check_outbox_command(&command) {
+            return Box::pin(async move { Err(error) });
+        }
         let row = PendingCommand {
             client_request_id: command.bind(&inner.scope.environment_id, &inner.scope.device_id),
             method: command.method(),
@@ -104,6 +145,7 @@ impl Inner {
         mut command: Command,
         identity: Option<String>,
     ) -> Result<v1::Receipt, ClientError> {
+        check_outbox_command(&command)?;
         let inner = shown.inner.clone();
         let id = command.bind(&inner.scope.environment_id, &inner.scope.device_id);
         debug_assert_eq!(id, shown.row.client_request_id);

@@ -1,12 +1,14 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use akort_daemon_kernel::Io;
+use akort_daemon_routing::routing::provider_port::AccountProviders;
 use rusqlite::params;
 
 use super::*;
 use crate::daemon::test_support::account_port::FakeAccountPort;
 use crate::daemon::{Actor, Command, DaemonConfig};
 use crate::error::Rejection;
+use crate::mesh::credentials::CredentialConfig;
 use crate::routing::accounts::{
     LocalLoginOutcome, LocalLoginStatus, SourceBinding, claim_login, end_login, login_pending,
     register_source, sync_routable_account_in_tx, wait_local_login,
@@ -16,6 +18,9 @@ use crate::storage::{Accepted, Tx};
 use crate::test_support::TempDir;
 use crate::v1::IssueCode;
 
+mod keyless;
+mod rejected;
+mod renewals;
 mod sign_ins;
 
 const ID: &str = "work";
@@ -47,17 +52,35 @@ impl Rig {
         Self::on(FakeAccountPort::new(Err("no CLI here".into())))
     }
 
-    fn on(port: FakeAccountPort) -> Self {
+    fn on(port: impl AccountProviders) -> Self {
+        Self::keeping(port, CredentialConfig::default())
+    }
+
+    fn keeping(port: impl AccountProviders, credentials: CredentialConfig) -> Self {
         let dir = TempDir::new("reconnect-evidence");
         let state = std::fs::canonicalize(&dir.0).unwrap().join("state");
-        let config = DaemonConfig::new(&state)
-            .with_environment("env-local", "Local")
-            .with_account_providers(Arc::new(port));
         Self {
-            daemon: AkortDaemon::open(config).expect("open daemon"),
+            daemon: Self::open(&state, port, credentials),
             state,
             _dir: dir,
         }
+    }
+
+    fn open(
+        state: &Path,
+        port: impl AccountProviders,
+        credentials: CredentialConfig,
+    ) -> Arc<AkortDaemon> {
+        let config = DaemonConfig::new(state)
+            .with_environment("env-local", "Local")
+            .with_account_providers(Arc::new(port))
+            .with_credentials(credentials);
+        AkortDaemon::open(config).expect("open daemon")
+    }
+
+    fn restart(&mut self, port: impl AccountProviders) {
+        self.daemon.shutdown();
+        self.daemon = Self::open(&self.state, port, CredentialConfig::default());
     }
 
     async fn host<R: Send + 'static>(
@@ -186,11 +209,11 @@ impl Rig {
         }
     }
 
-    async fn assert_ended(&self, launched: v1::Receipt) {
+    /// How the launched sign-in ended.
+    async fn outcome(&self, launched: v1::Receipt) -> LocalLoginOutcome {
         let session = launched.result.expect("a session").id;
         let ended = wait_local_login(&self.state, &session, LIMIT).await;
-        let ended = ended.expect("the session").outcome;
-        assert_eq!(ended, LocalLoginOutcome::Succeeded);
+        ended.expect("the session").outcome
     }
 
     /// The evidence with `files` at the proxy; `None` fails the read.

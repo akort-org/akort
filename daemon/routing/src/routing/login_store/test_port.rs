@@ -210,6 +210,10 @@ impl AccountProviders for TestPort {
     fn login_blocker(&self, _: &str) -> Option<String> {
         None
     }
+
+    fn keyless(&self, _: &str) -> Option<crate::routing::provider_port::KeylessEntry> {
+        None
+    }
 }
 
 /// A user's home and a state dir with one empty account home, all below one temp folder.

@@ -1,4 +1,4 @@
-//! Which accounts of a harness count as its usable ones: every account neither disabled nor disconnected.
+//! Which accounts of a harness count as its usable ones: neither disabled, disconnected, nor awaiting sign-in.
 
 use akort_daemon_kernel::ledger::bump;
 
@@ -11,7 +11,10 @@ pub fn is_usable(account: &v1::Account) -> bool {
     !matches!(
         account_status(account),
         Some(AccountStatusDisabled | AccountStatusDisconnected)
-    )
+    ) && account
+        .sign_in_required
+        .as_deref()
+        .is_none_or(str::is_empty)
 }
 
 /// The keys of the harness's usable accounts, sorted.

@@ -247,6 +247,10 @@ impl RuntimeAdapter for CodexAppServer {
         self.supervisor.launcher().account_of(launch)
     }
 
+    fn records_launched_account(&self) -> bool {
+        true
+    }
+
     fn turn_identity<'a>(
         &'a self,
         launch: &'a SessionLaunch,

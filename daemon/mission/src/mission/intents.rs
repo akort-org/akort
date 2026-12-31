@@ -61,6 +61,7 @@ pub enum AgentOutboxPayload {
         turn_generation: u64,
         method: i32,
         payload_text: String,
+        attachments: Vec<Vec<u8>>,
         promoted_item_id: Option<String>,
         command_id: String,
         actor: String,
@@ -75,6 +76,7 @@ pub enum AgentOutboxPayload {
         turn_id: String,
         turn_generation: u64,
         payload_text: String,
+        attachments: Vec<Vec<u8>>,
         command_id: String,
         actor: String,
         device_id: String,
@@ -137,6 +139,7 @@ pub struct AgentDispatch {
     pub turn_generation: u64,
     pub command_id: String,
     pub action: AgentDispatchAction,
+    pub attachments: Vec<v1::Attachment>,
     /// The `(turn_gen, pin_gen)` the intent was created for.
     pub origin: TurnFence,
     /// The claim transaction's gate authorization; set only on intents handed to the runner.

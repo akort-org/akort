@@ -217,11 +217,6 @@ impl LoginCode {
         self.session.inner.lock().takes_code
     }
 
-    /// Whether this sign-in tracks concurrency, replacement, shutdown drain, and receipt settlement.
-    pub(crate) fn tracks_lifecycle(&self) -> bool {
-        !matches!(self.session.inner.lock().state, State::TakesNoCode)
-    }
-
     /// Whether an allowed printed sign-in link was opened during this session.
     pub(crate) fn link_opened(&self) -> bool {
         self.session.inner.lock().link_opened

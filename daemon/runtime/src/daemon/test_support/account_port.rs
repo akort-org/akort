@@ -13,7 +13,7 @@ use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, CatalogEntry, EndpointRules, HomeContract, ProviderBadge, ProviderCapabilities,
     ProviderCatalog, ProviderMeta,
 };
-use akort_daemon_routing::routing::provider_port::AccountProviders;
+use akort_daemon_routing::routing::provider_port::{AccountProviders, KeylessEntry};
 use akort_proto::v1::CapabilitySupport;
 
 /// Copied into `kept`; every word `key=<k>` in a file names an account, and two files that differ contradict.
@@ -168,5 +168,9 @@ impl AccountProviders for FakeAccountPort {
 
     fn login_blocker(&self, provider: &str) -> Option<String> {
         self.login_command(provider, Path::new(""))?.err()
+    }
+
+    fn keyless(&self, _: &str) -> Option<KeylessEntry> {
+        None
     }
 }

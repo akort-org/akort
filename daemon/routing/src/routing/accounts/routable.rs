@@ -213,6 +213,7 @@ pub fn unsupported_binding(row: &AccountSource) -> Option<&'static str> {
     match &row.binding {
         Binding::Local { .. } => None,
         Binding::Custom { .. } if row.provider == "local_v1" => None,
+        Binding::Cliproxy { .. } if akort_accounts::runs_through_cliproxy(&row.provider) => None,
         Binding::Cliproxy { .. } => Some("CLIProxy"),
         Binding::Custom { .. } => Some("a custom endpoint"),
     }
@@ -287,3 +288,6 @@ pub fn verify_failover_launch(
         decision.clone(),
     )
 }
+
+#[cfg(test)]
+mod sync_tests;

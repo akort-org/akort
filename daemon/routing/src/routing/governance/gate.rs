@@ -56,14 +56,70 @@ pub fn would_admit(
     ))
 }
 
-/// Why the route's effort cannot be honoured; `None` only when it names none, as no adapter can enforce one yet.
+/// Finds the `v1::Model` row for `(harness_key, model_key)` on `execution_env`, preferring a host-specific row.
+fn find_model_for_env<'a>(
+    state: &'a DaemonState,
+    harness_key: &str,
+    model_key: &str,
+    execution_env: &str,
+) -> Option<&'a v1::Model> {
+    let matches_exact = |row: &&v1::Model| {
+        row.harness_key == harness_key
+            && row.model_key == model_key
+            && row.host_environment_id == execution_env
+    };
+    let matches_local = |row: &&v1::Model| {
+        row.harness_key == harness_key
+            && row.model_key == model_key
+            && (row.host_environment_id.is_empty() || row.host_environment_id == execution_env)
+    };
+    let own = format!("{harness_key}:{execution_env}/{model_key}");
+    if let Some(row) = state.get::<v1::Model>(&own).filter(matches_exact) {
+        return Some(row);
+    }
+    let plain = format!("{harness_key}/{model_key}");
+    if let Some(row) = state.get::<v1::Model>(&plain).filter(matches_local) {
+        return Some(row);
+    }
+    let mut fallback = None;
+    for row in state.rows::<v1::Model>().values() {
+        if row.harness_key != harness_key || row.model_key != model_key {
+            continue;
+        }
+        if row.host_environment_id == execution_env {
+            return Some(row);
+        }
+        if row.host_environment_id.is_empty() {
+            fallback = Some(row);
+        }
+    }
+    fallback
+}
+
+/// Why the route's effort cannot be honoured; `None` when it names none or its model advertises it.
 pub fn effort_refusal(
-    _state: &DaemonState,
+    state: &DaemonState,
     route: &v1::RouteTarget,
-    _execution_env: &str,
+    execution_env: &str,
 ) -> Option<&'static str> {
     let effort = route.effort_key.as_deref().unwrap_or_default();
-    (!effort.is_empty()).then_some("its reasoning effort cannot be enforced")
+    if effort.is_empty() {
+        return None;
+    }
+    let Some(model) =
+        find_model_for_env(state, &route.harness_key, &route.model_key, execution_env)
+    else {
+        return Some("the route's model is not known on this host");
+    };
+    if model
+        .effort_keys
+        .iter()
+        .any(|advertised| advertised == effort)
+    {
+        None
+    } else {
+        Some("the model does not advertise this reasoning effort")
+    }
 }
 
 /// The single governance gate for every new pin; records a pending binding when the owner must decide.
@@ -162,3 +218,6 @@ pub fn recheck_before_dispatch(
         Err(GovernanceError::Stale)
     }
 }
+
+#[cfg(test)]
+mod effort_tests;

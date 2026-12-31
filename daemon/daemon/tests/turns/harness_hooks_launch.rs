@@ -263,6 +263,7 @@ impl Rig {
             turn_id: "turn-a1-1".into(),
             turn_generation: 1,
             payload_text: text.into(),
+            attachments: Vec::new(),
             command_id: "cmd-1".into(),
             actor: String::new(),
             device_id: String::new(),
@@ -403,6 +404,7 @@ impl Rig {
                 action: AgentDispatchAction::Send {
                     payload_text: text.into(),
                 },
+                attachments: Vec::new(),
                 origin: store::TurnFence {
                     turn_gen: authorization.turn_gen,
                     pin_gen: authorization.pin_gen,

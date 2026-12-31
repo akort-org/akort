@@ -2,6 +2,7 @@
 
 mod boot;
 mod endings;
+mod open_calls;
 
 use std::sync::Arc;
 
@@ -264,6 +265,7 @@ async fn completed_turn_gives_one_and_failed_cancelled_not_run_refused_or_outage
         adapter_key: route.harness_key.clone(),
         route,
         account_id: "acct-1".into(),
+        credential_epoch: None,
         endpoint_fingerprint: None,
         chain_entry: ChainEntry::Standard,
     };

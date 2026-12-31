@@ -10,7 +10,7 @@ use akort_daemon_kernel::login_files::{
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 use akort_daemon_routing::routing::live_homes::LIVE_CLI_DIRS;
-use akort_daemon_routing::routing::provider_port::AccountProviders;
+use akort_daemon_routing::routing::provider_port::{AccountProviders, KeylessEntry};
 use akort_proto::ACCOUNT_PROVIDERS;
 use akort_provider_antigravity::provider::AntigravityProvider;
 use akort_provider_claude::provider::ClaudeProvider;
@@ -57,7 +57,12 @@ pub enum ProviderWiringError {
 pub fn production(
     settings: &ProviderSettings,
 ) -> Result<Arc<ProviderRegistry>, ProviderWiringError> {
-    assemble(settings, &PRODUCTION)
+    let mut settings = settings.clone();
+    settings.search_path = akort_providers::cli_path::effective_cli_path(
+        settings.search_path.as_deref(),
+        settings.user_home.as_deref(),
+    );
+    assemble(&settings, &PRODUCTION)
 }
 
 /// `production` with an Antigravity whose isolation is given, not detected on this machine.
@@ -201,6 +206,15 @@ impl AccountProviders for AccountPort {
         };
         reason.truncate(reason.floor_char_boundary(MAX_BLOCKER_BYTES));
         Some(reason)
+    }
+
+    fn keyless(&self, provider: &str) -> Option<KeylessEntry> {
+        self.provider(provider)?
+            .keyless()
+            .map(|keyless| KeylessEntry {
+                account_id: keyless.account_id,
+                label: keyless.label,
+            })
     }
 }
 

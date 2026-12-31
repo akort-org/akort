@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 
-use super::pool::{ToolCallEvent, TurnAttempt, TurnObserver};
-use super::settle::TurnLedger;
+use super::pool::{ToolCallEvent, ToolResultEvent, TurnAttempt, TurnObserver};
+use super::settle::{TurnLedger, tool_results};
 use crate::Io;
 use crate::clock::ts;
 use crate::error::Rejection;
 use crate::mcp::advisories::{CommandSample, UsageSample};
 use crate::storage::Tx;
+use akort_daemon_kernel::tool_outputs::stored_output;
 use akort_daemon_kernel::transcript::unreadable;
 
 /// A text segment row is rewritten in place until it holds this many bytes.
@@ -22,14 +23,33 @@ pub const TOOL_KEY_BYTES: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Output {
     Text(String),
-    Tool { key: String, summary: String },
+    Tool {
+        call_id: String,
+        key: String,
+        summary: String,
+    },
+    ToolResult {
+        call_id: String,
+        succeeded: bool,
+        output: String,
+    },
 }
 
 impl Output {
     pub fn tool(call: &ToolCallEvent) -> Self {
         Self::Tool {
+            call_id: call.id.clone(),
             key: truncated(&call.name, TOOL_KEY_BYTES),
             summary: truncated(&call.arguments_json, TOOL_SUMMARY_BYTES),
+        }
+    }
+
+    /// Cut to its stored form before it is buffered, so one result never exceeds a tick's budget.
+    pub fn result(result: ToolResultEvent) -> Self {
+        Self::ToolResult {
+            call_id: result.id,
+            succeeded: result.succeeded,
+            output: stored_output(&result.output),
         }
     }
 }
@@ -58,10 +78,11 @@ pub struct Cursor {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RowWrites {
     pub segments: usize,
+    /// Rows of new calls, and call rows a result rewrote.
     pub tools: usize,
 }
 
-/// Writes `rows` for `agent_id`'s attempt, one put per touched segment and per tool call; returns the segment left open.
+/// Writes `rows` for `agent_id`'s attempt, one put per touched segment, tool call and tool result; returns the segment left open.
 pub fn write_in_tx(
     tx: &mut Tx,
     agent_id: &str,
@@ -106,7 +127,7 @@ pub fn write_in_tx(
         let newest = tx.transcripts().max_ordinal(&agent.thread_id);
         let ordinal = newest.map_err(unreadable)? + 1;
         *made += 1;
-        let id = format!("transcript-{}-{made}", attempt.intent_key);
+        let id = row_id(attempt, *made);
         Ok(v1::TranscriptItem {
             r#ref: Some(tx.make_ref("transcript", &id, 1)),
             thread_id: agent.thread_id.clone(),
@@ -151,18 +172,38 @@ pub fn write_in_tx(
                     rest = &rest[take..];
                 }
             }
-            Output::Tool { key, summary } => {
+            Output::Tool {
+                call_id,
+                key,
+                summary,
+            } => {
+                let item_id = row_id(attempt, made + 1);
+                let opened =
+                    tool_results::open_in_tx(tx, attempt, call_id, &item_id, &agent.thread_id)?;
+                let Some((detail_ref, outcome)) = opened else {
+                    continue;
+                };
                 flush(tx, &mut current, &mut writes)?;
                 current = None;
                 let body = v1::transcript_item::Body::Tool(v1::ToolSummary {
                     tool_key: key.clone(),
                     summary: summary.clone(),
-                    outcome: Some(v1::ToolOutcome::Pending as i32),
-                    detail_ref: None,
+                    outcome: Some(outcome as i32),
+                    detail_ref,
                 });
                 let item = new_row(tx, &mut made, body)?;
                 tx.put(item);
                 writes.tools += 1;
+            }
+            // Its row keeps its place, so the open segment stays the thread's newest row and open.
+            Output::ToolResult {
+                call_id,
+                succeeded,
+                output,
+            } => {
+                if tool_results::finish_in_tx(tx, attempt, call_id, *succeeded, output)? {
+                    writes.tools += 1;
+                }
             }
         }
     }
@@ -175,6 +216,10 @@ pub fn write_in_tx(
         })
         .filter(|open| open.len < SEGMENT_BYTES);
     Ok((Cursor { open, rows: made }, writes))
+}
+
+fn row_id(attempt: &TurnAttempt, row: u64) -> String {
+    format!("transcript-{}-{row}", attempt.intent_key)
 }
 
 fn text_len(item: &v1::TranscriptItem) -> usize {
@@ -210,7 +255,7 @@ fn flush(
     Ok(())
 }
 
-/// Feeds an accepted attempt's streamed text and tool calls into the [`TurnLedger`]'s bounded writer.
+/// Feeds an accepted attempt's streamed text, tool calls and tool results into the [`TurnLedger`]'s bounded writer.
 pub struct TranscriptBridge {
     ledger: Arc<TurnLedger>,
 }
@@ -263,6 +308,18 @@ impl TurnObserver for TranscriptBridge {
         )
     }
 
+    fn on_tool_result<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        result: ToolResultEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(
+            self.ledger
+                .push_output(agent_id, attempt, Output::result(result)),
+        )
+    }
+
     fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
         Box::pin(self.ledger.flush_durably())
     }
@@ -274,7 +331,7 @@ mod tests {
 
     #[test]
     fn tool_rows_truncate_on_utf8_boundaries() {
-        let Output::Tool { key, summary } = Output::tool(&ToolCallEvent {
+        let Output::Tool { key, summary, .. } = Output::tool(&ToolCallEvent {
             id: "c".into(),
             name: "ü".repeat(100),
             arguments_json: "😀".repeat(200),

@@ -65,10 +65,7 @@ pub(super) fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-const ATTACHMENT_BLOCK_HEADER: &str =
-    "[Attachments — fetch bytes via akort artifact fetch / FetchArtifact]";
-
-fn sanitize_attachment_field(value: &str) -> String {
+pub fn sanitize_attachment_field(value: &str) -> String {
     value
         .chars()
         .map(|c| {
@@ -93,38 +90,4 @@ fn sanitize_attachment_field(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Formats the agent turn payload with verified attachment references while keeping transcript text clean.
-pub fn format_send_payload_with_attachments(
-    body_text: &str,
-    attachments: &[v1::Attachment],
-) -> String {
-    if attachments.is_empty() {
-        return body_text.to_owned();
-    }
-    let mut block = String::from(ATTACHMENT_BLOCK_HEADER);
-    for attachment in attachments {
-        let id = sanitize_attachment_field(&attachment.id);
-        let name = sanitize_attachment_field(&attachment.name);
-        let name = if name.is_empty() {
-            "(unnamed)"
-        } else {
-            name.as_str()
-        };
-        let media_type = sanitize_attachment_field(&attachment.media_type);
-        let sha256 = sanitize_attachment_field(&attachment.sha256);
-        let _ = std::fmt::Write::write_fmt(
-            &mut block,
-            format_args!(
-                "\n- artifact_id={id} name={name} media_type={media_type} bytes={} sha256={sha256}",
-                attachment.byte_size
-            ),
-        );
-    }
-    if body_text.trim().is_empty() {
-        block
-    } else {
-        format!("{}\n\n{block}", body_text.trim_end_matches(['\r', '\n']))
-    }
 }

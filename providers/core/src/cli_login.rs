@@ -37,12 +37,7 @@ impl CliLogin {
         if self.binary.as_os_str().is_empty() {
             return Err(unavailable("The configured command is empty".to_owned()));
         }
-        let mut parts = self.binary.components();
-        let is_bare = matches!(
-            (parts.next(), parts.next()),
-            (Some(Component::Normal(_)), None)
-        );
-        if !is_bare {
+        if !is_bare_name(&self.binary) {
             let binary = std::path::absolute(&self.binary)
                 .map_err(|error| unavailable(format!("{shown} is not a usable path: {error}")))?;
             check_runnable(&binary).map_err(unavailable)?;
@@ -53,10 +48,7 @@ impl CliLogin {
                 "akortd has no PATH to look for \"{shown}\" on"
             )));
         };
-        let name = match self.binary.extension() {
-            None => self.binary.with_extension(std::env::consts::EXE_EXTENSION),
-            Some(_) => self.binary.clone(),
-        };
+        let name = executable_name(&self.binary);
         // The sign-in runs in another folder, where a relative entry would mean something else.
         std::env::split_paths(search_path)
             .filter(|dir| dir.is_absolute())
@@ -70,8 +62,23 @@ impl CliLogin {
     }
 }
 
+pub(crate) fn is_bare_name(binary: &Path) -> bool {
+    let mut parts = binary.components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+pub(crate) fn executable_name(binary: &Path) -> PathBuf {
+    match binary.extension() {
+        None => binary.with_extension(std::env::consts::EXE_EXTENSION),
+        Some(_) => binary.to_path_buf(),
+    }
+}
+
 /// Mode bits alone do not tell whether this user may run the file, or whether its mount allows it.
-fn check_runnable(path: &Path) -> Result<(), String> {
+pub(crate) fn check_runnable(path: &Path) -> Result<(), String> {
     is_executable_file(path)?;
     #[cfg(unix)]
     rustix::fs::access(path, rustix::fs::Access::EXEC_OK)

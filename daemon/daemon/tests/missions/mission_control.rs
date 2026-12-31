@@ -1849,6 +1849,7 @@ mod stop_and_steer {
                     turn_id: format!("turn-mc-{turn_generation}"),
                     turn_generation,
                     payload_text: text,
+                    attachments: Vec::new(),
                     command_id,
                     actor: String::new(),
                     device_id: String::new(),

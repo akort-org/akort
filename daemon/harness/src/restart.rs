@@ -12,7 +12,7 @@ use super::pool::{
 };
 use super::runner::{
     FirstTurn, admit_in_tx, block_error, first_turn_context, gate_error, launched, probe_in_tx,
-    turn_one_text,
+    seedable, turn_one_text,
 };
 use super::session_store::{
     self as store, DispatchAuthorization, DispatchBlock, Fence, HandleState, OutboxClaim,
@@ -344,6 +344,7 @@ impl Restarter<'_> {
                     progress,
                     envelopes,
                 } => {
+                    let session_gen = seedable(self, &key, &claim, &envelopes, session_gen).await?;
                     return self
                         .seed(
                             intent,
@@ -374,7 +375,7 @@ impl Restarter<'_> {
         ))
     }
 
-    async fn retire(
+    pub(super) async fn retire(
         &self,
         key: &SessionKey,
         claim: &OutboxClaim,

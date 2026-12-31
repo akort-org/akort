@@ -452,6 +452,15 @@ impl PoolRunner {
                 "steered turn's session is not live".into(),
             ));
         };
+        let (text, _turn_files) = crate::turn_attachments::attach(
+            &self.daemon,
+            adapter.as_ref(),
+            &launch,
+            intent,
+            text.to_owned(),
+        )
+        .await
+        .map_err(DispatchError::Permanent)?;
         let fence = self.steer_fence(intent, open.pin_generation).await?;
         if let Some(fence) = fence {
             return Err(DispatchError::Permanent(format!(
@@ -459,7 +468,7 @@ impl PoolRunner {
             )));
         }
         adapter
-            .steer_turn(&launch, &turn_of(&open), text)
+            .steer_turn(&launch, &turn_of(&open), &text)
             .await
             .map_err(dispatch_error)?;
         Ok(DispatchAck::new(format!("steer:{}", intent.intent_key)))
@@ -506,6 +515,7 @@ impl PoolRunner {
                     DispatchError::Transient("old attempt still being delivered".into()).into(),
                 );
             }
+            self.check_files_before_cancel(intent, &open).await?;
             let end = self
                 .cancel_on_provider(&intent.agent_id, open.clone(), false)
                 .await?;
@@ -541,6 +551,34 @@ impl PoolRunner {
             auth.turn_gen = generation;
         }
         self.deliver(&steer, text, AttemptKind::SafeRestart).await
+    }
+
+    /// Places the files of a restarting steer while the old turn still runs, so one that cannot be opened interrupts nothing.
+    async fn check_files_before_cancel(
+        &self,
+        intent: &AgentDispatch,
+        open: &ActiveAttempt,
+    ) -> Result<(), DispatchError> {
+        if intent.attachments.is_empty() {
+            return Ok(());
+        }
+        let key = session_key_of(&intent.agent_id, open);
+        let Some(adapter) = self.adapter(&key) else {
+            return Ok(());
+        };
+        let Binding::Live(launch) = self.binding_of(&key, open, adapter.as_ref()).await? else {
+            return Ok(());
+        };
+        crate::turn_attachments::attach(
+            &self.daemon,
+            adapter.as_ref(),
+            &launch,
+            intent,
+            String::new(),
+        )
+        .await
+        .map(drop)
+        .map_err(DispatchError::NotExecuted)
     }
 
     async fn steer_fence(

@@ -501,7 +501,7 @@ async fn a_launch_that_will_be_refused_ends_no_waiting_sign_in() {
 }
 
 #[tokio::test]
-async fn signing_in_again_by_source_alone_through_a_browser_answers_like_an_unknown_one() {
+async fn signing_in_again_through_a_browser_answers_like_an_unknown_one_and_settles_its_receipt() {
     let host = Host::new(FakeAccountPort::signing_in("sleep 0.2"));
     let added = host.add(add_request("claude", "a1", None)).await;
     assert_eq!(added.phase, Some(v1::ReceiptPhase::Completed as i32));
@@ -530,6 +530,17 @@ async fn signing_in_again_by_source_alone_through_a_browser_answers_like_an_unkn
     };
     tokio::time::timeout(LIMIT, ended).await.expect("it ends");
     assert_eq!(ask().message(), login_code::NOT_YOURS);
-    let replay = host.daemon.submit(&Actor::owner(), request).await.unwrap();
-    assert_eq!(replay.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    // Its CLI saved no login, and the client that asked learns that.
+    let settled = async {
+        loop {
+            let replay = host.daemon.submit(&Actor::owner(), request.clone()).await;
+            let phase = replay.unwrap().phase();
+            if phase != v1::ReceiptPhase::Accepted {
+                return phase;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let settled = tokio::time::timeout(LIMIT, settled).await;
+    assert_eq!(settled.expect("it settles"), v1::ReceiptPhase::Failed);
 }

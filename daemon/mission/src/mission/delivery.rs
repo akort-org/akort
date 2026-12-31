@@ -422,7 +422,8 @@ fn dispatch_send_body(
         apply_fresh_context_in_tx(tx, agent, &cmd_id)?;
     }
     let turn_id = format!("turn-{agent_id}-{}", next_ordinal(tx, &agent.thread_id)?);
-    let payload_text = format_turn_payload(&full_text, &attachments, &request.citations);
+    let payload_text = format_turn_payload(&full_text, &request.citations);
+    let encoded_attachments = encode_queued_attachments(&attachments);
     let result = put_owner_item(
         tx,
         agent,
@@ -455,6 +456,7 @@ fn dispatch_send_body(
         turn_id,
         turn_generation: turn_gen,
         payload_text,
+        attachments: encoded_attachments,
         command_id: cmd_id.clone(),
         actor: actor.clone(),
         device_id: device_id.clone(),
@@ -566,11 +568,12 @@ fn enqueue_steer(
         .entry(agent_id.clone())
         .or_default()
         .turn_generation;
-    let payload_text = format_turn_payload(&full_text, &attachments, &request.citations);
+    let payload_text = format_turn_payload(&full_text, &request.citations);
+    let encoded_attachments = encode_queued_attachments(&attachments);
     let draft_meta = QueuedSendMeta {
         citations: to_queued_citations(&request.citations),
         fresh_context: request.fresh_context,
-        attachments: encode_queued_attachments(&attachments),
+        attachments: encoded_attachments.clone(),
     };
     let draft_preview = truncate_utf8(&full_text, MAX_QUEUE_PREVIEW).to_owned();
     let result = put_owner_item(
@@ -593,6 +596,7 @@ fn enqueue_steer(
         turn_generation: turn_gen,
         method: method as i32,
         payload_text,
+        attachments: encoded_attachments,
         promoted_item_id: None,
         command_id: cmd_id.clone(),
         actor: actor.clone(),

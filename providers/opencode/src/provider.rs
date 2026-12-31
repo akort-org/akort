@@ -82,6 +82,7 @@ impl OpenCodeProvider {
             bridge_path: settings.bridge_path.clone(),
             daemon_state_dir: settings.state_dir.clone(),
             shim_binary: settings.shim_binary.clone(),
+            search_path: settings.search_path.clone(),
             ..OpenCodeConfig::default()
         };
         match &settings.state_dir {
@@ -110,7 +111,8 @@ impl OpenCodeProvider {
             search_path: settings.search_path.clone(),
         });
         Self {
-            models: OpenCodeModels::new(config.binary.clone()),
+            models: OpenCodeModels::new(config.binary.clone())
+                .with_search_path(settings.search_path.clone()),
             login,
             config,
         }

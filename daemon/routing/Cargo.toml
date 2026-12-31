@@ -24,6 +24,7 @@ akort-daemon-authz.workspace = true
 akort-daemon-containment.workspace = true
 akort-daemon-kernel.workspace = true
 akort-proto.workspace = true
+akort-provider-types.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true

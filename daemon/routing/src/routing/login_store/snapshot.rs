@@ -24,10 +24,14 @@ enum Mark {
 
 /// Holds digests only.
 #[derive(Default)]
-pub struct LoginSnapshot(Vec<Mark>);
+pub struct LoginSnapshot {
+    marks: Vec<Mark>,
+    /// The provider's own reading of the folder failed, so nothing tells its old login from a new one.
+    derived_unreadable: bool,
+}
 
-/// Blocking. A file that no login could be read from, such as a link, leaves no mark: whatever is readable there later is new.
-/// One that merely failed to read is an error, because it may be readable again unchanged.
+/// Blocking. What cannot be read leaves no mark, so whatever is readable there later counts as new: an old login that is broken
+/// must not keep its owner from signing in again. An error only says that `home` cannot be looked at in principle.
 pub fn snapshot_home_login(
     port: &dyn AccountProviders,
     provider: &str,
@@ -38,59 +42,69 @@ pub fn snapshot_home_login(
         return Ok(LoginSnapshot::default());
     };
     let home = plain_absolute(home, "home_path")?;
-    let known = |refused: &Refused| {
-        !matches!(
-            refused.problem,
-            Problem::Unreadable(_) | Problem::Changed | Problem::UnsupportedPlatform
-        )
-    };
+    let mut before = LoginSnapshot::default();
     let folder = CheckedDir::open_exact(&home, uid, FolderRule::OwnedByUser)
         .and_then(|home| home.open_below(layout.folder));
-    let mut marks = Vec::new();
-    let read_all = || {
-        let folder = match folder {
-            Ok(Some(folder)) => folder,
-            Ok(None) => return Ok(()),
-            Err(refused) if known(&refused) => return Ok(()),
-            Err(refused) => return Err(refused),
-        };
-        // Any failure here is an error: the same login may well be readable again after the sign-in.
-        if let Some((_, mark)) = folder.derived_login(port, provider)? {
-            marks.push(Mark::Derived(mark));
+    let folder = match folder {
+        Ok(Some(folder)) => folder,
+        Ok(None) => return Ok(before),
+        Err(refused) => {
+            unreadable(provider, refused)?;
+            before.derived_unreadable = true;
+            return Ok(before);
         }
-        for file in layout.files {
-            let name = Path::new(file.name);
-            let read = folder.read_identified(name, file.max_bytes, &mut { usize::MAX });
-            match read {
-                Ok(Some((id, bytes))) => marks.push(Mark::File {
-                    name: file.name,
-                    file: id,
-                    content: Sha256::digest(bytes.as_slice()).into(),
-                }),
-                Ok(None) => {}
-                Err(refused) if known(&refused) => {}
-                Err(refused) => return Err(refused),
-            }
-        }
-        Ok(())
     };
-    read_all().map_err(|refused| AccountError::Invalid {
-        field: "home_path",
-        reason: refused.to_string(),
-    })?;
-    Ok(LoginSnapshot(marks))
+    match folder.derived_login(port, provider) {
+        Ok(Some((_, mark))) => before.marks.push(Mark::Derived(mark)),
+        Ok(None) => {}
+        Err(refused) => {
+            unreadable(provider, refused)?;
+            before.derived_unreadable = true;
+        }
+    }
+    for file in layout.files {
+        let name = Path::new(file.name);
+        match folder.read_identified(name, file.max_bytes, &mut { usize::MAX }) {
+            Ok(Some((id, bytes))) => before.marks.push(Mark::File {
+                name: file.name,
+                file: id,
+                content: Sha256::digest(bytes.as_slice()).into(),
+            }),
+            Ok(None) => {}
+            Err(refused) => unreadable(provider, refused)?,
+        }
+    }
+    Ok(before)
+}
+
+/// Reports an old login that could not be read; an error where the platform can read none, before or after a sign-in.
+fn unreadable(provider: &str, refused: Refused) -> Result<(), AccountError> {
+    if refused.problem == Problem::UnsupportedPlatform {
+        return Err(AccountError::Invalid {
+            field: "home_path",
+            reason: refused.to_string(),
+        });
+    }
+    tracing::warn!(
+        code = "old_login_unreadable",
+        provider,
+        %refused,
+        "the login from before a sign-in could not be read; any readable login after it counts as new"
+    );
+    Ok(())
 }
 
 impl LoginSnapshot {
     /// The first derived login of a home is old too when it only repeats a file, as after a CLI moved its files into a database.
     fn saw_derived(&self, mark: [u8; 32], name: &str, content: [u8; 32]) -> bool {
         let mut derived = self
-            .0
+            .marks
             .iter()
             .filter(|seen| matches!(seen, Mark::Derived(_)));
         match derived.next() {
             Some(seen) => *seen == Mark::Derived(mark),
-            None => self.0.iter().any(|seen| {
+            None if self.derived_unreadable => false,
+            None => self.marks.iter().any(|seen| {
                 matches!(seen, Mark::File { name: of, content: was, .. } if *of == name && *was == content)
             }),
         }
@@ -104,7 +118,7 @@ impl FoundLogin {
         for (index, (name, bytes)) in self.files().iter().enumerate() {
             let content: [u8; 32] = Sha256::digest(bytes).into();
             let old = match &self.origin {
-                Origin::Files(ids) => before.0.contains(&Mark::File {
+                Origin::Files(ids) => before.marks.contains(&Mark::File {
                     name,
                     file: ids[index].1,
                     content,

@@ -2193,6 +2193,7 @@ async fn f219_f228_pool_runner_gate_blocks_until_approved_and_verifies_dispatche
                     action: AgentDispatchAction::Send {
                         payload_text: "hello".into(),
                     },
+                    attachments: Vec::new(),
                     origin: store::TurnFence {
                         turn_gen: authorization.turn_gen,
                         pin_gen: authorization.pin_gen,
@@ -2679,6 +2680,7 @@ impl GovRig {
                 turn_generation: turn,
                 command_id: format!("cmd-{turn}"),
                 action,
+                attachments: Vec::new(),
                 origin: store::TurnFence {
                     turn_gen: authorization.turn_gen,
                     pin_gen: authorization.pin_gen,
@@ -3536,6 +3538,7 @@ async fn f561_retired_local_v1_endpoint_refuses_delivery_for_existing_pin() {
                     action: AgentDispatchAction::Send {
                         payload_text: "hello".into(),
                     },
+                    attachments: Vec::new(),
                     origin: store::TurnFence {
                         turn_gen: authorization.turn_gen,
                         pin_gen: authorization.pin_gen,

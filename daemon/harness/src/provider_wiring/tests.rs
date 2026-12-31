@@ -202,3 +202,16 @@ fn the_port_answers_from_the_providers_own_hooks() {
         Some(Ok(_))
     ));
 }
+
+#[test]
+fn antigravity_stays_held_without_bubblewrap_even_with_local_trust() {
+    let settings = ProviderSettings {
+        containment: akort_daemon_containment::containment::ContainmentPolicy::new()
+            .with_bwrap_binary("/nonexistent/bwrap")
+            .with_allow_uncontained_local_workers(true),
+        ..ProviderSettings::default()
+    };
+    let registry = production(&settings).unwrap();
+    let antigravity = registry.by_harness("antigravity").unwrap();
+    assert!(antigravity.held().is_some());
+}

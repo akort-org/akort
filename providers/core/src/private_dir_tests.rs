@@ -168,3 +168,53 @@ fn a_staged_file_stays_in_its_folder_when_the_path_is_swapped() {
     assert_eq!(names(&root.0.join("moved")), ["f"]);
     assert!(names(&root.0.join("a")).is_empty());
 }
+
+#[test]
+fn an_exact_path_admits_only_mode_0700_at_every_level() {
+    let root = private_root("private-dir-exact");
+    let open = || open_pinned_dir_with_leaf(&root.0, &["a", "b"], true, LeafPerm::Exact);
+    assert!(open().unwrap().is_some(), "created exact");
+    for level in ["", "a", "a/b"] {
+        let folder = root.0.join(level);
+        for other in [0o500, 0o600, 0o750, 0o1700] {
+            chmod(&folder, other);
+            assert!(open().is_err(), "{level:?} with {other:o}");
+        }
+        chmod(&folder, 0o700);
+        assert!(open().unwrap().is_some());
+    }
+    chmod(&root.0.join("a/b"), 0o500);
+    let strict = open_pinned_private_dir(&root.0, &["a", "b"], false);
+    assert!(strict.unwrap().is_some(), "the strict check takes 0500");
+    chmod(&root.0.join("a/b"), 0o700);
+}
+
+#[test]
+fn a_tree_is_measured_and_removed_without_following_a_link() {
+    let root = private_root("private-dir-tree");
+    let dir = open_pinned_private_dir(&root.0, &[], false)
+        .unwrap()
+        .unwrap();
+    let dir = dir.as_fd();
+    let tree = open_pinned_private_dir(&root.0, &["tree", "inner"], true)
+        .unwrap()
+        .unwrap();
+    std::fs::create_dir(root.0.join("outside")).unwrap();
+    std::fs::write(root.0.join("outside/kept"), b"kept").unwrap();
+    write_private_file_at(tree.as_fd(), "f", b"four").unwrap();
+    symlink(root.0.join("outside/kept"), root.0.join("tree/inner/file")).unwrap();
+    symlink(root.0.join("outside"), root.0.join("tree/inner/folder")).unwrap();
+    assert_eq!(files_len_at(tree.as_fd()).unwrap(), 4);
+
+    symlink(root.0.join("tree"), root.0.join("link")).unwrap();
+    assert!(refused(remove_tree_at(dir, "link")));
+    assert!(refused(open_private_dir_at(dir, "link", LeafPerm::Exact)));
+    assert!(root.0.join("tree/inner/f").exists());
+
+    remove_tree_at(dir, "tree").unwrap();
+    remove_tree_at(dir, "tree").unwrap();
+    assert!(!root.0.join("tree").exists());
+    assert_eq!(std::fs::read(root.0.join("outside/kept")).unwrap(), b"kept");
+    let missing = open_private_dir_at(dir, "tree", LeafPerm::Exact).unwrap();
+    assert!(missing.is_none());
+}

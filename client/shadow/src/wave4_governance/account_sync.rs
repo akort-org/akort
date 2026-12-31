@@ -198,7 +198,7 @@ fn sync_routable_account(w: &mut World, row: &v1::AccountSource) {
     sync_account_count(w, harness_key);
 }
 
-/// The daemon's `usable::sync_account_count`: a harness counts its accounts that are neither disabled nor disconnected.
+/// The daemon's `usable::sync_account_count`: a harness counts its accounts that are neither disabled, disconnected nor awaiting a sign-in.
 fn sync_account_count(w: &mut World, harness_key: &str) {
     let unusable = [
         Some(Status::AccountStatusDisabled as i32),
@@ -209,6 +209,12 @@ fn sync_account_count(w: &mut World, harness_key: &str) {
         .values()
         .filter(|rec| rec.account.harness_key == harness_key)
         .filter(|rec| !unusable.contains(&rec.account.status))
+        .filter(|rec| {
+            rec.account
+                .sign_in_required
+                .as_deref()
+                .is_none_or(str::is_empty)
+        })
         .count() as u64;
     if let Some(harness) = w.harnesses.get_mut(harness_key)
         && harness.account_count != count

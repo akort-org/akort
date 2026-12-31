@@ -84,6 +84,16 @@ impl HostStart {
         }
     }
 
+    /// Whether this host was started before the login `spec` was built for; a launch without numbers compares nothing.
+    pub(crate) fn older_login(&self, spec: &LaunchSpec) -> bool {
+        spec.account.is_some_and(|now| {
+            self.account().is_none_or(|started| {
+                started.generation < now.generation
+                    || started.credential_epoch < now.credential_epoch
+            })
+        })
+    }
+
     /// The error is the reason, shown to the owner.
     pub(crate) fn attachments_readable(
         &self,

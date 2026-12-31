@@ -72,7 +72,45 @@ fn t18_a_login_the_provider_cannot_read_is_reported_everywhere() {
     );
     assert!(refusal(stage(&fix, &port, ".two")).contains("its database is busy"));
     assert!(refusal(home_login(&fix, &port)).contains("its database is busy"));
-    assert!(snapshot_home_login(&port, "two", &fix.home, uid()).is_err());
+}
+
+#[test]
+fn f62_an_unreadable_old_database_does_not_block_the_sign_in_that_repairs_it() {
+    let (fix, port) = fixture();
+    put_home(&fix, "same key");
+    port.derive(Err("its database cannot be read"));
+    let before = seen(&fix, &port);
+    assert!(
+        refusal(home_login(&fix, &port)).contains("cannot be read"),
+        "still unreadable after the sign-in is a failure"
+    );
+    port.derive(Ok(("same key", 1)));
+    assert_eq!(
+        written(&fix, &port, &before),
+        1,
+        "signing in with the key of the old file repairs it too"
+    );
+    port.derive(Ok(("", 1)));
+    assert!(
+        home_login(&fix, &port).unwrap().is_none(),
+        "readable but signed out is no login"
+    );
+}
+
+#[test]
+fn f62_files_that_were_readable_beside_a_broken_database_stay_old() {
+    let (fix, port) = fixture();
+    put_home(&fix, "old");
+    port.derive(Err("its database cannot be read"));
+    let before = seen(&fix, &port);
+    let plain = TestPort::new(TWO.to_vec(), Vec::new(), Vec::new());
+    assert_eq!(
+        written(&fix, &plain, &before),
+        0,
+        "removing the database alone is no sign-in"
+    );
+    put_home(&fix, "new");
+    assert_eq!(written(&fix, &plain, &before), 1);
 }
 
 #[test]

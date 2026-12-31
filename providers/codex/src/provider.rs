@@ -117,6 +117,7 @@ impl CodexProvider {
             egress_proxy: settings.egress_proxy,
             bridge_path: settings.bridge_path.clone(),
             shim_binary: settings.shim_binary.clone(),
+            search_path: settings.search_path.clone(),
             ..CodexConfig::default()
         };
         match &settings.state_dir {

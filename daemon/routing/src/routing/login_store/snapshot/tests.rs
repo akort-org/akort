@@ -76,7 +76,7 @@ fn what_no_login_was_readable_from_counts_as_written_once_it_is() {
 }
 
 #[test]
-fn a_file_that_failed_to_read_refuses_the_snapshot() {
+fn a_file_that_failed_to_read_does_not_block_a_sign_in_that_replaces_it() {
     if uid() == 0 {
         return;
     }
@@ -84,8 +84,24 @@ fn a_file_that_failed_to_read_refuses_the_snapshot() {
     let kept = fix.home.join("kept");
     std::fs::create_dir_all(&kept).unwrap();
     std::fs::write(kept.join("first"), "one").unwrap();
+    std::fs::write(kept.join("second"), "two").unwrap();
     chmod(&kept.join("first"), 0o000);
-    assert!(snapshot_home_login(&port, "two", &fix.home, uid()).is_err());
+    let seen = snapshot_home_login(&port, "two", &fix.home, uid()).unwrap();
+    assert!(
+        read_home_login(&port, "two", &fix.home, uid()).is_err(),
+        "still unreadable after the sign-in is a failure"
+    );
+    std::fs::remove_file(kept.join("first")).unwrap();
+    let only_old = read_home_login(&port, "two", &fix.home, uid()).unwrap();
+    assert!(
+        only_old.unwrap().written_since(&seen).is_empty(),
+        "the readable old file is still known"
+    );
+    std::fs::write(kept.join("first"), "one").unwrap();
+    let login = read_home_login(&port, "two", &fix.home, uid()).unwrap();
+    let written = login.unwrap().written_since(&seen);
+    let names: Vec<_> = written.iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["first"]);
 }
 
 #[test]

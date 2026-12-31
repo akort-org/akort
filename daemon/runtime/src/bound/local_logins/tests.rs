@@ -8,7 +8,7 @@ use akort_daemon_kernel::login_files::{
     SideFile, UncopyableTrace,
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
-use akort_daemon_routing::routing::provider_port::NoAccountProviders;
+use akort_daemon_routing::routing::provider_port::{KeylessEntry, NoAccountProviders};
 
 use super::super::provider_wire::tests::entry;
 use super::*;
@@ -112,6 +112,9 @@ impl AccountProviders for Port {
         self.asked.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panics, "the port broke");
         Some("no CLI here".into())
+    }
+    fn keyless(&self, _: &str) -> Option<KeylessEntry> {
+        None
     }
 }
 

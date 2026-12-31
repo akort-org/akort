@@ -1,4 +1,24 @@
+use std::collections::BTreeSet;
+
+use super::permissions::{fetch_session, left_open};
 use super::*;
+
+const MAX_PARENT_DEPTH: usize = 16;
+
+/// Result of walking a session's `parentID` chain on one host.
+pub(super) enum RootResolution {
+    Owned(String, Arc<SessionSlot>),
+    /// The chain ends in an existing session without a parent that has no slot here yet.
+    NotRegistered,
+    /// The parent chain cannot be proven (missing session, cycle, or too deep).
+    Unprovable(String),
+}
+
+#[derive(Default)]
+pub(super) struct BackgroundTasks {
+    pub(super) retired: bool,
+    pub(super) tasks: tokio::task::JoinSet<()>,
+}
 
 /// Incremental SSE decoder yielding each event's joined `data:` payload.
 #[derive(Default)]
@@ -416,6 +436,10 @@ pub(super) fn failure_signal(error: &Value) -> Option<ProviderSignal> {
 #[derive(Default)]
 pub(super) struct Shared {
     pub(super) sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
+    /// Child-to-parent session links on each host, keyed by `(control_channel_uri, child_session_id)`.
+    pub(super) child_parents: Mutex<BTreeMap<(String, String), String>>,
+    /// Lookup and unowned-rejection tasks bound to this adapter's lifetime.
+    pub(super) permission_tasks: Mutex<BackgroundTasks>,
     pub(super) observer: Option<Arc<dyn TurnObserver>>,
     pub(super) permissions: Option<Arc<dyn PermissionBroker>>,
     pub(super) missing_broker_logged: std::sync::atomic::AtomicBool,
@@ -447,6 +471,155 @@ impl Shared {
         }
     }
 
+    pub(super) fn stream_uri(&self, stream: u64) -> Option<String> {
+        self.live_streams
+            .lock()
+            .iter()
+            .find(|(_, id)| **id == stream)
+            .map(|(uri, _)| uri.clone())
+    }
+
+    pub(super) fn host_for_uri(&self, uri: &str) -> Option<Arc<OpenCodeHost>> {
+        self.sessions
+            .lock()
+            .values()
+            .find(|slot| slot.host.control_channel_uri == uri)
+            .map(|slot| slot.host.handle.clone())
+    }
+
+    pub(super) fn remember_child(&self, uri: &str, child_id: &str, parent_id: &str) {
+        if !child_id.is_empty() && !parent_id.is_empty() && child_id != parent_id {
+            self.child_parents
+                .lock()
+                .insert((uri.to_owned(), child_id.to_owned()), parent_id.to_owned());
+        }
+    }
+
+    pub(super) fn known_children_of(&self, uri: &str, root_session_id: &str) -> Vec<String> {
+        let parents = self.child_parents.lock();
+        let mut out = Vec::new();
+        for (entry_uri, child_id) in parents.keys() {
+            if entry_uri != uri {
+                continue;
+            }
+            let mut current = child_id.as_str();
+            let mut seen = BTreeSet::new();
+            for _ in 0..MAX_PARENT_DEPTH {
+                if !seen.insert(current) {
+                    break;
+                }
+                let Some(parent) = parents.get(&(uri.to_owned(), current.to_owned())) else {
+                    break;
+                };
+                if parent == root_session_id {
+                    out.push(child_id.clone());
+                    break;
+                }
+                current = parent.as_str();
+            }
+        }
+        out
+    }
+
+    /// Spawns a permission task bound to this adapter's lifetime; ignored once retired.
+    pub(super) fn spawn_permission_task(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let mut bg = self.permission_tasks.lock();
+        if !bg.retired {
+            while bg.tasks.try_join_next().is_some() {}
+            bg.tasks.spawn(work);
+        }
+    }
+
+    /// Resolves `session_id` to an owned root slot using cached parent links only, without HTTP.
+    pub(super) fn cached_root_slot(
+        &self,
+        uri: &str,
+        session_id: &str,
+    ) -> Option<(String, Arc<SessionSlot>)> {
+        let mut current = session_id.to_owned();
+        let mut seen = BTreeSet::new();
+        for _ in 0..MAX_PARENT_DEPTH {
+            if !seen.insert(current.clone()) {
+                return None;
+            }
+            if let Some(slot) = self
+                .sessions
+                .lock()
+                .get(&current)
+                .filter(|slot| slot.host.control_channel_uri == uri)
+                .cloned()
+            {
+                return Some((current, slot));
+            }
+            let parent = self
+                .child_parents
+                .lock()
+                .get(&(uri.to_owned(), current.clone()))
+                .cloned()?;
+            current = parent;
+        }
+        None
+    }
+
+    /// Walks `parentID` links (cached or via `GET /api/session/{id}`) to classify `session_id` on `uri`.
+    pub(super) async fn resolve_root_slot(
+        &self,
+        uri: &str,
+        host: &OpenCodeHost,
+        session_id: &str,
+    ) -> Result<RootResolution, String> {
+        let mut current = session_id.to_owned();
+        let mut seen = BTreeSet::new();
+        for _ in 0..MAX_PARENT_DEPTH {
+            if !seen.insert(current.clone()) {
+                return Ok(RootResolution::Unprovable(format!(
+                    "parent cycle at session {current}"
+                )));
+            }
+            if let Some(slot) = self
+                .sessions
+                .lock()
+                .get(&current)
+                .filter(|slot| slot.host.control_channel_uri == uri)
+                .cloned()
+            {
+                return Ok(RootResolution::Owned(current, slot));
+            }
+            let cached = self
+                .child_parents
+                .lock()
+                .get(&(uri.to_owned(), current.clone()))
+                .cloned();
+            let parent = match cached {
+                Some(parent) => Some(parent),
+                None => {
+                    let Some(session) = fetch_session(host, &current).await? else {
+                        return Ok(RootResolution::Unprovable(format!(
+                            "session {current} not found"
+                        )));
+                    };
+                    match session["parentID"]
+                        .as_str()
+                        .filter(|parent| !parent.is_empty())
+                    {
+                        Some(parent) => {
+                            self.remember_child(uri, &current, parent);
+                            Some(parent.to_owned())
+                        }
+                        None => None,
+                    }
+                }
+            };
+            match parent {
+                Some(parent) => current = parent,
+                None => return Ok(RootResolution::NotRegistered),
+            }
+        }
+        Ok(RootResolution::Unprovable(format!(
+            "parent chain exceeded {MAX_PARENT_DEPTH} hops"
+        )))
+    }
+
     pub(super) async fn dispatch(self: &Arc<Self>, stream: u64, payload: &str) {
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             return;
@@ -456,12 +629,65 @@ impl Shared {
         else {
             return;
         };
+        if kind == "session.created" {
+            if let (Some(uri), Some(parent_id)) =
+                (self.stream_uri(stream), event["data"]["parentID"].as_str())
+            {
+                self.remember_child(&uri, session_id, parent_id);
+            }
+            return;
+        }
+        if kind == "session.deleted" {
+            if let Some(uri) = self.stream_uri(stream) {
+                self.child_parents
+                    .lock()
+                    .remove(&(uri, session_id.to_owned()));
+            }
+            return;
+        }
         let Some(slot) = self.sessions.lock().get(session_id).cloned() else {
+            if matches!(kind, "permission.asked" | "permission.replied") {
+                let Some(uri) = self.stream_uri(stream) else {
+                    return;
+                };
+                if let Some((root_id, slot)) = self.cached_root_slot(&uri, session_id) {
+                    let _ = self
+                        .on_permission(&root_id, session_id, &slot, stream, kind, &event["data"])
+                        .await;
+                    return;
+                }
+                let Some(host) = self.host_for_uri(&uri) else {
+                    return;
+                };
+                let shared = self.clone();
+                let ask_session_id = session_id.to_owned();
+                let is_ask = kind == "permission.asked";
+                let data = event["data"].clone();
+                self.spawn_permission_task(async move {
+                    match shared.resolve_root_slot(&uri, &host, &ask_session_id).await {
+                        Ok(RootResolution::Owned(root_id, slot)) => {
+                            shared.reconcile(&root_id, &slot);
+                        }
+                        Ok(RootResolution::NotRegistered) => {
+                            if is_ask {
+                                left_open(&ask_session_id, &data);
+                            }
+                        }
+                        Ok(RootResolution::Unprovable(reason)) | Err(reason) => {
+                            if is_ask {
+                                shared
+                                    .reject_unowned_ask(&ask_session_id, &host, &data, &reason)
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
             return;
         };
         // Before the fold, which drops every event outside a delivered attempt.
         if self
-            .on_permission(session_id, &slot, stream, kind, &event["data"])
+            .on_permission(session_id, session_id, &slot, stream, kind, &event["data"])
             .await
         {
             return;
@@ -488,6 +714,9 @@ impl Shared {
         let mut live = self.live_streams.lock();
         if live.get(uri) == Some(&stream) {
             live.remove(uri);
+            self.child_parents
+                .lock()
+                .retain(|(entry_uri, _), _| entry_uri != uri);
         }
         between();
         let slots: Vec<_> = self

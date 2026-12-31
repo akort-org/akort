@@ -11,8 +11,8 @@ use super::hibernation::{
     Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
 };
 use super::pool::{
-    CancelOutcome, NotRun, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass, RuntimeTable,
-    SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
+    AccountStamp, CancelOutcome, NotRun, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
+    RuntimeTable, SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
 };
 use super::restart::{Restarter, release_attempt_in_tx};
 use super::session_store::OutboxClaim;
@@ -30,10 +30,11 @@ use crate::mcp::preamble::{
 };
 use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, CancelPhase, CancelResolution, DispatchAck,
-    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, RestartPhase, SafeRestartBegin,
-    SteerFence, begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
-    steer_fence_in_tx,
+    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, RestartEnvelopes, RestartPhase,
+    SafeRestartBegin, SteerFence, begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx,
+    stamp_cancel_in_tx, steer_fence_in_tx,
 };
+use crate::routing::accounts;
 use crate::routing::governance::{
     self, ApprovalRequester, ApprovalScope, ApprovalTuple, ApprovedDispatch, ChainEntry,
     DispatchKind, EffectivePolicy, GovernanceError, GovernanceInput,
@@ -361,6 +362,9 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
 mod control;
 mod deliver;
 mod gate;
+mod outdated;
+#[cfg(test)]
+mod outdated_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -370,4 +374,5 @@ mod worker;
 #[cfg(test)]
 use gate::{GOVERNANCE_REFUSAL_PREFIX, refused};
 pub(super) use gate::{admit_in_tx, gate_error, probe_in_tx};
+pub(super) use outdated::seedable;
 pub use worker::{OutboxWorker, shutdown_dispatch, spawn_outbox_worker};

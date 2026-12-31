@@ -44,6 +44,7 @@ fn a_send_waits_while_the_spawn_route_is_undecided() {
             turn_id: "turn-1".into(),
             turn_generation: 1,
             payload_text: "go".into(),
+            attachments: Vec::new(),
             command_id: "c1".into(),
             actor: String::new(),
             device_id: String::new(),
@@ -102,7 +103,7 @@ fn only_an_intent_that_starts_a_turn_waits_for_the_folder() {
     let text = |kind: &str, method: Option<v1::SteerMethod>| {
         serde_json::json!({
             "kind": kind, "agent_id": "a1", "thread_id": "t1", "turn_id": "turn-1", "turn_generation": 0,
-            "method": method.map(|method| method as i32), "payload_text": "go", "promoted_item_id": null,
+            "method": method.map(|method| method as i32), "payload_text": "go", "attachments": [], "promoted_item_id": null,
             "context_policy": 0, "command_id": "c1", "actor": "", "device_id": "", "target_bytes": [],
             "result_ref_bytes": [], "revision": 1,
         })

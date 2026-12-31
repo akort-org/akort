@@ -11,6 +11,13 @@ use akort_daemon_kernel::login_files::{
 };
 use akort_daemon_kernel::provider_catalog::ProviderCatalog;
 
+/// The provider's account that needs no sign-in, as its provider names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeylessEntry {
+    pub account_id: &'static str,
+    pub label: &'static str,
+}
+
 pub trait AccountProviders: Send + Sync + 'static {
     fn catalog(&self) -> &Arc<ProviderCatalog>;
     /// `None`: the provider has no import hook.
@@ -43,6 +50,8 @@ pub trait AccountProviders: Send + Sync + 'static {
     ) -> Option<Result<LocalLoginCommand, String>>;
     /// Why this machine cannot use the provider's accounts or run its browser login, at most 1024 bytes.
     fn login_blocker(&self, provider: &str) -> Option<String>;
+    /// `None`: every account of this provider needs a login.
+    fn keyless(&self, provider: &str) -> Option<KeylessEntry>;
 }
 
 /// Stands in until a registry is wired: every call refuses and logs, and it never guesses a provider.
@@ -115,6 +124,11 @@ impl AccountProviders for NoAccountProviders {
         missing("login_blocker", Some(provider));
         Some(MISSING.to_owned())
     }
+
+    fn keyless(&self, provider: &str) -> Option<KeylessEntry> {
+        missing("keyless", Some(provider));
+        None
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +154,7 @@ mod tests {
                 Some(Err(MISSING.to_owned()))
             );
             assert_eq!(port.login_blocker(provider).as_deref(), Some(MISSING));
+            assert_eq!(port.keyless(provider), None);
         }
         assert!(port.catalog().entries().is_empty());
     }

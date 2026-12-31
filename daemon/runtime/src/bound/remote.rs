@@ -2,13 +2,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use akort_daemon_mission::mission::{bump, revision};
+#[cfg(any(test, feature = "test-support"))]
+use akort_daemon_mission::remote::enqueue_slot_reservation;
 use akort_daemon_mission::remote::{
     PEER_ATTEMPTS, PeerError, RemotePeer, SlotLease, SlotReservation, ToolCall, ToolExecutor,
-    ToolOutcome, TransferReceipt, accept_transfer, close_reservation, enqueue_slot_reservation,
-    mark_intent_done, reserve_slot, transfer_receipt_matches,
+    ToolOutcome, TransferReceipt, accept_transfer, close_reservation, mark_intent_done,
+    reserve_slot, transfer_receipt_matches,
 };
 use akort_proto::v1;
-use akort_proto::v1::{IssueCode, RouteEventKind, RouteExecutionMode};
+#[cfg(any(test, feature = "test-support"))]
+use akort_proto::v1::RouteEventKind;
+use akort_proto::v1::{IssueCode, RouteExecutionMode};
 use rusqlite::{OptionalExtension, params};
 use tonic::Status;
 
@@ -17,6 +21,7 @@ use crate::error::{
     Rejection, invalid, issue, issue_status as map_issue, not_found, revision_conflict,
 };
 use crate::mesh::peer_envelope::{peer_message_key, peer_message_settled, verify_peer_envelope};
+#[cfg(any(test, feature = "test-support"))]
 use crate::routing::governance;
 use crate::state::TransferAck;
 use crate::storage::{Accepted, Decision, Tx};
@@ -336,8 +341,8 @@ impl AkortDaemon {
         .map_err(map_issue)
     }
 
-    /// Moves the agent's inference to chain entry `ordinal` on `peer` while this host keeps execution,
-    /// tools, worktree and the WAL ledger. The reservation intent commits before anything is sent.
+    // No route may use a linked host yet.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn fallback_to_remote_inference(
         &self,
         agent_id: &str,

@@ -18,7 +18,7 @@ fn a_refused_task_reaches_the_second_account_once_under_its_own_key() {
             assert_eq!(state(tx), Some(AgentState::Running));
             assert_eq!(tx.internal_ref().agents[AGENT].active_attempt, None);
             assert_eq!(inbox(tx, AGENT), Vec::<String>::new(), "no extra wake");
-            assert_eq!(open_sends(tx, AGENT), [key.clone()]);
+            assert_eq!(open_sends(tx, AGENT), std::slice::from_ref(&key));
             assert_eq!(message(tx, &key), task);
             let pin = tx.get::<v1::Pin>(AGENT).expect("pin").generation;
             assert_eq!(payload(tx, &key)["origin"]["pin_gen"], pin);
@@ -76,7 +76,11 @@ fn a_sign_in_runs_the_held_task_once() {
             assert_eq!(hold(tx), None);
             assert_eq!(state(tx), Some(AgentState::Running));
             assert_eq!(inbox(tx, AGENT), ["credential-restored:acct-1:1"]);
-            assert_eq!(open_sends(tx, AGENT), [key.clone()], "the notice joins it");
+            assert_eq!(
+                open_sends(tx, AGENT),
+                std::slice::from_ref(&key),
+                "the notice joins it"
+            );
         }
         assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(ACCOUNT));
         claim(tx, &key);
@@ -95,7 +99,7 @@ fn a_free_account_takes_the_held_task_in_one_transaction() {
             assert_eq!(hold(tx), None);
             assert_eq!(state(tx), Some(AgentState::Running));
             assert_eq!(inbox(tx, AGENT), Vec::<String>::new());
-            assert_eq!(open_sends(tx, AGENT), [key.clone()]);
+            assert_eq!(open_sends(tx, AGENT), std::slice::from_ref(&key));
         }
         assert_eq!(message(tx, &key), task);
         claim(tx, &key);
@@ -140,7 +144,7 @@ fn a_rejection_of_an_older_login_marks_and_holds_nothing() {
         assert_eq!((hold(tx), state(tx)), (None, before));
         assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(ACCOUNT));
         assert_eq!(inbox(tx, AGENT), Vec::<String>::new());
-        assert_eq!(open_sends(tx, AGENT), [key.clone()]);
+        assert_eq!(open_sends(tx, AGENT), std::slice::from_ref(&key));
         claim(tx, &key);
     });
 }
@@ -232,6 +236,7 @@ fn a_refused_restart_is_held_and_keeps_its_pin() {
         turn_generation: 1,
         method: v1::SteerMethod::SafeRestart as i32,
         payload_text: "go".into(),
+        attachments: Vec::new(),
         promoted_item_id: None,
         command_id: "c1".into(),
         actor: String::new(),

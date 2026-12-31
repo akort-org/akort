@@ -19,10 +19,13 @@ pub mod restart;
 pub mod routing;
 pub mod runner;
 pub mod settle;
+#[cfg(unix)]
+pub mod shim_reaper;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 pub mod transcript;
+pub mod turn_attachments;
 #[cfg(test)]
 mod wrapper_forwarding_tests;
 

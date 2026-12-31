@@ -32,7 +32,7 @@ pub fn set_priority(
 
 pub(super) const COLUMNS: &str =
     "account_id, provider, provider_account_id, source_kind, priority, enabled,
-    home_path, base_url, secret_ref, generation, label";
+    home_path, base_url, secret_ref, generation, label, client_secret_ref";
 
 /// Mirrors the `account_sources.label` CHECK.
 const MAX_LABEL_BYTES: usize = 256;
@@ -193,12 +193,14 @@ fn active_alias(
     .transpose()
 }
 
-pub(super) fn issued_secret_ref(
+/// Accepts only the management key reference issued to this account; [`issued_client_slot`] is its client key twin.
+#[doc(hidden)]
+pub fn issued_secret_ref(
     secret_ref: &str,
     provider: &str,
     account_id: &str,
 ) -> Result<(), AccountError> {
-    let issued = [SecretScheme::Keychain, SecretScheme::Vault]
+    let issued = SecretScheme::ALL
         .into_iter()
         .any(|scheme| account_secret_ref(scheme, provider, account_id) == secret_ref);
     if issued {
@@ -220,6 +222,19 @@ pub(super) fn insert(
     enabled: bool,
     now_ms: i64,
 ) -> Result<(), AccountError> {
+    insert_keyed(sql, account, binding, None, pin, enabled, now_ms)
+}
+
+/// `insert`, naming the client key slot that a new CLIProxy account reads.
+pub(super) fn insert_keyed(
+    sql: &Connection,
+    account: &NewAccount,
+    binding: &Binding,
+    client_secret_ref: Option<&str>,
+    pin: Option<&HomePin>,
+    enabled: bool,
+    now_ms: i64,
+) -> Result<(), AccountError> {
     let pin = match (binding, pin) {
         (Binding::Local { .. }, Some(pin)) => Some(pin),
         (Binding::Local { .. }, None) => {
@@ -233,8 +248,8 @@ pub(super) fn insert(
     sql.execute(
         "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
            priority, enabled, refresh_owner, home_path, base_url, secret_ref, generation,
-           created_at_ms, updated_at_ms, home_dev, home_ino, home_chain_pins)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11, ?12, ?13, ?14)",
+           created_at_ms, updated_at_ms, home_dev, home_ino, home_chain_pins, client_secret_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11, ?12, ?13, ?14, ?15)",
         params![
             account.account_id,
             account.provider,
@@ -249,7 +264,8 @@ pub(super) fn insert(
             now_ms,
             pin.map(|pin| pin.dev),
             pin.map(|pin| pin.ino),
-            pin.map(HomePin::chain_json)
+            pin.map(HomePin::chain_json),
+            client_secret_ref
         ],
     )?;
     Ok(())
@@ -317,6 +333,7 @@ pub fn as_source(account: &NewAccount, binding: &Binding) -> AccountSource {
         priority: account.priority,
         enabled: false,
         binding: binding.clone(),
+        client_secret_ref: None,
         generation: 0,
         label: String::new(),
     }
@@ -359,7 +376,7 @@ pub(super) fn read_row(
     };
     let (account_id, provider, provider_account_id) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let (priority, enabled, generation) = (row.get(4)?, row.get(5)?, row.get::<_, i64>(9)? as u64);
-    let label = row.get(10)?;
+    let (label, client_secret_ref) = (row.get(10)?, row.get(11)?);
     Ok(binding.map(|binding| AccountSource {
         account_id,
         provider,
@@ -367,6 +384,7 @@ pub(super) fn read_row(
         priority,
         enabled,
         binding,
+        client_secret_ref,
         generation,
         label,
     }))

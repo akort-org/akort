@@ -70,6 +70,16 @@ impl HostStart {
         }
     }
 
+    /// Whether this host was started before the login `spec` was built for; a launch without numbers compares nothing.
+    pub(super) fn older_login(&self, spec: &LaunchSpec) -> bool {
+        spec.account.is_some_and(|now| {
+            self.account().is_none_or(|started| {
+                started.generation < now.generation
+                    || started.credential_epoch < now.credential_epoch
+            })
+        })
+    }
+
     fn attachments_readable(&self) -> bool {
         match self {
             #[cfg(unix)]

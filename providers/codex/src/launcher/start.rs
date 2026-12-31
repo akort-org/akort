@@ -108,8 +108,23 @@ impl CodexLauncher {
                 ),
             ]);
         }
-        #[cfg_attr(not(unix), allow(unused_mut))]
+        #[cfg(target_os = "linux")]
+        let binary = self.config.binary.clone();
+        #[cfg(not(target_os = "linux"))]
+        let (binary, child_path) = akort_providers::cli_path::resolve_launch_binary(
+            "codex",
+            &self.config.binary,
+            self.config.search_path.as_deref(),
+        )
+        .map_err(PoolError::LaunchRefused)?;
         let mut sandbox = self.sandbox(&context, &daemon_state, &socket_dir, &codex_home)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            sandbox = sandbox.with_cli_program(&binary);
+            if let Some(path) = child_path {
+                sandbox = sandbox.with_extra_env("PATH", path);
+            }
+        }
         #[cfg(unix)]
         if let Some(shim_binary) = self.config.shim_binary.as_deref() {
             let supervisor = akort_providers::shim::inherit_shim_supervisor(
@@ -125,29 +140,18 @@ impl CodexLauncher {
             stdout: log.into(),
             stderr: log_err.into(),
         };
-        refuse_hidden_program(
-            "codex",
-            &self.config.containment,
-            &sandbox,
-            &self.config.binary,
-        )?;
+        refuse_hidden_program("codex", &self.config.containment, &sandbox, &binary)?;
         // Containment shows the socket folder itself only when it grants both of its sockets.
         #[cfg(unix)]
         let mut started = akort_providers::launch_record::LaunchRecord::capture(
             &context.start,
             self.config.egress_proxy && context.mcp_sock.is_some(),
         )?;
-        let launched = spawn_contained(
-            &self.config.containment,
-            &sandbox,
-            &self.config.binary,
-            &args,
-            io,
-        )
-        .map_err(launch_error)?
-        .ready_async()
-        .await
-        .map_err(launch_error)?;
+        let launched = spawn_contained(&self.config.containment, &sandbox, &binary, &args, io)
+            .map_err(launch_error)?
+            .ready_async()
+            .await
+            .map_err(launch_error)?;
         let identity = launched
             .child
             .id()

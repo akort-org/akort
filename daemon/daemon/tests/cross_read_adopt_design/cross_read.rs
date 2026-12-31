@@ -1347,6 +1347,7 @@ async fn writer_backed_resumed_attempt_and_system_notices_redact_accurately() {
                 &[
                     Output::Text("6789abcdef resumed-tail".into()),
                     Output::Tool {
+                        call_id: "call-1".into(),
                         key: "cargo".into(),
                         summary: "cargo-test-summary".into(),
                     },

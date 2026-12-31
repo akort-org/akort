@@ -405,7 +405,11 @@ impl<O: SupervisorOps> Supervisor<O> {
             }
             None => {
                 self.set(SupervisorState::Spawning);
-                match self.ops.spawn_daemon(&self.program, &self.args.current()) {
+                // No opt-in is stored yet, so no host may run agents without a sandbox.
+                match self.ops.spawn_daemon(
+                    &self.program,
+                    &self.args.clone().with_local_trust(false).current(),
+                ) {
                     Ok(child) => {
                         self.child = Some(child);
                         self.set(SupervisorState::Starting);

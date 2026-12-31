@@ -23,10 +23,14 @@ pub(crate) fn admit_address(source: &v1::AccountSource) -> Result<(), Rejection>
 
 /// The daemon's `unsupported_binding`: what a CLI agent of the source's provider cannot run on, `None` when it can.
 pub(crate) fn unsupported_binding(source: &v1::AccountSource) -> Option<&'static str> {
+    let provider = match source.harness_key.as_str() {
+        "local-v1" => "local_v1",
+        other => other,
+    };
     if is(source, Cliproxy) {
-        return Some("CLIProxy");
+        return (!akort_accounts::runs_through_cliproxy(provider)).then_some("CLIProxy");
     }
-    (is(source, Custom) && source.harness_key != "local_v1").then_some("a custom endpoint")
+    (is(source, Custom) && provider != "local_v1").then_some("a custom endpoint")
 }
 
 /// An update keeps the source's kind and a CLIProxy base, and needs a usable local endpoint address.
@@ -171,5 +175,62 @@ mod tests {
             ..endpoint("tls", USABLE)
         };
         assert_eq!(hosts.update(renamed).await, None);
+    }
+
+    #[test]
+    fn daemon_and_shadow_binding_rules_agree_for_every_provider_and_binding() {
+        use akort_daemon_routing::routing::accounts::{
+            Binding, NewAccount, as_source, harness_for_provider,
+            unsupported_binding as daemon_unsupported_binding,
+        };
+
+        let bindings = [
+            (
+                v1::AccountSourceKind::Local,
+                Binding::Local {
+                    home_path: PathBuf::from("/tmp/home"),
+                },
+            ),
+            (
+                v1::AccountSourceKind::Cliproxy,
+                Binding::Cliproxy {
+                    base_url: "https://proxy.example".into(),
+                    secret_ref: "keychain:akort/account/p/a/api-key".into(),
+                },
+            ),
+            (
+                v1::AccountSourceKind::Custom,
+                Binding::Custom {
+                    base_url: USABLE.into(),
+                    secret_ref: None,
+                },
+            ),
+        ];
+
+        for provider in akort_proto::ACCOUNT_PROVIDERS {
+            for (kind, binding) in &bindings {
+                let new = NewAccount {
+                    account_id: format!("{provider}-acct"),
+                    provider: provider.into(),
+                    provider_account_id: format!("org-{provider}"),
+                    priority: 0,
+                    binding: binding.clone(),
+                };
+                let row = as_source(&new, binding);
+                let daemon = daemon_unsupported_binding(&row);
+                for harness_key in [provider, harness_for_provider(provider)] {
+                    let wire = v1::AccountSource {
+                        kind: Some(*kind as i32),
+                        harness_key: harness_key.into(),
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        unsupported_binding(&wire),
+                        daemon,
+                        "provider={provider} harness_key={harness_key} kind={kind:?}"
+                    );
+                }
+            }
+        }
     }
 }

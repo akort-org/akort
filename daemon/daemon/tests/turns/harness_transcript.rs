@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::common;
 use akort_daemon_harness::settle::{
@@ -54,9 +55,11 @@ fn with_daemon(dir: TestDir, daemon: Arc<AkortDaemon>) -> Rig {
     }
 }
 
+/// A new call each time: a repeated id would be a replay, which writes nothing.
 fn tool(name: &str, arguments: &str) -> ToolCallEvent {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
     ToolCallEvent {
-        id: "call".into(),
+        id: format!("call-{}", CALLS.fetch_add(1, Ordering::Relaxed)),
         name: name.into(),
         arguments_json: arguments.into(),
     }

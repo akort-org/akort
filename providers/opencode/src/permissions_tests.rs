@@ -237,3 +237,212 @@ fn paths_are_named_only_when_every_one_is_a_whole_path() {
         );
     }
 }
+
+#[tokio::test]
+async fn child_and_grandchild_session_asks_route_to_root_and_reply_to_child() {
+    let broker = ScriptedBroker::new();
+    let rig = Rig::running(Some(broker.clone()), "t").await;
+    let root = rig.host.root_session_id();
+    rig.host.add_child_session("ses_child", Some(&root));
+    rig.host
+        .add_child_session("ses_grandchild", Some("ses_child"));
+
+    rig.host
+        .asks_for("ses_child", &ask("per_child", "shell", &["ls"]));
+    rig.log
+        .until(|seen| *seen == Seen::Asked(ask_ref("per_child")))
+        .await;
+    broker.answer("per_child", Verdict::Allow);
+    rig.log
+        .until(|seen| *seen == Seen::Delivered(ask_ref("per_child")))
+        .await;
+
+    rig.host
+        .asks_for("ses_grandchild", &ask("per_grand", "read", &["/etc/hosts"]));
+    rig.log
+        .until(|seen| *seen == Seen::Asked(ask_ref("per_grand")))
+        .await;
+    rig.host.closes_for("ses_grandchild", "per_grand", "reject");
+    rig.log
+        .until(|seen| *seen == Seen::Cancelled(ask_ref("per_grand")))
+        .await;
+    rig.no_open_asks().await;
+
+    let asks = broker.asks();
+    assert_eq!(asks.len(), 2);
+    assert_eq!(asks[0].key.agent_id, "a1");
+    assert_eq!(asks[0].key.attempt, attempt("t"));
+    assert_eq!(asks[1].key.agent_id, "a1");
+    assert_eq!(
+        rig.host.state.borrow().reply_sessions,
+        [("ses_child".to_owned(), "per_child".to_owned(), once())]
+    );
+}
+
+#[tokio::test]
+async fn unowned_session_ask_is_rejected_never_ignored() {
+    let broker = ScriptedBroker::new();
+    let rig = Rig::running(Some(broker.clone()), "t").await;
+    rig.host.add_child_session("ses_cyc_a", Some("ses_cyc_b"));
+    rig.host.add_child_session("ses_cyc_b", Some("ses_cyc_a"));
+    for (sid, ask_id) in [("ses_missing", "per_1"), ("ses_cyc_a", "per_2")] {
+        rig.host.asks_for(sid, &ask(ask_id, "shell", &["rm"]));
+        rig.host
+            .until(sid, |state| {
+                state
+                    .reply_sessions
+                    .iter()
+                    .any(|(s, id, _)| s == sid && id == ask_id)
+            })
+            .await;
+        let reply = rig
+            .host
+            .state
+            .borrow()
+            .reply_sessions
+            .iter()
+            .find(|(s, id, _)| s == sid && id == ask_id)
+            .unwrap()
+            .2
+            .clone();
+        assert_eq!(reply["decision"], "reject");
+        assert!(!reply["message"].as_str().unwrap().is_empty());
+    }
+    assert!(broker.asks().is_empty());
+}
+
+#[tokio::test]
+async fn child_ask_before_root_registration_is_left_open_then_answered() {
+    let broker = ScriptedBroker::new();
+    let rig = Rig::running(Some(broker.clone()), "t").await;
+    rig.host.add_child_session("ses_b", None);
+    rig.host.add_child_session("ses_b_child", Some("ses_b"));
+    rig.host
+        .asks_for("ses_b_child", &ask("per_early", "shell", &["ls"]));
+    rig.host
+        .until("parent lookup", |state| {
+            state.session_gets.iter().any(|s| s == "ses_b")
+        })
+        .await;
+    assert!(rig.host.state.borrow().reply_sessions.is_empty());
+    assert!(broker.asks().is_empty());
+
+    let root_slot = rig.adapter.slot(&rig.host.root_session_id()).unwrap();
+    let key2 = akort_daemon_kernel::test_support::key("a2", "opencode", "acct");
+    let binding2 = SessionBinding {
+        resume_attempt_id: "r2".into(),
+        session_gen: 1,
+        session_bind_token: "tok2".into(),
+        control_channel_uri: rig.binding.control_channel_uri.clone(),
+    };
+    let _ = rig.adapter.register(
+        &key2,
+        &binding2,
+        root_slot.host.clone(),
+        "ses_b",
+        Permissions::opened(),
+    );
+    let slot2 = rig.adapter.slot("ses_b").unwrap();
+    slot2.turn.lock().active = Some(ActiveTurn {
+        attempt: attempt("t2"),
+        message_id: "msg2".into(),
+        delivered: true,
+        speculative: false,
+        stream: None,
+    });
+    rig.adapter.shared.reconcile("ses_b", &slot2);
+    rig.log
+        .until(|seen| *seen == Seen::Asked(ask_ref("per_early")))
+        .await;
+    broker.answer("per_early", Verdict::Allow);
+    rig.log
+        .until(|seen| *seen == Seen::Delivered(ask_ref("per_early")))
+        .await;
+    assert_eq!(
+        rig.host.state.borrow().reply_sessions,
+        [("ses_b_child".to_owned(), "per_early".to_owned(), once())]
+    );
+    assert_eq!(broker.asks()[0].key.agent_id, "a2");
+}
+
+#[tokio::test]
+async fn transient_5xx_on_parent_lookup_retries_and_routes_the_ask() {
+    let broker = ScriptedBroker::new();
+    let rig = Rig::running(Some(broker.clone()), "t").await;
+    let root = rig.host.root_session_id();
+    rig.host.add_child_session("ses_child", Some(&root));
+    rig.host
+        .set(|state| state.session_get_script = vec![503].into());
+
+    rig.host
+        .asks_for("ses_child", &ask("per_retry", "shell", &["ls"]));
+    rig.log
+        .until(|seen| *seen == Seen::Asked(ask_ref("per_retry")))
+        .await;
+    broker.answer("per_retry", Verdict::Allow);
+    rig.log
+        .until(|seen| *seen == Seen::Delivered(ask_ref("per_retry")))
+        .await;
+    assert_eq!(
+        rig.host.state.borrow().reply_sessions,
+        [("ses_child".to_owned(), "per_retry".to_owned(), once())]
+    );
+}
+
+#[tokio::test]
+async fn failed_host_or_child_list_cancels_no_card() {
+    for (host_status, child_status) in [(500, None), (404, Some(500))] {
+        let broker = ScriptedBroker::new();
+        let rig = Rig::running(Some(broker.clone()), "t").await;
+        let root = rig.host.root_session_id();
+        rig.host.add_child_session("ses_child", Some(&root));
+        rig.host
+            .asks_for("ses_child", &ask("per_child", "shell", &["ls"]));
+        rig.log
+            .until(|seen| *seen == Seen::Asked(ask_ref("per_child")))
+            .await;
+        rig.host.set(|state| {
+            state.host_list_status = Some(host_status);
+            state.child_list_status = child_status;
+        });
+        let slot = rig.adapter.slot(&root).unwrap();
+        rig.adapter.shared.reconcile(&root, &slot);
+        rig.log.until(settled_as_failed).await;
+        assert_eq!(
+            rig.log
+                .count(|seen| *seen == Seen::Cancelled(ask_ref("per_child"))),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_events_keep_flowing_while_parent_lookup_hangs() {
+    let broker = ScriptedBroker::new();
+    let rig = Rig::running(Some(broker.clone()), "t").await;
+    let root = rig.host.root_session_id();
+    rig.host.add_child_session("ses_child", Some(&root));
+    rig.host.set(|state| state.hold_session_get = true);
+
+    rig.host
+        .asks_for("ses_child", &ask("per_slow", "shell", &["ls"]));
+    rig.host
+        .until("lookup started", |state| {
+            state.session_gets.iter().any(|s| s == "ses_child")
+        })
+        .await;
+    rig.host
+        .emit("session.text.delta", json!({ "delta": "still streaming" }));
+    rig.log
+        .until(|seen| *seen == Seen::Text("still streaming".into()))
+        .await;
+
+    rig.host.set(|state| state.hold_session_get = false);
+    rig.log
+        .until(|seen| *seen == Seen::Asked(ask_ref("per_slow")))
+        .await;
+    broker.answer("per_slow", Verdict::Allow);
+    rig.log
+        .until(|seen| *seen == Seen::Delivered(ask_ref("per_slow")))
+        .await;
+}

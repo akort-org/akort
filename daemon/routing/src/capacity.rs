@@ -75,7 +75,17 @@ pub fn now_ms(tx: &Tx) -> i64 {
 #[doc(hidden)]
 pub use akort_accounts::account_health_admits;
 
-/// Only ACTIVE accounts with healthy or unverified health admit new pins, subject to AIMD and slot capacity.
+/// Whether `account` is active, healthy enough, and has no sign-in mark.
+pub fn account_open(account: &v1::Account) -> bool {
+    account_status(account) == Some(Status::AccountStatusActive)
+        && account_health_admits(account)
+        && account
+            .sign_in_required
+            .as_deref()
+            .is_none_or(str::is_empty)
+}
+
+/// Only open accounts admit new pins, subject to AIMD and slot capacity.
 pub fn account_admits(
     state: &DaemonState,
     in_flight: &InFlight,
@@ -85,9 +95,7 @@ pub fn account_admits(
     let Some(account) = state.get::<v1::Account>(account_key) else {
         return false;
     };
-    if account_status(account) != Some(Status::AccountStatusActive)
-        || !account_health_admits(account)
-    {
+    if !account_open(account) {
         return false;
     }
     if let (Some(used), Some(total)) = (account.slots_used, account.slots_total)
@@ -102,14 +110,12 @@ pub fn account_admits(
         .is_none_or(|meta| aimd_admits(meta, in_flight.on(account_key), now_ms))
 }
 
-/// An already-pinned account keeps dispatching unless inactive, unhealthy, or in retry backoff.
+/// An already-pinned account keeps dispatching while open and clear of retry backoff.
 pub fn account_dispatch_eligible(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
     let Some(account) = state.get::<v1::Account>(account_key) else {
         return false;
     };
-    if account_status(account) != Some(Status::AccountStatusActive)
-        || !account_health_admits(account)
-    {
+    if !account_open(account) {
         return false;
     }
     state.internal.accounts.get(account_key).is_none_or(|meta| {

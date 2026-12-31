@@ -7,6 +7,7 @@ use std::path::Path;
 pub struct DaemonArgs {
     base: Vec<OsString>,
     tray: Vec<OsString>,
+    local_trust: bool,
 }
 
 impl DaemonArgs {
@@ -22,6 +23,7 @@ impl DaemonArgs {
         Self {
             base,
             tray: Vec::new(),
+            local_trust: false,
         }
     }
 
@@ -44,8 +46,30 @@ impl DaemonArgs {
         self
     }
 
+    /// Adds `--allow-uncontained-local-workers` on non-Linux hosts; ignored with a warning on Linux.
+    pub fn with_local_trust(self, enabled: bool) -> Self {
+        self.with_local_trust_for(enabled, cfg!(target_os = "linux"))
+    }
+
+    fn with_local_trust_for(mut self, enabled: bool, is_linux: bool) -> Self {
+        if enabled && is_linux {
+            tracing::warn!(
+                code = "local_trust_ignored_on_linux",
+                "ignoring local-trust opt-in on Linux; workers remain contained"
+            );
+            self.local_trust = false;
+        } else {
+            self.local_trust = enabled;
+        }
+        self
+    }
+
     pub fn current(&self) -> Vec<OsString> {
-        self.base.iter().chain(&self.tray).cloned().collect()
+        let mut args: Vec<OsString> = self.base.iter().chain(&self.tray).cloned().collect();
+        if self.local_trust {
+            args.push(OsString::from("--allow-uncontained-local-workers"));
+        }
+        args
     }
 }
 
@@ -82,5 +106,27 @@ mod tests {
         for unusable in [None, Some(Path::new("akort-desktop"))] {
             assert_eq!(plain.clone().with_tray(unusable).current(), os(&flags));
         }
+    }
+
+    #[test]
+    fn local_trust_adds_flag_off_linux_and_is_ignored_on_linux() {
+        let plain = DaemonArgs::plain(Path::new("/s"), false);
+        assert_eq!(
+            plain.clone().with_local_trust_for(true, false).current(),
+            os(&["--state-dir", "/s", "--allow-uncontained-local-workers"])
+        );
+        assert_eq!(
+            plain.clone().with_local_trust_for(false, false).current(),
+            os(&["--state-dir", "/s"])
+        );
+        assert_eq!(
+            plain.clone().with_local_trust_for(true, true).current(),
+            os(&["--state-dir", "/s"])
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            plain.with_local_trust(true).current(),
+            os(&["--state-dir", "/s"])
+        );
     }
 }

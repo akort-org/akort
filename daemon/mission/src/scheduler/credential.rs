@@ -138,7 +138,9 @@ fn mark_rejected(tx: &mut Tx, account: &str, signal: &ProviderSignal) -> Result<
     if row.sign_in_required.is_none() {
         row.sign_in_required = Some(SIGN_IN_REQUIRED.to_owned());
         bump(&mut row.r#ref);
+        let harness_key = row.harness_key.clone();
         tx.put(row);
+        accounts::usable::sync_account_count(tx, &harness_key);
     }
     Ok(true)
 }
@@ -320,7 +322,9 @@ pub fn credential_restored_in_tx(tx: &mut Tx, account: &str) -> Result<(), Rejec
         .ok_or_else(not_found)?;
     if row.sign_in_required.take().is_some() {
         bump(&mut row.r#ref);
+        let harness_key = row.harness_key.clone();
         tx.put(row);
+        accounts::usable::sync_account_count(tx, &harness_key);
     }
     let held: Vec<String> = tx
         .rows::<v1::Agent>()

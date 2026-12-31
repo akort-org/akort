@@ -10,6 +10,7 @@ use akort_daemon_kernel::provider_catalog::{
     AdapterFamily, EndpointRules, HomeContract, ProviderBadge, ProviderCapabilities,
     ProviderCatalog,
 };
+use akort_daemon_routing::routing::provider_port::KeylessEntry;
 use akort_proto::v1::CapabilitySupport;
 
 use super::*;
@@ -46,6 +47,7 @@ pub(in crate::bound) fn entry(key: &'static str) -> CatalogEntry {
 struct Listed {
     catalog: Arc<ProviderCatalog>,
     blocker: Option<String>,
+    keyless: Option<(&'static str, KeylessEntry)>,
 }
 
 impl AccountProviders for Listed {
@@ -86,11 +88,28 @@ impl AccountProviders for Listed {
     fn login_blocker(&self, _: &str) -> Option<String> {
         self.blocker.clone()
     }
+    fn keyless(&self, provider: &str) -> Option<KeylessEntry> {
+        self.keyless
+            .filter(|(key, _)| *key == provider)
+            .map(|(_, entry)| entry)
+    }
 }
 
 fn list(entries: Vec<CatalogEntry>, blocker: Option<String>) -> Vec<v1::ProviderDescriptor> {
+    list_with_keyless(entries, blocker, None)
+}
+
+fn list_with_keyless(
+    entries: Vec<CatalogEntry>,
+    blocker: Option<String>,
+    keyless: Option<(&'static str, KeylessEntry)>,
+) -> Vec<v1::ProviderDescriptor> {
     let catalog = Arc::new(ProviderCatalog::new(entries).expect("the keys differ"));
-    provider_descriptors(&Listed { catalog, blocker })
+    provider_descriptors(&Listed {
+        catalog,
+        blocker,
+        keyless,
+    })
 }
 
 fn text(bytes: usize) -> &'static str {
@@ -227,4 +246,31 @@ fn a_long_blocker_is_cut_between_characters_and_keeps_the_row() {
     assert_eq!(rows[0].login_blocker, "a".repeat(1023));
     let rows = list(vec![entry("a")], Some("b".repeat(1024)));
     assert_eq!(rows[0].login_blocker.len(), 1024);
+}
+
+#[test]
+fn keyless_label_reaches_descriptor_and_respects_text_bound() {
+    let free = KeylessEntry {
+        account_id: "opencode-free",
+        label: "OpenCode free models",
+    };
+    let rows = list_with_keyless(
+        vec![entry("opencode"), entry("claude")],
+        None,
+        Some(("opencode", free)),
+    );
+    assert_eq!(rows[0].keyless_label, "OpenCode free models");
+    assert_eq!(rows[1].keyless_label, "");
+
+    let too_long = KeylessEntry {
+        account_id: "opencode-free",
+        label: text(257),
+    };
+    let rows = list_with_keyless(
+        vec![entry("opencode"), entry("claude")],
+        None,
+        Some(("opencode", too_long)),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].provider_key, "claude");
 }

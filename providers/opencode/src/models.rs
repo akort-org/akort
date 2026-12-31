@@ -52,6 +52,7 @@ const INHERITED_ENV: &[&str] = &[
 
 pub(crate) struct OpenCodeModels {
     binary: PathBuf,
+    search_path: Option<OsString>,
     timeout: Duration,
 }
 
@@ -68,9 +69,25 @@ impl Drop for OneShot {
 }
 
 impl OneShot {
-    fn start(binary: &Path, home: &Path, timeout: Duration) -> Result<Self, String> {
+    fn start(
+        binary: &Path,
+        search_path: Option<&std::ffi::OsStr>,
+        home: &Path,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         let failed = |error: &dyn std::fmt::Display| format!("OpenCode could not start: {error}");
-        let binary = resolve_program(binary).map_err(|error| failed(&error))?;
+        #[cfg(target_os = "linux")]
+        let (binary, child_path): (PathBuf, Option<String>) = {
+            let _ = search_path;
+            (
+                resolve_program(binary).map_err(|error| failed(&error))?,
+                None,
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (binary, child_path) =
+            akort_providers::cli_path::resolve_launch_binary("opencode", binary, search_path)
+                .map_err(|error| failed(&error))?;
         ensure_xdg_home_dirs(home).map_err(|error| failed(&error))?;
         let port = free_port().map_err(|error| failed(&error))?;
         let password = hex::encode(rand::random::<[u8; 32]>());
@@ -94,6 +111,9 @@ impl OneShot {
             .env("HOME", home)
             .env("USERPROFILE", home)
             .env(ENV_SERVER_PASSWORD, password);
+        if let Some(path) = child_path {
+            command.env("PATH", path);
+        }
         #[cfg(unix)]
         command.process_group(0);
         let child = command.spawn().map_err(|error| failed(&error))?;
@@ -268,8 +288,13 @@ pub(crate) fn session_model(
     Ok(Some(model))
 }
 
-async fn ask(binary: PathBuf, home: PathBuf, timeout: Duration) -> Result<Served, String> {
-    let mut server = OneShot::start(&binary, &home, timeout)?;
+async fn ask(
+    binary: PathBuf,
+    search_path: Option<OsString>,
+    home: PathBuf,
+    timeout: Duration,
+) -> Result<Served, String> {
+    let mut server = OneShot::start(&binary, search_path.as_deref(), &home, timeout)?;
     let mut waiting = "OpenCode did not answer";
     let listed = tokio::time::timeout(timeout, server.list_or_exit(&mut waiting)).await;
     server.stop().await;
@@ -280,8 +305,14 @@ impl OpenCodeModels {
     pub(crate) fn new(binary: PathBuf) -> Self {
         Self {
             binary,
+            search_path: None,
             timeout: LIST_TIMEOUT,
         }
+    }
+
+    pub(crate) fn with_search_path(mut self, search_path: Option<OsString>) -> Self {
+        self.search_path = search_path;
+        self
     }
 
     #[cfg(all(test, unix))]
@@ -302,7 +333,12 @@ impl OpenCodeModels {
         }
         let question = |account: &DiscoveryAccount| {
             let question = match account.home.clone() {
-                Some(home) => Question::Ask(ask(self.binary.clone(), home, self.timeout)),
+                Some(home) => Question::Ask(ask(
+                    self.binary.clone(),
+                    self.search_path.clone(),
+                    home,
+                    self.timeout,
+                )),
                 // A model typed for it still works, so it is not known to serve none.
                 None => {
                     Question::Skip("it has no home to list models from", AccountModels::Unknown)

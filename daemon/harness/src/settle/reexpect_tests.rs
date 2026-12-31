@@ -29,6 +29,7 @@ async fn expect_and_buffer(daemon: &AkortDaemon, ledger: &TurnLedger, text: &str
     ledger.expect(AGENT, &attempt, pin);
     ledger.started(&attempt.intent_key).await;
     let tool = Output::Tool {
+        call_id: text.into(),
         key: "bash".into(),
         summary: text.into(),
     };

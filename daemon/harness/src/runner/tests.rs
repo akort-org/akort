@@ -370,6 +370,7 @@ impl Rig {
                 turn_id: format!("turn-a1-{turn_generation}"),
                 turn_generation,
                 payload_text: text,
+                attachments: Vec::new(),
                 command_id,
                 actor: String::new(),
                 device_id: String::new(),
@@ -437,6 +438,7 @@ impl Rig {
             turn_generation: 1,
             command_id: "cmd-1".into(),
             action,
+            attachments: Vec::new(),
             origin,
             authorization: Some(authorization),
         }

@@ -224,6 +224,21 @@ impl AccountPool {
         reads: &ProxyReads,
         now_ms: i64,
     ) -> Result<(), AccountError> {
+        self.insert_checked_keyed(sql, account, None, enabled, reads, now_ms)
+    }
+
+    /// `insert_checked`, with the client key slot of a CLIProxy account.
+    #[doc(hidden)]
+    pub fn insert_checked_keyed(
+        &self,
+        sql: &Connection,
+        account: &NewAccount,
+        client_secret_ref: Option<&str>,
+        enabled: bool,
+        reads: &ProxyReads,
+        now_ms: i64,
+    ) -> Result<(), AccountError> {
+        ensure_client_ref_fits(account, client_secret_ref)?;
         ensure_insertable(sql, account, enabled)?;
         endpoint::ensure_usable_address(account)?;
         let (binding, pin) = self.checked_binding(account)?;
@@ -232,7 +247,15 @@ impl AccountPool {
             ensure_remote_enabled(&candidate, reads, i64::MIN)?;
             ensure_aliases_quiesced(sql, &candidate, reads)?;
         }
-        insert(sql, account, &binding, pin.as_ref(), enabled, now_ms)
+        insert_keyed(
+            sql,
+            account,
+            &binding,
+            client_secret_ref,
+            pin.as_ref(),
+            enabled,
+            now_ms,
+        )
     }
 
     /// Re-verifies a Local row's home (containment, live-home isolation, F292 persisted pin) and returns it.

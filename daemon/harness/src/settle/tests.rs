@@ -32,7 +32,12 @@ fn entry(pending: Vec<Output>, terminal: bool) -> Entry {
 }
 
 fn tool() -> Output {
+    call("call-1")
+}
+
+fn call(id: &str) -> Output {
     Output::Tool {
+        call_id: id.into(),
         key: "bash".into(),
         summary: "ls".into(),
     }
@@ -69,7 +74,7 @@ fn tool_rows_per_tick_are_capped() {
 
 #[test]
 fn a_full_buffer_drains_within_the_bound() {
-    let worst = (TICK_BYTES - TOOL_COST + 1) * DRAIN_TICKS;
+    let worst = (TICK_BYTES - MAX_UNIT_COST + 1) * DRAIN_TICKS;
     assert!(ATTEMPT_CAP < worst);
 }
 
@@ -139,6 +144,7 @@ fn truncation_releases_the_charge_and_keeps_counting() {
 
 mod finished;
 mod strict;
+mod tool_results;
 
 #[tokio::test]
 async fn reattached_attempt_seeds_transcript_cursor_past_existing_rows() {
@@ -200,7 +206,7 @@ async fn reattached_attempt_seeds_transcript_cursor_past_existing_rows() {
     ledger2
         .push_output("a1", &attempt, Output::Text("after-restart".into()))
         .await;
-    ledger2.push_output("a1", &attempt, tool()).await;
+    ledger2.push_output("a1", &attempt, call("call-2")).await;
     assert!(ledger2.flush_durably().await);
 
     let rows = rows_by_id();

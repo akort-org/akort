@@ -9,20 +9,15 @@ use crate::error::{Rejection, invalid, issue};
 use crate::state::QueuedCitation;
 use crate::storage::Tx;
 
-pub fn format_turn_payload(
-    body_text: &str,
-    attachments: &[v1::Attachment],
-    citations: &[v1::MessageCitation],
-) -> String {
-    let base = super::format_send_payload_with_attachments(body_text, attachments);
+pub fn format_turn_payload(body_text: &str, citations: &[v1::MessageCitation]) -> String {
     if citations.is_empty() {
-        return base;
+        return body_text.to_owned();
     }
     let block = akort_chat_ux::format_citations_block(citations);
-    if base.trim().is_empty() {
+    if body_text.trim().is_empty() {
         block
     } else {
-        format!("{block}\n\n{base}")
+        format!("{block}\n\n{body_text}")
     }
 }
 

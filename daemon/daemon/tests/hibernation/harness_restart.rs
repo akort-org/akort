@@ -542,6 +542,7 @@ impl Rig {
             turn_id: format!("turn-{command_id}"),
             turn_generation: 1,
             payload_text: format!("send {command_id}"),
+            attachments: Vec::new(),
             command_id: command_id.into(),
             actor: String::new(),
             device_id: String::new(),

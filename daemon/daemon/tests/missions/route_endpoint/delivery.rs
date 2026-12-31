@@ -228,6 +228,7 @@ impl Line {
             action: AgentDispatchAction::Send {
                 payload_text: "hello".into(),
             },
+            attachments: Vec::new(),
             origin: store::TurnFence {
                 turn_gen: authorization.turn_gen,
                 pin_gen: authorization.pin_gen,

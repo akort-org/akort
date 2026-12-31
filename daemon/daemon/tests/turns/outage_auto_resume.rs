@@ -1177,6 +1177,7 @@ async fn enqueue_send(
         turn_id: format!("turn-{command}"),
         turn_generation: generation,
         payload_text: format!("send {command}"),
+        attachments: Vec::new(),
         command_id: command.into(),
         actor: String::new(),
         device_id: String::new(),

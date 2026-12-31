@@ -32,11 +32,18 @@ async fn a_sign_in_of_another_provider_blocks_no_reconnect() {
     rig.assert_reconnects().await;
 }
 
-/// Another account's renewal takes neither lock of the reconnect before its CLI writes this account's login.
+fn already_connected() -> LocalLoginOutcome {
+    LocalLoginOutcome::Refused {
+        reason: format!("Already connected as {ID}").into(),
+    }
+}
+
+/// Another account's renewal takes neither lock of the reconnect before its CLI writes this account's login. One that
+/// succeeds waits for the provider's lock, so only one that fails can be over before the decision.
 #[tokio::test]
 async fn a_renewal_of_another_account_after_the_duplicate_check_refuses_the_reconnect() {
     let script = "umask 077; mkdir -p \"$HOME/kept\"; echo key=me > \"$HOME/kept/first\"; \
-                  while ! [ -e \"$HOME/gate\" ]; do sleep 0.01; done";
+                  while ! [ -e \"$HOME/gate\" ]; do sleep 0.01; done; ! [ -e \"$HOME/fail\" ]";
     for finished in [false, true] {
         let rig = Rig::on(FakeAccountPort::signing_in(script));
         rig.add("claude", ID, SourceBinding::OwnHome).await;
@@ -59,8 +66,10 @@ async fn a_renewal_of_another_account_after_the_duplicate_check_refuses_the_reco
         let written = tokio::time::timeout(LIMIT, written).await;
         written.expect("the renewal writes its login");
         if finished {
+            std::fs::write(gate.with_file_name("fail"), "").unwrap();
             std::fs::write(&gate, "").unwrap();
-            rig.assert_ended(launched.clone()).await;
+            let failed = LocalLoginOutcome::Failed { exit_code: Some(1) };
+            assert_eq!(rig.outcome(launched.clone()).await, failed);
         }
         assert_eq!(login_pending(&rig.state, "other"), !finished);
 
@@ -70,11 +79,14 @@ async fn a_renewal_of_another_account_after_the_duplicate_check_refuses_the_reco
         assert_eq!(refused.issue().blockers.as_ref().unwrap().id, "other");
         assert_eq!(rig.row(), before, "finished: {finished}");
 
-        std::fs::write(&gate, "").unwrap();
-        rig.assert_ended(launched).await;
-        // From here on the homes themselves tell.
-        rig.assert_blocked_by("other").await;
-        rig.sign_in("other", "key=them");
+        if finished {
+            // Nothing checked what the failed sign-in left, so the homes themselves tell.
+            rig.assert_blocked_by("other").await;
+            rig.sign_in("other", "key=them");
+        } else {
+            std::fs::write(&gate, "").unwrap();
+            assert_eq!(rig.outcome(launched).await, already_connected());
+        }
         rig.assert_reconnects().await;
     }
 }
@@ -121,11 +133,9 @@ async fn a_launch_during_the_reconnect_starts_only_after_its_decision() {
 
     let launched = tokio::time::timeout(LIMIT, launched).await;
     let launched = launched.expect("the lock is free").expect("launch");
-    rig.assert_ended(launched).await;
-    let left = rig.host(|tx| {
-        disconnected(tx, ID);
-        Ok(())
-    });
-    left.await.expect("disconnect");
-    rig.assert_blocked_by("other").await;
+    let refused = LocalLoginOutcome::Refused {
+        reason: "Already connected as other".into(),
+    };
+    assert_eq!(rig.outcome(launched).await, refused);
+    assert_eq!(rig.row().0.status(), Status::AccountStatusDisabled);
 }

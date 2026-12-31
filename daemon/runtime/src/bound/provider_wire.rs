@@ -35,9 +35,19 @@ pub(crate) fn provider_descriptors(port: &dyn AccountProviders) -> Vec<v1::Provi
             );
             continue;
         }
+        let keyless_label = port.keyless(provider).map_or("", |entry| entry.label);
+        if keyless_label.len() > MAX_TEXT_BYTES {
+            tracing::warn!(
+                code = "provider_descriptor_refused",
+                provider,
+                reason = "a text is too long",
+                "provider not listed"
+            );
+            continue;
+        }
         let mut blocker = port.login_blocker(provider).unwrap_or_default();
         blocker.truncate(blocker.floor_char_boundary(MAX_BLOCKER_BYTES));
-        let mut row = descriptor(entry, blocker);
+        let mut row = descriptor(entry, blocker, keyless_label);
         if let Some(hooks) = &mut row.hooks {
             let style = port.login_style(provider);
             hooks.login_paste_code = matches!(style, Some(LoginStyle::PasteCode { .. }));
@@ -77,7 +87,11 @@ fn within_bounds(meta: &ProviderMeta) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn descriptor(entry: &CatalogEntry, login_blocker: String) -> v1::ProviderDescriptor {
+fn descriptor(
+    entry: &CatalogEntry,
+    login_blocker: String,
+    keyless_label: &str,
+) -> v1::ProviderDescriptor {
     let CatalogEntry {
         meta,
         capabilities,
@@ -108,7 +122,7 @@ fn descriptor(entry: &CatalogEntry, login_blocker: String) -> v1::ProviderDescri
         }),
         turn_support: turn_support(meta),
         login_blocker,
-        keyless_label: String::new(),
+        keyless_label: keyless_label.to_owned(),
     }
 }
 

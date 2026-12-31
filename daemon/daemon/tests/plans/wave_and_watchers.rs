@@ -303,6 +303,7 @@ async fn queue_user_send(daemon: &AkortDaemon, agent: &str, text: &'static str) 
                 "turn_id": format!("turn-{agent}-user"),
                 "turn_generation": generation,
                 "payload_text": text,
+                "attachments": [],
                 "command_id": "user-send-1",
                 "actor": "owner",
                 "device_id": "desktop-local",

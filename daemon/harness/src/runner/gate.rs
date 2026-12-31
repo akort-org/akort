@@ -264,6 +264,9 @@ fn gate_in_tx(
         }
         Err(error) => return Err(refused(error)),
     };
+    let credential_epoch = accounts::credential_state(tx.sql, &pin.account_key)
+        .map_err(refused)?
+        .map(|login| login.epoch);
     Ok(DispatchedGovernance {
         policy,
         mission_id,
@@ -273,6 +276,7 @@ fn gate_in_tx(
         route,
         adapter_key,
         account_id: pin.account_key,
+        credential_epoch,
         endpoint_fingerprint,
         chain_entry,
     })

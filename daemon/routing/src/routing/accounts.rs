@@ -223,17 +223,26 @@ pub enum SecretScheme {
     Vault,
 }
 
+impl SecretScheme {
+    const ALL: [Self; 2] = [Self::Keychain, Self::Vault];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Keychain => "keychain",
+            Self::Vault => "vault",
+        }
+    }
+}
+
 /// The one name the secret store files an account's API key under; a `secret_ref` must be exactly this.
 pub fn account_secret_ref(scheme: SecretScheme, provider: &str, account_id: &str) -> String {
-    let scheme = match scheme {
-        SecretScheme::Keychain => "keychain",
-        SecretScheme::Vault => "vault",
-    };
+    let scheme = scheme.name();
     format!("{scheme}:akort/account/{provider}/{account_id}/api-key")
 }
 
 /// The secret-store key a `secret_ref` names: the ref without its `keychain:` or `vault:` scheme.
-pub(crate) fn secret_key(secret_ref: &str) -> Option<&str> {
+#[doc(hidden)]
+pub fn secret_key(secret_ref: &str) -> Option<&str> {
     secret_ref
         .strip_prefix("keychain:")
         .or_else(|| secret_ref.strip_prefix("vault:"))
@@ -257,6 +266,8 @@ pub struct AccountSource {
     pub priority: u32,
     pub enabled: bool,
     pub binding: Binding,
+    /// The active client key slot of a CLIProxy account; its key is what agents show the proxy.
+    pub client_secret_ref: Option<String>,
     pub generation: u64,
     pub label: String,
 }
@@ -348,6 +359,7 @@ impl ProxyReads {
 type ProxyTarget = (String, String, String);
 
 mod admission;
+mod client_key;
 mod credential_epoch;
 mod launch_source;
 mod live_home;
@@ -367,7 +379,16 @@ pub use admission::{
 pub use admission::{
     RotationAttemptRecord, assert_session_account_key, list_rotation_attempts, mint_account_secret,
 };
-pub use credential_epoch::{confirm_credential, reject_credential};
+pub use client_key::{ClientKeyGrant, read_client_key};
+#[doc(hidden)]
+pub use client_key::{
+    ClientSlot, active_slot, client_secret_ref, ensure_client_ref_fits, ensure_proxied,
+    ensure_takes_client_key, issued_client_slot, publish_client_key, validate_secret,
+};
+pub use credential_epoch::{
+    CredentialState, advance_credential_epoch, confirm_credential, credential_state,
+    credential_state_at, reject_credential,
+};
 pub use launch_source::{LaunchSource, launch_source_kind};
 #[doc(hidden)]
 pub use live_home::env_user_home;
@@ -409,10 +430,11 @@ pub use routable::{
     is_source_in_cliproxy_cooldown, record_cliproxy_snapshot_in_tx, record_quota_windows_in_tx,
     sync_routable_account_in_tx, unsupported_binding, verify_failover_launch, verify_fresh_launch,
 };
-use store::{COLUMNS, insert, issued_secret_ref, read_row, set_enabled, write_binding};
+use store::{COLUMNS, insert, insert_keyed, read_row, set_enabled, write_binding};
 #[doc(hidden)]
 pub use store::{
-    as_new, as_source, ensure_insertable, load, single_component, validate_label, write_label,
+    as_new, as_source, ensure_insertable, issued_secret_ref, load, single_component,
+    validate_label, write_label,
 };
 pub use store::{disable, get, list, pick, refresh_owner, set_label, set_priority};
 #[cfg(all(test, unix))]

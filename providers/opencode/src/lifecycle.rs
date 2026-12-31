@@ -4,7 +4,7 @@ use super::records::IdleHost;
 use super::*;
 
 impl OpenCodeServe {
-    /// Whether every host serves one agent; hosts shared by several are never retired for one launch.
+    /// Whether every host serves one agent; one shared by several is retired for a launch only when idle and on an older login.
     fn per_agent(&self) -> bool {
         self.launcher().backend.uses_contained_launch()
     }
@@ -19,7 +19,7 @@ impl OpenCodeServe {
         self.stage(&slot, key, spec)?;
         let running = self.supervisor.ensure(&slot).await?;
         if !self.per_agent() {
-            return Ok(running);
+            return self.shared_host_for(&slot, key, spec, running).await;
         }
         // Before the reservation, which would itself make the host busy.
         if let Some(reason) = self.stale(&running, spec)? {
@@ -44,6 +44,34 @@ impl OpenCodeServe {
                 "opencode: the agent's folders changed while its host was started: {reason}"
             ))),
         }
+    }
+
+    /// `running`, unless it is idle and was started under an older login than `spec` carries.
+    async fn shared_host_for(
+        &self,
+        slot: &str,
+        key: &SessionKey,
+        spec: &LaunchSpec,
+        running: Arc<HostInstance<Arc<OpenCodeHost>>>,
+    ) -> Result<Arc<HostInstance<Arc<OpenCodeHost>>>, PoolError> {
+        let uri = &running.control_channel_uri;
+        let (_, record) = self.launcher().recorded_host(uri)?;
+        if !record.start.older_login(spec) {
+            return Ok(running);
+        }
+        if self.supervisor.retire_if_idle(slot, uri).await? == Retired::Busy {
+            tracing::warn!(
+                code = "opencode_host_on_older_login",
+                %uri,
+                "joining an opencode host started under an older login, because it still has open sessions"
+            );
+            return Ok(running);
+        }
+        self.drop_stream(uri);
+        self.launcher().settle_exited(uri)?;
+        tracing::info!(%uri, "replacing an idle opencode host started under an older login");
+        self.stage(slot, key, spec)?;
+        self.supervisor.ensure(slot).await
     }
 
     pub(super) fn stale(
@@ -201,3 +229,7 @@ impl OpenCodeServe {
 #[cfg(all(test, unix))]
 #[path = "lifecycle_tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "older_login_tests.rs"]
+mod older_login_tests;

@@ -2,6 +2,7 @@
 //! Provider routing: the unified account pool and its passive CLIProxy reader.
 
 pub mod accounts;
+pub mod client_key_check;
 pub mod cliproxy;
 pub mod governance;
 pub mod live_homes;

@@ -93,6 +93,16 @@ impl ClaudeCli {
             &external_session_id,
         );
 
+        #[cfg(target_os = "linux")]
+        let binary = config.binary.clone();
+        #[cfg(not(target_os = "linux"))]
+        let (binary, child_path) = akort_providers::cli_path::resolve_launch_binary(
+            "claude",
+            &config.binary,
+            config.search_path.as_deref(),
+        )
+        .map_err(PoolError::LaunchRefused)?;
+
         let mut sandbox = build_sandbox_spec(
             config,
             key,
@@ -102,6 +112,13 @@ impl ClaudeCli {
             &claude_home,
             egress_bridge.map(PathBuf::as_path),
         );
+        #[cfg(not(target_os = "linux"))]
+        {
+            sandbox = sandbox.with_cli_program(&binary);
+            if let Some(path) = child_path {
+                sandbox = sandbox.with_extra_env("PATH", path);
+            }
+        }
 
         for dir in rw_dirs {
             sandbox = sandbox.with_allowed_rw_path(dir);
@@ -111,7 +128,7 @@ impl ClaudeCli {
         let record =
             akort_providers::launch_record::LaunchRecord::capture(spec, self.socket_dir_visible())?;
 
-        refuse_hidden_program("claude", &config.containment, &sandbox, &config.binary)?;
+        refuse_hidden_program("claude", &config.containment, &sandbox, &binary)?;
 
         #[cfg(unix)]
         if let Some(shim_binary) = config.shim_binary.as_deref() {
@@ -123,6 +140,7 @@ impl ClaudeCli {
                     resume.is_some(),
                     state_dir,
                     shim_binary,
+                    &binary,
                     external_session_id,
                     sandbox,
                     &args,
@@ -137,7 +155,7 @@ impl ClaudeCli {
             stderr: Stdio::piped(),
         };
         check_account(state_dir, key, spec.upstream.as_deref())?;
-        let contained = launch_contained(&config.containment, &sandbox, &config.binary, &args, io)
+        let contained = launch_contained(&config.containment, &sandbox, &binary, &args, io)
             .map_err(launch_error)?;
         let mut child = contained.child;
         let identity = child
@@ -169,7 +187,7 @@ impl ClaudeCli {
             identity: key.sample_session(binding.session_gen),
             model: Mutex::new(String::new()),
             external_session_id,
-            program: config.binary.clone(),
+            program: binary,
             transport: SessionTransport::Direct {
                 stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
                 child: Box::new(tokio::sync::Mutex::new(child)),
@@ -213,6 +231,7 @@ impl ClaudeCli {
         resumed: bool,
         state_dir: &Path,
         shim_binary: &Path,
+        binary: &Path,
         external_session_id: String,
         sandbox: WorkerSandboxSpec,
         args: &[String],
@@ -254,17 +273,11 @@ impl ClaudeCli {
         };
         let mut record = RecordFile::write(&shims_dir, &shim_id, record)?;
         check_account(state_dir, key, spec.upstream.as_deref())?;
-        let mut contained = spawn_contained(
-            &self.config.containment,
-            &sandbox,
-            &self.config.binary,
-            args,
-            io,
-        )
-        .map_err(launch_error)?
-        .ready_async()
-        .await
-        .map_err(launch_error)?;
+        let mut contained = spawn_contained(&self.config.containment, &sandbox, binary, args, io)
+            .map_err(launch_error)?
+            .ready_async()
+            .await
+            .map_err(launch_error)?;
         let identity = contained
             .child
             .id()
@@ -339,7 +352,7 @@ impl ClaudeCli {
             key,
             binding.session_gen,
             external_session_id,
-            self.config.binary.clone(),
+            binary.to_path_buf(),
             client,
             Some(contained.child),
             Some(contained.mode),

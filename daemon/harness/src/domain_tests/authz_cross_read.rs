@@ -128,6 +128,7 @@ fn writer_backed_resumed_attempt_masks_split_bearer_across_intervening_events() 
             &[
                 Output::Text("6789abcdef after-half".into()),
                 Output::Tool {
+                    call_id: "call-1".into(),
                     key: "bash".into(),
                     summary: "tool-runs-clean".into(),
                 },
@@ -197,18 +198,19 @@ fn the_output_writer_never_stores_an_empty_segment() {
         turn_generation: 1,
     };
     let text = |text: &str| Output::Text(text.into());
-    let tool = || Output::Tool {
+    let tool = |id: &str| Output::Tool {
+        call_id: id.into(),
         key: "bash".into(),
         summary: String::new(),
     };
     let full = "x".repeat(SEGMENT_BYTES);
     let ticks = [
         vec![text("")],
-        vec![text(""), tool(), text(""), tool()],
+        vec![text(""), tool("1"), text(""), tool("2")],
         vec![text("a"), text("")],
-        vec![text(""), tool(), text("")],
+        vec![text(""), tool("3"), text("")],
         vec![text(&full), text("")],
-        vec![text(&full), text(&full), tool(), text("")],
+        vec![text(&full), text(&full), tool("4"), text("")],
         vec![text(""), text("end")],
     ];
     crate::storage::run_detached(&mut state, "env", chrono::Utc::now(), |tx| {

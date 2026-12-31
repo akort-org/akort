@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
+use crate::Io;
 #[cfg(target_os = "linux")]
 use crate::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
 #[cfg(unix)]
@@ -15,6 +16,10 @@ use crate::containment::{ContainmentPolicy, ENV_AGENT_TOKEN};
 #[cfg(unix)]
 use crate::daemon::test_support::{self as ts, TempDir};
 use crate::mcp::{ExternalMcpPool, McpTokenAuthority};
+use crate::pool::{
+    Prepared, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding,
+    SessionLaunch, TerminateOutcome,
+};
 
 #[cfg(target_os = "linux")]
 const FAKE_CLAUDE: &str =

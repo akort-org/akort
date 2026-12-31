@@ -163,7 +163,7 @@ pub use settlement::{
 pub use steer::steer;
 #[doc(hidden)]
 pub use stop::{stop_agent, stop_all, stop_subtree};
-pub use threads::format_send_payload_with_attachments;
+pub use threads::sanitize_attachment_field;
 use threads::{MAX_INLINE_EXCERPT, MAX_QUEUE_PREVIEW, thread_agent, truncate_utf8};
 #[doc(hidden)]
 pub use todos::update_todo;
@@ -172,5 +172,7 @@ pub use turn_state::settle_turn;
 #[doc(hidden)]
 pub use watchers::set_watcher;
 
+#[cfg(test)]
+mod attachments_tests;
 #[cfg(test)]
 mod tests;

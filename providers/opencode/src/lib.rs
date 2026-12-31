@@ -69,6 +69,7 @@ pub(crate) use session::Effect;
 pub(crate) use session::{ActiveTurn, SessionSlot, Shared, SseDecoder, TurnState, failure_signal};
 
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -163,6 +164,8 @@ pub struct OpenCodeConfig {
     pub daemon_state_dir: Option<PathBuf>,
     /// Optional `akort-shim` binary for Inherit-mode host supervision (Unix only).
     pub shim_binary: Option<PathBuf>,
+    /// Explicit `PATH` for non-Linux binary resolution and child environment.
+    pub search_path: Option<OsString>,
 }
 
 impl OpenCodeConfig {
@@ -282,6 +285,7 @@ impl Default for OpenCodeConfig {
             bridge_path: None,
             daemon_state_dir: None,
             shim_binary: None,
+            search_path: None,
         }
     }
 }

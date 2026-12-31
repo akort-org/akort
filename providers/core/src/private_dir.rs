@@ -33,6 +33,8 @@ pub enum LeafPerm {
     StrictPrivate,
     /// Any mode without the group and other write bits, such as 0755.
     ClosedToOthers,
+    /// Exactly 0700, for the last folder and for every one above it.
+    Exact,
 }
 
 fn check_dir_fd(
@@ -54,18 +56,54 @@ fn check_dir_fd(
         LeafPerm::ClosedToOthers if st.st_mode & 0o022 != 0 => {
             Err(refuse(format!("{label} is writable by group or others")))
         }
+        LeafPerm::Exact if st.st_mode & 0o7777 != 0o700 => {
+            Err(refuse(format!("{label} must have exactly mode 0700")))
+        }
         _ => Ok(()),
     }
 }
 
-/// Walks `components` below `base` without following a link; every folder must be ours and [`LeafPerm::StrictPrivate`], the last as `leaf_perm` says.
+const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC)
+    .union(rustix::fs::OFlags::NONBLOCK);
+
+fn open_dir_err(label: &str, err: rustix::io::Errno) -> PoolError {
+    use rustix::io::Errno;
+    match err {
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => refuse(format!(
+            "{label} must be a private directory, not a symlink"
+        )),
+        other => refuse(format!("opening {label}: {other}")),
+    }
+}
+
+/// Opens the folder `name` without following a link; `None` when it is missing.
+pub fn open_private_dir_at(
+    dir_fd: BorrowedFd<'_>,
+    name: &str,
+    perm: LeafPerm,
+) -> Result<Option<OwnedFd>, PoolError> {
+    use rustix::fs::{Mode, openat};
+    validate_single_name(name)?;
+    let fd = match openat(dir_fd, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(err) => return Err(open_dir_err(name, err)),
+    };
+    check_dir_fd(fd.as_fd(), name, rustix::process::geteuid().as_raw(), perm)?;
+    Ok(Some(fd))
+}
+
+/// Walks `components` below `base` without following a link; every folder must be ours and [`LeafPerm::StrictPrivate`] or, if asked, [`LeafPerm::Exact`], the last as `leaf_perm` says.
 pub fn open_pinned_dir_with_leaf(
     base: &Path,
     components: &[&str],
     create: bool,
     leaf_perm: LeafPerm,
 ) -> Result<Option<OwnedFd>, PoolError> {
-    use rustix::fs::{Mode, OFlags, fchmod, mkdirat, open, openat};
+    use rustix::fs::{Mode, fchmod, mkdirat, open, openat};
     use rustix::io::Errno;
     use std::path::Component;
     if !base.is_absolute()
@@ -76,25 +114,16 @@ pub fn open_pinned_dir_with_leaf(
         return Err(refuse(format!("invalid base directory {}", base.display())));
     }
     let uid = rustix::process::geteuid().as_raw();
-    let flags =
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let map_err = |label: &str, err: Errno| match err {
-        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => refuse(format!(
-            "{label} must be a private directory, not a symlink"
-        )),
-        other => refuse(format!("opening {label}: {other}")),
+    let above = match leaf_perm {
+        LeafPerm::Exact => LeafPerm::Exact,
+        LeafPerm::StrictPrivate | LeafPerm::ClosedToOthers => LeafPerm::StrictPrivate,
     };
-    let mut cur = match open(base, flags, Mode::empty()) {
+    let mut cur = match open(base, DIR_FLAGS, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::NOENT) if !create => return Ok(None),
-        Err(err) => return Err(map_err(&base.display().to_string(), err)),
+        Err(err) => return Err(open_dir_err(&base.display().to_string(), err)),
     };
-    check_dir_fd(
-        cur.as_fd(),
-        &base.display().to_string(),
-        uid,
-        LeafPerm::StrictPrivate,
-    )?;
+    check_dir_fd(cur.as_fd(), &base.display().to_string(), uid, above)?;
     for (idx, &comp) in components.iter().enumerate() {
         validate_single_name(comp)?;
         let mut created_now = false;
@@ -108,10 +137,10 @@ pub fn open_pinned_dir_with_leaf(
                 Err(err) => return Err(launch_err(format!("creating private dir {comp}: {err}"))),
             }
         }
-        let next = match openat(&cur, comp, flags, Mode::empty()) {
+        let next = match openat(&cur, comp, DIR_FLAGS, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) if !create => return Ok(None),
-            Err(err) => return Err(map_err(comp, err)),
+            Err(err) => return Err(open_dir_err(comp, err)),
         };
         if created_now {
             fchmod(&next, Mode::RWXU).map_err(|e| refuse(format!("chmod {comp} 0700: {e}")))?;
@@ -119,7 +148,7 @@ pub fn open_pinned_dir_with_leaf(
         let perm = if idx + 1 == components.len() {
             leaf_perm
         } else {
-            LeafPerm::StrictPrivate
+            above
         };
         check_dir_fd(next.as_fd(), comp, uid, perm)?;
         cur = next;
@@ -236,6 +265,60 @@ pub fn remove_file_at(dir_fd: BorrowedFd<'_>, name: &str) -> Result<(), PoolErro
         Err(e) => return Err(launch_err(format!("removing {name}: {e}"))),
     }
     fsync(dir_fd).map_err(|e| launch_err(format!("syncing dir for {name}: {e}")))
+}
+
+/// The bytes of the files directly in the folder; links and folders in it count nothing.
+pub fn files_len_at(dir_fd: BorrowedFd<'_>) -> Result<u64, PoolError> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    let mut total = 0_u64;
+    for name in list_names_at(dir_fd)? {
+        match statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
+                total = total.saturating_add(u64::try_from(st.st_size).unwrap_or_default());
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(launch_err(format!("stat {}: {e}", name.display()))),
+        }
+    }
+    Ok(total)
+}
+
+/// Bounds the descriptors one [`remove_tree_at`] holds open.
+const MAX_TREE_DEPTH: u32 = 8;
+
+/// Removes the folder `name` with all it holds; `name` itself must not be a link, and a link inside is removed, never followed.
+pub fn remove_tree_at(dir_fd: BorrowedFd<'_>, name: &str) -> Result<(), PoolError> {
+    validate_single_name(name)?;
+    remove_tree(dir_fd, OsStr::new(name), MAX_TREE_DEPTH)
+}
+
+fn remove_tree(dir_fd: BorrowedFd<'_>, name: &OsStr, depth: u32) -> Result<(), PoolError> {
+    use rustix::fs::{AtFlags, FileType, Mode, openat, statat, unlinkat};
+    use rustix::io::Errno;
+    let label = name.display();
+    if depth == 0 {
+        return Err(refuse(format!("{label} is nested too deeply to remove")));
+    }
+    let folder = match openat(dir_fd, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(err) => return Err(open_dir_err(&label.to_string(), err)),
+    };
+    let gone = |result: Result<(), Errno>, what: &OsStr| match result {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(launch_err(format!("removing {}: {e}", what.display()))),
+    };
+    for entry in list_names_at(folder.as_fd())? {
+        match statat(&folder, &entry, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Directory => {
+                remove_tree(folder.as_fd(), &entry, depth - 1)?;
+            }
+            Ok(_) => gone(unlinkat(&folder, &entry, AtFlags::empty()), &entry)?,
+            Err(Errno::NOENT) => {}
+            Err(e) => return Err(launch_err(format!("stat {}: {e}", entry.display()))),
+        }
+    }
+    gone(unlinkat(dir_fd, name, AtFlags::REMOVEDIR), name)
 }
 
 /// Opens `name` only as our own regular file of at most `max_bytes` that no other user can write.

@@ -35,7 +35,7 @@ use transport::{ClaimOrigin, Conn, Inbound, Inbox, Ingress, RpcError};
 use turns::{LiveTurn, ack_id, cancel_requested, deliver, find_turn, pump, settle, settled};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -133,6 +133,8 @@ pub struct CodexConfig {
     pub daemon_state_dir: Option<PathBuf>,
     /// Optional `akort-shim` binary for Inherit-mode host supervision (Unix only).
     pub shim_binary: Option<PathBuf>,
+    /// Explicit `PATH` for non-Linux binary resolution and child environment.
+    pub search_path: Option<OsString>,
 }
 
 /// An app-server `major.minor.patch`, taken from the `userAgent` its `initialize` answers with.
@@ -160,6 +162,7 @@ impl Default for CodexConfig {
             bridge_path: None,
             daemon_state_dir: None,
             shim_binary: None,
+            search_path: None,
         }
     }
 }

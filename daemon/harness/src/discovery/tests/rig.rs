@@ -217,6 +217,7 @@ impl Rig {
             priority: 0,
             enabled,
             binding,
+            client_secret_ref: None,
             generation: 1,
             label: String::new(),
         };

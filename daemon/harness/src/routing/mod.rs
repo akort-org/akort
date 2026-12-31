@@ -3,5 +3,6 @@
 
 pub mod endpoint_source;
 pub mod endpoints;
+pub mod upstream;
 
 pub(crate) use akort_daemon_routing::routing::{accounts, governance};

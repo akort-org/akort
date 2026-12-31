@@ -128,6 +128,7 @@ fn strict_governance() -> DispatchedGovernance {
         adapter_key: route.harness_key.clone(),
         route,
         account_id: "acct-1".into(),
+        credential_epoch: None,
         endpoint_fingerprint: None,
         chain_entry: ChainEntry::Standard,
     }

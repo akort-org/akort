@@ -317,6 +317,10 @@ impl RuntimeAdapter for OpenCodeServe {
         self.launcher().account_of(launch)
     }
 
+    fn records_launched_account(&self) -> bool {
+        true
+    }
+
     fn deliver_turn<'a>(
         &'a self,
         launch: &'a SessionLaunch,

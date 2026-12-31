@@ -97,16 +97,17 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         (full_text.clone(), None)
     };
     let ordinal = citations::next_ordinal(tx, &agent.thread_id)?;
+    let encoded_attachments = citations::encode_queued_attachments(&attachments);
     let draft_meta = draft.is_some().then(|| crate::state::QueuedSendMeta {
         citations: citations::to_queued_citations(&citations),
         fresh_context,
-        attachments: citations::encode_queued_attachments(&attachments),
+        attachments: encoded_attachments.clone(),
     });
     let draft_preview = draft
         .is_some()
         .then(|| truncate_utf8(&full_text, MAX_QUEUE_PREVIEW).to_owned());
     let id = tx.next_id("transcript");
-    let formatted_payload = citations::format_turn_payload(&full_text, &attachments, &citations);
+    let formatted_payload = citations::format_turn_payload(&full_text, &citations);
     let item = v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),
         thread_id: agent.thread_id.clone(),
@@ -148,6 +149,7 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         turn_generation,
         method: method as i32,
         payload_text: formatted_payload,
+        attachments: encoded_attachments,
         promoted_item_id: promoted_item_id.clone(),
         command_id: command_id.clone(),
         actor,

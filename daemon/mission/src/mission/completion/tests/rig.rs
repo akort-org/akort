@@ -264,6 +264,7 @@ pub fn message(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
         turn_id: format!("turn-{command_id}"),
         turn_generation,
         payload_text: "message".to_owned(),
+        attachments: Vec::new(),
         command_id: command_id.clone(),
         actor: String::new(),
         device_id: String::new(),

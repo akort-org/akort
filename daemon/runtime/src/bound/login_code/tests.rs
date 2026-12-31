@@ -425,7 +425,6 @@ async fn opens_printed_url_tracks_lifecycle_without_taking_a_code() {
         LoginFlow::OpenPrintedUrl(HOSTS)
     );
     assert!(!code.takes_code());
-    assert!(code.tracks_lifecycle());
     assert!(is_running(&sign_in.dir, ACCOUNT));
     assert_eq!(sign_in.refusal(None), gone());
     assert_eq!(sign_in.refusal(Some(CODE)), gone());

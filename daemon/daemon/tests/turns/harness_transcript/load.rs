@@ -1,6 +1,6 @@
 use akort_daemon_harness::observers::UsageRecorder;
 use akort_daemon_harness::settle::{
-    ATTEMPT_CAP, HOLD_ATTEMPTS, POISON_AFTER, Settled, TICK, TICK_BYTES,
+    ATTEMPT_CAP, HOLD_ATTEMPTS, POISON_AFTER, Settled, TICK, TICK_BYTES, TOTAL_CAP,
 };
 use akort_daemon_harness::transcript::SEGMENT_BYTES;
 use akort_daemon_kernel::state::HoldReason;
@@ -469,7 +469,7 @@ async fn persistent_output_failure_never_blocks_its_producer_and_holds_with_coun
 
 #[tokio::test]
 async fn poisoning_and_quarantine_release_the_shared_budget() {
-    const FILLERS: usize = 34;
+    const FILLERS: usize = (TOTAL_CAP - 1) / ATTEMPT_CAP;
     let rig = text_snapshot_rig("tr-budget").await;
     let filler = "f".repeat(ATTEMPT_CAP);
     for n in 0..FILLERS {
@@ -481,7 +481,7 @@ async fn poisoning_and_quarantine_release_the_shared_budget() {
         rig.ledger.expect("agent-filler", &attempt, 1);
         rig.text.on_text("agent-filler", &attempt, &filler).await;
     }
-    let left = 32 * 1024 * 1024 - FILLERS * ATTEMPT_CAP;
+    let left = TOTAL_CAP - FILLERS * ATTEMPT_CAP;
     let stuck = rig.started("intent-stuck").await;
     rig.text.on_text(AGENT, &stuck, &"s".repeat(left)).await;
     let mut stuck_ticket = rig.finish(&stuck).await;
@@ -491,7 +491,7 @@ async fn poisoning_and_quarantine_release_the_shared_budget() {
     let healthy = rig.deliver_for(ids::AGENT_QUALITY, "intent-b").await;
     rig.ledger.started("intent-b").await;
     let (ledger, produced) = (rig.ledger.clone(), healthy.clone());
-    let wanted = "b".repeat(left);
+    let wanted = "b".repeat(TICK_BYTES);
     let producer = tokio::spawn(async move {
         TranscriptBridge::new(ledger)
             .on_text(ids::AGENT_QUALITY, &produced, &wanted)
@@ -509,5 +509,5 @@ async fn poisoning_and_quarantine_release_the_shared_budget() {
     assert!(producer.is_finished(), "the released charge admitted it");
     producer.await.expect("producer");
     rig.ledger.tick().await;
-    assert_eq!(rig.text_of(ids::AGENT_QUALITY, &healthy).len(), left);
+    assert_eq!(rig.text_of(ids::AGENT_QUALITY, &healthy).len(), TICK_BYTES);
 }

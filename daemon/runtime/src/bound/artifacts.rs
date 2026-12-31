@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use akort_daemon_authz::authz::{self, ReadScope};
+use akort_daemon_authz::authz::{self, ActorKind, ReadScope, UnknownBridge};
+use akort_daemon_kernel::tool_outputs::{self, OutputBody};
 use akort_daemon_workspace::artifacts::{
     ArtifactChunkStream, ArtifactSource, DiskStoreKind, MAX_ARTIFACT_ID_BYTES,
     MAX_FETCH_ARTIFACT_BYTES, canonical_sha256, read_store_blob,
@@ -65,6 +66,12 @@ pub async fn fetch_artifact_with_verify_config(
     verify: &VerifyConfig,
 ) -> Result<ArtifactChunkStream, Status> {
     validate_request(daemon, request)?;
+    if request
+        .artifact_id
+        .starts_with(tool_outputs::IDENTITY_PREFIX)
+    {
+        return fetch_tool_output(daemon, actor, request).await;
+    }
 
     let artifact_id = request.artifact_id.clone();
     let scope = ReadScope::Artifacts {
@@ -191,6 +198,67 @@ pub async fn fetch_artifact_with_verify_config(
         }
     };
 
+    stream_verified(request, bytes, stored_sha256, declared_size)
+}
+
+/// Streams a tool call's output to whoever may read its thread; to anyone else it is as unknown as an id nobody has.
+async fn fetch_tool_output(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    request: &v1::FetchArtifactRequest,
+) -> Result<ArtifactChunkStream, Status> {
+    let artifact_id = request.artifact_id.clone();
+    let scope = ReadScope::Artifacts {
+        artifact_id: Some(artifact_id.clone()),
+        mission_id: request
+            .target
+            .as_ref()
+            .and_then(|target| target.mission_id.clone()),
+    };
+    let body = daemon
+        .read_pinned(
+            actor,
+            scope,
+            UnknownBridge::Unauthenticated,
+            move |state, viewer, sql| {
+                let unknown = || Status::not_found("artifact not found");
+                let found = tool_outputs::find_output(sql, &artifact_id).map_err(|error| {
+                    tracing::error!(code = "tool_output_unreadable", %artifact_id, %error, "a tool output could not be looked up");
+                    // Any other caller may be outside the thread, which is not known here.
+                    match viewer.actor.kind {
+                        ActorKind::Owner => Status::from(error),
+                        _ => unknown(),
+                    }
+                })?;
+                let found = found.ok_or_else(unknown)?;
+                let thread = ReadScope::Thread {
+                    thread_id: Some(found.thread_id),
+                };
+                authz::authorize_read(state, viewer, &thread).map_err(|_| unknown())?;
+                Ok(found.body)
+            },
+            |body, _| Ok(body),
+        )
+        .await?;
+    match body {
+        OutputBody::Stored { bytes, sha256 } => {
+            let size = bytes.len() as u64;
+            stream_verified(request, bytes, Some(sha256), size)
+        }
+        OutputBody::Removed => Err(Status::not_found(
+            "this tool output was removed to save space",
+        )),
+        OutputBody::Absent => Err(Status::not_found("this tool call has no stored output")),
+    }
+}
+
+/// Checks `bytes` against what was recorded and requested, then streams them from the requested offset.
+fn stream_verified(
+    request: &v1::FetchArtifactRequest,
+    bytes: Vec<u8>,
+    stored_sha256: Option<String>,
+    declared_size: u64,
+) -> Result<ArtifactChunkStream, Status> {
     let total_bytes = bytes.len() as u64;
     if declared_size != 0 && declared_size != total_bytes {
         return Err(Status::data_loss("artifact size mismatch"));
@@ -244,3 +312,6 @@ pub async fn fetch_artifact_with_verify_config(
 
     Ok(Box::pin(stream))
 }
+
+#[cfg(test)]
+mod tests;

@@ -191,7 +191,28 @@ impl AcpRuntime {
         slot: &str,
         spec: &LaunchSpec,
     ) -> Result<Arc<HostInstance<Arc<AcpHost>>>, PoolError> {
-        let instance = self.supervisor.ensure(slot).await?;
+        let mut instance = self.supervisor.ensure(slot).await?;
+        if instance.handle.record.launch.older_login(spec) {
+            let uri = &instance.control_channel_uri;
+            let retired = self.supervisor.retire_if_idle(slot, uri).await?;
+            if retired == Retired::Busy {
+                tracing::warn!(
+                    code = "antigravity_host_on_older_login",
+                    slot,
+                    uri,
+                    "acp: joining a host started under an older login, because it still has open sessions"
+                );
+            } else {
+                self.hosts.lock().remove(uri);
+                tracing::info!(
+                    slot,
+                    uri,
+                    ?retired,
+                    "acp: replacing an idle host started under an older login"
+                );
+                instance = self.supervisor.ensure(slot).await?;
+            }
+        }
         let Some(reason) = instance.handle.record.launch.stale_for(spec)? else {
             return Ok(instance);
         };
@@ -485,6 +506,10 @@ impl RuntimeAdapter for AcpRuntime {
     fn launched_account(&self, launch: &SessionLaunch) -> Option<AccountStamp> {
         let host = self.host(launch.control_channel_uri.as_deref()).ok()?;
         host.record.launch.account()
+    }
+
+    fn records_launched_account(&self) -> bool {
+        true
     }
 
     fn deliver_turn<'a>(

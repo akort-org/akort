@@ -60,9 +60,12 @@ pub(super) fn decode_outbox_payload(
 ) -> Result<ClaimedAgentIntent, crate::error::Rejection> {
     let payload: AgentOutboxPayload = match serde_json::from_slice(payload_bytes) {
         Ok(payload) => payload,
-        Err(_) => {
+        Err(agent_err) => {
             let CancelOutboxPayload::CancelTurn { agent_id, attempt } =
-                serde_json::from_slice(payload_bytes).map_err(|_| invalid())?;
+                serde_json::from_slice(payload_bytes).map_err(|_| {
+                    tracing::error!(%intent_key, error = %agent_err, "outbox payload cannot be decoded");
+                    invalid()
+                })?;
             return Ok(ClaimedAgentIntent {
                 dispatch: AgentDispatch {
                     command_id: intent_key.clone(),
@@ -77,6 +80,7 @@ pub(super) fn decode_outbox_payload(
                         pin_gen: attempt.pin_generation,
                     },
                     authorization: None,
+                    attachments: Vec::new(),
                     action: AgentDispatchAction::CancelTurn { attempt },
                 },
                 actor: String::new(),
@@ -124,6 +128,7 @@ pub(super) fn decode_outbox_payload(
             turn_generation,
             method,
             payload_text,
+            attachments,
             promoted_item_id,
             command_id,
             actor,
@@ -133,6 +138,7 @@ pub(super) fn decode_outbox_payload(
             revision,
         } => {
             let method = v1::SteerMethod::try_from(method).map_err(|_| invalid())?;
+            let attachments = decode_outbox_attachments(&intent_key, &attachments)?;
             Ok(ClaimedAgentIntent {
                 dispatch: AgentDispatch {
                     intent_key,
@@ -144,6 +150,7 @@ pub(super) fn decode_outbox_payload(
                     command_id,
                     origin,
                     authorization: None,
+                    attachments,
                     action: AgentDispatchAction::Steer {
                         method,
                         payload_text,
@@ -165,33 +172,38 @@ pub(super) fn decode_outbox_payload(
             turn_id,
             turn_generation,
             payload_text,
+            attachments,
             command_id,
             actor,
             device_id,
             target_bytes,
             result_ref_bytes,
             revision,
-        } => Ok(ClaimedAgentIntent {
-            dispatch: AgentDispatch {
-                intent_key,
-                claim_generation,
-                agent_id,
-                thread_id,
-                turn_id,
-                turn_generation,
-                command_id,
-                origin,
-                authorization: None,
-                action: AgentDispatchAction::Send { payload_text },
-            },
-            actor,
-            device_id,
-            target: decode_target(&target_bytes),
-            result_ref: decode_ref(&result_ref_bytes),
-            revision,
-            draft: None,
-            promoted_send_item_id: None,
-        }),
+        } => {
+            let attachments = decode_outbox_attachments(&intent_key, &attachments)?;
+            Ok(ClaimedAgentIntent {
+                dispatch: AgentDispatch {
+                    intent_key,
+                    claim_generation,
+                    agent_id,
+                    thread_id,
+                    turn_id,
+                    turn_generation,
+                    command_id,
+                    origin,
+                    authorization: None,
+                    attachments,
+                    action: AgentDispatchAction::Send { payload_text },
+                },
+                actor,
+                device_id,
+                target: decode_target(&target_bytes),
+                result_ref: decode_ref(&result_ref_bytes),
+                revision,
+                draft: None,
+                promoted_send_item_id: None,
+            })
+        }
         AgentOutboxPayload::RestartAgent {
             agent_id,
             thread_id,
@@ -218,6 +230,7 @@ pub(super) fn decode_outbox_payload(
                     command_id,
                     origin,
                     authorization: None,
+                    attachments: Vec::new(),
                     action: AgentDispatchAction::RestartAgent { context_policy },
                 },
                 actor,
@@ -230,6 +243,22 @@ pub(super) fn decode_outbox_payload(
             })
         }
     }
+}
+
+/// Decodes every attachment on an outbox intent; one unreadable entry refuses the whole message.
+fn decode_outbox_attachments(
+    intent_key: &str,
+    raw: &[Vec<u8>],
+) -> Result<Vec<v1::Attachment>, crate::error::Rejection> {
+    raw.iter()
+        .enumerate()
+        .map(|(position, bytes)| {
+            v1::Attachment::decode(bytes.as_slice()).map_err(|error| {
+                tracing::error!(%intent_key, position, %error, "outbox attachment cannot be decoded");
+                invalid()
+            })
+        })
+        .collect()
 }
 
 /// `(intent_key, agent_id, is_cancel)` of every pending runtime intent, oldest first.

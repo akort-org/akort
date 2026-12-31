@@ -60,6 +60,7 @@ use stream::{
 #[cfg(unix)]
 use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -137,6 +138,8 @@ pub struct ClaudeConfig {
     pub term_grace: Duration,
     /// Optional `akort-shim` binary for reconnectable Pipe-mode supervision (Unix only).
     pub shim_binary: Option<PathBuf>,
+    /// Explicit `PATH` for non-Linux binary resolution and child environment.
+    pub search_path: Option<OsString>,
 }
 
 impl Default for ClaudeConfig {
@@ -152,6 +155,7 @@ impl Default for ClaudeConfig {
             eof_grace: Duration::from_secs(5),
             term_grace: Duration::from_secs(5),
             shim_binary: None,
+            search_path: None,
         }
     }
 }

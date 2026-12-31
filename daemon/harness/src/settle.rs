@@ -14,6 +14,7 @@ use super::transcript::{Cursor, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
 use crate::mcp::advisories::UsageSample;
+use crate::permissions;
 use crate::routing::governance::{
     self, ApprovalRequester, ChainEntry, DispatchKind, EffectivePolicy, GovernanceInput,
 };
@@ -24,6 +25,7 @@ pub(crate) use crate::turns::{accept_attempt_in_tx, clear_attempt_in_tx, record_
 mod boundary;
 mod bridge;
 mod ledger;
+pub(crate) mod tool_results;
 
 pub use boundary::Watermark;
 use boundary::{
@@ -35,16 +37,18 @@ pub use ledger::TurnLedger;
 
 /// One host tx per tick, committed or rolled back, recovery included.
 pub const TICK: Duration = Duration::from_millis(250);
-/// Budget one attempt may write per tick, in [`cost`] units: text bytes, and [`TOOL_COST`] per tool row.
+/// Budget one attempt may write per tick, in [`cost`] units: text and tool result bytes, at least [`TOOL_COST`] per tool row or result.
 pub const TICK_BYTES: usize = 64 * 1024;
-/// Tool rows per attempt per tick.
+/// Tool rows and results per attempt per tick.
 pub const TICK_TOOLS: usize = 16;
 /// A tool row's share of the tick budget, so it caps rows as well as bytes.
 pub const TOOL_COST: usize = TICK_BYTES / TICK_TOOLS;
+/// The most one unsplittable unit costs: a tool result as `stored_output` cuts it.
+pub const MAX_UNIT_COST: usize = 16 * 1024;
 /// A healthy attempt settles within this many ticks of its terminal, plus one per unattributable whole-tx rollback, whatever its batchmates do.
 pub const DRAIN_TICKS: usize = 16;
-/// Producers of one attempt wait at this buffered cost; a tick that does not drain consumes more than `TICK_BYTES - TOOL_COST`.
-pub const ATTEMPT_CAP: usize = DRAIN_TICKS * (TICK_BYTES - TOOL_COST);
+/// Producers of one attempt wait at this buffered cost; a tick that does not drain consumes more than `TICK_BYTES - MAX_UNIT_COST`.
+pub const ATTEMPT_CAP: usize = DRAIN_TICKS * (TICK_BYTES - MAX_UNIT_COST);
 /// Producers of every attempt wait at this buffered cost.
 pub const TOTAL_CAP: usize = 32 * 1024 * 1024;
 /// Consecutive own-savepoint failures that poison an attempt: its output is only counted from then on, and with its terminal that tick's tx writes the hold (≤ N+1 ticks after its last committed slice).
@@ -57,6 +61,7 @@ pub fn cost(output: &Output) -> usize {
     match output {
         Output::Text(text) => text.len(),
         Output::Tool { .. } => TOOL_COST,
+        Output::ToolResult { output, .. } => TOOL_COST.max(output.len()),
     }
 }
 
@@ -122,6 +127,8 @@ pub(crate) struct DispatchedGovernance {
     pub(crate) route: v1::RouteTarget,
     pub(crate) adapter_key: String,
     pub(crate) account_id: String,
+    /// The login the turn was dispatched under; `None` for an account without a source row.
+    pub(crate) credential_epoch: Option<u64>,
     pub(crate) endpoint_fingerprint: Option<String>,
     pub(crate) chain_entry: ChainEntry,
 }
@@ -249,11 +256,13 @@ impl Tally {
                     rest = &rest[take..];
                 }
             }
-            Output::Tool { key, summary } => {
+            Output::Tool { key, summary, .. } => {
                 self.bytes += (key.len() + summary.len()) as u64;
                 self.rows += 1;
                 self.room = 0;
             }
+            // It would have rewritten its call's row, so it adds no row and closes no segment.
+            Output::ToolResult { output, .. } => self.bytes += output.len() as u64,
         }
     }
 }
@@ -344,7 +353,7 @@ fn matching<'a>(
         .filter(|entry| entry.agent_id == agent_id && entry.attempt == *attempt)
 }
 
-/// The next slice of `entry`'s output within [`TICK_BYTES`]; text splits only on UTF-8 boundaries, tool rows never overrun.
+/// The next slice of `entry`'s output within [`TICK_BYTES`]; text splits only on UTF-8 boundaries, tool rows and results never overrun.
 fn slice(entry: &Entry) -> Slice {
     let mut slice = Slice {
         cursor: entry.cursor.clone(),
@@ -466,6 +475,27 @@ fn abandon(error: DaemonError) -> Rejection {
     crate::error::issue(akort_proto::v1::IssueCode::Unsupported)
 }
 
+/// A slice with what the attempt's end needs around it: its permission cards closed first, its calls ended last.
+fn run_slice(
+    tx: &mut Tx,
+    plan: &Plan,
+    slice: &Slice,
+    outage: Option<&OutageTerminal>,
+) -> Result<Outcome, DaemonError> {
+    // Both are set only once the terminal event arrived, so no answer can reach the turn any more.
+    if slice.verify.is_some() || slice.terminal.is_some() {
+        permissions::close_open_in_tx(tx, &plan.agent_id, &plan.attempt)?;
+    }
+    let wrote = write_slice(tx, plan, slice, outage)?;
+    if let Outcome::Wrote {
+        settled: Some(_), ..
+    } = &wrote
+    {
+        tool_results::end_in_tx(tx, &plan.attempt, plan.pin_generation);
+    }
+    Ok(wrote)
+}
+
 /// The attempt's slice and, once it drains, its usage, watermark, settle and rotation arming; all or nothing in its savepoint.
 fn write_slice(
     tx: &mut Tx,
@@ -563,8 +593,12 @@ fn write_slice(
 
 fn hold_savepoint(tx: &mut Tx, plan: &Plan, hold: &HoldPlan) -> Result<HoldOutcome, DaemonError> {
     let held = tx.savepoint(|tx| {
-        hold_in_tx(tx, &plan.agent_id, &plan.attempt, plan.pin_generation, hold)
-            .map_err(DaemonError::from)
+        permissions::close_open_in_tx(tx, &plan.agent_id, &plan.attempt)?;
+        let held = hold_in_tx(tx, &plan.agent_id, &plan.attempt, plan.pin_generation, hold)?;
+        if held.is_some() {
+            tool_results::end_in_tx(tx, &plan.attempt, plan.pin_generation);
+        }
+        Ok::<_, DaemonError>(held)
     })?;
     Ok(match held {
         Ok(Some(settled)) => HoldOutcome::Resolved(settled),
@@ -587,7 +621,7 @@ fn run_tick(
         let failed = match &plan.slice {
             Some(slice) => {
                 match tx
-                    .savepoint(|tx| write_slice(tx, plan, slice, outage))
+                    .savepoint(|tx| run_slice(tx, plan, slice, outage))
                     .map_err(abandon)?
                 {
                     Ok(wrote) => {

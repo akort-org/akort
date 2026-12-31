@@ -822,3 +822,139 @@ fn wave4_browser_extension_contract() {
     assert_field(&approval, "target_origin", 3, Type::String, None);
     assert_field(&approval, "summary", 4, Type::String, None);
 }
+
+fn assert_field_presence(
+    message: &DescriptorProto,
+    name: &str,
+    number: i32,
+    kind: Type,
+    type_name: Option<&str>,
+    label: Label,
+    proto3_optional: bool,
+) {
+    assert_field(message, name, number, kind, type_name);
+    let f = field(message, name);
+    assert_eq!(f.label(), label, "{}.{name} label", message.name());
+    assert_eq!(
+        f.proto3_optional(),
+        proto3_optional,
+        "{}.{name} proto3_optional",
+        message.name()
+    );
+}
+
+#[test]
+fn wave4_s0_cardinality_and_presence() {
+    assert_field_presence(
+        &message("AccountSource"),
+        "client_key_ref",
+        13,
+        Type::String,
+        None,
+        Label::Optional,
+        true,
+    );
+    assert_field_presence(
+        &message("ProviderDescriptor"),
+        "keyless_label",
+        11,
+        Type::String,
+        None,
+        Label::Optional,
+        false,
+    );
+    assert_field_presence(
+        &message("Model"),
+        "effort_keys",
+        7,
+        Type::String,
+        None,
+        Label::Repeated,
+        false,
+    );
+    assert_field_presence(
+        &message("ApprovalBody"),
+        "provider_request_ref",
+        6,
+        Type::String,
+        None,
+        Label::Optional,
+        true,
+    );
+    assert_field_presence(
+        &message("Account"),
+        "sign_in_required",
+        13,
+        Type::String,
+        None,
+        Label::Optional,
+        true,
+    );
+    assert_field_presence(
+        &message("AddAccountSourceRequest"),
+        "keyless",
+        4,
+        Type::Bool,
+        None,
+        Label::Optional,
+        false,
+    );
+
+    assert_enum(
+        "AccountSecretKind",
+        &[
+            "ACCOUNT_SECRET_KIND_MANAGEMENT",
+            "ACCOUNT_SECRET_KIND_CLIENT",
+        ],
+    );
+    let store_req = message("StoreAccountSecretRequest");
+    assert_eq!(store_req.field.len(), 4);
+    assert_field_presence(
+        &store_req,
+        "provider_key",
+        1,
+        Type::String,
+        None,
+        Label::Optional,
+        false,
+    );
+    assert_field_presence(
+        &store_req,
+        "source_id",
+        2,
+        Type::String,
+        None,
+        Label::Optional,
+        false,
+    );
+    assert_field_presence(
+        &store_req,
+        "kind",
+        3,
+        Type::Enum,
+        Some(".akort.v1.AccountSecretKind"),
+        Label::Optional,
+        true,
+    );
+    assert_field_presence(
+        &store_req,
+        "secret",
+        4,
+        Type::Bytes,
+        None,
+        Label::Optional,
+        false,
+    );
+
+    let store_resp = message("StoreAccountSecretResponse");
+    assert_eq!(store_resp.field.len(), 1);
+    assert_field_presence(
+        &store_resp,
+        "secret_ref",
+        1,
+        Type::String,
+        None,
+        Label::Optional,
+        false,
+    );
+}

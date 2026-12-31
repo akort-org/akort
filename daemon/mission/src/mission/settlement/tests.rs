@@ -22,6 +22,7 @@ fn send() -> AgentOutboxPayload {
         turn_id: "turn-2".to_owned(),
         turn_generation: 2,
         payload_text: "go".to_owned(),
+        attachments: Vec::new(),
         command_id: "command".to_owned(),
         actor: String::new(),
         device_id: String::new(),

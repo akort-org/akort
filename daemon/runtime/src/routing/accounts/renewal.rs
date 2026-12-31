@@ -4,17 +4,20 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use akort_daemon_mission::mission::blockers::AccountReach;
 use rusqlite::{OptionalExtension, params};
 
 use super::identity::{self, UnreadLogin};
 use super::login_receipt::{LoginEnd, LoginReceipt, refused};
 use super::named_login::{account_name, ensure_login_offered, same_login, sign_in_running};
 use super::{
-    AccountError, LocalLoginOutcome, disable, get, rejection, sync_routable_account_in_tx,
+    AccountError, LocalLoginOutcome, advance_credential_epoch, disable, get, rejection,
+    sync_routable_account_in_tx,
 };
 use crate::bound::login_code;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, invalid, issue, not_found};
+use crate::scheduler::credential::credential_restored_in_tx;
 use crate::storage::Tx;
 use crate::v1;
 
@@ -63,7 +66,7 @@ pub(crate) fn admit_renewal(
     }
 }
 
-/// The renewed account and the login its CLI just wrote.
+/// The renewed account and the login its CLI just wrote, which `check_saved` found to be a new one.
 pub(crate) struct Renewed<'a> {
     pub(crate) account_id: &'a str,
     pub(crate) provider: &'a str,
@@ -118,6 +121,7 @@ impl Renewed<'_> {
         self.disable(&daemon, receipt, conflict, reason).await
     }
 
+    /// A new login ends the rejection of the old one in the transaction that tells the client so.
     async fn complete(
         &self,
         daemon: &AkortDaemon,
@@ -127,14 +131,27 @@ impl Renewed<'_> {
         let completed = daemon
             .host(move |tx| {
                 let row = get(tx.sql, &id).map_err(rejection)?.ok_or_else(not_found)?;
-                receipt.complete_in_tx(tx, &row)
+                receipt.complete_in_tx(tx, &row)?;
+                let before = AccountReach::read(tx, &id)?;
+                advance_credential_epoch(tx.sql, &id).map_err(rejection)?;
+                credential_restored_in_tx(tx, &id)?;
+                before.retry_if_opened(tx, &id)
             })
             .await;
         match completed {
             Ok(Ok(())) => (LocalLoginOutcome::Succeeded, LoginEnd::Settled),
-            Ok(Err(rejection)) => {
+            Ok(Err(rejection)) if rejection.code() == Some(v1::IssueCode::NotFound) => {
                 tracing::warn!(account_id = self.account_id, issue = ?rejection.issue(), "renewed account is gone");
                 refused("the account was removed meanwhile", LoginEnd::failed())
+            }
+            Ok(Err(rejection)) => {
+                tracing::error!(
+                    code = "renewed_login_not_recorded",
+                    account_id = self.account_id,
+                    issue = ?rejection.issue(),
+                    "the renewed login was saved, but the account could not be opened again"
+                );
+                refused(NOT_SETTLED, LoginEnd::failed())
             }
             Err(status) => {
                 tracing::warn!(account_id = self.account_id, %status, "renewed login not confirmed");

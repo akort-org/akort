@@ -159,7 +159,10 @@ fn id(source: &v1::AccountSource) -> &str {
 
 #[tokio::test]
 async fn a_name_becomes_the_id_the_home_and_the_label_once_the_login_succeeded() {
-    let host = Host::new("named-ok", "echo secret > \"$HOME/creds\"\nexit 0");
+    // Only signing in again must save a login; the first one here has no identity to store.
+    let script = "[ -e \"$HOME/creds\" ] && echo '{\"OPENAI_API_KEY\":\"named-ok\"}' > \"$HOME/auth.json\"\n\
+                  echo secret > \"$HOME/creds\"\nexit 0";
+    let host = Host::new("named-ok", script);
     assert_accepted(
         &host
             .add(local_source("codex", "codex-first", "First"), None)

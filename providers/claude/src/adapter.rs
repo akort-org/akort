@@ -194,6 +194,10 @@ impl RuntimeAdapter for ClaudeCli {
         self.launched(launch)?.account
     }
 
+    fn records_launched_account(&self) -> bool {
+        true
+    }
+
     fn runtime_class(&self) -> RuntimeClass {
         RuntimeClass::PerSessionSubprocess
     }

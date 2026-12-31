@@ -1431,6 +1431,8 @@ log="{logs}/$(basename "$HOME").log"
   printf 'config=%s\n' "$CLAUDE_CONFIG_DIR"
   env | while IFS='=' read -r key _; do printf 'env=%s\n' "$key"; done
 }} > "$log"
+umask 077
+printf '{{"claudeAiOauth":{{"accessToken":"fake-login"}}}}' > "$CLAUDE_CONFIG_DIR/.credentials.json"
 echo "{SECRET}"
 echo "{SECRET}" >&2
 exit 0

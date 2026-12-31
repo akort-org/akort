@@ -688,6 +688,7 @@ pub fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         turn_id: format!("turn-{agent_id}-wake-{command_id}"),
         turn_generation,
         payload_text: WAKE_TEXT.to_owned(),
+        attachments: Vec::new(),
         command_id,
         actor: String::new(),
         device_id: String::new(),

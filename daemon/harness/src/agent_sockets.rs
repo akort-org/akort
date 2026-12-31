@@ -1,6 +1,7 @@
 //! Per-agent MCP endpoints (`agent-sockets/<agent_id>/mcp.sock` on Unix, a current-user named pipe on Windows) and, on
 //! Unix when enabled, the `egress.sock` proxy sandboxed runtimes reach the network through.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10,29 +11,44 @@ use tokio::task::JoinHandle;
 
 #[cfg(unix)]
 use super::adapters::claude::EGRESS_SOCKET_FILE;
-use super::pool::{
-    CancelOutcome, PoolError, Prepared, ProbeOutcome, ReattachRefused, Reattached, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, TurnAccepted,
-    TurnAttempt, TurnReconcile, TurnRequest,
-};
-use crate::Io;
+use super::pool::{AccountStamp, LaunchSpec, PoolError, SessionKey};
 use crate::containment::ENV_MCP_SOCK;
 use crate::containment::egress::EgressPolicy;
-#[cfg(unix)]
-use crate::containment::egress::{EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy};
 use crate::mcp::gateway::McpGateway;
 #[cfg(unix)]
 use crate::mcp::gateway::{bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
-use crate::pool::LaunchSpec;
 pub(crate) use crate::providers::core::agent_endpoint::socket_error;
 pub use crate::providers::core::agent_endpoint::{agent_mcp_endpoint, windows_agent_mcp_pipe_name};
+use crate::routing::upstream::{NoUpstreams, UpstreamSource};
+
+#[cfg(any(unix, windows))]
+mod attachments;
+#[cfg(unix)]
+mod egress;
+mod launches;
+mod wrapper;
+
+use launches::{Access, Launches};
+pub use wrapper::WithAgentSockets;
+
+fn refused(reason: impl std::fmt::Display) -> PoolError {
+    PoolError::LaunchRefused(reason.to_string())
+}
+
+/// The loopback proxy an agent's egress should trust, and whether a live egress that trusts another is replaced.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct Wanted {
+    upstream: Option<SocketAddr>,
+    replace: bool,
+}
 
 /// One agent's live listeners.
 #[cfg(any(unix, windows))]
 struct Served {
     mcp: JoinHandle<()>,
     #[cfg(unix)]
-    egress: Option<EgressProxyHandle>,
+    egress: Option<egress::AgentEgress>,
 }
 
 /// Per-agent listeners, bound on an agent's first launch and kept for the daemon's lifetime (a relaunch reuses them).
@@ -45,14 +61,26 @@ pub struct AgentSockets {
     egress: Option<EgressPolicy>,
     #[cfg(any(unix, windows))]
     served: tokio::sync::Mutex<std::collections::HashMap<String, Served>>,
+    upstreams: Arc<dyn UpstreamSource>,
+    launches: Launches,
     stop: watch::Sender<bool>,
 }
 
 impl AgentSockets {
+    /// Without proxies: every account launches on its own login or endpoint.
     pub fn new(
         state_dir: PathBuf,
         gateway: Arc<McpGateway>,
         egress: Option<EgressPolicy>,
+    ) -> Arc<Self> {
+        Self::with_upstreams(state_dir, gateway, egress, Arc::new(NoUpstreams))
+    }
+
+    pub fn with_upstreams(
+        state_dir: PathBuf,
+        gateway: Arc<McpGateway>,
+        egress: Option<EgressPolicy>,
+        upstreams: Arc<dyn UpstreamSource>,
     ) -> Arc<Self> {
         #[cfg(not(any(unix, windows)))]
         let _ = gateway;
@@ -66,6 +94,8 @@ impl AgentSockets {
             egress,
             #[cfg(any(unix, windows))]
             served: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            upstreams,
+            launches: Launches::default(),
             stop: watch::Sender::new(false),
         })
     }
@@ -74,69 +104,162 @@ impl AgentSockets {
         agent_mcp_endpoint(&self.state_dir, agent_id)
     }
 
-    /// Binds and serves `agent_id`'s sockets unless its live listeners already do; idempotent.
-    #[cfg(unix)]
+    /// Binds and serves `agent_id`'s sockets and creates its attachments folder; live listeners are kept as they are.
     pub async fn ensure(&self, agent_id: &str) -> Result<(), PoolError> {
+        let wanted = Wanted {
+            upstream: None,
+            replace: false,
+        };
+        self.serve(agent_id, wanted).await.map(drop)
+    }
+
+    /// `spec` as the agent's launch gets it. The first step of an attempt resolves its access; later steps get the same one.
+    async fn launch_spec(
+        &self,
+        key: &SessionKey,
+        spec: &LaunchSpec,
+        preparing: bool,
+    ) -> Result<LaunchSpec, PoolError> {
+        let kept = self.launches.get(&spec.ticket, key);
+        // Only an attempt's first step may move the agent's egress; a later one would take it from a newer launch.
+        let replace = preparing || kept.is_none();
+        let access = match kept {
+            Some(access) => access,
+            None => {
+                let access = self.resolve_access(key).await?;
+                self.launches.keep(&spec.ticket, key, access)
+            }
+        };
+        let upstream = access.upstream.as_ref().and_then(|grant| grant.loopback);
+        if !self
+            .serve(&key.agent_id, Wanted { upstream, replace })
+            .await?
+        {
+            return Err(refused(format!(
+                "another launch of agent {} changed its network while this one was prepared; send the message again",
+                key.agent_id
+            )));
+        }
+        let mut spec = with_mcp_endpoint(self, &key.agent_id, spec)?;
+        spec.upstream = access.upstream;
+        spec.account = access.account;
+        Ok(spec)
+    }
+
+    async fn resolve_access(&self, key: &SessionKey) -> Result<Access, PoolError> {
+        let account_key = &key.account_key;
+        // Read before the key: numbers that are too old cost one relaunch, too new ones would hide an old key.
+        let account = crate::routing::accounts::credential_state_at(&self.state_dir, account_key)
+            .map_err(refused)?
+            .map(|state| AccountStamp {
+                generation: state.generation,
+                credential_epoch: state.epoch,
+            });
+        let upstream = self.upstreams.resolve(account_key).await.map_err(refused)?;
+        if let Some(grant) = &upstream {
+            if grant.account_key != *account_key {
+                return Err(refused(format!(
+                    "the proxy access of account {} cannot serve account {account_key}",
+                    grant.account_key
+                )));
+            }
+            if account.map(|stamp| stamp.generation) != Some(grant.generation) {
+                return Err(refused(format!(
+                    "account {account_key} changed while this launch was prepared; send the message again"
+                )));
+            }
+            #[cfg(unix)]
+            if grant.loopback.is_none()
+                && let Some(policy) = &self.egress
+            {
+                egress::check_https_proxy(policy, grant).await?;
+            }
+        }
+        Ok(Access { upstream, account })
+    }
+
+    /// Whether nothing asks the owner before `agent_id` acts; the permission broker reads an unset mode the same way.
+    #[cfg(any(unix, windows))]
+    fn full_access(&self, agent_id: &str) -> bool {
+        self.gateway.daemon().read(|state| {
+            crate::mission::control::effective_runtime_mode(state, agent_id)
+                != Some(akort_proto::v1::RuntimeMode::ApprovalRequired)
+        })
+    }
+
+    /// No agent launches here: `serve` refuses every one.
+    #[cfg(not(any(unix, windows)))]
+    fn full_access(&self, _agent_id: &str) -> bool {
+        false
+    }
+
+    /// False when the live egress trusts another address than `wanted` and may not be replaced.
+    #[cfg(unix)]
+    async fn serve(&self, agent_id: &str, wanted: Wanted) -> Result<bool, PoolError> {
         let mut served = self.served.lock().await;
         if *self.stop.borrow() {
             return Err(PoolError::Launch("agent sockets are shut down".into()));
         }
+        attachments::ensure_folder(&self.state_dir, agent_id)?;
         if served
             .get(agent_id)
-            .is_some_and(|live| !live.mcp.is_finished())
+            .is_none_or(|live| live.mcp.is_finished())
         {
-            return Ok(());
+            drop(served.remove(agent_id));
+            let mcp = self.serve_mcp(agent_id).await?;
+            served.insert(agent_id.to_owned(), Served { mcp, egress: None });
         }
-        drop(served.remove(agent_id));
+        let (Some(policy), Some(live)) = (&self.egress, served.get_mut(agent_id)) else {
+            return Ok(true);
+        };
+        let socket = crate::containment::agent_socket_dir(&self.state_dir, agent_id)
+            .map_err(socket_error)?
+            .join(EGRESS_SOCKET_FILE);
+        egress::follow(
+            &mut live.egress,
+            policy,
+            socket,
+            wanted.upstream,
+            wanted.replace,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn serve_mcp(&self, agent_id: &str) -> Result<JoinHandle<()>, PoolError> {
         let (_, listener) = bind_agent_mcp_uds(&self.state_dir, agent_id)
             .await
             .map_err(socket_error)?;
-        let egress = match &self.egress {
-            Some(policy) => {
-                let dir = crate::containment::agent_socket_dir(&self.state_dir, agent_id)
-                    .map_err(socket_error)?;
-                let proxy = spawn_egress_proxy(
-                    dir.join(EGRESS_SOCKET_FILE),
-                    policy.clone(),
-                    Arc::new(SystemDnsResolver),
-                )
-                .await
-                .map_err(socket_error)?;
-                Some(proxy)
-            }
-            None => None,
-        };
         let (gateway, mut stop, agent) = (
             self.gateway.clone(),
             self.stop.subscribe(),
             agent_id.to_owned(),
         );
-        let mcp = tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
             let shutdown = async move {
                 let _ = stop.wait_for(|stopped| *stopped).await;
             };
             if let Err(error) = serve_mcp_uds_with_shutdown(listener, gateway, shutdown).await {
                 tracing::warn!(agent_id = %agent, %error, "agent MCP socket stopped serving");
             }
-        });
-        served.insert(agent_id.to_owned(), Served { mcp, egress });
-        Ok(())
+        }))
     }
 
-    /// Binds and serves `agent_id`'s MCP pipe unless its live listener already does; idempotent.
+    /// Always true: a pipe has no egress that could trust another address.
     #[cfg(windows)]
-    pub async fn ensure(&self, agent_id: &str) -> Result<(), PoolError> {
+    async fn serve(&self, agent_id: &str, _wanted: Wanted) -> Result<bool, PoolError> {
         use std::future::IntoFuture;
 
         let mut served = self.served.lock().await;
         if *self.stop.borrow() {
             return Err(PoolError::Launch("agent sockets are shut down".into()));
         }
+        attachments::ensure_folder(&self.state_dir, agent_id)?;
         if served
             .get(agent_id)
             .is_some_and(|live| !live.mcp.is_finished())
         {
-            return Ok(());
+            return Ok(true);
         }
         drop(served.remove(agent_id));
         let sid = crate::ipc::current_user_sid().map_err(socket_error)?;
@@ -162,12 +285,11 @@ impl AgentSockets {
             }
         });
         served.insert(agent_id.to_owned(), Served { mcp });
-        Ok(())
+        Ok(true)
     }
 
-    /// Binds and serves `agent_id`'s sockets unless its live listeners already do; idempotent.
     #[cfg(not(any(unix, windows)))]
-    pub async fn ensure(&self, _agent_id: &str) -> Result<(), PoolError> {
+    async fn serve(&self, _agent_id: &str, _wanted: Wanted) -> Result<bool, PoolError> {
         Err(PoolError::Unsupported(
             "per-agent MCP sockets require Unix or Windows",
         ))
@@ -184,7 +306,7 @@ impl AgentSockets {
                 let _ = std::fs::remove_file(dir.join(crate::mcp::MCP_SOCKET_FILE));
             }
             if let Some(egress) = live.egress {
-                egress.shutdown().await;
+                egress.proxy.shutdown().await;
             }
         }
     }
@@ -303,174 +425,7 @@ fn with_mcp_endpoint(
     Ok(spec)
 }
 
-/// Wraps an adapter whose sessions need the agent's sockets: `prepare` (before every spawn and resume) ensures them, and
-/// every launch step sees `AKORT_MCP_SOCK` naming the agent's endpoint.
-pub struct WithAgentSockets {
-    inner: Arc<dyn RuntimeAdapter>,
-    sockets: Arc<AgentSockets>,
-}
-
-impl WithAgentSockets {
-    pub fn new(inner: Arc<dyn RuntimeAdapter>, sockets: Arc<AgentSockets>) -> Self {
-        Self { inner, sockets }
-    }
-}
-
-impl RuntimeAdapter for WithAgentSockets {
-    fn adapter_key(&self) -> &'static str {
-        self.inner.adapter_key()
-    }
-
-    fn runtime_class(&self) -> RuntimeClass {
-        self.inner.runtime_class()
-    }
-
-    fn seals_agent_bearer(&self) -> bool {
-        self.inner.seals_agent_bearer()
-    }
-
-    fn launch_contract(&self) -> super::pool::LaunchContract {
-        self.inner.launch_contract()
-    }
-
-    fn reconnectable(&self) -> bool {
-        self.inner.reconnectable()
-    }
-
-    fn prepare<'a>(
-        &'a self,
-        key: &'a SessionKey,
-        spec: &'a LaunchSpec,
-    ) -> Io<'a, Result<Prepared, PoolError>> {
-        Box::pin(async move {
-            self.sockets.ensure(&key.agent_id).await?;
-            let spec = with_mcp_endpoint(&self.sockets, &key.agent_id, spec)?;
-            self.inner.prepare(key, &spec).await
-        })
-    }
-
-    fn spawn<'a>(
-        &'a self,
-        key: &'a SessionKey,
-        spec: &'a LaunchSpec,
-        binding: &'a SessionBinding,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async move {
-            let spec = with_mcp_endpoint(&self.sockets, &key.agent_id, spec)?;
-            self.inner.spawn(key, &spec, binding).await
-        })
-    }
-
-    fn resume<'a>(
-        &'a self,
-        key: &'a SessionKey,
-        spec: &'a LaunchSpec,
-        external_session_id: &'a str,
-        binding: &'a SessionBinding,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async move {
-            let spec = with_mcp_endpoint(&self.sockets, &key.agent_id, spec)?;
-            self.inner
-                .resume(key, &spec, external_session_id, binding)
-                .await
-        })
-    }
-
-    fn reattach<'a>(
-        &'a self,
-        key: &'a SessionKey,
-        binding: &'a SessionBinding,
-    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        Box::pin(async move {
-            // Rebind agent sockets before reattaching; map failures to Mismatch, never Absent.
-            if let Err(error) = self.sockets.ensure(&key.agent_id).await {
-                tracing::warn!(
-                    agent_id = %key.agent_id,
-                    %error,
-                    "failed to rebind agent sockets before reattach"
-                );
-                return Err(ReattachRefused::Mismatch);
-            }
-            self.inner.reattach(key, binding).await
-        })
-    }
-
-    fn terminate<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
-        self.inner.terminate(launch)
-    }
-
-    fn deliver_turn<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        turn: &'a TurnRequest,
-    ) -> Io<'a, Result<TurnAccepted, PoolError>> {
-        self.inner.deliver_turn(launch, turn)
-    }
-
-    fn reconcile_turn<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        intent_key: &'a str,
-    ) -> Io<'a, TurnReconcile> {
-        self.inner.reconcile_turn(launch, intent_key)
-    }
-
-    fn cancel_turn<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        attempt: &'a TurnAttempt,
-    ) -> Io<'a, Result<(), PoolError>> {
-        self.inner.cancel_turn(launch, attempt)
-    }
-
-    fn steer_turn<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        attempt: &'a TurnAttempt,
-        text: &'a str,
-    ) -> Io<'a, Result<(), PoolError>> {
-        self.inner.steer_turn(launch, attempt, text)
-    }
-
-    fn attachments_readable(&self, launch: &SessionLaunch) -> Result<(), String> {
-        self.inner.attachments_readable(launch)
-    }
-
-    fn probe<'a>(&'a self, target: &'a super::pool::ProbeTarget) -> Io<'a, ProbeOutcome> {
-        self.inner.probe(target)
-    }
-
-    fn turn_identity<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        attempt: &'a TurnAttempt,
-    ) -> Io<'a, Option<String>> {
-        self.inner.turn_identity(launch, attempt)
-    }
-
-    fn resume_tracking<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        attempt: &'a TurnAttempt,
-        provider_turn_id: Option<&'a str>,
-    ) -> Io<'a, Result<(), PoolError>> {
-        self.inner
-            .resume_tracking(launch, attempt, provider_turn_id)
-    }
-
-    fn cancel_provider_turn<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-        attempt: &'a TurnAttempt,
-        provider_turn_id: &'a str,
-    ) -> Io<'a, CancelOutcome> {
-        self.inner
-            .cancel_provider_turn(launch, attempt, provider_turn_id)
-    }
-}
-
+#[cfg(all(test, unix))]
+mod launch_tests;
 #[cfg(test)]
 mod tests;

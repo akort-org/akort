@@ -50,6 +50,7 @@ async fn rig(name: &str) -> (Rig, TurnAttempt) {
                 adapter_key: route.harness_key.clone(),
                 route,
                 account_id: pin.account_key,
+                credential_epoch: None,
                 endpoint_fingerprint: None,
                 chain_entry: ChainEntry::Standard,
             })
@@ -141,6 +142,16 @@ impl Rig {
             .expect("guardrail count")
     }
 
+    async fn tool_outputs(&self) -> i64 {
+        self.daemon
+            .query_ledger(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM tool_outputs", [], |row| row.get(0))
+                    .map_err(Into::into)
+            })
+            .await
+            .expect("tool output count")
+    }
+
     /// Ticks until the attempt settles, returning every report.
     async fn drain(&self, ticket: &mut SettleTicket) -> Vec<TickReport> {
         let mut reports = Vec::new();
@@ -184,6 +195,40 @@ async fn f559_a_strict_turn_publishes_nothing_mid_turn_and_nothing_on_mismatch()
     assert!(rig.rows(&attempt).is_empty(), "zero rows ever committed");
     assert_eq!(rig.guardrails().await, 1);
     assert_eq!(rig.state(), Some(v1::AgentState::Failed));
+}
+
+/// T23, the second half: a held strict turn keeps its results in the buffer, and a refused one leaves no trace of them.
+#[tokio::test]
+async fn a_refused_strict_turn_leaves_no_tool_output_and_a_verified_one_stores_it() {
+    for (name, verified) in [("strict-tool-refused", false), ("strict-tool-ok", true)] {
+        let (rig, attempt) = rig(name).await;
+        rig.ledger.push_output(AGENT, &attempt, tool()).await;
+        let result = Output::ToolResult {
+            call_id: "call-1".into(),
+            succeeded: true,
+            output: "untrusted".into(),
+        };
+        rig.ledger.push_output(AGENT, &attempt, result).await;
+        assert_eq!(rig.ledger.tick().await.transactions, 0);
+        assert_eq!(rig.tool_outputs().await, 0, "held, not written");
+        let model = match verified {
+            true => rig.model.clone(),
+            false => "substituted-model".into(),
+        };
+        rig.report(&attempt, &model);
+        let mut ticket = rig.finish(&attempt);
+        let reports = rig.drain(&mut ticket).await;
+        let (settled, written) = match verified {
+            true => (Settled::Settled, 1),
+            false => (Settled::MismatchBlocked, 0),
+        };
+        assert_eq!(
+            reports.last().expect("report").terminals,
+            [(attempt.intent_key.clone(), settled)]
+        );
+        assert_eq!(rig.tool_outputs().await, written as i64);
+        assert_eq!(rig.rows(&attempt).len(), written);
+    }
 }
 
 #[tokio::test]

@@ -223,6 +223,11 @@ pub trait RuntimeAdapter: Send + Sync {
         None
     }
 
+    /// Whether sessions carry account numbers in a durable record, so that a missing one means "relaunch".
+    fn records_launched_account(&self) -> bool {
+        false
+    }
+
     /// Reachability of `target`; an adapter that cannot reach a configured endpoint answers `Unsupported`.
     fn probe<'a>(&'a self, _target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         Box::pin(async { ProbeOutcome::Unsupported })

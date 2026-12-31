@@ -1,17 +1,19 @@
-//! What a Disconnected account's reconnect needs from outside the transaction: proof that it still has a login.
+//! What a reconnect needs from outside the transaction: proof that a Disconnected or rejected account has a login that works.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use akort_daemon_routing::routing::client_key_check::{CHECK_LIMIT, KeyAnswer, check_client_key};
 use akort_daemon_routing::routing::login_store::read_home_login;
 use tokio::sync::OwnedMutexGuard;
 
+use crate::bound::accounts::keyless::is_keyless;
 use crate::bound::accounts::{daemon_pool, daemon_reader, writer_read};
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
 use crate::routing::accounts::{
     AccountError, AccountPool, AccountSource, Binding, account_admission_locks, admit_enabling,
-    as_new, get, identity::UnreadLogin, provider_sign_ins,
+    as_new, credential_state, get, identity::UnreadLogin, provider_sign_ins, read_client_key,
 };
 use crate::routing::cliproxy::cache_dir_key;
 use crate::scheduler::{CredentialCheck, ReconnectEvidence, SignIn};
@@ -27,13 +29,16 @@ pub(crate) struct AdmittedReconnect {
     _provider: Option<OwnedMutexGuard<()>>,
 }
 
-/// Whether `request` reconnects an account that is Disconnected now; only that needs evidence.
+/// Whether `request` turns on an account that is Disconnected or marked as rejected now; only that needs evidence.
 pub(crate) fn needs_evidence(daemon: &AkortDaemon, request: &v1::SetAccountStatusRequest) -> bool {
     request.status == Some(Status::AccountStatusActive as i32)
         && daemon.read(|state| {
             state
                 .get::<v1::Account>(&request.account_id)
-                .is_some_and(|row| account_status(row) == Some(Status::AccountStatusDisconnected))
+                .is_some_and(|row| {
+                    row.sign_in_required.is_some()
+                        || account_status(row) == Some(Status::AccountStatusDisconnected)
+                })
         })
 }
 
@@ -48,7 +53,7 @@ pub(crate) async fn admit(daemon: &AkortDaemon, account_id: &str) -> AdmittedRec
             code = "reconnect_evidence_unreadable",
             account_id,
             %error,
-            "whether a disconnected account still has a login could not be read; its reconnect is refused"
+            "whether an account has a login that works could not be read; that proves nothing for its reconnect"
         );
         (Some(ReconnectEvidence::Unreadable), None)
     });
@@ -76,14 +81,16 @@ async fn collect(
             return Ok(None);
         };
         let sign_ins = provider_sign_ins(&state_dir, &row.provider);
+        let login = credential_state(sql, &id)?.ok_or(AccountError::NotFound(id.clone()))?;
+        let rejected = login.is_rejected();
         let home = match row.binding {
-            Binding::Local { .. } => Some(checker.verify_local_home(sql, &id)),
+            Binding::Local { .. } if !rejected => Some(checker.verify_local_home(sql, &id)),
             _ => None,
         };
-        Ok(Some((row, home, sign_ins)))
+        Ok(Some((row, home, sign_ins, rejected)))
     })
     .await?;
-    let Some((row, home, sign_ins)) = stored else {
+    let Some((row, home, sign_ins, rejected)) = stored else {
         return Ok((None, None));
     };
     if sign_ins.running && matches!(row.binding, Binding::Local { .. }) {
@@ -91,6 +98,8 @@ async fn collect(
         return Ok((Some(ReconnectEvidence::SigningIn { account }), None));
     }
     let (sign_in, provider) = match &row.binding {
+        // A stored login proves nothing here: it is the one the provider rejected.
+        Binding::Local { .. } if rejected => (SignIn::Missing, None),
         Binding::Local { .. } => match home {
             Some(Ok(home)) => local_sign_in(daemon, pool.owner_uid(), &row, home).await?,
             Some(Err(error)) if is_read_failure(&error) => return Err(error),
@@ -129,16 +138,54 @@ async fn collect(
             (sign_in, None)
         }
     };
+    let credential = match &row.binding {
+        _ if !rejected => CredentialCheck::NotRejected,
+        Binding::Cliproxy { .. } if sign_in == SignIn::Found => {
+            check_rejected_key(daemon, account_id).await?
+        }
+        _ => CredentialCheck::Rejected,
+    };
     let evidence = ReconnectEvidence::Read {
         generation: row.generation,
         sign_ins: sign_ins.claimed,
         sign_in,
-        credential: CredentialCheck::NotRejected,
+        credential,
     };
     Ok((Some(evidence), provider))
 }
 
-/// A well-formed login in the account's own home that no other enabled account holds.
+/// Asks the proxy of a rejected account about the client key its agents use now. The epoch is that of the key which was
+/// asked about, so the transaction refuses the answer when another key was stored meanwhile.
+async fn check_rejected_key(
+    daemon: &AkortDaemon,
+    account_id: &str,
+) -> Result<CredentialCheck, AccountError> {
+    let unproven = |reason| AccountError::RemoteNotEnabled {
+        account_id: account_id.to_owned(),
+        reason,
+    };
+    let credentials = daemon.mesh().credentials();
+    let vault = credentials
+        .and_then(|store| store.vault().ok().cloned())
+        .ok_or_else(|| unproven("this host has no secret store"))?;
+    let grant = read_client_key(daemon.state_dir(), &*vault, account_id)
+        .await?
+        .ok_or_else(|| unproven("the account no longer runs through a CLIProxy"))?;
+    let answer = check_client_key(&grant.base_url, &grant.key, CHECK_LIMIT).await;
+    Ok(match answer.map_err(unproven)? {
+        KeyAnswer::Accepted => CredentialCheck::Confirmed { epoch: grant.epoch },
+        KeyAnswer::Refused => {
+            tracing::warn!(
+                code = "client_key_still_rejected",
+                account_id,
+                "the CLIProxy refuses the client key of this account; store a working one"
+            );
+            CredentialCheck::Rejected
+        }
+    })
+}
+
+/// A well-formed login in the account's own home that no other enabled account holds; for a keyless account, no login at all.
 async fn local_sign_in(
     daemon: &AkortDaemon,
     owner_uid: u32,
@@ -146,9 +193,14 @@ async fn local_sign_in(
     home: PathBuf,
 ) -> Result<(SignIn, Option<OwnedMutexGuard<()>>), AccountError> {
     let (providers, of) = (Arc::clone(daemon.account_providers()), row.provider.clone());
+    let keyless = is_keyless(&*providers, &of, &row.account_id);
     let check = move || {
         let login = read_home_login(&*providers, &of, &home, owner_uid)?;
         Ok::<_, AccountError>(match login {
+            Some(_) if keyless => {
+                Err("a keyless account must have no login, but its home holds one")
+            }
+            None if keyless => Ok(()),
             Some(login) => providers.check_login(&of, login.files()),
             None => Err("no login file"),
         })
@@ -158,6 +210,10 @@ async fn local_sign_in(
     })??;
     if let Err(reason) = checked {
         return Ok((missing(row, reason), None));
+    }
+    if keyless {
+        // There is no login that another account could hold too.
+        return Ok((SignIn::Found, None));
     }
     match admit_enabling(daemon, owner_uid, &as_new(row), UnreadLogin::Refused).await {
         Ok(provider) => Ok((SignIn::Found, Some(provider))),
@@ -189,7 +245,7 @@ fn missing(row: &AccountSource, reason: &str) -> SignIn {
         account_id = %row.account_id,
         provider = %row.provider,
         reason,
-        "a disconnected account has no usable login; its reconnect is refused"
+        "an account has no usable login to reconnect with"
     );
     SignIn::Missing
 }

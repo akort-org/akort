@@ -40,6 +40,9 @@ use crate::routing::cliproxy::{CliProxyLimits, ProxyReader, VaultProxyReader, ca
 use crate::storage::{Accepted, Decision, Tx};
 use crate::v1;
 
+pub(crate) mod keyless;
+pub mod secrets;
+
 const NO_CLI_LOGIN: &str = "provider has no interactive CLI login";
 
 #[doc(hidden)]
@@ -106,7 +109,19 @@ async fn admit_add(
     let mut account = new_account_from_wire_with_pool(source, true, Some(&pool))?;
     validate_label(&source.label)?;
     ensure_takes_endpoint(&**daemon.account_providers(), &account)?;
-    let admission = account_admission_locks().lock(&account.account_id).await;
+    let providers = daemon.account_providers();
+    // A keyless account has one fixed id, which replaces a minted one: the lock is taken under it.
+    let lock_id = match request.keyless {
+        true => providers.keyless(&account.provider),
+        false => None,
+    }
+    .map_or(account.account_id.clone(), |entry| {
+        entry.account_id.to_owned()
+    });
+    let admission = account_admission_locks().lock(&lock_id).await;
+    let mut label = source.label.clone();
+    let keyless =
+        keyless::admit_keyless_add(providers, &pool, request, &mut account, &mut label).await?;
     let import_path = request
         .import_source_path
         .as_deref()
@@ -127,11 +142,12 @@ async fn admit_add(
     } else {
         pool.checked_binding(&account)?;
     }
+    secrets::ensure_stored_keys(daemon, &account, source.client_key_ref.as_deref()).await?;
     let reads = match source.enabled {
         true => admission_reads(daemon, &pool, &as_source(&account, &account.binding)).await?,
         false => ProxyReads::none(),
     };
-    let provider = match source.enabled && import.is_none() {
+    let provider = match source.enabled && import.is_none() && !keyless {
         true => {
             let unread = UnreadLogin::ByStoredKey;
             Some(admit_enabling(daemon, pool.owner_uid(), &account, unread).await?)
@@ -141,7 +157,7 @@ async fn admit_add(
     Ok(Admitted::Add {
         pool,
         account,
-        label: source.label.clone(),
+        label,
         enabled: source.enabled,
         reads,
         import,
@@ -160,7 +176,8 @@ fn ensure_takes_endpoint(
         providers
             .catalog()
             .by_account(&account.provider)
-            .is_some_and(|entry| entry.endpoint.is_some())
+            .and_then(|entry| entry.endpoint.as_ref())
+            .is_some_and(|rules| rules.custom)
     };
     if !matches!(account.binding, Binding::Custom { .. }) || takes_endpoint() {
         return Ok(());
@@ -168,7 +185,7 @@ fn ensure_takes_endpoint(
     tracing::warn!(
         code = "custom_endpoint_unsupported",
         provider = %account.provider,
-        "custom account source refused: its provider takes no endpoint"
+        "custom account source refused: its provider takes no endpoint of its own"
     );
     Err(AccountError::Invalid {
         field: "kind",
@@ -178,7 +195,7 @@ fn ensure_takes_endpoint(
 
 pub(crate) fn add_account_source(
     tx: &mut Tx,
-    _request: &v1::AddAccountSourceRequest,
+    request: &v1::AddAccountSourceRequest,
     admitted: AdmittedAccountOp,
 ) -> Decision {
     let Admitted::Add {
@@ -195,6 +212,7 @@ pub(crate) fn add_account_source(
     else {
         return Err(crate::error::invalid());
     };
+    let source = wire_source(request.source.as_ref()).map_err(rejection)?;
     if login_pending(pool.state_dir(), &account.account_id) {
         return Err(named_login::sign_in_running(&account.account_id));
     }
@@ -217,7 +235,8 @@ pub(crate) fn add_account_source(
             ensure_insertable(sql, &account, enabled)?;
             (_, created_home) = pool.create_local_home(&account.provider, &account.account_id)?;
         }
-        pool.insert_checked(sql, &account, enabled, &reads, now_ms)?;
+        let client_ref = source.client_key_ref.as_deref();
+        pool.insert_checked_keyed(sql, &account, client_ref, enabled, &reads, now_ms)?;
         if !label.is_empty() {
             write_label(sql, &account.account_id, &label, false, now_ms)?;
         }
@@ -270,16 +289,21 @@ async fn admit_update(
     let current = writer_read(daemon, move |sql| get(sql, &account_id))
         .await?
         .ok_or_else(|| AccountError::NotFound(wanted.account_id.clone()))?;
+    secrets::ensure_updatable(daemon, source, &wanted, &current).await?;
     let pool = daemon_pool(daemon, daemon_reader(daemon), false)?;
     let enables = source.enabled && !current.enabled;
     let reads = match enables {
         true => admission_reads(daemon, &pool, &current).await?,
         false => ProxyReads::none(),
     };
+    let (account, uid) = (as_new(&current), pool.owner_uid());
+    let keyless =
+        enables && keyless::admit_keyless_enable(daemon.account_providers(), uid, &account).await?;
     let enabling = match enables {
+        true if keyless => Some(lock_provider(&account.provider).await),
         true => {
             let unread = UnreadLogin::ByStoredKey;
-            Some(admit_enabling(daemon, pool.owner_uid(), &as_new(&current), unread).await?)
+            Some(admit_enabling(daemon, uid, &account, unread).await?)
         }
         false => None,
     };
@@ -436,7 +460,7 @@ pub(crate) struct PreparedLogin {
     /// The new home of a sign-in without a name, until that is known to have worked.
     unnamed: Option<UnnamedHome>,
     owner_uid: u32,
-    /// What the home held before; for tracked sign-ins that must save fresh credentials.
+    /// What the home held before; for renewals and tracked sign-ins, which must save fresh credentials.
     before: Option<LoginSnapshot>,
 }
 
@@ -538,11 +562,7 @@ pub(crate) fn local_login_settled(
             tracing::debug!(%session_id, "local login already claimed; not relaunched");
         } else {
             tracing::warn!(%session_id, "too many sign-ins are running; not started");
-            let tracked = matches!(
-                style,
-                Some(LoginStyle::PasteCode { .. } | LoginStyle::OpensPrintedUrl { .. })
-            );
-            if let Some(pending) = pending.filter(|_| target.named.is_some() || tracked) {
+            if let Some(pending) = pending {
                 runtime.spawn(async move { pending.settle(LoginEnd::failed()).await });
             }
         }
@@ -575,7 +595,6 @@ async fn run_local_login(
     code: LoginCode,
 ) {
     let session_id = status.session_id.clone();
-    let named = target.named.is_some();
     let code = Arc::new(code);
     // Its own task, so a panic anywhere in it still ends the session and settles the receipt.
     let login = tokio::spawn(finish_local_login(
@@ -592,8 +611,7 @@ async fn run_local_login(
     });
     // The session ends first: a client that retries on the receipt must find the name free.
     end_login(&dir_key, &session_id, outcome);
-    // The receipt of a browser sign-in into an existing account stays open.
-    if let Some(pending) = pending.filter(|_| named || code.tracks_lifecycle()) {
+    if let Some(pending) = pending {
         pending.settle(end).await;
     }
     // Last: whoever learns that the sign-in ended finds its receipt settled.
@@ -707,7 +725,7 @@ async fn finish_local_login(
     }
     match (prepared.named, pending) {
         (Some(named), Some(pending)) => named.settle(outcome, pending).await,
-        (None, Some(pending)) if tracked && outcome == LocalLoginOutcome::Succeeded => {
+        (None, Some(pending)) if outcome == LocalLoginOutcome::Succeeded => {
             let renewed = Renewed {
                 account_id: &source_id,
                 provider: &status.provider,
@@ -772,15 +790,19 @@ pub(crate) fn prepare_login(
     };
     let style = target.providers.login_style(&provider);
     let (command, env) = login_in_home(target, &dir_key, config, &provider, style, &home)?;
-    let before = match style {
-        Some(LoginStyle::PasteCode { .. } | LoginStyle::OpensPrintedUrl { .. }) => {
+    let tracked = matches!(
+        style,
+        Some(LoginStyle::PasteCode { .. } | LoginStyle::OpensPrintedUrl { .. })
+    );
+    let before = match tracked || relogin.is_some() {
+        true => {
             let before = snapshot_home_login(&*target.providers, &provider, &home, owner_uid);
             Some(before.map_err(|error| {
                 tracing::warn!(provider, %error, "sign-in refused: the login files in its home are not readable");
                 refused("the login files in the account's folder cannot be read")
             })?)
         }
-        Some(LoginStyle::OpensBrowser) | None => None,
+        false => None,
     };
     Ok(PreparedLogin {
         provider,
@@ -907,5 +929,7 @@ pub(crate) async fn admit_import(
 
 #[cfg(all(test, unix))]
 mod port_tests;
+#[cfg(all(test, unix))]
+mod rig;
 #[cfg(all(test, unix))]
 mod tests;

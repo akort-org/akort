@@ -8,9 +8,8 @@ use tokio::sync::{Notify, oneshot};
 
 use super::{
     ATTEMPT_CAP, AkortDaemon, Cursor, DispatchedGovernance, Entry, Inner, Ledger, OutageTerminal,
-    Output, Phase, ProviderSignal, SettleTicket, TICK, TOOL_COST, TOTAL_CAP, Tally, TickReport,
-    TurnAttempt, TurnOutcome, UsageSample, Watermark, cost, governance, is_strict_governance,
-    matching,
+    Output, Phase, ProviderSignal, SettleTicket, TICK, TOTAL_CAP, Tally, TickReport, TurnAttempt,
+    TurnOutcome, UsageSample, Watermark, cost, governance, is_strict_governance, matching,
 };
 use crate::state::AccountEndpoint;
 
@@ -195,8 +194,8 @@ impl TurnLedger {
                             (!tail.is_empty()).then_some(Output::Text(tail)),
                         )
                     }
-                    tool if room >= TOOL_COST => (Some(tool), None),
-                    tool => (None, Some(tool)),
+                    whole if room >= cost(&whole) => (Some(whole), None),
+                    whole => (None, Some(whole)),
                 };
                 if let Some(admitted) = admitted {
                     let charged = cost(&admitted);

@@ -45,4 +45,5 @@ akort-client-core = { workspace = true, features = ["test-support"] }
 akort-daemon-harness = { workspace = true, features = ["test-support"] }
 akort-daemon-kernel.workspace = true
 akort-daemon-plan-engine.workspace = true
+akort-daemon-routing.workspace = true
 akort-daemon-runtime.workspace = true

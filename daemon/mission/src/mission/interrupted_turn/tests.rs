@@ -157,6 +157,7 @@ pub(in crate::mission) fn steer_of(method: v1::SteerMethod) -> AgentOutboxPayloa
         turn_generation: 1,
         method: method as i32,
         payload_text: "go".to_owned(),
+        attachments: Vec::new(),
         promoted_item_id: None,
         command_id: "command".to_owned(),
         actor: String::new(),

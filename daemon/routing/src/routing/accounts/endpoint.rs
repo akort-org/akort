@@ -127,6 +127,7 @@ mod tests {
                 base_url: base_url.into(),
                 secret_ref: secret_ref.map(str::to_owned),
             },
+            client_secret_ref: None,
             generation: 1,
             label: String::new(),
         }

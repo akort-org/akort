@@ -222,7 +222,8 @@ impl PoolRunner {
         Ok((warm, prepared))
     }
 
-    async fn prepare_session_for_delivery(
+    /// The warm session this Send would use, launched or woken if needed; nobody has looked at its login yet.
+    pub(super) async fn session_for_delivery(
         &self,
         key: &SessionKey,
         authorized: bool,
@@ -397,6 +398,16 @@ impl PoolRunner {
             })
             .await?;
         let (prepared, first) = prepared;
+        // Held until this delivery ends, so the folder named in the text stays the one that was written.
+        let (text, _turn_files) = crate::turn_attachments::attach(
+            &self.daemon,
+            adapter.as_ref(),
+            &warm.launch,
+            intent,
+            text,
+        )
+        .await
+        .map_err(DispatchError::NotExecuted)?;
         let text = match first {
             Some(first) => turn_one_text(&self.docs, first, text).await?,
             None => text,
@@ -569,7 +580,11 @@ impl PoolRunner {
                 delivered: Some(Box::new(delivery)),
             };
         };
-        let signal = (**signal).clone();
+        let signal = crate::outage::of_dispatched_login(
+            &self.ledger,
+            &delivery.attempt.intent_key,
+            (**signal).clone(),
+        );
         let error = dispatch_error(error);
         let attempt = delivery.attempt.clone();
         let agent = agent_id.to_owned();
@@ -642,3 +657,6 @@ impl PoolRunner {
         .unwrap_or(true)
     }
 }
+
+#[cfg(all(test, unix))]
+mod attachment_tests;

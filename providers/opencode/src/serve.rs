@@ -92,10 +92,17 @@ impl ProcessServe {
         socket_dir: Option<&Path>,
     ) -> Result<ServeListener, PoolError> {
         let config = &self.config;
+        #[cfg(target_os = "linux")]
         let binary = resolve_program(&config.binary)?;
+        #[cfg(not(target_os = "linux"))]
+        let (binary, child_path) = akort_providers::cli_path::resolve_launch_binary(
+            "opencode",
+            &config.binary,
+            config.search_path.as_deref(),
+        )
+        .map_err(PoolError::LaunchRefused)?;
         let port = serve.port.to_string();
         let serve_args = ["serve", "--hostname", "127.0.0.1", "--port", &port];
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let (program, args, control_sock, mut sandbox) = match socket_dir {
             Some(socket_dir) => {
                 let bridge = config
@@ -150,6 +157,10 @@ impl ProcessServe {
                 (binary.clone(), args, None, sandbox)
             }
         };
+        #[cfg(not(target_os = "linux"))]
+        if let Some(path) = child_path {
+            sandbox = sandbox.with_extra_env("PATH", path);
+        }
         #[cfg(unix)]
         if let Some(shim_binary) = config.shim_binary.as_deref() {
             let supervisor = akort_providers::shim::inherit_shim_supervisor(

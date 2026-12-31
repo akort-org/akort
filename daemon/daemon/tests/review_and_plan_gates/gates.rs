@@ -1011,6 +1011,7 @@ async fn fence_send(daemon: &AkortDaemon, agent: &str, intent_key: &str) {
             turn_id: "turn-1".into(),
             turn_generation: 1,
             payload_text: "hello".into(),
+            attachments: Vec::new(),
             command_id: "cmd-1".into(),
             actor: "owner".into(),
             device_id: String::new(),

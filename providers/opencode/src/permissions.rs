@@ -2,6 +2,7 @@
 
 use akort_providers::permission::{AskKey, PermissionAsk, Recorded, ToolEffect, Verdict};
 
+use super::session::RootResolution;
 use super::*;
 
 mod book;
@@ -12,6 +13,7 @@ use book::{Begun, Stage};
 const NO_TURN: &str = "no turn is running, so nothing can be approved";
 const NO_BROKER: &str = "this session has no way to ask the owner";
 const NO_TOOL_NAME: &str = "the request does not name a tool";
+const UNOWNED_SESSION: &str = "this session's parent cannot be proven, so nothing can be approved";
 /// Tries for one reply or one list; each is bounded by the host's own request timeout.
 const TRIES: u32 = 3;
 const FIRST_BACKOFF: Duration = Duration::from_millis(250);
@@ -86,11 +88,77 @@ async fn list_open(host: &OpenCodeHost, session_id: &str) -> Result<Vec<Value>, 
     Err(failure)
 }
 
+/// Fetches one session with the usual retries; `Ok(None)` means 404 (the session does not exist).
+pub(super) async fn fetch_session(
+    host: &OpenCodeHost,
+    session_id: &str,
+) -> Result<Option<Value>, String> {
+    let path = format!("/api/session/{session_id}");
+    let mut backoff = FIRST_BACKOFF;
+    let mut failure = String::new();
+    for attempt in 0..TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(backoff).await;
+            backoff *= 2;
+        }
+        match host.call(Method::GET, &path, None).await {
+            Ok(reply) if reply.status == StatusCode::NOT_FOUND => return Ok(None),
+            Ok(reply) if reply.status.is_success() => {
+                return match reply.json()["data"].take() {
+                    Value::Object(map) => Ok(Some(Value::Object(map))),
+                    _ => Err("session response has no data object".into()),
+                };
+            }
+            Ok(reply) => {
+                failure = format!("HTTP {}", reply.status);
+                if !retryable(reply.status) {
+                    break;
+                }
+            }
+            Err(error) => failure = error.to_string(),
+        }
+    }
+    Err(failure)
+}
+
+/// Host-wide open permission requests across sessions; `Ok(None)` only when the endpoint returns 404.
+async fn list_host_open(host: &OpenCodeHost) -> Result<Option<Vec<Value>>, String> {
+    let mut backoff = FIRST_BACKOFF;
+    let mut failure = String::new();
+    for attempt in 0..TRIES {
+        if attempt > 0 {
+            tokio::time::sleep(backoff).await;
+            backoff *= 2;
+        }
+        match host
+            .call(Method::GET, "/api/permission/request", None)
+            .await
+        {
+            Ok(reply) if reply.status == StatusCode::NOT_FOUND => return Ok(None),
+            Ok(reply) if reply.status.is_success() => {
+                return match reply.json()["data"].take() {
+                    Value::Array(asks) => Ok(Some(asks)),
+                    _ => Err("the host list of permission requests is not a list".into()),
+                };
+            }
+            Ok(reply) => {
+                failure = format!("HTTP {}", reply.status);
+                if !retryable(reply.status) {
+                    break;
+                }
+            }
+            Err(error) => failure = error.to_string(),
+        }
+    }
+    Err(failure)
+}
+
 impl Shared {
     /// Handles a permission event; `false` if `kind` is something else. Waits for the broker's `record` only.
     pub(super) async fn on_permission(
         self: &Arc<Self>,
-        session_id: &str,
+        root_session_id: &str,
+        ask_session_id: &str,
         slot: &Arc<SessionSlot>,
         stream: u64,
         kind: &str,
@@ -98,15 +166,75 @@ impl Shared {
     ) -> bool {
         match kind {
             "permission.asked" => match owner_of(slot, Some(stream)) {
-                Owner::Turn(attempt) => self.take_ask(session_id, slot, data, Some(attempt)).await,
-                Owner::Nobody => self.take_ask(session_id, slot, data, None).await,
-                Owner::Unsure(..) => self.reconcile(session_id, slot),
-                Owner::Later => left_open(session_id, data),
+                Owner::Turn(attempt) => {
+                    self.take_ask(root_session_id, ask_session_id, slot, data, Some(attempt))
+                        .await
+                }
+                Owner::Nobody => {
+                    self.take_ask(root_session_id, ask_session_id, slot, data, None)
+                        .await
+                }
+                Owner::Unsure(..) => self.reconcile(root_session_id, slot),
+                Owner::Later => left_open(ask_session_id, data),
             },
-            "permission.replied" => self.on_replied(session_id, slot, data),
+            "permission.replied" => self.on_replied(ask_session_id, slot, data),
             _ => return false,
         }
         true
+    }
+
+    /// Rejects an ask from a session whose parent cannot be proven, so no subagent waits forever.
+    pub(super) async fn reject_unowned_ask(
+        &self,
+        session_id: &str,
+        host: &OpenCodeHost,
+        ask: &Value,
+        reason: &str,
+    ) {
+        let Some(id) = ask["id"].as_str().filter(|id| !id.is_empty()) else {
+            tracing::warn!(
+                code = "permission_without_id",
+                session = session_id,
+                "an opencode permission request without an id cannot be answered"
+            );
+            return;
+        };
+        tracing::warn!(
+            code = "permission_unowned_session",
+            session = session_id,
+            ask = id,
+            reason,
+            "opencode permission request came from a session whose parent cannot be proven; rejected"
+        );
+        let path = format!("/api/session/{session_id}/permission/{id}/reply");
+        let body = json!({ "decision": "reject", "message": UNOWNED_SESSION });
+        let mut backoff = FIRST_BACKOFF;
+        let mut failure = String::new();
+        for attempt in 0..TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            match host.call(Method::POST, &path, Some(&body)).await {
+                Ok(reply) if reply.status.is_success() || reply.status == StatusCode::NOT_FOUND => {
+                    return;
+                }
+                Ok(reply) => {
+                    failure = format!("HTTP {}", reply.status);
+                    if !retryable(reply.status) {
+                        break;
+                    }
+                }
+                Err(error) => failure = error.to_string(),
+            }
+        }
+        tracing::warn!(
+            code = "permission_unowned_reply_failed",
+            session = session_id,
+            ask = id,
+            reason = %failure,
+            "opencode did not take the rejection for an unowned session's permission request"
+        );
     }
 
     /// Compares the cards with the requests the host holds open, in a task of the session.
@@ -131,11 +259,85 @@ impl Shared {
         }
     }
 
-    /// Lets no session of this adapter answer any more.
+    /// Lets no session or background permission task of this adapter answer any more.
     pub(super) fn retire_permissions(&self) {
+        {
+            let mut bg = self.permission_tasks.lock();
+            bg.retired = true;
+            bg.tasks.abort_all();
+        }
         for slot in self.sessions.lock().values() {
             slot.permissions.retire();
         }
+    }
+
+    /// Lists open asks for `root_session_id` and any child sessions proven to descend from it.
+    async fn list_session_and_children(
+        &self,
+        root_session_id: &str,
+        slot: &SessionSlot,
+    ) -> Result<Vec<(String, Value)>, String> {
+        let root_asks = list_open(&slot.host.handle, root_session_id).await?;
+        let mut listed: Vec<(String, Value)> = root_asks
+            .into_iter()
+            .map(|ask| (root_session_id.to_owned(), ask))
+            .collect();
+        match list_host_open(&slot.host.handle).await? {
+            Some(host_asks) => {
+                for ask in host_asks {
+                    let Some(ask_sid) = ask["sessionID"]
+                        .as_str()
+                        .filter(|sid| !sid.is_empty() && *sid != root_session_id)
+                    else {
+                        continue;
+                    };
+                    let id = ask["id"].as_str();
+                    if id.is_some() && listed.iter().any(|(_, seen)| seen["id"].as_str() == id) {
+                        continue;
+                    }
+                    match self
+                        .resolve_root_slot(
+                            &slot.host.control_channel_uri,
+                            &slot.host.handle,
+                            ask_sid,
+                        )
+                        .await?
+                    {
+                        RootResolution::Owned(owner_root, _) if owner_root == root_session_id => {
+                            listed.push((ask_sid.to_owned(), ask));
+                        }
+                        RootResolution::Owned(..) | RootResolution::NotRegistered => {}
+                        RootResolution::Unprovable(reason) => {
+                            tracing::warn!(
+                                code = "permission_unowned_session",
+                                session = ask_sid,
+                                ask = id,
+                                reason = %reason,
+                                "skipping host-listed permission request whose parent cannot be proven"
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                let children =
+                    self.known_children_of(&slot.host.control_channel_uri, root_session_id);
+                if !children.is_empty() {
+                    tracing::warn!(
+                        code = "permission_host_list_unavailable",
+                        session = root_session_id,
+                        "opencode host-wide permission list returned 404; listing known child sessions only"
+                    );
+                }
+                for child_id in children {
+                    let child_asks = list_open(&slot.host.handle, &child_id).await?;
+                    for ask in child_asks {
+                        listed.push((child_id.clone(), ask));
+                    }
+                }
+            }
+        }
+        Ok(listed)
     }
 
     async fn reconcile_now(self: &Arc<Self>, session_id: &str, slot: &Arc<SessionSlot>) {
@@ -150,7 +352,7 @@ impl Shared {
             }
             None => Vec::new(),
         };
-        let listed = match list_open(&slot.host.handle, session_id).await {
+        let listed = match self.list_session_and_children(session_id, slot).await {
             Ok(listed) => listed,
             Err(reason) => return self.unlisted(session_id, slot, &reason).await,
         };
@@ -164,7 +366,7 @@ impl Shared {
                         continue;
                     }
                 };
-                if listed.iter().any(|ask| ask["id"] == id.as_str())
+                if listed.iter().any(|(_, ask)| ask["id"] == id.as_str())
                     || slot.permissions.has_ended(&id)
                 {
                     continue;
@@ -189,22 +391,30 @@ impl Shared {
                 }
             }
         }
-        for ask in &listed {
+        for (ask_session_id, ask) in &listed {
             match owner_of(slot, None) {
-                Owner::Turn(attempt) => self.take_ask(session_id, slot, ask, Some(attempt)).await,
-                Owner::Nobody => self.take_ask(session_id, slot, ask, None).await,
-                Owner::Later => left_open(session_id, ask),
+                Owner::Turn(attempt) => {
+                    self.take_ask(session_id, ask_session_id, slot, ask, Some(attempt))
+                        .await
+                }
+                Owner::Nobody => {
+                    self.take_ask(session_id, ask_session_id, slot, ask, None)
+                        .await
+                }
+                Owner::Later => left_open(ask_session_id, ask),
                 Owner::Unsure(attempt, message_id) => {
                     match slot.host.handle.prompt_state(session_id, &message_id).await {
                         // The ask was open while the prompt still waited, so it is an older execution's.
                         Ok(PromptState::Absent | PromptState::Queued) => {
-                            self.take_ask(session_id, slot, ask, None).await;
+                            self.take_ask(session_id, ask_session_id, slot, ask, None)
+                                .await;
                         }
                         Ok(PromptState::Open { .. }) => {
                             slot.mark_delivered(&attempt);
-                            self.take_ask(session_id, slot, ask, Some(attempt)).await;
+                            self.take_ask(session_id, ask_session_id, slot, ask, Some(attempt))
+                                .await;
                         }
-                        Ok(PromptState::Closed(_)) => left_open(session_id, ask),
+                        Ok(PromptState::Closed(_)) => left_open(ask_session_id, ask),
                         Err(error) => {
                             return self.unlisted(session_id, slot, &error.to_string()).await;
                         }
@@ -235,7 +445,8 @@ impl Shared {
     /// Records one ask and starts the task that answers it; without a turn it is rejected.
     async fn take_ask(
         self: &Arc<Self>,
-        session_id: &str,
+        root_session_id: &str,
+        ask_session_id: &str,
         slot: &Arc<SessionSlot>,
         ask: &Value,
         attempt: Option<TurnAttempt>,
@@ -243,7 +454,7 @@ impl Shared {
         let Some(id) = ask["id"].as_str().filter(|id| !id.is_empty()) else {
             tracing::warn!(
                 code = "permission_without_id",
-                session = session_id,
+                session = ask_session_id,
                 "an opencode permission request without an id cannot be answered"
             );
             return;
@@ -262,7 +473,7 @@ impl Shared {
             (None, tool, _) => {
                 tracing::warn!(
                     code = "permission_without_turn",
-                    session = session_id,
+                    session = ask_session_id,
                     tool,
                     "opencode asked for permission while no turn of ours runs; rejected"
                 );
@@ -271,7 +482,7 @@ impl Shared {
             (_, None, _) => {
                 tracing::warn!(
                     code = "permission_without_tool",
-                    session = session_id,
+                    session = ask_session_id,
                     "opencode asked for permission without naming a tool; rejected"
                 );
                 denied(NO_TOOL_NAME)
@@ -303,10 +514,22 @@ impl Shared {
         };
         let answer = {
             let (shared, slot) = (self.clone(), slot.clone());
-            let (session_id, id, key) = (session_id.to_owned(), id.to_owned(), key.clone());
+            let (root_session_id, ask_session_id, id, key) = (
+                root_session_id.to_owned(),
+                ask_session_id.to_owned(),
+                id.to_owned(),
+                key.clone(),
+            );
             async move {
                 shared
-                    .answer(&session_id, &slot, &id, key.as_ref(), recorded)
+                    .answer(
+                        &root_session_id,
+                        &ask_session_id,
+                        &slot,
+                        &id,
+                        key.as_ref(),
+                        recorded,
+                    )
                     .await;
             }
         };
@@ -319,7 +542,8 @@ impl Shared {
     /// Waits for the decision and sends it, until the server accepts it or the ask is over.
     async fn answer(
         &self,
-        session_id: &str,
+        root_session_id: &str,
+        ask_session_id: &str,
         slot: &Arc<SessionSlot>,
         id: &str,
         key: Option<&AskKey>,
@@ -343,7 +567,7 @@ impl Shared {
         if !slot.permissions.replying(id, decision) {
             return;
         }
-        let path = format!("/api/session/{session_id}/permission/{id}/reply");
+        let path = format!("/api/session/{ask_session_id}/permission/{id}/reply");
         let mut backoff = FIRST_BACKOFF;
         // A try whose result is unknown may have been the one the server accepted.
         let mut maybe_accepted = false;
@@ -356,9 +580,9 @@ impl Shared {
             if !slot.permissions.is_open(id) {
                 return;
             }
-            if !self.is_current(session_id, slot, key) {
+            if !self.is_current(root_session_id, slot, key) {
                 tracing::info!(
-                    session = session_id,
+                    session = ask_session_id,
                     ask = id,
                     "permission reply not sent: the session or its turn is over"
                 );
@@ -382,7 +606,7 @@ impl Shared {
                         if !maybe_accepted {
                             tracing::warn!(
                                 code = "permission_reply_unwanted",
-                                session = session_id,
+                                session = ask_session_id,
                                 ask = id,
                                 "opencode no longer holds this permission request; its card is closed"
                             );
@@ -409,13 +633,13 @@ impl Shared {
         }
         tracing::error!(
             code = "permission_reply_failed",
-            session = session_id,
+            session = ask_session_id,
             ask = id,
             reason = %failure,
             "opencode did not take the answer to its ask; ending the turn"
         );
         let what = format!("opencode did not get the answer to a permission request: {failure}");
-        self.end_blocked(session_id, slot, key.map(|key| &key.attempt), what)
+        self.end_blocked(root_session_id, slot, key.map(|key| &key.attempt), what)
             .await;
     }
 
@@ -510,7 +734,7 @@ impl Shared {
     }
 }
 
-fn left_open(session_id: &str, ask: &Value) {
+pub(super) fn left_open(session_id: &str, ask: &Value) {
     tracing::info!(
         code = "permission_left_open",
         session = session_id,

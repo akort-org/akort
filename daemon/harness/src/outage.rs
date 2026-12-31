@@ -21,6 +21,7 @@ use crate::mcp::advisories::{CommandSample, UsageSample};
 pub use crate::providers::core::probe::{
     PROBE_TIMEOUT, models_uri, probe_base, probe_fixed_base, proves_path,
 };
+use crate::providers::types::descriptor::rejects_credential;
 use crate::routing::accounts;
 use crate::scheduler::{self, OutageHold, ProofClass, Recovery};
 use crate::state::{AccountEndpoint, DaemonState, account_status};
@@ -44,6 +45,28 @@ impl HealthBridge {
     pub fn new(ledger: Arc<TurnLedger>) -> Self {
         ledger.set_outage_terminal(Arc::new(scheduler::outage_terminal_in_tx));
         Self { ledger }
+    }
+}
+
+/// `signal` with the login its turn was dispatched under, so a late 401 never marks a newer one.
+pub(crate) fn of_dispatched_login(
+    ledger: &TurnLedger,
+    intent_key: &str,
+    signal: ProviderSignal,
+) -> ProviderSignal {
+    let credential_epoch = ledger
+        .dispatched_governance(intent_key)
+        .and_then(|governance| governance.credential_epoch);
+    if credential_epoch.is_none() && rejects_credential(&signal) {
+        tracing::warn!(
+            code = "rejected_login_epoch_unknown",
+            %intent_key,
+            "no login is recorded for this turn; its rejection counts against the account's current one"
+        );
+    }
+    ProviderSignal {
+        credential_epoch,
+        ..signal
     }
 }
 
@@ -71,8 +94,9 @@ impl TurnObserver for HealthBridge {
         attempt: &'a TurnAttempt,
         signal: ProviderSignal,
     ) -> Io<'a, ()> {
-        // Session loss and fatal config settle normally; only outage classes take a hold.
-        if ProofClass::of(classify(&signal)).is_some() {
+        // Session loss and other fatal config settle normally; an outage takes a hold, a rejected login marks its account.
+        if ProofClass::of(classify(&signal)).is_some() || rejects_credential(&signal) {
+            let signal = of_dispatched_login(&self.ledger, &attempt.intent_key, signal);
             self.ledger
                 .record_provider_signal(agent_id, attempt, signal);
         }
@@ -313,6 +337,9 @@ impl Supervisor {
         }
     }
 }
+
+#[cfg(test)]
+mod login_tests;
 
 #[cfg(test)]
 mod tests {

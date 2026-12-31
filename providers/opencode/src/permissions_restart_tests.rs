@@ -142,3 +142,36 @@ async fn a_turn_whose_asks_cannot_be_listed_fails() {
         .await;
     assert_eq!(rig.host.state.borrow().interrupts, 1);
 }
+
+#[tokio::test]
+async fn child_session_ask_survives_restart_and_reconciles_to_child_session() {
+    let broker = ScriptedBroker::new();
+    let mut rig = Rig::running(Some(broker.clone()), "t").await;
+    let root = rig.host.root_session_id();
+    rig.host.add_child_session("ses_child", Some(&root));
+    rig.host
+        .asks_for("ses_child", &ask("per_child", "shell", &["ls"]));
+    rig.log
+        .until(|seen| *seen == Seen::Asked(ask_ref("per_child")))
+        .await;
+    in_time("child card", async {
+        while broker.outstanding("a1", 1).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    rig.stop_daemon();
+    broker.answer("per_child", Verdict::Allow);
+
+    rig.reattach().await.unwrap();
+    rig.adopt("t").await;
+    rig.log
+        .until(|seen| *seen == Seen::Delivered(ask_ref("per_child")))
+        .await;
+    assert_eq!(
+        rig.host.state.borrow().reply_sessions,
+        [("ses_child".to_owned(), "per_child".to_owned(), once())]
+    );
+    rig.no_open_asks().await;
+    assert_eq!(rig.log.delivered(), 1);
+}

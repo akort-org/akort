@@ -129,3 +129,6 @@ pub(super) fn live_account(
     account.eligible &= source.enabled;
     Ok(Ok(account))
 }
+
+#[cfg(test)]
+mod eligibility_tests;
