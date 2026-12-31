@@ -273,11 +273,16 @@ fn symlinked_device_storage_fails_closed_at_startup() {
 }
 
 #[test]
-fn a_relaunch_after_a_quit_ends_before_any_startup_work() {
-    let dir = TempDir::new("relaunch-quit");
-    std::fs::write(dir.path().join("desktop-quit"), "1500").expect("write marker");
+fn a_quit_during_startup_ends_before_any_startup_work() {
+    let dir = TempDir::new("startup-quit");
+    let future_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_millis()
+        + 3_600_000;
+    std::fs::write(dir.path().join("desktop-quit"), future_ms.to_string()).expect("write marker");
     let state = dir.path().to_str().unwrap();
-    let out = run_desktop(&["--internal-original-start-ms", "1000", "--state-dir", state]);
+    let out = run_desktop(&["--state-dir", state]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     let left: Vec<_> = std::fs::read_dir(dir.path())

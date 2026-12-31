@@ -4,7 +4,7 @@ use gpui::TestAppContext;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::*;
-use crate::handoff::tests::TempDir;
+use crate::test_support::TempDir;
 
 type Reply = Result<v1::DesktopEvent, String>;
 
@@ -25,7 +25,7 @@ async fn the_window_hears_what_the_running_host_does_whenever_that_changes() {
     let dir = TempDir::new("presence-containment");
     let path = dir.path().join("akortd.sock");
     let mode = BackendMode::Unix { path };
-    let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now(), None);
+    let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now());
     let (host, replies) = unbounded_channel();
     for allows in [Some(false), Some(false), Some(true), None] {
         host.send(supervised(&dir, allows)).unwrap();

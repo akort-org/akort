@@ -23,7 +23,7 @@ pub fn save(state_dir: &Path, theme: ThemeId) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handoff::tests::TempDir;
+    use crate::test_support::TempDir;
 
     #[test]
     fn preference_round_trips_and_defaults_when_unreadable() {

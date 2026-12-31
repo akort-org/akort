@@ -78,7 +78,7 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-    use crate::handoff::tests::TempDir;
+    use crate::test_support::TempDir;
 
     /// A session that restores and saves its stages as the desktop does.
     fn start(dir: &TempDir, cx: &mut TestAppContext) -> Entity<DesktopSession> {

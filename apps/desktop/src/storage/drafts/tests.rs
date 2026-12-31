@@ -6,7 +6,7 @@ use akort_client::{
 
 use super::super::{DEVICE_STORAGE_FILE, FileDeviceStorage};
 use super::*;
-use crate::handoff::tests::TempDir;
+use crate::test_support::TempDir;
 
 const THREAD: &str = "thread-1";
 const REQUEST: &str = "request-1";

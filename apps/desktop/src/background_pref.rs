@@ -120,7 +120,7 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-    use crate::handoff::tests::TempDir;
+    use crate::test_support::TempDir;
 
     fn managed(session: &Entity<DesktopSession>, cx: &mut TestAppContext) {
         let tray = TrayIcon::Visible;

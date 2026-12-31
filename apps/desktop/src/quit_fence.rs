@@ -26,13 +26,7 @@ struct Learned {
 }
 
 impl QuitFence {
-    /// `original_start_ms` is the start of the process this one replaced after an update.
-    pub fn new(
-        state_dir: &Path,
-        mode: &BackendMode,
-        started: SystemTime,
-        original_start_ms: Option<u64>,
-    ) -> Self {
+    pub fn new(state_dir: &Path, mode: &BackendMode, started: SystemTime) -> Self {
         let started_ms = started
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -46,7 +40,7 @@ impl QuitFence {
             });
         Self {
             state_dir: state_dir.to_path_buf(),
-            started_ms: original_start_ms.map_or(started_ms, |original| original.min(started_ms)),
+            started_ms,
             learned: Arc::new(Learned {
                 quit: AtomicBool::new(false),
                 owner: Owner::new(state_dir, mode),
@@ -56,10 +50,6 @@ impl QuitFence {
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
-    }
-
-    pub fn started_ms(&self) -> u64 {
-        self.started_ms
     }
 
     /// akortd said Quit itself; from now on it holds whatever the marker says.
@@ -92,7 +82,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::handoff::tests::TempDir;
+    use crate::test_support::TempDir;
 
     fn at(ms: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_millis(ms)
@@ -105,8 +95,7 @@ mod tests {
     #[test]
     fn a_quit_ends_only_the_processes_it_found_running() {
         let dir = TempDir::new("quit-fence");
-        let quit =
-            |ms| QuitFence::new(dir.path(), &BackendMode::Shadow, at(ms), None).quit_requested();
+        let quit = |ms| QuitFence::new(dir.path(), &BackendMode::Shadow, at(ms)).quit_requested();
         assert!(!quit(1000), "no marker");
         mark(&dir, "2000");
         assert!(quit(1000));
@@ -118,7 +107,6 @@ mod tests {
             dir.path(),
             &BackendMode::Shadow,
             UNIX_EPOCH - Duration::from_secs(1),
-            None,
         );
         assert!(
             !before_epoch.quit_requested(),
@@ -127,20 +115,9 @@ mod tests {
     }
 
     #[test]
-    fn a_successor_never_starts_later_than_the_process_it_replaced() {
-        let dir = TempDir::new("quit-successor");
-        mark(&dir, "2000");
-        let successor =
-            |original| QuitFence::new(dir.path(), &BackendMode::Shadow, at(3000), Some(original));
-        assert!(successor(1000).quit_requested());
-        assert!(!successor(2500).quit_requested());
-        assert_eq!(successor(9000).started_ms(), 3000, "never in the future");
-    }
-
-    #[test]
     fn a_quit_heard_from_akortd_binds_every_clone_without_a_marker() {
         let dir = TempDir::new("quit-latch");
-        let fence = QuitFence::new(dir.path(), &BackendMode::Shadow, at(1000), None);
+        let fence = QuitFence::new(dir.path(), &BackendMode::Shadow, at(1000));
         let supervisor = fence.clone();
         assert!(!supervisor.quit_requested());
         fence.latch_quit();

@@ -224,10 +224,8 @@ mod tests {
 
     #[test]
     fn png_dimensions_reads_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "akort-capture-{}",
-            crate::handoff::fsutil::unique_suffix()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("akort-capture-{}", crate::fsutil::unique_suffix()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("frame.png");
         assert!(png_dimensions(&file).is_err(), "missing file");

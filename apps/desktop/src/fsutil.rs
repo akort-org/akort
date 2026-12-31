@@ -1,11 +1,11 @@
-//! Symlink-refusing file primitives shared by the handoff protocol and the binary swap.
+//! Symlink-refusing file primitives for the desktop's own state files.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -78,7 +78,7 @@ pub fn unique_suffix() -> String {
 }
 
 /// Creates a fresh owner-only file; never follows or reuses an existing path.
-pub fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

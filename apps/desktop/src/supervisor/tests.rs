@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::*;
-use crate::handoff::tests::TempDir;
+use crate::test_support::TempDir;
 
 mod bridge;
 mod local_trust;
@@ -22,8 +22,6 @@ struct World {
     spawns: Vec<Vec<OsString>>,
     sleeps: Vec<(SupervisorState, Duration)>,
     states: Vec<SupervisorState>,
-    statuses: Vec<v1::UpdateStatus>,
-    status_calls: usize,
     clock: Duration,
     probe_cost: Duration,
     quit: bool,
@@ -33,7 +31,7 @@ struct World {
 fn unsettled_fence(state_dir: &Path) -> QuitFence {
     let name = r"\\.\pipe\akortd-S-1".to_owned();
     let mode = BackendMode::NamedPipe { name };
-    QuitFence::new(state_dir, &mode, std::time::SystemTime::now(), None)
+    QuitFence::new(state_dir, &mode, std::time::SystemTime::now())
 }
 
 type Script = Box<dyn FnMut(&mut World) + Send>;
@@ -104,17 +102,6 @@ impl SupervisorOps for Fake {
         } else {
             Err("down".into())
         }
-    }
-
-    async fn update_status(&self) -> Result<v1::UpdateStatus, String> {
-        let mut world = self.world();
-        world.status_calls += 1;
-        let next = if world.statuses.len() > 1 {
-            world.statuses.remove(0)
-        } else {
-            world.statuses.first().cloned().unwrap_or_default()
-        };
-        Ok(next)
     }
 
     fn spawn_daemon(&self, _program: &Path, args: &[OsString]) -> std::io::Result<usize> {
@@ -499,7 +486,7 @@ fn a_socket_in_another_directory_never_starts_ours() {
     script(&install.with_file_name(DAEMON_BINARY_NAME), &spawned);
     let state = dir.path().join("state");
     let mode = BackendMode::local_unix(other.path());
-    let fence = QuitFence::new(&state, &mode, std::time::SystemTime::now(), None);
+    let fence = QuitFence::new(&state, &mode, std::time::SystemTime::now());
     let args = DaemonArgs::plain(&state, false);
     let mut sup = supervise(&mode, None, Some(&install), args, &fence).unwrap();
     let ready = block_on(async {
@@ -527,7 +514,7 @@ fn a_quit_while_watching_ends_the_watch_and_never_respawns() {
             w.healthy = false;
             w.children[0] = ChildStatus::Exited { code: exit };
         });
-        let end = block_on(sup.watch(PathBuf::from("/state"), None));
+        let end = block_on(sup.watch());
         assert_eq!(end, WatchEnd::QuitRequested, "{exit:?}");
         assert_eq!(fake.world().spawns.len(), 1);
     }
@@ -556,7 +543,7 @@ fn the_real_supervisor_starts_nothing_after_the_quit_marker() {
     let install = dir.path().join("akort-desktop");
     let ready = |started| {
         let args = DaemonArgs::plain(dir.path(), false);
-        let fence = QuitFence::new(dir.path(), &mode, started, None);
+        let fence = QuitFence::new(dir.path(), &mode, started);
         let mut sup = supervise(&mode, None, Some(&install), args, &fence).unwrap();
         block_on(async { tokio::time::timeout(Duration::from_secs(2), sup.ensure_ready()).await })
     };
@@ -746,7 +733,7 @@ fn remote_and_shadow_backends_bypass_supervision() {
     ] {
         let dir = TempDir::new("bypass");
         let args = DaemonArgs::plain(dir.path(), false);
-        let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now(), None);
+        let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now());
         assert!(supervise(&mode, None, None, args, &fence).is_none());
     }
 }
@@ -772,63 +759,6 @@ fn akortd_is_found_next_to_the_desktop_then_env_then_path() {
         locate_akortd(Some(&install), Some("/custom/akortd".into())),
         dir.path().join(DAEMON_BINARY_NAME)
     );
-}
-
-fn applying(version: &str) -> v1::UpdateStatus {
-    v1::UpdateStatus {
-        phase: Some(v1::UpdatePhase::Applying as i32),
-        pending_target: Some(v1::UpdateApplyTarget::DesktopOnly as i32),
-        active_update_id: Some("upd-1".into()),
-        staged: Some(v1::UpdateCandidate {
-            version: version.into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn installed_version_recovery_settles_through_update_status() {
-    let dir = TempDir::new("watch-recover");
-    let updates = dir.path().join(handoff::UPDATES_DIR);
-    std::fs::create_dir_all(&updates).unwrap();
-    std::fs::write(updates.join(handoff::HANDOFF_FILE), b"{}").unwrap();
-    let mut fake = Fake::new(|_| {}, |_| {});
-    fake.fence = unsettled_fence(dir.path());
-    fake.world().statuses = vec![
-        applying(handoff::CURRENT_DESKTOP_VERSION),
-        v1::UpdateStatus::default(),
-    ];
-    let mut sup = fake.supervisor(false);
-    fake.fence.owner().answered(false);
-    let install = dir.path().join("akort-desktop");
-    assert!(!block_on(sup.handoff_tick(dir.path(), &install)));
-    assert_eq!(fake.world().status_calls, 0, "not known to be ours");
-    assert!(updates.join(handoff::HANDOFF_FILE).exists());
-    let own = dir.path().display().to_string();
-    fake.fence.owner().reported(&own);
-    let swapped = block_on(sup.handoff_tick(dir.path(), &dir.path().join("akort-desktop")));
-    assert!(!swapped);
-    assert_eq!(fake.world().status_calls, 2, "status read, then settle");
-    assert!(!updates.join(handoff::HANDOFF_FILE).exists());
-    let consumed = std::fs::read(updates.join(handoff::CONSUMED_FILE)).unwrap();
-    assert_eq!(
-        handoff::json::parse_string_list(&consumed).unwrap(),
-        vec!["upd-1"]
-    );
-}
-
-#[test]
-fn idle_status_never_touches_the_state_dir() {
-    let dir = TempDir::new("watch-idle");
-    let fake = Fake::new(|_| {}, |_| {});
-    fake.fence.owner().answered(true);
-    let mut sup = fake.supervisor(false);
-    assert!(!block_on(
-        sup.handoff_tick(dir.path(), &dir.path().join("akort-desktop"))
-    ));
-    assert_eq!(fake.world().status_calls, 1);
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]

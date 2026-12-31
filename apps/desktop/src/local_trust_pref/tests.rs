@@ -3,7 +3,7 @@ use akort_ui_session::test_support::test_session;
 use gpui::TestAppContext;
 
 use super::*;
-use crate::handoff::tests::TempDir;
+use crate::test_support::TempDir;
 
 fn managed_session(cx: &mut TestAppContext) -> Entity<DesktopSession> {
     let session = test_session(cx, true);

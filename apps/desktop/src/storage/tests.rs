@@ -3,7 +3,7 @@ use std::future::Future;
 use akort_client::{AkortStore, BackendMode, ScenarioInput, connect, v1};
 
 use super::*;
-use crate::handoff::tests::TempDir;
+use crate::test_support::TempDir;
 
 fn block_on<F: Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()

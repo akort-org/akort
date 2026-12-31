@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use super::*;
-use crate::handoff::tests::TempDir;
+use crate::test_support::TempDir;
 
 type Reply = Result<v1::DesktopEvent, String>;
 type Answer = Result<UnboundedReceiverStream<Reply>, ClientError>;
@@ -48,7 +48,7 @@ impl Host {
             began: Instant::now(),
             answers: Mutex::new(answers.into_iter().collect()),
             attached: Mutex::default(),
-            fence: QuitFence::new(dir.path(), &mode, std::time::SystemTime::now(), None),
+            fence: QuitFence::new(dir.path(), &mode, std::time::SystemTime::now()),
             dir,
         }
     }
@@ -324,7 +324,12 @@ async fn a_quit_missed_while_detached_still_quits_without_attaching_again() {
     let (events, mut seen) = unbounded_channel();
     let quit_while_detached = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let marker = (host.fence.started_ms() + 1).to_string();
+        let marker = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 3_600_000)
+            .to_string();
         std::fs::write(host.dir.path().join("desktop-quit"), marker).unwrap();
         drop(open);
     };
@@ -369,7 +374,7 @@ fn a_closed_window_stops_the_presence() {
         .unwrap();
     let dir = TempDir::new("presence-stop");
     let mode = BackendMode::local_ipc(dir.path()).unwrap();
-    let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now(), None);
+    let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now());
     let events = start(&rt, mode, None, fence);
     assert_eq!(rt.metrics().num_alive_tasks(), 1);
     drop(events);

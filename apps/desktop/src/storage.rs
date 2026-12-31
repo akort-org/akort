@@ -10,10 +10,8 @@ use akort_client::{
     LocalState, PendingIntent, Rpc,
 };
 
-use crate::handoff::fsutil::{
-    atomic_write, open_regular_nofollow, read_bounded, reject_if_symlink,
-};
-use crate::handoff::json::{Value, escape_string, parse as parse_json};
+use crate::fsutil::{atomic_write, open_regular_nofollow, read_bounded, reject_if_symlink};
+use crate::json::{Value, escape_string, parse as parse_json};
 use crate::supervisor::SESSION_TOKEN_FILE;
 
 mod drafts;

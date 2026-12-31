@@ -8,7 +8,7 @@ use super::{
     OLDER_BUILD, take_array, take_field, take_nonempty_string, take_object, take_string, take_u32,
     take_u64,
 };
-use crate::handoff::json::{Value, escape_string};
+use crate::json::{Value, escape_string};
 
 type Fields = Vec<(String, Value)>;
 

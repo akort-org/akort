@@ -1,5 +1,5 @@
-//! Starts, attaches to and keeps alive the local `akortd` over local IPC, honoring its update lock, and
-//! drives the desktop-only update handoff. The daemon is never killed: UI exits and relaunches leave it running.
+//! Starts, attaches to and keeps alive the local `akortd` over local IPC, honoring its update lock.
+//! The daemon is never killed: UI exits leave it running.
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use akort_client::{AkortStore, BackendMode, Rpc, v1};
 
-use crate::handoff::{self, ApplyContext, ApplyOutcome, HandoffError, HandoffPlan};
 use crate::ownership::Ownership;
 use crate::quit_fence::QuitFence;
 use crate::storage::{
@@ -121,7 +120,7 @@ pub fn locate_akortd(install_path: Option<&Path>, env_bin: Option<OsString>) -> 
     }
 }
 
-/// Puts a child in its own process group so closing or relaunching the UI never signals it.
+/// Puts a child in its own process group so closing the UI never signals it.
 pub fn detach(command: &mut Command) {
     #[cfg(unix)]
     {
@@ -176,8 +175,6 @@ pub enum Readiness {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatchEnd {
-    /// The desktop binary was swapped and must be relaunched.
-    Swapped(PathBuf),
     QuitRequested,
 }
 
@@ -187,7 +184,6 @@ pub trait SupervisorOps {
     fn probe_update_lock(&self) -> std::io::Result<UpdateLockProbe>;
     /// Ready only once an authenticated connection lists a serving environment; `session.token` alone proves nothing.
     fn probe_health(&self) -> impl Future<Output = Result<(), String>> + Send;
-    fn update_status(&self) -> impl Future<Output = Result<v1::UpdateStatus, String>> + Send;
     fn spawn_daemon(&self, program: &Path, args: &[OsString]) -> std::io::Result<Self::Child>;
     fn child_status(&self, child: &mut Self::Child) -> ChildStatus;
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send;
@@ -425,89 +421,14 @@ impl<O: SupervisorOps> Supervisor<O> {
         }
     }
 
-    /// Keeps the daemon alive and applies desktop-only updates until this UI has to relaunch or quit.
-    pub async fn watch(&mut self, state_dir: PathBuf, install_path: Option<PathBuf>) -> WatchEnd {
+    /// Keeps the daemon alive until this UI has to quit.
+    pub async fn watch(&mut self) -> WatchEnd {
         loop {
             self.ops.sleep(WATCH_INTERVAL).await;
             self.keep_alive().await;
             if self.state == SupervisorState::QuitRequested {
                 return WatchEnd::QuitRequested;
             }
-            if self.state != SupervisorState::Attached {
-                continue;
-            }
-            let Some(install_path) = install_path.as_ref() else {
-                continue;
-            };
-            if self.handoff_tick(&state_dir, install_path).await {
-                return WatchEnd::Swapped(install_path.clone());
-            }
-        }
-    }
-
-    /// Acts on `akortd`'s current update intent once; true once the desktop binary was swapped.
-    pub async fn handoff_tick(&mut self, state_dir: &Path, install_path: &Path) -> bool {
-        // Its update intent is about files in its own state directory.
-        if self.ops.ownership() != Ownership::Ours {
-            tracing::debug!("no desktop update from an akortd that is not known to be ours");
-            return false;
-        }
-        let status = match self.ops.update_status().await {
-            Ok(status) => status,
-            Err(error) => {
-                tracing::debug!(%error, "update status unavailable");
-                return false;
-            }
-        };
-        let (state_dir, install_path) = (state_dir.to_path_buf(), install_path.to_path_buf());
-        let outcome = match handoff::plan(&status, handoff::CURRENT_DESKTOP_VERSION) {
-            HandoffPlan::Idle => return false,
-            HandoffPlan::RecoverInstalled { update_id } => {
-                let recovered = tokio::task::spawn_blocking(move || {
-                    handoff::recover_installed_handoff(&state_dir, &update_id)
-                })
-                .await;
-                if !matches!(recovered, Ok(Ok(true))) {
-                    tracing::warn!(?recovered, "could not recover the installed desktop update");
-                    return false;
-                }
-                self.settle().await;
-                return false;
-            }
-            HandoffPlan::Apply { update_id, staged } => tokio::task::spawn_blocking(move || {
-                let ctx = ApplyContext {
-                    state_dir: &state_dir,
-                    install_path: &install_path,
-                    current_version: handoff::CURRENT_DESKTOP_VERSION,
-                };
-                handoff::apply_desktop_handoff(&ctx, &update_id, &staged)
-            })
-            .await
-            .unwrap_or_else(|e| Err(HandoffError::Transient(e.to_string()))),
-        };
-        match outcome {
-            Ok(ApplyOutcome::NotPending) => false,
-            Ok(ApplyOutcome::Swapped { version }) => {
-                tracing::info!(%version, "desktop updated; relaunching");
-                self.settle().await;
-                true
-            }
-            Err(error @ HandoffError::Failed(_)) => {
-                tracing::warn!(%error);
-                self.settle().await;
-                false
-            }
-            Err(error @ HandoffError::Transient(_)) => {
-                tracing::warn!(%error);
-                false
-            }
-        }
-    }
-
-    /// `GetUpdateStatus` is where `akortd` reconciles the consumed or failed marker into its SQLite state.
-    async fn settle(&self) {
-        if let Err(error) = self.ops.update_status().await {
-            tracing::warn!(%error, "akortd did not settle the desktop update yet");
         }
     }
 }
@@ -553,17 +474,6 @@ impl SupervisorOps for SystemSupervisorOps {
         serving_environment_id(&response)
             .map(drop)
             .ok_or_else(|| "akortd reported no serving environment".to_owned())
-    }
-
-    async fn update_status(&self) -> Result<v1::UpdateStatus, String> {
-        let connected = self.connect().await?;
-        let status = connected
-            .client
-            .get_update_status(v1::GetUpdateStatusRequest::default());
-        tokio::time::timeout(PROBE_TIMEOUT, status)
-            .await
-            .map_err(|_| "timed out reading the update status".to_owned())?
-            .map_err(|e| e.to_string())
     }
 
     /// Null stdin/stdout so a self-updated daemon never hits EPIPE writing to an exited UI.

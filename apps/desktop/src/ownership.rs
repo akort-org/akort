@@ -185,7 +185,7 @@ fn is_own_state_dir(own: &Path, reported: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handoff::tests::TempDir;
+    use crate::test_support::TempDir;
 
     fn pipe() -> BackendMode {
         BackendMode::NamedPipe {
