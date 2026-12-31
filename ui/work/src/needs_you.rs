@@ -29,7 +29,7 @@ use akort_ui_kit::shortcuts;
 use akort_ui_kit::text_input::{self, TextInputConfig, TextInputEvent};
 use akort_ui_kit::theme;
 use akort_ui_session::command_center::{NeedsScope, primary_resolve_action};
-use akort_ui_session::session::DesktopSession;
+use akort_ui_session::session::{DesktopSession, resolve_agent_route_view};
 
 pub use akort_ui_session::command_center::request_matches_approvals_filter;
 pub use akort_ui_session::request_text::{
@@ -44,7 +44,9 @@ pub use outcome::{
 pub use selection::focused_request_id;
 #[doc(hidden)]
 pub use selection::reveal_request;
-use selection::{InboxCard, InboxSelection, focus_when_revealed, selectable};
+use selection::{
+    CardContent, CardMark, InboxCard, InboxSelection, focus_when_revealed, selectable,
+};
 
 #[doc(hidden)]
 pub use akort_ui_session::command_center::InboxFilter;
@@ -207,7 +209,10 @@ fn confirm_or_choose(
     let Some(index) = cards.order.iter().position(|listed| listed == card) else {
         return;
     };
-    if !ui.selection.is_actionable(card) {
+    if !ui
+        .selection
+        .is_actionable(card, cards.content(session, index).as_ref())
+    {
         ui.selection.choose_and_reveal(card.clone());
         cx.notify();
         return;
@@ -362,6 +367,24 @@ fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<
     }
 }
 
+impl VisibleCards<'_> {
+    fn content(&self, session: &DesktopSession, index: usize) -> Option<CardContent> {
+        match self.order.get(index)? {
+            InboxCard::Request(_) => {
+                let request = (*self.requests.get(index)?).clone();
+                Some(CardContent::Request(Box::new(request)))
+            }
+            InboxCard::Failback(agent_id) => {
+                let route = resolve_agent_route_view(&session.snapshot, agent_id);
+                Some(CardContent::Route {
+                    pin_generation: route.pin_generation,
+                    name: route.display_full,
+                })
+            }
+        }
+    }
+}
+
 fn sync_scope(ui: &mut NeedsYouUiState, scope: &NeedsScope) {
     if ui.last_scope.as_ref() != Some(scope) {
         ui.selection.restart();
@@ -427,7 +450,9 @@ fn handle_key(
             .selection
             .step(step, &cards.order);
     } else if let Some(opt_idx) = digit_key_to_option_index(&ks.key)
-        && ui.selection.is_actionable(&card)
+        && ui
+            .selection
+            .is_actionable(&card, cards.content(session, index).as_ref())
         && let Some(req) = cards.requests.get(index)
         && let Some(v1::owner_request::Body::Decision(decision)) = &req.body
         && let Some(opt) = decision.options.get(opt_idx)
@@ -627,12 +652,14 @@ pub fn render_needs_you_tracked(
     }
     let ui = cx.default_global::<NeedsYouUiState>();
     let scroll = ui.selection.scroll_handle();
+    let cards = visible_cards(session, filter);
+    let current = ui.selection.resolve(&cards.order);
+    let mut drawn = current.and_then(|index| cards.content(session, index));
     let VisibleCards {
         requests,
         failbacks,
         order,
-    } = visible_cards(session, filter);
-    ui.selection.resolve(&order);
+    } = cards;
 
     let outcomes = render_answer_outcomes(session, bump, cx);
     let has_outcomes = !outcomes.is_empty();
@@ -656,8 +683,9 @@ pub fn render_needs_you_tracked(
             )),
             (InboxCard::Request(_), None) => None,
         };
+        let drawn = drawn.take_if(|_| mark == CardMark::Chosen);
         column = column.children(content.map(|content| {
-            let el = selectable(card, mark, content, cx);
+            let el = selectable(card, mark, drawn, content, cx);
             match req_id {
                 Some(id) => track(&id, el),
                 None => el,

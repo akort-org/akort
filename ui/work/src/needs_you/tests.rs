@@ -137,7 +137,9 @@ fn keyboard_steps_follow_the_chosen_card_and_stop_at_the_ends() {
     selection.step(1, &cards);
     assert_eq!(selection.resolve(&cards), Some(0), "lands on the highlight");
     assert_eq!(selection.mark(&cards[0]), CardMark::Chosen);
-    assert!(!selection.is_actionable(&cards[0]), "not laid out yet");
+    let now = CardContent::Request(Box::default());
+    let is_actionable = selection.is_actionable(&cards[0], Some(&now));
+    assert!(!is_actionable, "not laid out yet");
     selection.step(-1, &cards);
     assert_eq!(selection.resolve(&cards), Some(0));
     selection.step(1, &cards);

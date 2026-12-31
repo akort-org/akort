@@ -6,6 +6,7 @@ mod drawer_repaints;
 mod during_draw;
 mod header_status;
 mod inbox_reveal;
+mod inbox_sight;
 mod lightbox_focus;
 mod rail;
 mod routes;

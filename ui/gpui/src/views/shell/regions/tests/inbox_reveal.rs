@@ -13,7 +13,7 @@ use akort_ui_session::session::{
 use akort_ui_session::test_support::scale::{coordinator_id, mission_id, row_id, text_row};
 use akort_ui_work::needs_you::focused_request_id;
 
-const ONE: &str = "one";
+pub(super) const ONE: &str = "one";
 /// A request without a thread, which only the page lists.
 const ALONE: &str = "alone";
 
@@ -33,7 +33,7 @@ fn request(id: &str, thread: Option<usize>, body: v1::owner_request::Body) -> v1
     }
 }
 
-fn question(id: &str, thread: Option<usize>) -> v1::OwnerRequest {
+pub(super) fn question(id: &str, thread: Option<usize>) -> v1::OwnerRequest {
     let option = |key: &str, recommended| v1::DecisionOption {
         option_key: key.to_owned(),
         label: format!("Choose {key}"),
@@ -54,7 +54,7 @@ fn approval(id: &str) -> v1::OwnerRequest {
     request(id, Some(0), v1::owner_request::Body::Approval(body))
 }
 
-fn open_with(requests: Vec<v1::OwnerRequest>, cx: &mut TestAppContext) -> ScaleApp {
+pub(super) fn open_with(requests: Vec<v1::OwnerRequest>, cx: &mut TestAppContext) -> ScaleApp {
     let mut app = open(cx);
     app.vcx.update(|_, cx| cx.set_reduce_motion(true));
     app.publish(|snapshot| {
@@ -73,12 +73,12 @@ fn close(mut app: ScaleApp) {
     app.vcx.run_until_parked();
 }
 
-fn press(app: &mut ScaleApp, keys: &str) {
+pub(super) fn press(app: &mut ScaleApp, keys: &str) {
     app.vcx.simulate_keystrokes(keys);
     app.vcx.run_until_parked();
 }
 
-fn is_answering(app: &ScaleApp, id: &str) -> bool {
+pub(super) fn is_answering(app: &ScaleApp, id: &str) -> bool {
     app.session.read_with(&app.vcx, |s, _| s.is_answering(id))
 }
 
@@ -90,7 +90,7 @@ fn reveal(app: &ScaleApp) -> Option<String> {
 }
 
 /// The request that the answer keys act on.
-fn chosen(app: &mut ScaleApp) -> Option<String> {
+pub(super) fn chosen(app: &mut ScaleApp) -> Option<String> {
     app.vcx.update(|window, cx| focused_request_id(window, cx))
 }
 

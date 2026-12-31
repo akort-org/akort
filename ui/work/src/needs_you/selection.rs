@@ -2,10 +2,12 @@
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, px,
+    MouseButton, ParentElement, Pixels, Point, ScrollHandle, Styled, Window, canvas, div, point,
+    px,
 };
 
 use super::{InboxFilter, NeedsYouUiState, is_covered};
+use crate::v1;
 use akort_ui_session::session::DesktopSession;
 
 const REVEAL_MARGIN: f32 = 20.0;
@@ -35,14 +37,30 @@ pub(super) enum CardMark {
     Chosen,
 }
 
+/// What a key on a card would answer.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum CardContent {
+    Request(Box<v1::OwnerRequest>),
+    Route { pin_generation: u64, name: String },
+}
+
+/// Where the list stood when the chosen card was measured on screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sighting {
+    offset: Point<Pixels>,
+    view: Bounds<Pixels>,
+}
+
 #[derive(Default)]
 pub(super) struct InboxSelection {
     current: Option<InboxCard>,
     /// Where `current` was last listed; the highlight stays there when that card goes away.
     index: usize,
     chosen: bool,
-    /// Set by layout once the chosen card has been on screen.
-    revealed: bool,
+    /// Set by the latest layout if the chosen card was on screen and nothing lay over it.
+    seen: Option<Sighting>,
+    /// What the chosen card said when it was first seen; another content must be chosen again.
+    content: Option<CardContent>,
     pending_reveal: bool,
     pending_focus: bool,
     /// Number of the inbox that opened last.
@@ -72,15 +90,30 @@ impl InboxSelection {
         }
     }
 
-    /// True when the user chose `card` and has it on screen; nothing else may be confirmed.
-    pub(super) fn is_actionable(&self, card: &InboxCard) -> bool {
-        self.mark(card) == CardMark::Chosen && self.revealed
+    /// True when the user chose `card`, sees it, and it still says `now`; nothing else may be confirmed.
+    pub(super) fn is_actionable(&self, card: &InboxCard, now: Option<&CardContent>) -> bool {
+        self.is_in_sight(card) && now.is_some() && self.content.as_ref() == now
+    }
+
+    /// False also after a scroll or a resize that no layout has followed yet.
+    fn is_in_sight(&self, card: &InboxCard) -> bool {
+        let stands = Sighting {
+            offset: self.scroll.offset(),
+            view: self.scroll.bounds(),
+        };
+        self.mark(card) == CardMark::Chosen && self.seen == Some(stands)
+    }
+
+    /// Also true for a card that was not seen before.
+    fn still_says(&self, drawn: &Option<CardContent>) -> bool {
+        self.content.is_none() || self.content == *drawn
     }
 
     fn choose(&mut self, card: InboxCard) {
         self.current = Some(card);
         self.chosen = true;
-        self.revealed = false;
+        self.seen = None;
+        self.content = None;
     }
 
     pub(super) fn choose_and_reveal(&mut self, card: InboxCard) {
@@ -96,7 +129,8 @@ impl InboxSelection {
     /// Back to highlight-only: the card stays the start of navigation and nothing more.
     fn release(&mut self) {
         self.chosen = false;
-        self.revealed = false;
+        self.seen = None;
+        self.content = None;
         self.pending_reveal = false;
         self.pending_focus = false;
     }
@@ -116,7 +150,7 @@ impl InboxSelection {
 
     /// Whether a layer over the inbox keeps back its focus or the first look at the chosen card.
     pub(super) fn waits_for_view(&self) -> bool {
-        self.pending_focus || self.chosen && !self.revealed
+        self.pending_focus || self.chosen && self.seen.is_none()
     }
 
     pub(super) fn open_visit(&mut self) -> u64 {
@@ -155,12 +189,12 @@ pub fn reveal_request(req_id: &str, cx: &mut Context<DesktopSession>) {
     cx.notify();
 }
 
-/// The request the inbox shortcuts act on, while the inbox has keyboard focus.
+/// The chosen request as last drawn on screen, while the inbox has keyboard focus.
 pub fn focused_request_id(window: &Window, cx: &App) -> Option<String> {
     let ui = cx.try_global::<NeedsYouUiState>()?;
     ui.focus_handle.as_ref().filter(|f| f.is_focused(window))?;
     match ui.selection.current.as_ref()? {
-        card @ InboxCard::Request(id) => ui.selection.is_actionable(card).then(|| id.clone()),
+        card @ InboxCard::Request(id) => ui.selection.is_in_sight(card).then(|| id.clone()),
         InboxCard::Failback(_) => None,
     }
 }
@@ -169,6 +203,7 @@ pub fn focused_request_id(window: &Window, cx: &App) -> Option<String> {
 pub(super) fn selectable(
     card: InboxCard,
     mark: CardMark,
+    drawn: Option<CardContent>,
     content: AnyElement,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -192,7 +227,7 @@ pub(super) fn selectable(
         let session = cx.entity();
         frame = frame.child(
             canvas(
-                move |card, window, cx| track_chosen_card(&session, card, window, cx),
+                move |card, window, cx| track_chosen_card(&session, drawn, card, window, cx),
                 |_, _, _, _| {},
             )
             .absolute()
@@ -202,15 +237,17 @@ pub(super) fn selectable(
     frame.into_any_element()
 }
 
-/// Scrolls to a newly chosen card, then releases the choice if that card leaves the screen.
+/// Scrolls to a newly chosen card, then releases the choice if that card leaves the screen or says something else.
 fn track_chosen_card(
     session: &Entity<DesktopSession>,
+    drawn: Option<CardContent>,
     card: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let covered = is_covered(session.read(cx), cx);
     let selection = &mut cx.default_global::<NeedsYouUiState>().selection;
+    selection.seen = None;
     if !selection.chosen {
         return;
     }
@@ -225,8 +262,12 @@ fn track_chosen_card(
     } else if covered {
         // Nobody sees the card yet; the shell repaints the inbox once the layer is gone.
         return;
-    } else if mostly_visible(view, card) {
-        selection.revealed = true;
+    } else if mostly_visible(view, card) && selection.still_says(&drawn) {
+        selection.content = drawn;
+        selection.seen = Some(Sighting {
+            offset: selection.scroll.offset(),
+            view,
+        });
         return;
     } else {
         selection.release();
