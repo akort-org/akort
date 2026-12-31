@@ -21,6 +21,7 @@ mod doc_library;
 mod docs;
 mod drafts;
 mod events;
+mod exposure;
 mod failures;
 mod grants;
 mod history_import;
@@ -37,6 +38,7 @@ mod layers;
 mod lifecycle;
 mod named_sign_in;
 mod navigation;
+mod notice_log;
 #[doc(hidden)]
 pub mod older_pages;
 mod palette;
@@ -96,6 +98,7 @@ pub use command_center::{
 };
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
+pub use exposure::ExposureState;
 pub use failures::{Failure, FailureToast};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,

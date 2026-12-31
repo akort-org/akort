@@ -1,5 +1,11 @@
 //! Pure Command Center projection types shared by trigger, drawer, page, and session.
 
+mod needs;
+mod ongoing;
+mod pulse;
+mod recent;
+mod scope;
+
 pub const SECTION_ORDER: [Section; 3] = [Section::NeedsYou, Section::Ongoing, Section::Recent];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

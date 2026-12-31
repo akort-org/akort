@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use super::exposure::ExposureState;
 use crate::command_center::{Action, EventKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -49,4 +50,5 @@ pub struct CommandCenter {
     pub marks: ActivityMarks,
     pub seen_recoveries: BTreeSet<String>,
     pub exposed: ExposedRows,
+    pub exposure: ExposureState,
 }
