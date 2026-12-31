@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Finds the sessions of a Claude Code folder and the subagent files that belong to them.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 
@@ -77,7 +78,20 @@ impl Agent {
 /// A kept session, named by its path without the ending, which is also the folder of its agents.
 pub(super) struct Session {
     pub base: String,
+    /// The session id its file names.
+    id: Option<String>,
     pub agents: Vec<Agent>,
+}
+
+impl Session {
+    /// True for an agent that names this session, by its file or its id, or names none.
+    fn owns(&self, agent: &Agent) -> bool {
+        let Some(claim) = agent.head.identity.claim.as_deref() else {
+            return true;
+        };
+        let name = self.base.rsplit('/').next();
+        name == Some(claim) || self.id.as_deref() == Some(claim)
+    }
 }
 
 pub(super) fn root_key(base: &str) -> NodeKey {
@@ -111,6 +125,7 @@ pub(super) struct Skipped {
     sidecars_unread: usize,
     folders_unread: usize,
     folders_too_deep: usize,
+    sessions_differ: usize,
     listing_ended: bool,
     pub transcripts_cut: usize,
     pub parents_unknown: usize,
@@ -123,6 +138,7 @@ impl Skipped {
             ("claude_subagent_sidecar_unread", self.sidecars_unread),
             ("claude_subagent_folder_unread", self.folders_unread),
             ("claude_subagent_folder_too_deep", self.folders_too_deep),
+            ("claude_subagent_session_differs", self.sessions_differ),
             ("claude_subagent_evidence_cut", self.transcripts_cut),
             ("claude_subagent_parent_unknown", self.parents_unknown),
             ("session_listing_budget", usize::from(self.listing_ended)),
@@ -247,7 +263,7 @@ fn list_sessions(
         }
     }
     listing.files.sort_by_cached_key(|file| {
-        let newest = std::cmp::Reverse(file.mtime_ns);
+        let newest = Reverse(file.mtime_ns);
         (newest, file.rel_path())
     });
     Ok(listing)
@@ -379,6 +395,10 @@ impl FolderScan<'_> {
             .into_iter()
             .map(|root| Session {
                 base: base_of(&root.rel_path).to_owned(),
+                id: match &root.kind {
+                    NodeKind::Root { thread, .. } => thread.native_session_id.clone(),
+                    NodeKind::Managed | NodeKind::Child(_) => None,
+                },
                 agents: Vec::new(),
             })
             .collect();
@@ -399,9 +419,15 @@ impl FolderScan<'_> {
                 continue;
             }
             for listed in self.agent_files(&session.base, budget) {
-                let agent = self.read_agent(&listed, reads);
-                session.agents.extend(agent);
+                match self.read_agent(&listed, reads) {
+                    Some(agent) if session.owns(&agent) => session.agents.push(agent),
+                    Some(_) => self.skipped.sessions_differ += 1,
+                    None => {}
+                }
             }
+        }
+        for session in &mut sessions {
+            self.keep_newest(session);
         }
         // After every header, since transcripts may use up the budget.
         for session in &mut sessions {
@@ -410,6 +436,25 @@ impl FolderScan<'_> {
         for session in sessions {
             for agent in session.agents {
                 self.nest.add(agent.into_node(&session.base));
+            }
+        }
+    }
+
+    /// Keeps the file of each agent that the nest would keep, before any of them counts as evidence.
+    fn keep_newest(&mut self, session: &mut Session) {
+        let mut agents = std::mem::take(&mut session.agents);
+        agents.sort_by(|a, b| {
+            let rank = |agent: &Agent| Reverse((agent.mtime_ns, agent.rel_path.clone()));
+            let by_id = a.head.identity.source_id.cmp(&b.head.identity.source_id);
+            by_id.then_with(|| rank(a).cmp(&rank(b)))
+        });
+        for agent in agents {
+            let id = &agent.head.identity.source_id;
+            let kept = session.agents.last();
+            if kept.is_some_and(|kept| kept.head.identity.source_id == *id) {
+                self.nest.add(agent.into_node(&session.base));
+            } else {
+                session.agents.push(agent);
             }
         }
     }
@@ -503,7 +548,9 @@ fn read_sidecar(dir: &Dir, rel_path: &str, reads: &ReadBudget) -> Option<Value> 
         return None;
     }
     let file = dir.open_relative_file(&sidecar_of(rel_path)).ok()?;
-    let Loaded::Bytes(bytes) = load_bounded(file, MAX_SIDECAR_BYTES).ok()? else {
+    let loaded = load_bounded(file, MAX_SIDECAR_BYTES).ok();
+    let Some(Loaded::Bytes(bytes)) = loaded else {
+        reads.charge(MAX_SIDECAR_BYTES as u64);
         return None;
     };
     reads.charge(bytes.len() as u64);

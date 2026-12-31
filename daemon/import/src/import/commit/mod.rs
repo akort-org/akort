@@ -176,7 +176,11 @@ pub(super) fn commit_snapshot(
         let selected = |index: usize, _: &v1::ImportItem| eligible_flags[index];
         check_preview(&row.record.items, selected, plan, admitted_turns)?;
     }
-    let selected = || row.record.items.iter().filter(|item| !is_left_out(item));
+    // What T3 Code owns is not written, so a change in it stops nothing.
+    let is_written = |item: &&v1::ImportItem| {
+        !is_left_out(item) && !committed_threads.matches_t3_agent(plan, &item.source_path)
+    };
+    let selected = || row.record.items.iter().filter(is_written);
     let paths = selected().map(|item| item.source_path.as_str()).collect();
     if has_drifted(selected(), plan)
         || is_reloaded_otherwise(&paths, plan, admitted_turns)

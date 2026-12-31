@@ -112,9 +112,9 @@ fn title_text_handles_chains_unwrap_attributes_nesting_unclosed_and_prose() {
             None,
         ),
         (
-            "a mention of its own tag does not hide the close",
-            "<system-reminder>a <system-reminder> b</system-reminder> user text",
-            Some("user text"),
+            "unclosed nested same-name tag yields none",
+            "<system-reminder>a <system-reminder>b</system-reminder> still open",
+            None,
         ),
         (
             "unclosed unwrap tag yields none",
@@ -331,6 +331,25 @@ fn a_block_that_mentions_its_own_tag_still_ends_at_its_close() {
     let managed = "<system-reminder>in `<system-reminder>` blocks</system-reminder>\n\
                    <external_umcode_orchestration>note</external_umcode_orchestration>\nGo";
     assert_eq!(managed_signal(managed, false), Signal::Strong);
+    let trailing = "Fix it <system-reminder>in `<system-reminder>` blocks</system-reminder>";
+    assert_eq!(title_text(trailing), Some("Fix it"));
+    let quote_last = "<system-reminder>it said \"hi\"</system-reminder>Go";
+    assert_eq!(title_text(quote_last), Some("Go"));
+    let bare = "<external_umcode_orchestration>in <external_umcode_orchestration> notes\
+                </external_umcode_orchestration>Go";
+    assert_eq!(managed_signal(bare, false), Signal::Strong);
+}
+
+#[test]
+fn an_empty_example_of_an_injected_tag_proves_nothing() {
+    for example in [
+        "<t3_context version=\"1\" /> Explain this syntax",
+        "<t3_context version=\"1\"></t3_context> Explain this syntax",
+        "<external_umcode_orchestration/> Explain this syntax",
+        "<t3_code_instructions/><user_request>Explain</user_request>",
+    ] {
+        assert_eq!(managed_signal(example, false), Signal::None, "{example}");
+    }
 }
 
 #[test]

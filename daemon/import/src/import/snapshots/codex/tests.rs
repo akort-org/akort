@@ -372,7 +372,8 @@ fn a_chosen_file_must_be_a_session_of_its_own() {
     home.write("r", 1, &rollout("r", json!("cli"), "Hello"));
     home.write("a", 2, &rollout("a", spawned("r"), "Hello"));
     home.write("m", 3, &rollout("m", json!("exec"), MANAGED));
-    for (name, is_accepted) in [("r", true), ("a", false), ("m", false)] {
+    home.write("p", 4, &named_parent("p", "r"));
+    for (name, is_accepted) in [("r", true), ("a", false), ("m", false), ("p", false)] {
         let path = home.path(name);
         let raw = path.to_str().unwrap();
         let read = scan_and_load_snapshot(SourceKind::Codex, raw, &home.state.0, &[], 0);
@@ -401,5 +402,56 @@ fn a_subagent_file_may_grow_but_not_change_its_parent_before_the_load() {
         let tree = turns.tree.as_deref().expect("a tree");
         assert_eq!(tree.agents.len(), agents, "{now}");
         assert_eq!(turns.session.is_some(), is_same, "{now}");
+    }
+}
+
+/// A rollout that names its parent beside its source, without a subagent marker.
+fn named_parent(id: &str, parent: &str) -> String {
+    let mut own = meta(id, json!("cli"));
+    own["payload"]["parent_thread_id"] = json!(parent);
+    lines(&[own, message("user", "Help"), message("assistant", "Done")])
+}
+
+#[test]
+fn a_parent_named_beside_the_source_makes_a_subagent() {
+    let home = Home::new("codex-named-parent");
+    home.write("r", 1, &rollout("r", json!("cli"), "Hello"));
+    home.write("p", 2, &named_parent("p", "r"));
+    let loaded = home.load();
+    assert_eq!(loaded.ids(), ["r"]);
+    assert_eq!(loaded.places("r"), [("p", AgentSlot::Root)]);
+}
+
+#[test]
+fn metadata_without_an_id_is_a_session_only_when_it_is_no_subagent() {
+    let home = Home::new("codex-no-id");
+    let bare = json!({"type": "session_meta", "payload": {"status": "completed"}});
+    home.write("bare", 1, &lines(&[bare, message("user", "Hello")]));
+    let mut child = meta("x", spawned("r"));
+    child["payload"].as_object_mut().unwrap().remove("id");
+    home.write("child", 2, &lines(&[child, message("user", "Help")]));
+    let loaded = home.load();
+    assert_eq!(loaded.ids(), ["bare"]);
+    loaded.assert_logged("session_unread", 1);
+}
+
+#[test]
+fn a_long_metadata_record_is_loaded_however_many_agents_are_selected() {
+    let home = Home::new("codex-long-meta");
+    for root in 0..4 {
+        let id = format!("r{root}");
+        home.write(&id, 1, &rollout(&id, json!("cli"), "Hello"));
+        for at in 0..200 {
+            let child = format!("{id}-a{at}");
+            let mut own = meta(&child, spawned(&id));
+            if root == 0 && at == 0 {
+                own["payload"]["base_instructions"] = json!("x".repeat(400 * 1024));
+            }
+            home.write(&child, 2, &lines(&[own, message("user", "Help")]));
+        }
+    }
+    let loaded = home.load();
+    for root in 0..4 {
+        assert_eq!(loaded.agents(&format!("r{root}")).len(), 200, "r{root}");
     }
 }

@@ -47,8 +47,8 @@ impl Rollout {
         let meta = head.meta.as_ref();
         let has_history_base = meta.is_some_and(|meta| meta.has_history_base);
         // Files without metadata share stems such as `a`, so only the path tells them apart.
-        let id = meta.map_or(found.rel_path.as_str(), |meta| meta.id.as_str());
-        let key = node_key(id);
+        let id = meta.and_then(|meta| meta.id.as_deref());
+        let key = node_key(id.unwrap_or(&found.rel_path));
         match head.into_kind(file, found, index) {
             Some(kind) => Self::Node {
                 key,
@@ -65,7 +65,8 @@ fn node_key(id: &str) -> NodeKey {
 }
 
 struct Meta {
-    id: String,
+    /// Missing only in files that are no subagent.
+    id: Option<String>,
     subagent: Option<Subagent>,
     has_history_base: bool,
 }
@@ -77,7 +78,7 @@ struct Subagent {
 }
 
 impl Meta {
-    /// `None` when the metadata names no session.
+    /// `None` for a subagent without an id, which nothing could tell apart or link.
     fn parse(payload: &Value) -> Option<Self> {
         let source = payload.get("source");
         let marker = source.and_then(|source| {
@@ -86,8 +87,10 @@ impl Meta {
                 .filter_map(|name| source.get(name))
                 .find(|marker| !marker.is_null())
         });
-        let subagent = marker.map(|marker| {
-            let spawn = marker.get("thread_spawn").unwrap_or(&Value::Null);
+        let names_parent = non_empty_str(payload.get("parent_thread_id")).is_some();
+        let subagent = (marker.is_some() || names_parent).then(|| {
+            let spawn = marker.and_then(|marker| marker.get("thread_spawn"));
+            let spawn = spawn.unwrap_or(&Value::Null);
             let text = |name: &str| {
                 let own = non_empty_str(spawn.get(name));
                 own.or_else(|| non_empty_str(payload.get(name)))
@@ -99,8 +102,12 @@ impl Meta {
                 role: text("agent_role"),
             }
         });
+        let id = non_empty_str(payload.get("id")).map(str::to_owned);
+        if id.is_none() && subagent.is_some() {
+            return None;
+        }
         Some(Self {
-            id: non_empty_str(payload.get("id"))?.to_owned(),
+            id,
             subagent,
             has_history_base: payload
                 .get("history_base")
@@ -298,9 +305,9 @@ impl Head {
             return Some(NodeKind::Managed);
         }
         let subagent = self.meta.as_mut().and_then(|meta| meta.subagent.take());
-        if let (Some(meta), Some(subagent)) = (&self.meta, subagent) {
-            let identity = subagent.identity(&meta.id);
-            let id = meta.id.clone();
+        let id = self.meta.as_ref().and_then(|meta| meta.id.clone());
+        if let (Some(id), Some(subagent)) = (id, subagent) {
+            let identity = subagent.identity(&id);
             let named = index.get(&id).and_then(|entry| entry.title.clone());
             let prompt = self.opening.into_title();
             let nickname = subagent.nickname.as_deref().and_then(thread_title);
@@ -338,7 +345,7 @@ impl Head {
         index: &Index,
     ) -> Option<MigrationThread> {
         let message_count = self.message_count(file.len())?;
-        let id = self.meta.map(|meta| meta.id);
+        let id = self.meta.and_then(|meta| meta.id);
         let stem = file_stem_of(&found.rel_path);
         let indexed = id.as_deref().and_then(|id| index.get(id));
         let indexed = indexed.or_else(|| index.get(&stem));
@@ -397,7 +404,7 @@ impl ChildFormat for RolloutFormat {
                 HeadLine::Record { value, .. } if is_meta(&value) => {
                     return match Meta::parse(payload_of(&value)) {
                         Some(Meta {
-                            id,
+                            id: Some(id),
                             subagent: Some(subagent),
                             ..
                         }) => Recheck::Child(subagent.identity(&id)),

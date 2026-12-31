@@ -18,7 +18,7 @@ use crate::import::t3::{
 use crate::import::umcode::{AgentSlot, LoadedAgent, LoadedTree, SYSTEM_ROLE, Tally, TreeOutline};
 
 const MAX_CHILD_TAIL_BYTES: u64 = 1024 * 1024;
-const MAX_LOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TAIL_BYTES: u64 = 256 * 1024 * 1024;
 const UNTITLED: &str = "Subagent";
 
 /// What the start of a child file says when it is opened again.
@@ -60,7 +60,8 @@ pub(in crate::import::snapshots) fn load_trees(
         source,
         dir,
         format,
-        budget: ReadBudget::new(MAX_LOAD_BYTES),
+        heads: ReadBudget::for_scan(),
+        tails: ReadBudget::new(MAX_TAIL_BYTES),
         files_left: files,
         max_turns: share.turns,
         max_bytes: share.bytes,
@@ -84,7 +85,10 @@ struct Loader<'a, F> {
     source: SourceKind,
     dir: &'a Dir,
     format: &'a F,
-    budget: ReadBudget,
+    /// As large as that of the scan, which read at least as much of each file, so no file that it
+    /// counted runs out here, whatever is selected.
+    heads: ReadBudget,
+    tails: ReadBudget,
     files_left: usize,
     max_turns: usize,
     max_bytes: usize,
@@ -136,15 +140,14 @@ impl<F: ChildFormat> Loader<'_, F> {
         }
     }
 
-    /// Every file may read an equal part of what is left, so no file starves a later one.
+    /// Every file may read an equal part of the tail bytes that are left, so no file starves a later one.
     fn read(&mut self, child: &Child) -> Read {
-        let before = self.budget.left();
-        let allowance = before / self.files_left.max(1) as u64;
+        let allowance = self.tails.left() / self.files_left.max(1) as u64;
         self.files_left = self.files_left.saturating_sub(1);
         let Ok(file) = SessionFile::open(self.dir, &child.rel_path) else {
             return Read::Missing;
         };
-        let Ok(mut records) = self.budget.open(&file, allowance.min(MAX_HEAD_BYTES)) else {
+        let Ok(mut records) = self.heads.open(&file, MAX_HEAD_BYTES) else {
             return Read::Missing;
         };
         match self.format.recheck(&mut records, child) {
@@ -153,11 +156,8 @@ impl<F: ChildFormat> Loader<'_, F> {
             Recheck::Unread => return Read::Missing,
         }
         drop(records);
-        let used = before - self.budget.left();
-        let tail_bytes = MAX_CHILD_TAIL_BYTES
-            .min(allowance.saturating_sub(used))
-            .min(file.len());
-        self.budget.charge(tail_bytes);
+        let tail_bytes = MAX_CHILD_TAIL_BYTES.min(allowance).min(file.len());
+        self.tails.charge(tail_bytes);
         let turns = self.format.turns(&file, tail_bytes, self.max_turns);
         turns.map_or(Read::Missing, Read::Turns)
     }

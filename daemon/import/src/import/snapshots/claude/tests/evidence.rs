@@ -115,6 +115,11 @@ fn text_that_only_mentions_an_agent_is_no_evidence() {
             tool_use("s", "t2", "Agent"),
             tool_result("s", "t2", "It said agentId: b"),
         ),
+        (
+            "claude-quoted-trailer",
+            tool_use("s", "t2", "Agent"),
+            tool_result("s", "t2", "agentId: b (quoted)\nand then it went on"),
+        ),
     ] {
         let source = two_agents(label, &launch_of_a(), &[launch, result]);
         let found = source.load(&[S]);
@@ -220,4 +225,42 @@ fn a_child_file_that_changed_after_the_scan_is_not_loaded() {
     assert_eq!(found.parents(S), [("a", None)].into());
     assert!(found.counted("subagent_file_missing", 1), "{}", found.log);
     assert!(found.loaded[&format!("thread:{S}")].session.is_some());
+}
+
+#[test]
+fn only_the_newest_file_of_an_agent_is_evidence() {
+    let source = two_agents(
+        "claude-old-copy",
+        &launch_of_a(),
+        &[tool_use("s", "t2", "Agent")],
+    );
+    let old = format!("{FOLDER}/old/agent-b.jsonl");
+    source.write(&old, &agent("s", "b", &[]));
+    source.write(&format!("{FOLDER}/old/agent-b.meta.json"), &[sidecar("t2")]);
+    source.touch(&old, 1);
+    source.touch(&format!("{FOLDER}/agent-b.jsonl"), 2);
+    let found = source.load(&[S]);
+    assert_eq!(found.parents(S), [("a", None), ("b", None)].into());
+    assert!(
+        found.counted("claude_session_superseded", 1),
+        "{}",
+        found.log
+    );
+}
+
+#[test]
+fn an_agent_file_of_another_session_is_left_out() {
+    let source = two_agents("claude-foreign", &launch_of_a(), &[]);
+    source.write(
+        &format!("{FOLDER}/agent-c.jsonl"),
+        &agent("other", "c", &[]),
+    );
+    let found = source.load(&[S]);
+    assert_eq!(found.parents(S), [("a", None), ("b", None)].into());
+    assert!(
+        found.counted("claude_subagent_session_differs", 1),
+        "{}",
+        found.log
+    );
+    assert_eq!(found.sessions(), ["projects/p/s.jsonl"]);
 }

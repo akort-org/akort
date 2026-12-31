@@ -199,14 +199,20 @@ fn add_launches(
     }
 }
 
-/// The id in the last `agentId: <id>` line; an earlier one may be quoted by the agent itself.
+/// The id in the closing `agentId: <id> (..)` line, which only usage notes may follow; the agent itself
+/// may quote such a line anywhere else.
 fn trailer_agent(text: &str) -> Option<&str> {
-    text.lines().rev().find_map(|line| {
-        let rest = line.trim().strip_prefix("agentId:")?.trim_start();
-        let is_id = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-        let end = rest.find(|c: char| !is_id(c)).unwrap_or(rest.len());
-        (end > 0).then(|| &rest[..end])
-    })
+    let mut text = text.trim_end();
+    if let Some(usage) = text.strip_suffix("</usage>") {
+        text = usage[..usage.rfind("<usage>")?].trim_end();
+    }
+    let line = text.lines().next_back()?.trim();
+    let rest = line.strip_prefix("agentId:")?.trim_start();
+    let is_id = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let end = rest.find(|c: char| !is_id(c)).unwrap_or(rest.len());
+    let after = rest[end..].trim_start();
+    let is_trailer = end > 0 && (after.is_empty() || after.starts_with('('));
+    is_trailer.then(|| &rest[..end])
 }
 
 /// The agents that are their own ancestors, which no session would reach.
