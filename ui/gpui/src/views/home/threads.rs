@@ -100,23 +100,19 @@ pub fn thread_summary(counts: Option<&v1::AgentCounts>, needs_you: bool) -> Opti
         (c.queued, "queued"),
         (c.failed, "failed"),
         (asking, "waiting for you"),
+        (c.done, "finished"),
+        (c.stopped, "stopped"),
     ]
     .into_iter()
     .filter(|(n, _)| *n > 0)
     .collect();
-    let noun = |n: u64| if n == 1 { "agent" } else { "agents" };
-    if let Some(((first, verb), rest)) = parts.split_first() {
-        let mut out = format!("{first} {} {verb}", noun(*first));
-        for (n, verb) in rest {
-            out.push_str(&format!(", {n} {verb}"));
-        }
-        return Some(out);
+    let ((first, verb), rest) = parts.split_first()?;
+    let noun = if *first == 1 { "agent" } else { "agents" };
+    let mut out = format!("{first} {noun} {verb}");
+    for (n, verb) in rest {
+        out.push_str(&format!(", {n} {verb}"));
     }
-    match (c.done, c.stopped) {
-        (0, 0) => None,
-        (0, stopped) => Some(format!("{stopped} {} stopped", noun(stopped))),
-        (done, _) => Some(format!("{done} {} finished", noun(done))),
-    }
+    Some(out)
 }
 
 pub(super) fn render_threads_header(count: usize) -> AnyElement {

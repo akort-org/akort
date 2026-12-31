@@ -30,11 +30,25 @@ fn thread_rows_read_like_sentences_and_agree_with_triage() {
     let busy = counts(3, 1, 1, 4);
     assert_eq!(
         thread_summary(Some(&busy), false).as_deref(),
-        Some("3 agents working, 2 waiting")
+        Some("3 agents working, 2 waiting, 4 finished")
     );
     assert_eq!(
         thread_summary(Some(&busy), true).as_deref(),
-        Some("3 agents working, 1 waiting, 1 waiting for you")
+        Some("3 agents working, 1 waiting, 1 waiting for you, 4 finished")
+    );
+    assert_eq!(
+        thread_summary(Some(&counts(0, 1, 0, 12)), false).as_deref(),
+        Some("1 agent waiting, 12 finished")
+    );
+    let failed_children = v1::AgentCounts {
+        waiting: 1,
+        failed: 1,
+        done: 11,
+        ..Default::default()
+    };
+    assert_eq!(
+        thread_summary(Some(&failed_children), false).as_deref(),
+        Some("1 agent waiting, 1 failed, 11 finished")
     );
     assert_eq!(
         thread_summary(Some(&counts(0, 1, 0, 0)), false).as_deref(),
@@ -43,6 +57,14 @@ fn thread_rows_read_like_sentences_and_agree_with_triage() {
     assert_eq!(
         thread_summary(Some(&counts(0, 0, 0, 2)), false).as_deref(),
         Some("2 agents finished")
+    );
+    let stopped = v1::AgentCounts {
+        stopped: 3,
+        ..Default::default()
+    };
+    assert_eq!(
+        thread_summary(Some(&stopped), false).as_deref(),
+        Some("3 agents stopped")
     );
     assert_eq!(thread_summary(Some(&counts(0, 0, 0, 0)), false), None);
     assert_eq!(thread_summary(None, false), None);

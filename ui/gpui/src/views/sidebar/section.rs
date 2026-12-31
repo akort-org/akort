@@ -136,7 +136,7 @@ fn render_mission_row(
         route,
     } = row.clone();
     let summary = status.summary(route);
-    let count = status.open_agents();
+    let count = status.agent_count();
     let row = hrow()
         .id(SharedString::from(format!("rail-mission-{id}")))
         .debug_selector({
