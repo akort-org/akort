@@ -101,6 +101,8 @@ struct Published {
     manifests: HashMap<String, Vec<u8>>,
     artifacts: HashMap<String, (Vec<u8>, Serve)>,
     downloads: HashMap<String, watch::Sender<usize>>,
+    /// Where the last download of each path began.
+    offsets: HashMap<String, usize>,
 }
 
 pub struct ReleaseServer {
@@ -184,6 +186,11 @@ impl ReleaseServer {
         *self.hits(name).borrow()
     }
 
+    /// The first byte the last download of `name` asked for; more than 0 when it resumed a half.
+    pub fn last_offset(&self, name: &str) -> usize {
+        self.published.lock().offsets[&format!("/{name}/artifact")]
+    }
+
     pub async fn downloads_reach(&self, name: &str, count: usize) {
         let mut hits = self.hits(name);
         within("a download request", hits.wait_for(|hits| *hits >= count))
@@ -204,24 +211,41 @@ async fn answer(mut stream: TcpStream, published: Arc<Mutex<Published>>) -> std:
     }
     let head = String::from_utf8_lossy(&head).into_owned();
     let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    let range = head
+        .lines()
+        .find_map(|line| line.strip_prefix("range: bytes="));
+    let offset: usize = range.map_or(0, |range| {
+        range.trim_end_matches('-').parse().expect("an open range")
+    });
     let (status, bytes, serve) = {
         let mut published = published.lock();
         let manifest = published.manifests.get(&path).cloned();
         match (manifest, published.artifacts.get(&path).cloned()) {
             (Some(manifest), _) => ("200 OK", manifest, Serve::Full),
             (None, Some((bytes, serve))) => {
+                published.offsets.insert(path.clone(), offset);
                 let hits = published.downloads.entry(path).or_default();
                 hits.send_modify(|hits| *hits += 1);
                 match serve {
                     Serve::Refuse => ("500 Internal Server Error", Vec::new(), Serve::Full),
+                    serve if offset > 0 => ("206 Partial Content", bytes, serve),
                     serve => ("200 OK", bytes, serve),
                 }
             }
             (None, None) => ("404 Not Found", Vec::new(), Serve::Full),
         }
     };
+    let total = bytes.len();
+    let bytes = if status.starts_with("206") {
+        &bytes[offset..]
+    } else {
+        &bytes[..]
+    };
     let size = bytes.len();
-    let head = format!("HTTP/1.1 {status}\r\ncontent-length: {size}\r\nconnection: close\r\n\r\n");
+    let last = total.saturating_sub(1);
+    let head = format!(
+        "HTTP/1.1 {status}\r\ncontent-length: {size}\r\ncontent-range: bytes {offset}-{last}/{total}\r\nconnection: close\r\n\r\n"
+    );
     stream.write_all(head.as_bytes()).await?;
     let (first, second) = bytes.split_at(size / 2);
     stream.write_all(first).await?;

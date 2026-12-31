@@ -16,7 +16,8 @@ use crate::updater::manifest::validate_safe_version;
 use crate::updater::outcome::{refuse_unsaved, store_update_state};
 use crate::updater::stage::{
     ARTIFACT_FILE_NAME, MAX_METADATA_BYTES, METADATA_FILE_NAME, PARTIAL_FILE_NAME, StagedUpdate,
-    UPDATES_DIR_NAME, read_file_bounded_nofollow_sync, reject_if_symlink, remove_staged_version,
+    UPDATES_DIR_NAME, is_part_of, read_file_bounded_nofollow_sync, reject_if_symlink,
+    remove_staged_version,
 };
 
 /// Whether two versions share a folder: also when they differ only in case, which some file systems ignore.
@@ -130,6 +131,9 @@ pub(super) fn settle_interrupted_stage(state_dir: &Path, state: &mut PersistedUp
 /// How much of an interrupted download the next one can resume.
 fn resumable_bytes(state_dir: &Path, candidate: &PersistedCandidate) -> Option<u64> {
     let dir = version_dir(state_dir, &candidate.version).ok()?;
+    if !is_part_of(&dir, &candidate.sha256) {
+        return None;
+    }
     let part = std::fs::symlink_metadata(dir.join(PARTIAL_FILE_NAME)).ok()?;
     let len = part.len();
     (part.file_type().is_file() && len > 0 && len <= candidate.size_bytes).then_some(len)

@@ -252,3 +252,42 @@ async fn an_install_works_while_another_version_downloads() {
     host.assert_files_of(&old).await;
     assert_eq!(host.rows(), []);
 }
+
+#[tokio::test]
+async fn only_the_same_artifact_resumes_the_half_of_a_failed_download() {
+    let a = Release::new("a", VERSION);
+    let [b, _] = others(&a);
+    for next in [&a, &b] {
+        let mut host = Host::open("files-half").await;
+        let (hang_up, held) = watch::channel(false);
+        host.server.publish(&a, Serve::HalfThenHangUp(held));
+        host.check("a").await;
+        host.server.downloads_reach("a", 1).await;
+        hang_up.send_replace(true);
+        host.settled().await;
+        assert_eq!(host.rows(), [failed(VERSION)]);
+        let half = a.payload.len() / 2;
+        let part = std::fs::metadata(host.version_dir(VERSION).join("artifact.part"));
+        assert_eq!(part.expect("a half").len(), half as u64);
+
+        let is_same = next.name == a.name;
+        host.set_auto_stage(false).await;
+        host.server.publish(next, Serve::Full);
+        host.check(next.name).await;
+        let mut state = host.state().await;
+        state.phase = UpdatePhase::Staging as i32;
+        seed(&host.daemon, state).await;
+        host.restart();
+        let resumable = host.state().await.progress.map(|p| p.downloaded_bytes);
+        assert_eq!(resumable, is_same.then_some(half as u64));
+
+        host.set_auto_stage(true).await;
+        host.check(next.name).await;
+        host.settled().await;
+        assert_eq!(host.phase().await, UpdatePhase::Staged, "{}", next.name);
+        let offset = if is_same { half } else { 0 };
+        assert_eq!(host.server.last_offset(next.name), offset);
+        host.assert_files_of(next).await;
+        assert_eq!(host.rows(), [failed(VERSION)], "no second failure");
+    }
+}
