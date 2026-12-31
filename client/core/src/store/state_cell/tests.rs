@@ -9,9 +9,9 @@ use tokio::sync::mpsc;
 use crate::client::idle::IdleClient;
 use crate::outbox::DeviceScope;
 use crate::store::{AkortStore, Inner};
-use crate::sync::{Collection, InterestPhase, InterestSpec};
-use crate::v1;
+use crate::sync::{Collection, InterestPhase, InterestSpec, LoadFailure};
 use crate::v1::client_frame::Frame;
+use crate::{ClientError, v1};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -186,6 +186,67 @@ fn a_reopened_interest_reads_as_reopened_before_it_is_applied() {
     let seen = store.snapshot();
     drop(held);
     assert_eq!(store.snapshot().interests, seen.interests);
+}
+
+fn fail_for_good(store: &AkortStore, id: &str) {
+    let mut state = store.inner.state.lock();
+    let generation = state.table.generation(id).expect("open");
+    let error = ClientError::InvalidArgument("the answer names no cursor".into());
+    let failure = state.table.load_failed(id, generation, &error);
+    assert!(matches!(failure, Some(LoadFailure::Stop(_))));
+    state.publish();
+}
+
+#[test]
+fn a_failed_interest_is_reopened_once() {
+    let store = shadow_store();
+    store.open_interest(spec("a"));
+    fail_for_good(&store, "a");
+    let mut sent = connect(&store, 16);
+
+    store.reopen_failed_interest(spec("a"));
+    store.reopen_failed_interest(spec("a"));
+    assert_eq!(sent_frames(&mut sent), ["+a/2"]);
+
+    fail_for_good(&store, "a");
+    let held = store.inner.state.lock();
+    returns(&store, |store| {
+        store.reopen_failed_interest(spec("a"));
+        store.reopen_failed_interest(spec("a"));
+    });
+    let seen = store.snapshot();
+    let status = seen.interest("a").expect("open");
+    assert_eq!(
+        (status.generation, &status.phase),
+        (3, &InterestPhase::Subscribing)
+    );
+    drop(held);
+    assert_eq!(store.snapshot().interests, seen.interests);
+    assert_eq!(sent_frames(&mut sent), ["+a/3"]);
+
+    store.reopen_failed_interest(spec("missing"));
+    assert_eq!(sent_frames(&mut sent), ["+missing/1"]);
+}
+
+#[test]
+fn a_reconnect_before_the_reopening_is_applied_leaves_one_load() {
+    let store = shadow_store();
+    store.open_interest(spec("a"));
+    fail_for_good(&store, "a");
+    let mut sent = connect(&store, 16);
+
+    let mut held = store.inner.state.lock();
+    returns(&store, |store| store.reopen_failed_interest(spec("a")));
+    for frame in held.table.reconnect() {
+        held.send(frame);
+    }
+    held.publish();
+    drop(held);
+    assert_eq!(sent_frames(&mut sent), ["+a/2"]);
+    let snapshot = store.snapshot();
+    let status = snapshot.interest("a").expect("open");
+    assert_eq!(status.generation, 2);
+    assert_eq!(status.phase, InterestPhase::Subscribing);
 }
 
 /// Runs both sides once per round, together, and counts the rounds that left a call unpublished.

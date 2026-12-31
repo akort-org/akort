@@ -31,6 +31,8 @@ pub(super) mod tests;
 #[derive(Debug)]
 pub(super) enum Operation {
     OpenInterest(InterestSpec),
+    /// Opens the interest only if it is failed or missing when this is applied.
+    ReopenFailed(InterestSpec),
     CloseInterest(String),
     SetDraft {
         thread_id: String,
@@ -58,13 +60,10 @@ impl Operation {
         let mut frame = None;
         let mut is_visible = true;
         match self {
-            Self::OpenInterest(spec) => {
-                let left = shown_thread(state, &spec.interest_id);
-                state.cursors.forget(&spec.interest_id);
-                frame = Some(state.table.subscribe(spec.clone()));
-                left.into_iter().for_each(|id| state.leave_thread(&id));
-                state.enter_thread(spec);
-                state.follow_feeds();
+            Self::OpenInterest(spec) => frame = Some(open_interest(state, spec)),
+            Self::ReopenFailed(spec) => {
+                is_visible = has_stopped(&state.table.statuses(), &spec.interest_id);
+                frame = is_visible.then(|| open_interest(state, spec));
             }
             Self::CloseInterest(id) => {
                 let left = shown_thread(state, id);
@@ -91,31 +90,15 @@ impl Operation {
 
     /// Shows this operation in a copy of the published view, with the lowest generation it can get.
     fn preview(&self, view: &mut StoreSnapshot, closed_generation: &mut u64) {
-        let find = |view: &StoreSnapshot, id: &str| {
-            view.interests
-                .binary_search_by(|known| known.interest_id.as_str().cmp(id))
-        };
         match self {
-            Self::OpenInterest(spec) => {
-                let mut opened = InterestStatus {
-                    interest_id: spec.interest_id.clone(),
-                    generation: *closed_generation + 1,
-                    phase: InterestPhase::Subscribing,
-                    applied_cursor: None,
-                    caught_up: false,
-                };
-                let position = find(view, &spec.interest_id);
-                let interests = Arc::make_mut(&mut view.interests);
-                match position {
-                    Ok(at) => {
-                        opened.generation = interests[at].generation + 1;
-                        interests[at] = opened;
-                    }
-                    Err(at) => interests.insert(at, opened),
+            Self::OpenInterest(spec) => preview_open(view, spec, *closed_generation),
+            Self::ReopenFailed(spec) => {
+                if has_stopped(&view.interests, &spec.interest_id) {
+                    preview_open(view, spec, *closed_generation);
                 }
             }
             Self::CloseInterest(id) => {
-                if let Ok(at) = find(view, id) {
+                if let Ok(at) = find_interest(&view.interests, id) {
                     let closed = Arc::make_mut(&mut view.interests).remove(at);
                     *closed_generation = (*closed_generation).max(closed.generation);
                 }
@@ -130,6 +113,45 @@ impl Operation {
             }
             Self::Unpin(_) | Self::Prefetch(_) => {}
         }
+    }
+}
+
+fn find_interest(interests: &[InterestStatus], id: &str) -> Result<usize, usize> {
+    interests.binary_search_by(|known| known.interest_id.as_str().cmp(id))
+}
+
+/// Whether nothing loads this interest any more: it failed for good, or it is not open.
+fn has_stopped(interests: &[InterestStatus], id: &str) -> bool {
+    find_interest(interests, id).map_or(true, |at| {
+        matches!(interests[at].phase, InterestPhase::Failed(_))
+    })
+}
+
+fn open_interest(state: &mut State, spec: &InterestSpec) -> v1::ClientFrame {
+    let left = shown_thread(state, &spec.interest_id);
+    state.cursors.forget(&spec.interest_id);
+    let frame = state.table.subscribe(spec.clone());
+    left.into_iter().for_each(|id| state.leave_thread(&id));
+    state.enter_thread(spec);
+    state.follow_feeds();
+    frame
+}
+
+fn preview_open(view: &mut StoreSnapshot, spec: &InterestSpec, closed_generation: u64) {
+    let mut opened = InterestStatus {
+        interest_id: spec.interest_id.clone(),
+        generation: closed_generation + 1,
+        phase: InterestPhase::Subscribing,
+        applied_cursor: None,
+        caught_up: false,
+    };
+    let interests = Arc::make_mut(&mut view.interests);
+    match find_interest(interests, &spec.interest_id) {
+        Ok(at) => {
+            opened.generation = interests[at].generation + 1;
+            interests[at] = opened;
+        }
+        Err(at) => interests.insert(at, opened),
     }
 }
 

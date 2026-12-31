@@ -160,6 +160,11 @@ impl AkortStore {
         self.inner.state.submit(Operation::OpenInterest(spec));
     }
 
+    /// Opens `spec` again if its load failed for good; does nothing when a click or a reconnect has already started a load.
+    pub fn reopen_failed_interest(&self, spec: InterestSpec) {
+        self.inner.state.submit(Operation::ReopenFailed(spec));
+    }
+
     pub fn close_interest(&self, interest_id: &str) {
         let operation = Operation::CloseInterest(interest_id.to_owned());
         self.inner.state.submit(operation);
