@@ -265,3 +265,73 @@ fn open_request_navigates_clears_hiding_project_filter_and_reports_missing(
         assert_eq!(s.take_reveal_request(), None);
     });
 }
+
+#[gpui::test]
+fn open_request_reports_already_answered_request_and_opens_nothing(cx: &mut TestAppContext) {
+    let mut answered = make_request("r-answered", Some("m-live"), true, 1);
+    answered.resolution = Some(v1::RequestResolution {
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::OptionKey("ack".to_owned())),
+        }),
+        ..Default::default()
+    });
+    let session = session_with(
+        cx,
+        vec![
+            make_mission("m-live", "proj-a", false),
+            make_mission("m-other", "proj-b", false),
+        ],
+        vec![answered],
+        Vec::new(),
+    );
+
+    session.update(cx, |s, cx| {
+        s.select_mission("m-other".to_owned(), cx);
+        s.set_tab(PanelTab::Tree, cx);
+        s.center.project = Some("proj-b".to_owned());
+        s.center.drawer_open = true;
+
+        let toasts_before = s.toasts.len();
+        s.open_request("r-answered", cx);
+
+        assert_eq!(s.toasts.len(), toasts_before + 1);
+        assert_eq!(s.visible_management(), None);
+        assert_eq!(s.active_mission_id, "m-other");
+        assert_eq!(s.active_tab, PanelTab::Tree);
+        assert_eq!(s.center.project.as_deref(), Some("proj-b"));
+        assert!(s.center.drawer_open);
+        assert_eq!(s.take_reveal_request(), None);
+    });
+}
+
+#[gpui::test]
+fn seen_recovery_banners_still_count_until_dismissed(cx: &mut TestAppContext) {
+    let session = session_with(
+        cx,
+        vec![make_mission("m1", "proj-a", false)],
+        vec![make_request("r1", Some("m1"), true, 1)],
+        vec![make_recovery("rec-1", 2), make_recovery("rec-2", 1)],
+    );
+
+    session.update(cx, |s, cx| {
+        s.open_home(cx);
+        s.center.project = None;
+
+        s.center.seen_recoveries.insert("rec-1".to_owned());
+        s.center.seen_recoveries.insert("rec-2".to_owned());
+        assert_eq!(s.active_recovery_banner(), None);
+        assert_eq!(trigger_needs_count(s), 2);
+        assert_eq!(sidebar_needs_count(s), 2);
+        assert_eq!(page_needs_count(s), 2);
+
+        let mut snapshot = (*s.snapshot).clone();
+        let dismissed = Arc::make_mut(&mut snapshot.dismissed_recoveries);
+        dismissed.insert("rec-1".to_owned());
+        dismissed.insert("rec-2".to_owned());
+        s.snapshot = Arc::new(snapshot);
+
+        assert_eq!(trigger_needs_count(s), 1);
+        assert_eq!(sidebar_needs_count(s), 1);
+        assert_eq!(page_needs_count(s), 1);
+    });
+}

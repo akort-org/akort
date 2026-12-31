@@ -415,3 +415,30 @@ fn safe_primary_action_matches_decision_and_action_prompt_only() {
         None
     );
 }
+
+#[test]
+fn primary_resolve_action_returns_none_for_secondary_and_ghost_without_primary() {
+    let prompt = v1::ActionPromptBody {
+        title: "Choose a browser tab to attach".to_owned(),
+        surface: Some(v1::PromptSurface::NeedsYou as i32),
+        actions: vec![
+            prompt_action(
+                "tab-1",
+                "Attach tab",
+                Some(v1::PromptActionStyle::Secondary),
+                Some(Behavior::Resolve(true)),
+            ),
+            prompt_action(
+                "skip",
+                "Continue without browser",
+                Some(v1::PromptActionStyle::Ghost),
+                Some(Behavior::Resolve(true)),
+            ),
+        ],
+        ..Default::default()
+    };
+
+    assert_eq!(primary_resolve_action(&prompt), None);
+    let req = make_request("p-tabs", None, false, 1, Some(Body::ActionPrompt(prompt)));
+    assert_eq!(safe_primary_action(&req), None);
+}
