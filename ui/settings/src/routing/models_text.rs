@@ -240,13 +240,13 @@ mod tests {
             ROLES.iter().map(|(key, _)| (*key).to_owned()).collect();
         assert_eq!(listed.len(), ROLES.len());
 
-        let mut known = quoted("authz.rs", "pub fn parse(role_key: &str)", "_ => None");
+        let mut known = quoted("roles.rs", "pub fn parse(role_key: &str)", "_ => None");
         for alias in ["root", "worker"] {
             assert!(known.remove(alias), "{alias} is an alias of the host");
         }
         assert_eq!(known, listed);
 
-        let mut started = quoted("authz.rs", "pub const fn spawn_children(", "_ => &[]");
+        let mut started = quoted("scope.rs", "pub const fn spawn_children(", "_ => &[]");
         started.extend(quoted(
             "create.rs",
             "let root = v1::Agent {",
