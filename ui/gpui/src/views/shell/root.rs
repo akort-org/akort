@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::views::command_center::keys::{self as center_keys, CenterUi};
-use crate::views::popout;
+use crate::views::{overlays, popout};
 use akort_ui_chat::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use akort_ui_design::design_inspector::open;
 use akort_ui_kit::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
@@ -129,7 +129,9 @@ impl RootView {
             cx,
         );
         repaint::register(main_window_id, regions.surfaces(), cx);
+        overlays::own_lightbox_focus(main_window_id, cx);
         cx.on_release(move |this, cx| {
+            overlays::release_lightbox_focus(main_window_id, cx);
             repaint::unregister(main_window_id, this.regions.surfaces(), cx);
         })
         .detach();
@@ -175,19 +177,18 @@ impl RootView {
 
     /// What lets the drawer and the page report which rows are on screen, or that something covers them.
     fn reporters(&self, model: &RootModel, window: &Window, cx: &Context<Self>) -> Reporters {
-        let session = self.session.read(cx);
-        let covers_all = matches!(
-            self.layers.top(session, cx),
-            Some(TopLayer::Lightbox | TopLayer::Layer(DismissTarget::ShellDropdown))
-        );
-        let drawer_covered =
-            covers_all || model.top_overlay != Some(DismissTarget::CommandCenterDrawer);
+        const MENU: TopLayer = TopLayer::Layer(DismissTarget::ShellDropdown);
+        const DRAWER: TopLayer = TopLayer::Layer(DismissTarget::CommandCenterDrawer);
+        // The menu's backdrop fills the window, though it takes no focus.
+        let menu_open = self.layers.top(self.session.read(cx), cx) == Some(MENU);
+        let cover = self.page_overlay(window, cx);
+        let drawer_covered = menu_open || cover != Some(DRAWER);
         Reporters {
             covers: self.layers.covers.clone(),
             press_watch: model
                 .center_open
                 .then(|| center_keys::press_watch(&self.center_ui)),
-            page_covered: covers_all || self.page_overlay(window, cx).is_some(),
+            page_covered: menu_open || cover.is_some(),
             center: model
                 .center_open
                 .then(|| center_keys::reporter(&self.center_ui, drawer_covered, cx)),

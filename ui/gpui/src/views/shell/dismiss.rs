@@ -37,6 +37,14 @@ impl WindowLayers {
         session.top_dismiss_target(menu_open).map(TopLayer::Layer)
     }
 
+    /// The topmost layer that covers the page, by the order of `top`; a menu or banner above it takes no focus.
+    pub(crate) fn page_cover(&self, session: &DesktopSession, cx: &App) -> Option<TopLayer> {
+        if overlays::is_lightbox_open_for_window(self.window_id, true, cx) {
+            return Some(TopLayer::Lightbox);
+        }
+        session.top_overlay().map(TopLayer::Layer)
+    }
+
     /// Whether the Command Center drawer is open with nothing above it that takes keys.
     pub(crate) fn drawer_is_top(&self, session: &DesktopSession, cx: &App) -> bool {
         self.top(session, cx) == Some(TopLayer::Layer(DismissTarget::CommandCenterDrawer))

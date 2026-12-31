@@ -21,7 +21,6 @@ use std::collections::HashSet;
 use gpui::{AnyElement, Context, Entity, FocusHandle, Subscription, Task};
 
 use akort_ui_kit::layout::{LayoutRects, compute_layout_full};
-use akort_ui_kit::shortcuts::DismissTarget;
 use akort_ui_session::session::{DesktopSession, ManagementView, SettingsAnchor, SettingsPage};
 
 use crate::views::command_center::keys::CenterUi;
@@ -122,7 +121,7 @@ pub struct RootView {
     /// Focused while the Command Center drawer is the top layer.
     center_focus: FocusHandle,
     prior_focus: Option<FocusHandle>,
-    focused_overlay: Option<DismissTarget>,
+    focused_overlay: Option<dismiss::TopLayer>,
     /// The newest model seen, against which a store change is compared.
     model: RootModel,
     /// The model of the last frame, against which focus arbitration looks for a transition.

@@ -39,8 +39,8 @@ mod thread_recency;
 mod toasts;
 
 pub(crate) use action_prompt::prompt_severity;
-pub(crate) use covers::Covers;
 pub use context_menu::handle_context_menu_key_for_window;
+pub(crate) use covers::Covers;
 pub(crate) use folder_picker::{
     next_project_id, resolve_selected_project, validate_submission_selection,
 };
@@ -118,7 +118,13 @@ pub(super) fn auto_focus_hook(
             let should_focus = cx
                 .try_global::<OverlayUiStore>()
                 .and_then(|store| store.sessions.get(&session_id))
-                .is_some_and(|s| s.needs_focus(slot));
+                .is_some_and(|s| s.needs_focus(slot))
+                // It waits below a lightbox, which keeps its keys.
+                && !is_lightbox_open_for_window(
+                    Some(window.window_handle().window_id()),
+                    true,
+                    cx,
+                );
             if should_focus {
                 if let Some(state) = cx
                     .global_mut::<OverlayUiStore>()
@@ -169,6 +175,30 @@ pub fn is_lightbox_open_for_window(
         || (is_main_window
             && window_id.is_some()
             && akort_ui_chat::agent_chat::overlays::is_media_overlay_open_for_window(None, cx))
+}
+
+/// The slots a lightbox of the main window can be in: its own, or the one of callers that know no window.
+fn main_lightbox_slots(window_id: WindowId) -> [Option<WindowId>; 2] {
+    [Some(window_id), None]
+}
+
+/// Leaves the focus of lightboxes in the main window to its shell, until the shell calls `release_lightbox_focus`.
+pub(crate) fn own_lightbox_focus(window_id: WindowId, cx: &mut gpui::App) {
+    for slot in main_lightbox_slots(window_id) {
+        akort_ui_chat::agent_chat::overlays::let_shell_own_focus(slot, cx);
+    }
+}
+
+pub(crate) fn release_lightbox_focus(window_id: WindowId, cx: &mut gpui::App) {
+    for slot in main_lightbox_slots(window_id) {
+        akort_ui_chat::agent_chat::overlays::release_shell_focus(slot, cx);
+    }
+}
+
+/// The handle that has the zoom keys of the open lightbox of the main window.
+pub(crate) fn lightbox_focus(window_id: WindowId, cx: &gpui::App) -> Option<FocusHandle> {
+    let mut slots = main_lightbox_slots(window_id).into_iter();
+    slots.find_map(|slot| akort_ui_chat::agent_chat::overlays::open_media_overlay_focus(slot, cx))
 }
 
 pub fn close_lightbox_in_window(
@@ -258,7 +288,15 @@ pub fn render_overlays_for_window(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if is_main_window {
-        return render_main_overlays(session, layout, window_id, palette_focus, None, &Covers::default(), cx);
+        return render_main_overlays(
+            session,
+            layout,
+            window_id,
+            palette_focus,
+            None,
+            &Covers::default(),
+            cx,
+        );
     }
     #[cfg(test)]
     akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
@@ -286,7 +324,9 @@ pub(crate) fn render_main_overlays(
     let mut layers: Vec<AnyElement> = Vec::new();
     for target in DismissTarget::LAYERS.into_iter().rev() {
         match target {
-            DismissTarget::RecoveryDrawer => layers.extend(render_banners(session, layout, covers, cx)),
+            DismissTarget::RecoveryDrawer => {
+                layers.extend(render_banners(session, layout, covers, cx))
+            }
             DismissTarget::ShellDropdown => layers.extend(shell_menu.take()),
             DismissTarget::ActionPromptModal => {
                 layers.extend(action_prompt::render_action_prompt_modal(
@@ -368,7 +408,8 @@ fn render_banners(
     let banner = recovery
         .as_ref()
         .map(|banner| recovery_banner::render_recovery_banner(session, layout, banner, covers, cx));
-    let prompt = action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), covers, cx);
+    let prompt =
+        action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), covers, cx);
     banner.into_iter().chain(prompt)
 }
 
