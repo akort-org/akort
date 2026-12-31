@@ -3,6 +3,11 @@ use super::mounts::collect_sandbox_env;
 use super::mounts::worker_mounts;
 use super::*;
 
+#[cfg(target_os = "linux")]
+mod placed;
+#[cfg(all(test, target_os = "linux"))]
+mod placed_tests;
+
 /// Runs with a cleared environment before bubblewrap forks anything: joins the scope through the inherited
 /// `cgroup.procs` fd, acknowledges with `J` on the status pipe, then execs bubblewrap; no `J`, no credited join.
 #[cfg(target_os = "linux")]
@@ -23,13 +28,20 @@ fn scope_join_fd(join: &ScopeJoin) -> Result<OwnedHandle, ContainmentError> {
     Ok(join.procs.try_clone()?)
 }
 
-/// The status bytes of one launch: `J` from the scope-join launcher (when set), then `R` from the trampoline.
-pub(super) struct LaunchStatus(std::sync::mpsc::Receiver<std::io::Result<Option<u8>>>);
+/// Sent once the launch is in its memory group; the status pipe is the stderr of `systemd-run` until then.
+const PLACED: u8 = 0x01;
+const MAX_COMPLAINT_BYTES: usize = 2048;
+
+/// The status bytes of one launch: [`PLACED`] or `J` if it joins a memory group or a lease scope, then `R` when ready.
+pub(super) struct LaunchStatus {
+    bytes: std::sync::mpsc::Receiver<std::io::Result<Option<u8>>>,
+    placing: bool,
+}
 
 impl LaunchStatus {
     #[cfg(target_os = "linux")]
     pub(super) fn watch(status: impl std::io::Read + Send + 'static) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx, bytes) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut status = status;
             loop {
@@ -41,7 +53,17 @@ impl LaunchStatus {
                 }
             }
         });
-        Self(rx)
+        Self {
+            bytes,
+            placing: false,
+        }
+    }
+
+    /// The launch reports [`PLACED`] before anything else.
+    #[cfg(target_os = "linux")]
+    fn placing(mut self, placing: bool) -> Self {
+        self.placing = placing;
+        self
     }
 
     /// EOF before `J` proves a refusal; silence is ambiguous.
@@ -55,7 +77,7 @@ impl LaunchStatus {
             join.settle(JoinOutcome::Unconfirmed);
             ContainmentError::LaunchRefused { reason }
         };
-        match self.0.recv_timeout(timeout) {
+        match self.bytes.recv_timeout(timeout) {
             Ok(Ok(Some(b'J'))) => {
                 join.settle(JoinOutcome::Joined);
                 Ok(())
@@ -77,7 +99,12 @@ impl LaunchStatus {
 
     pub(super) fn await_ready(&self, timeout: std::time::Duration) -> Result<(), ContainmentError> {
         let refused = |reason: String| ContainmentError::LaunchRefused { reason };
-        match self.0.recv_timeout(timeout) {
+        let started = std::time::Instant::now();
+        if self.placing {
+            self.await_placed(timeout)?;
+        }
+        let left = timeout.saturating_sub(started.elapsed());
+        match self.bytes.recv_timeout(left) {
             Ok(Ok(Some(b'R'))) => Ok(()),
             Ok(Ok(None)) => Err(refused("worker exited before signalling readiness".into())),
             Ok(Ok(Some(byte))) => Err(refused(format!("unexpected readiness byte {byte:#04x}"))),
@@ -88,6 +115,47 @@ impl LaunchStatus {
             ))),
         }
     }
+
+    /// Nothing of the launch itself has run when this fails.
+    fn await_placed(&self, timeout: std::time::Duration) -> Result<(), ContainmentError> {
+        let started = std::time::Instant::now();
+        let mut said = Vec::new();
+        let ended = loop {
+            let left = timeout.saturating_sub(started.elapsed());
+            match self.bytes.recv_timeout(left) {
+                Ok(Ok(Some(PLACED))) => {
+                    if !said.is_empty() {
+                        tracing::warn!(
+                            code = "memory_group_launch_warned",
+                            said = %complaint(&said),
+                            "a launch reached its memory group with a warning"
+                        );
+                    }
+                    return Ok(());
+                }
+                Ok(Ok(Some(byte))) if said.len() < MAX_COMPLAINT_BYTES => said.push(byte),
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => break "its launcher exited".to_owned(),
+                Ok(Err(error)) => break format!("its status pipe failed: {error}"),
+                Err(_) => break format!("not there within {}ms", timeout.as_millis()),
+            }
+        };
+        let said = match said.is_empty() {
+            true => String::new(),
+            false => format!(": {}", complaint(&said)),
+        };
+        Err(ContainmentError::LaunchRefused {
+            reason: format!("could not start in its project's memory group, {ended}{said}"),
+        })
+    }
+}
+
+/// One printable line.
+fn complaint(said: &[u8]) -> String {
+    let text = String::from_utf8_lossy(said);
+    let words = text.split(|c: char| c.is_control() || c.is_whitespace());
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 /// SIGKILLs a launch that never released its program and reaps it; the child leads its process group.
@@ -208,10 +276,13 @@ fn spawn_bwrap_contained(
     args.push(program.to_owned());
     args.extend(program_args.iter().cloned());
 
+    let prefix = policy.launch_prefix(&spec.agent_id)?;
+    let placing = prefix.is_some();
+    let (outer, prefix_env) = placed::outer_argv(prefix, placed::Release::Trampoline, spec);
     let mut cmd = match &spec.scope_join {
         Some(join) => {
             mappings.push(map(scope_join_fd(join)?, SCOPE_JOIN_CHILD_FD));
-            let mut launcher = prefixed_command(&spec.supervisor, &[], OsStr::new("/bin/sh"));
+            let mut launcher = prefixed_command(&outer, &[], OsStr::new("/bin/sh"));
             launcher
                 .arg("-c")
                 .arg(scope_join_launcher())
@@ -221,12 +292,13 @@ fn spawn_bwrap_contained(
             launcher
         }
         None => prefixed_command(
-            &spec.supervisor,
+            &outer,
             &spec.launcher_prefix,
             policy.bwrap_binary.as_os_str(),
         ),
     };
     cmd.env_clear()
+        .envs(prefix_env)
         .args(&args)
         .process_group(0)
         .stdin(io.stdin)
@@ -239,7 +311,7 @@ fn spawn_bwrap_contained(
     drop(cmd);
     let child = child?;
 
-    let status = LaunchStatus::watch(status);
+    let status = LaunchStatus::watch(status).placing(placing);
     if let Some(join) = &spec.scope_join
         && let Err(error) = status.await_join(join, policy.scope_join_timeout)
     {
@@ -249,38 +321,84 @@ fn spawn_bwrap_contained(
     Ok((child, status, ack))
 }
 
+/// In a memory group the launch has the same handshake as a contained one; outside there is nothing to wait for.
 fn spawn_uncontained(
+    policy: &ContainmentPolicy,
     spec: &WorkerSandboxSpec,
     paths: &ValidatedPaths,
     env: &BTreeMap<String, String>,
     program: &OsStr,
     program_args: &[OsString],
     io: SpawnIo,
-) -> Result<Child, ContainmentError> {
+) -> Result<PendingLaunch, ContainmentError> {
     #[cfg(unix)]
     let inherited = inherited_fd(spec)?;
     #[cfg(not(unix))]
     let _ = inherited_fd(spec)?;
-    let mut cmd = prefixed_command(&spec.supervisor, &spec.launcher_prefix, program);
+    let token = uncontained_token(spec)?;
+    let prefix = policy.launch_prefix(&spec.agent_id)?;
+    #[cfg(target_os = "linux")]
+    let status = prefix.as_ref().map(|_| placed::status_pair()).transpose()?;
+    #[cfg(target_os = "linux")]
+    let (outer, prefix_env) = placed::outer_argv(prefix, placed::Release::OwnStep, spec);
+    #[cfg(not(target_os = "linux"))]
+    let (outer, prefix_env) = match prefix {
+        None => (spec.supervisor.clone(), Vec::new()),
+        Some(_) => {
+            return Err(ContainmentError::ContainmentUnavailable {
+                reason: "memory groups need Linux".into(),
+            });
+        }
+    };
+    let mut cmd = prefixed_command(&outer, &spec.launcher_prefix, program);
     cmd.env_clear()
         .envs(env)
+        .envs(prefix_env)
         .current_dir(&paths.worktree)
         .args(program_args);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.stdin(io.stdin).stdout(io.stdout).stderr(io.stderr);
-    if let Some(token) = uncontained_token(spec)? {
+    if let Some(token) = token {
         cmd.env(ENV_AGENT_TOKEN, token.as_str());
     }
     #[cfg(unix)]
-    if let Some(fd) = inherited {
-        cmd.fd_mappings(vec![FdMapping {
-            parent_fd: fd,
+    let mappings: Vec<FdMapping> = inherited
+        .map(|parent_fd| FdMapping {
+            parent_fd,
             child_fd: INHERITED_CHILD_FD,
-        }])
-        .map_err(|_| ContainmentError::InvalidSpec("colliding child fd mappings".into()))?;
+        })
+        .into_iter()
+        .collect();
+    #[cfg(target_os = "linux")]
+    let (mappings, handshake) = match status {
+        None => (mappings, None),
+        Some(status) => {
+            let mut mappings = mappings;
+            mappings.push(FdMapping {
+                parent_fd: status.child,
+                child_fd: STATUS_CHILD_FD,
+            });
+            (mappings, Some(status.handshake))
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let handshake = None;
+    #[cfg(unix)]
+    if !mappings.is_empty() {
+        cmd.fd_mappings(mappings)
+            .map_err(|_| ContainmentError::InvalidSpec("colliding child fd mappings".into()))?;
     }
-    Ok(cmd.spawn()?)
+    let child = cmd.spawn();
+    // As above: a kept copy of the status socket would hide its EOF.
+    drop(cmd);
+    Ok(PendingLaunch {
+        launched: Some(ContainedChild {
+            child: child?,
+            mode: ContainmentMode::UncontainedOverride,
+        }),
+        handshake,
+    })
 }
 
 /// A per-launch duplicate of the inherited fd; command-fds dup2s it into [`INHERITED_CHILD_FD`] in the child.
@@ -437,6 +555,21 @@ pub fn evaluate_worker_containment_policy(
     Ok(ContainmentDecision::LocalTrustUncontained { platform })
 }
 
+/// Both would move the launch to another cgroup; akortd never combines them, as `--cgroup-delegated` turns limits off.
+fn refuse_leaving_the_memory_group(spec: &WorkerSandboxSpec) -> Result<(), ContainmentError> {
+    if spec.scope_join.is_some() {
+        return Err(ContainmentError::JoinRefused {
+            reason: "the launch would leave its project's memory group".into(),
+        });
+    }
+    if !spec.launcher_prefix.is_empty() {
+        return Err(ContainmentError::InvalidSpec(
+            "a launcher prefix would take the launch out of its project's memory group".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn spawn_for_platform_inner(
     platform: WorkerPlatform,
     policy: &ContainmentPolicy,
@@ -451,6 +584,9 @@ fn spawn_for_platform_inner(
                 .into(),
         });
     }
+    if policy.places_launches() {
+        refuse_leaving_the_memory_group(spec)?;
+    }
     let decision = evaluate_worker_containment_policy(platform, policy, spec)?;
     let paths = validate_spec(policy, spec)?;
     let env = collect_sandbox_env(spec, &paths);
@@ -463,12 +599,7 @@ fn spawn_for_platform_inner(
                 platform = platform.label(),
                 "launching uncontained local-trust worker because allow_uncontained_local_workers is explicitly enabled"
             );
-            let child = spawn_uncontained(spec, &paths, &env, program, &program_args, io)?;
-            Ok(ContainedChild {
-                child,
-                mode: ContainmentMode::UncontainedOverride,
-            }
-            .into())
+            spawn_uncontained(policy, spec, &paths, &env, program, &program_args, io)
         }
         ContainmentDecision::RequireOsContainment => {
             spawn_os_contained(policy, spec, &paths, &env, program, &program_args, io)
@@ -524,12 +655,7 @@ fn spawn_os_contained(
                 reason = %unavailable,
                 "launching uncontained local worker because allow_uncontained_local_workers is explicitly enabled"
             );
-            let child = spawn_uncontained(spec, paths, env, program, program_args, io)?;
-            Ok(ContainedChild {
-                child,
-                mode: ContainmentMode::UncontainedOverride,
-            }
-            .into())
+            spawn_uncontained(policy, spec, paths, env, program, program_args, io)
         }
     }
 }

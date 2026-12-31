@@ -1,4 +1,5 @@
 use super::*;
+use crate::resources::{LaunchPrefix, Placements};
 
 #[derive(Debug, Clone)]
 pub struct ContainmentPolicy {
@@ -9,6 +10,8 @@ pub struct ContainmentPolicy {
     pub extra_ro_paths: Vec<PathBuf>,
     /// How long a launcher may take to acknowledge its lease scope join.
     pub scope_join_timeout: std::time::Duration,
+    /// Set: every launch needs a permit and starts in its project's memory group. `None`: neither.
+    pub placements: Option<Placements>,
 }
 
 impl Default for ContainmentPolicy {
@@ -26,7 +29,36 @@ impl ContainmentPolicy {
             disable_userns: true,
             extra_ro_paths: Vec::new(),
             scope_join_timeout: LAUNCH_READY_TIMEOUT,
+            placements: None,
         }
+    }
+
+    pub fn with_placements(mut self, placements: Placements) -> Self {
+        self.placements = Some(placements);
+        self
+    }
+
+    /// The same policy for work that belongs to no session, such as a model list or a version probe.
+    pub fn outside_placements(&self) -> Self {
+        Self {
+            placements: None,
+            ..self.clone()
+        }
+    }
+
+    /// Whether launches under this policy start in memory groups on this computer.
+    pub fn places_launches(&self) -> bool {
+        self.placements.as_ref().is_some_and(Placements::supported)
+    }
+
+    /// What goes in front of `agent_id`'s whole command; `None` runs it outside a memory group, no permit refuses it.
+    pub fn launch_prefix(&self, agent_id: &str) -> Result<Option<LaunchPrefix>, ContainmentError> {
+        let Some(placements) = &self.placements else {
+            return Ok(None);
+        };
+        placements
+            .take(agent_id)
+            .map_err(|reason| ContainmentError::LaunchRefused { reason })
     }
 
     pub fn with_allow_uncontained_local_workers(mut self, allow: bool) -> Self {
