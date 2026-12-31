@@ -7,7 +7,7 @@ use super::selection::CardMark;
 use super::*;
 use crate::v1::prompt_action::Behavior;
 use akort_ui_kit::components::Tone;
-use akort_ui_session::command_center::primary_resolve_action;
+use akort_ui_session::command_center::{RequestPlace, Reveal, primary_resolve_action};
 use akort_ui_session::session::{CommandCenterView, PanelTab};
 use akort_ui_session::test_support::test_session;
 use gpui::{AssetSource, Entity, TestAppContext};
@@ -497,12 +497,15 @@ fn reveal_clears_hiding_filter_once_and_waits_while_request_loads(cx: &mut TestA
         s.set_tab(PanelTab::NeedsYou, cx);
         s.center.inbox_filter = InboxFilter::Ci;
         // Simulate a reveal for a request that has not finished loading yet.
-        s.center.reveal_request = Some("r-late".to_owned());
+        s.center.reveal_request = Some(Reveal {
+            request_id: "r-late".to_owned(),
+            place: RequestPlace::ThreadTab("m1".to_owned()),
+        });
         let scope = s.needs_scope();
         sync_scope(&mut ui, &scope);
         assert!(pending_reveal_target(s, &scope).is_none());
         assert_eq!(s.center.inbox_filter, InboxFilter::Ci);
-        assert_eq!(s.center.reveal_request.as_deref(), Some("r-late"));
+        assert_eq!(s.pending_reveal(), Some("r-late"));
 
         // Once the request arrives, the hiding filter clears, the card is chosen, and reveal runs once.
         s.publish_edit_for_test(

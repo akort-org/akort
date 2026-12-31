@@ -1,11 +1,11 @@
 //! Which inbox card is highlighted and which one the user chose, tracked by identity.
 
 use gpui::{
-    AnyElement, App, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, px,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, px,
 };
 
-use super::{InboxFilter, NeedsYouUiState};
+use super::{InboxFilter, NeedsYouUiState, is_covered};
 use akort_ui_session::session::DesktopSession;
 
 const REVEAL_MARGIN: f32 = 20.0;
@@ -98,6 +98,7 @@ impl InboxSelection {
         self.chosen = false;
         self.revealed = false;
         self.pending_reveal = false;
+        self.pending_focus = false;
     }
 
     /// Moves the choice; from a highlight, any step first lands on the highlighted card.
@@ -111,6 +112,11 @@ impl InboxSelection {
             current
         };
         self.choose_and_reveal(cards[next].clone());
+    }
+
+    /// Whether a layer over the inbox keeps back its focus or the first look at the chosen card.
+    pub(super) fn waits_for_view(&self) -> bool {
+        self.pending_focus || self.chosen && !self.revealed
     }
 
     pub(super) fn open_visit(&mut self) -> u64 {
@@ -183,17 +189,27 @@ pub(super) fn selectable(
             }
         }));
     if mark == CardMark::Chosen {
+        let session = cx.entity();
         frame = frame.child(
-            canvas(track_chosen_card, |_, _, _, _| {})
-                .absolute()
-                .inset_0(),
+            canvas(
+                move |card, window, cx| track_chosen_card(&session, card, window, cx),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
         );
     }
     frame.into_any_element()
 }
 
 /// Scrolls to a newly chosen card, then releases the choice if that card leaves the screen.
-fn track_chosen_card(card: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+fn track_chosen_card(
+    session: &Entity<DesktopSession>,
+    card: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let covered = is_covered(session.read(cx), cx);
     let selection = &mut cx.default_global::<NeedsYouUiState>().selection;
     if !selection.chosen {
         return;
@@ -206,6 +222,9 @@ fn track_chosen_card(card: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         selection
             .scroll
             .set_offset(point(offset.x, offset.y + shift));
+    } else if covered {
+        // Nobody sees the card yet; the shell repaints the inbox once the layer is gone.
+        return;
     } else if mostly_visible(view, card) {
         selection.revealed = true;
         return;
@@ -237,8 +256,11 @@ fn reveal_shift(view: Bounds<Pixels>, card: Bounds<Pixels>) -> Option<Pixels> {
 /// Alive while the inbox is on screen; leaving the inbox releases the choice.
 struct InboxVisit(u64);
 
-/// Hands the inbox the keyboard once, after the shell has settled focus for the frame.
-pub(super) fn focus_when_revealed(handle: FocusHandle) -> impl IntoElement {
+/// Hands the inbox the keyboard once, after the shell has settled focus for the frame and no layer lies over it.
+pub(super) fn focus_when_revealed(
+    handle: FocusHandle,
+    session: Entity<DesktopSession>,
+) -> impl IntoElement {
     canvas(
         move |_, window, cx| {
             window.use_keyed_state("needs-you-visit", cx, |_, cx| {
@@ -250,6 +272,9 @@ pub(super) fn focus_when_revealed(handle: FocusHandle) -> impl IntoElement {
                 let ui = cx.default_global::<NeedsYouUiState>();
                 InboxVisit(ui.selection.open_visit())
             });
+            if is_covered(session.read(cx), cx) {
+                return;
+            }
             let selection = &mut cx.default_global::<NeedsYouUiState>().selection;
             if std::mem::take(&mut selection.pending_focus) {
                 window.focus(&handle, cx);

@@ -217,6 +217,8 @@ impl DesktopSession {
             .unwrap_or_default();
         session.load_setup_choice(cx);
         session.take_restored_marks(cx);
+        cx.observe_self(|session, _| session.drop_left_reveal())
+            .detach();
         session
     }
 
@@ -292,6 +294,7 @@ impl DesktopSession {
         self.follow_import_journal(cx);
         self.restore_arrived_targets();
         self.settle_pending_agent_jump(cx);
+        self.drop_left_reveal();
         true
     }
 }

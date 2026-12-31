@@ -112,6 +112,12 @@ impl DismissTarget {
         Self::SelectedAgent,
     ];
 
+    /// Whether this layer is painted over every page: the Command Center drawer and all above it.
+    pub fn lies_over_page(self) -> bool {
+        let place = |layer| Self::LAYERS.iter().position(|other| *other == layer);
+        place(self) <= place(Self::CommandCenterDrawer)
+    }
+
     /// Overlays that cover the page behind them, so they own the keyboard while open.
     pub const fn covers_page(self) -> bool {
         matches!(
@@ -360,6 +366,21 @@ mod tests {
 
         assert_eq!(unwound, DismissTarget::LAYERS);
         assert_eq!(resolve_dismiss_state(&DismissState::default()), None);
+    }
+
+    #[test]
+    fn the_drawer_and_all_above_it_lie_over_the_page() {
+        let over = DismissTarget::LAYERS.map(DismissTarget::lies_over_page);
+        let drawer = over.iter().filter(|over| **over).count();
+        assert!(over[..drawer].iter().all(|over| *over));
+        assert_eq!(
+            DismissTarget::LAYERS[drawer - 1],
+            DismissTarget::CommandCenterDrawer
+        );
+        let covering = DismissTarget::LAYERS
+            .into_iter()
+            .filter(|l| l.covers_page());
+        assert!(covering.into_iter().all(DismissTarget::lies_over_page));
     }
 
     #[test]

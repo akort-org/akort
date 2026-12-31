@@ -17,6 +17,7 @@ use akort_ui_kit::shortcuts::{DismissTarget, ROOT_KEY_CONTEXT};
 use akort_ui_kit::theme;
 use akort_ui_session::session::{DesktopSession, ManagementView, OnboardingStep, SessionEvent};
 use akort_ui_settings::settings::search_field;
+use akort_ui_work::needs_you;
 
 use super::dismiss::TopLayer;
 use super::{
@@ -52,6 +53,7 @@ impl RootView {
             shell: Some(shell_ui.clone()),
             window_id: Some(main_window_id),
             covers: Default::default(),
+            portrait: Default::default(),
         };
         let center_ui = CenterUi::open(&session, layers.clone(), cx);
         let center_focus = center_ui.read(cx).focus.clone();
@@ -130,8 +132,15 @@ impl RootView {
         );
         repaint::register(main_window_id, regions.surfaces(), cx);
         overlays::own_lightbox_focus(main_window_id, cx);
+        let over_inbox = layers.clone();
+        needs_you::follow_cover(
+            main_window_id,
+            move |session, cx| over_inbox.lie_over_page(session, cx),
+            cx,
+        );
         cx.on_release(move |this, cx| {
             overlays::release_lightbox_focus(main_window_id, cx);
+            needs_you::forget_cover(main_window_id, cx);
             repaint::unregister(main_window_id, this.regions.surfaces(), cx);
         })
         .detach();
@@ -157,6 +166,7 @@ impl RootView {
             center_focus,
             prior_focus: None,
             focused_overlay: None,
+            page_was_covered: false,
             drawn_model: model.clone(),
             model,
             regions,
@@ -294,6 +304,12 @@ impl Render for RootView {
             let session = self.session.read(cx);
             (RootModel::of(session), layout_for(session, width, height))
         };
+        self.layers.portrait.set(portrait);
+        let covered = self.layers.lie_over_page(self.session.read(cx), cx);
+        let uncovered = std::mem::replace(&mut self.page_was_covered, covered) && !covered;
+        if uncovered && needs_you::waits_for_uncover(cx) {
+            window.defer(cx, repaint::panel);
+        }
         let drawn = &self.drawn_model;
         let same_mission = drawn.mission_id == model.mission_id;
         let surface_transitioned = !same_mission

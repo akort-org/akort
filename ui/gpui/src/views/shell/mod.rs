@@ -122,6 +122,8 @@ pub struct RootView {
     center_focus: FocusHandle,
     prior_focus: Option<FocusHandle>,
     focused_overlay: Option<dismiss::TopLayer>,
+    /// A layer lay over the page in the last frame.
+    page_was_covered: bool,
     /// The newest model seen, against which a store change is compared.
     model: RootModel,
     /// The model of the last frame, against which focus arbitration looks for a transition.

@@ -1,5 +1,8 @@
 //! Escape: unwinds the top layer of the main window.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{App, Context, Entity, Window, WindowId};
 
 use crate::views::overlays;
@@ -25,6 +28,8 @@ pub(crate) struct WindowLayers {
     pub(crate) window_id: Option<WindowId>,
     /// Written by the overlays, read by the lists under them.
     pub(crate) covers: overlays::Covers,
+    /// Set with each frame: the sidebar drawer lies over the page only in portrait.
+    pub(crate) portrait: Rc<Cell<bool>>,
 }
 
 impl WindowLayers {
@@ -35,6 +40,16 @@ impl WindowLayers {
         let shell = self.shell.as_ref();
         let menu_open = shell.is_some_and(|ui| ui.read(cx).has_open_menu());
         session.top_dismiss_target(menu_open).map(TopLayer::Layer)
+    }
+
+    /// Whether anything of the order of `top` is painted over the page, also a menu that takes no focus.
+    pub(crate) fn lie_over_page(&self, session: &DesktopSession, cx: &App) -> bool {
+        let over = match self.top(session, cx) {
+            Some(TopLayer::Lightbox) => true,
+            Some(TopLayer::Layer(target)) => target.lies_over_page(),
+            None => false,
+        };
+        over || self.portrait.get() && session.drawer_open
     }
 
     /// The topmost layer that covers the page, by the order of `top`; a menu or banner above it takes no focus.

@@ -86,6 +86,14 @@ pub enum RequestPlace {
     ThreadTab(String),
 }
 
+/// A request that its inbox shows and chooses when it draws next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reveal {
+    pub request_id: String,
+    /// The only inbox that may use it.
+    pub place: RequestPlace,
+}
+
 pub(crate) fn request_id(request: &v1::OwnerRequest) -> &str {
     request.r#ref.as_ref().map_or("", |r| r.id.as_str())
 }
@@ -266,7 +274,7 @@ impl DesktopSession {
         if clear_inbox_filter {
             self.center.inbox_filter = InboxFilter::All;
         }
-        match place {
+        match place.clone() {
             RequestPlace::Page => {
                 if clear_project {
                     self.center.project = None;
@@ -280,12 +288,48 @@ impl DesktopSession {
                 self.set_tab(PanelTab::NeedsYou, cx);
             }
         }
-        // Set last, because every navigation drops the reveal before it.
-        self.center.reveal_request = Some(request_id.to_owned());
+        self.center.reveal_request = Some(Reveal {
+            request_id: request_id.to_owned(),
+            place,
+        });
+    }
+
+    /// The request to reveal, while the inbox it is meant for is the one shown.
+    pub fn pending_reveal(&self) -> Option<&str> {
+        let reveal = self.center.reveal_request.as_ref()?;
+        self.shows_inbox_of(reveal)
+            .then_some(reveal.request_id.as_str())
+    }
+
+    fn shows_inbox_of(&self, reveal: &Reveal) -> bool {
+        match &reveal.place {
+            RequestPlace::Page => {
+                let request = self.snapshot.requests.get(&reveal.request_id);
+                self.visible_management() == Some(ManagementView::Home)
+                    && self.center.view == CommandCenterView::NeedsYou
+                    && request.is_none_or(|r| self.request_in_scope(r, &self.page_needs_scope()))
+            }
+            RequestPlace::ThreadTab(mission_id) => {
+                !self.full_page_open()
+                    && !self.panel_collapsed
+                    && self.inline_agent.is_none()
+                    && self.active_tab == PanelTab::NeedsYou
+                    && self.active_mission_id == *mission_id
+            }
+        }
+    }
+
+    /// Runs with every change of state, so that a reveal never waits for a later visit.
+    pub(crate) fn drop_left_reveal(&mut self) {
+        if self.center.reveal_request.is_some() && self.pending_reveal().is_none() {
+            self.center.reveal_request = None;
+        }
     }
 
     pub fn take_reveal_request(&mut self) -> Option<String> {
-        self.center.reveal_request.take()
+        self.drop_left_reveal();
+        let reveal = self.center.reveal_request.take()?;
+        Some(reveal.request_id)
     }
 }
 

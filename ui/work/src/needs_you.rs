@@ -14,11 +14,12 @@ mod selection;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, FontWeight, Global, InteractiveElement,
+    AnyElement, App, ClickEvent, Context, FocusHandle, FontWeight, Global, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowId, div, px,
 };
 
 use crate::v1;
@@ -72,6 +73,47 @@ pub struct NeedsYouUiState {
 }
 
 impl Global for NeedsYouUiState {}
+
+type CoverCheck = Rc<dyn Fn(&DesktopSession, &App) -> bool>;
+
+/// How the main window tells whether a layer lies over its page; it alone knows them all.
+struct InboxCover {
+    window_id: WindowId,
+    is_covered: CoverCheck,
+}
+
+impl Global for InboxCover {}
+
+/// Asked before the inbox takes the focus or a key, because layers open without a redraw of the inbox.
+pub fn follow_cover(
+    window_id: WindowId,
+    is_covered: impl Fn(&DesktopSession, &App) -> bool + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(InboxCover {
+        window_id,
+        is_covered: Rc::new(is_covered),
+    });
+}
+
+/// Ends `follow_cover`, unless another window has taken over since.
+pub fn forget_cover(window_id: WindowId, cx: &mut App) {
+    let cover = cx.try_global::<InboxCover>();
+    if cover.is_some_and(|cover| cover.window_id == window_id) {
+        cx.remove_global::<InboxCover>();
+    }
+}
+
+fn is_covered(session: &DesktopSession, cx: &App) -> bool {
+    let cover = cx.try_global::<InboxCover>();
+    cover.is_some_and(|cover| (cover.is_covered)(session, cx))
+}
+
+/// Whether the inbox must draw again once nothing lies over it.
+pub fn waits_for_uncover(cx: &App) -> bool {
+    let ui = cx.try_global::<NeedsYouUiState>();
+    ui.is_some_and(|ui| ui.selection.waits_for_view())
+}
 
 #[doc(hidden)]
 pub fn request_id(req: &v1::OwnerRequest) -> String {
@@ -155,6 +197,9 @@ fn confirm_or_choose(
     card: &InboxCard,
     cx: &mut Context<DesktopSession>,
 ) {
+    if is_covered(session, cx) {
+        return;
+    }
     let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
     sync_scope(ui, &scope);
@@ -328,7 +373,7 @@ fn pending_reveal_target<'a>(
     session: &'a DesktopSession,
     scope: &NeedsScope,
 ) -> Option<&'a v1::OwnerRequest> {
-    let target = session.center.reveal_request.as_deref()?;
+    let target = session.pending_reveal()?;
     session
         .requests_in(scope)
         .into_iter()
@@ -348,6 +393,9 @@ fn handle_key(
     window: &mut Window,
     cx: &mut Context<DesktopSession>,
 ) {
+    if is_covered(session, cx) {
+        return;
+    }
     let ks = &event.keystroke;
     let primary = shortcuts::is_primary_mod(&ks.modifiers);
     let input_focused = text_input::is_any_text_input_focused(window, cx);
@@ -568,7 +616,7 @@ pub fn render_needs_you_tracked(
         let session_entity = cx.entity();
         cx.defer(move |cx| {
             session_entity.update(cx, |s, cx| {
-                if s.center.reveal_request.as_deref() == Some(expected.as_str()) {
+                if s.pending_reveal() == Some(expected.as_str()) {
                     let _ = s.take_reveal_request();
                     if clear_filter {
                         s.set_inbox_filter(InboxFilter::All, cx);
@@ -661,7 +709,7 @@ pub fn render_needs_you_tracked(
             }
         })
         .on_key_down(cx.listener(handle_key))
-        .child(focus_when_revealed(focus_handle))
+        .child(focus_when_revealed(focus_handle, cx.entity()))
         .child(render_toolbar(session, &requests, filter, bump, cx))
         .child(body)
         .into_any_element()

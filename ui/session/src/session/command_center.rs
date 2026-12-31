@@ -15,7 +15,7 @@ use super::{
     DesktopSession, Failure, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
     interest_live_at_least, settled,
 };
-use crate::command_center::{Action, EventKey, InboxFilter, Jump, recent};
+use crate::command_center::{Action, EventKey, InboxFilter, Jump, Reveal, recent};
 
 #[cfg(test)]
 mod tests;
@@ -87,7 +87,8 @@ pub struct CommandCenter {
     pub view: CommandCenterView,
     pub project: Option<String>,
     pub inbox_filter: InboxFilter,
-    pub reveal_request: Option<String>,
+    /// Read it through `pending_reveal`.
+    pub reveal_request: Option<Reveal>,
     pub pending_agent_jump: Option<PendingAgentJump>,
     agent_jump_seq: u64,
     /// Targets of journal rows that a jump found to be gone; replaced only when one is added or comes back.

@@ -44,7 +44,6 @@ impl DesktopSession {
     pub(super) fn note_navigation(&mut self) {
         self.navigation_gen = self.navigation_gen.wrapping_add(1);
         self.center.drawer_open = false;
-        self.center.reveal_request = None;
         self.release_grid_turns(&None);
     }
 
