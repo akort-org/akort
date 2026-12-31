@@ -160,7 +160,7 @@ impl OpenRequests {
             return cached.value;
         }
         let needs = page_needs_count(session);
-        let ongoing_count = ongoing::items(session).len();
+        let ongoing_count = ongoing::items(session, session.center.project.as_deref()).len();
         let recent_unread = page_recent_unread(session, pulse);
         let value = (needs, ongoing_count, recent_unread);
         *kept = Some(PageCountsCache {
