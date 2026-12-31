@@ -230,22 +230,16 @@ pub fn read_project_settings(
             tracked_folders,
             ..Default::default()
         })),
-        Some((
-            kind,
-            value,
-            color,
-            favicon_path,
-            archived,
-            memory_max_mib,
-            memory_high_mib,
-        )) => Ok(Some(v1::ProjectSettings {
-            icon: icon_from_columns(kind, value, color),
-            favicon_path,
-            archived: archived != 0,
-            tracked_folders,
-            memory_max_mib,
-            memory_high_mib,
-        })),
+        Some((kind, value, color, favicon_path, archived, memory_max_mib, memory_high_mib)) => {
+            Ok(Some(v1::ProjectSettings {
+                icon: icon_from_columns(kind, value, color),
+                favicon_path,
+                archived: archived != 0,
+                tracked_folders,
+                memory_max_mib,
+                memory_high_mib,
+            }))
+        }
     }
 }
 
@@ -352,7 +346,12 @@ pub fn upsert_project_admitted(
     req: &v1::UpsertProjectRequest,
     admitted: AdmittedProjectFolders,
 ) -> Decision {
-    upsert_project_inner(tx, req, admitted.folders?, Some(admitted.resources.as_deref()))
+    upsert_project_inner(
+        tx,
+        req,
+        admitted.folders?,
+        Some(admitted.resources.as_deref()),
+    )
 }
 
 pub fn update_project_admitted(
@@ -360,7 +359,12 @@ pub fn update_project_admitted(
     req: &v1::UpdateProjectRequest,
     admitted: AdmittedProjectFolders,
 ) -> Decision {
-    update_project_inner(tx, req, admitted.folders?, Some(admitted.resources.as_deref()))
+    update_project_inner(
+        tx,
+        req,
+        admitted.folders?,
+        Some(admitted.resources.as_deref()),
+    )
 }
 
 fn persist_project(
@@ -641,7 +645,10 @@ mod tests {
         assert_eq!(loaded.icon, settings.icon);
         assert_eq!(loaded.tracked_folders[0].name, "frontend");
         assert_eq!(loaded.tracked_folders[1].name, "API");
-        assert_eq!((loaded.memory_max_mib, loaded.memory_high_mib), (4096, 3072));
+        assert_eq!(
+            (loaded.memory_max_mib, loaded.memory_high_mib),
+            (4096, 3072)
+        );
         write_project_settings(&conn, "proj-0", &v1::ProjectSettings::default(), Utc::now())
             .unwrap();
         assert_eq!(
@@ -842,7 +849,9 @@ mod tests {
                 },
                 None,
             )?;
-            let cleared = read_project_settings(tx.sql(), "proj-mem").unwrap().unwrap();
+            let cleared = read_project_settings(tx.sql(), "proj-mem")
+                .unwrap()
+                .unwrap();
             assert_eq!((cleared.memory_max_mib, cleared.memory_high_mib), (0, 0));
             assert!(memory_wishes(tx.sql()).unwrap().is_empty());
             assert!(
