@@ -228,6 +228,10 @@ async fn the_floor_moves_only_with_an_eviction_and_outlives_everything_else() {
     assert_eq!(host.rows()[0].evicted_through, floor);
 }
 
+/// 80 bytes, more than a row keeps.
+const LONG_DETAIL: &str =
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
 #[tokio::test]
 async fn a_row_always_fits_and_one_that_cannot_is_skipped() {
     let host = Host::open();
@@ -246,7 +250,7 @@ async fn a_row_always_fits_and_one_that_cannot_is_skipped() {
                 agent_id: Some("agent".into()),
                 subject: Some(tx.make_ref("prs", &"s".repeat(100), 1)),
                 subject_title: "ü".repeat(500),
-                detail: "d".repeat(500),
+                detail: LONG_DETAIL,
                 ..ActivityDraft::new(ActivityKind::PrMerged, ActivitySeverity::Success)
             });
         }

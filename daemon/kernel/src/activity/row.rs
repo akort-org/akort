@@ -79,7 +79,7 @@ impl Tx<'_> {
             project_id,
             subject: draft.subject,
             subject_title: draft.subject_title,
-            detail: draft.detail,
+            detail: draft.detail.to_owned(),
             audience: Some(audience as i32),
             principal_id,
             owning_manifest_id: owner,

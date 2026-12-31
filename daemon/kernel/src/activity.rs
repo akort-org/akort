@@ -44,8 +44,8 @@ pub struct ActivityDraft {
     pub project_id: Option<String>,
     pub subject: Option<v1::Ref>,
     pub subject_title: String,
-    /// From a fixed vocabulary, never provider output.
-    pub detail: String,
+    /// From a fixed vocabulary; the type keeps provider output out.
+    pub detail: &'static str,
 }
 
 impl ActivityDraft {
@@ -60,7 +60,7 @@ impl ActivityDraft {
             project_id: None,
             subject: None,
             subject_title: String::new(),
-            detail: String::new(),
+            detail: "",
         }
     }
 }
