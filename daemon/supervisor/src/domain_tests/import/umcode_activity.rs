@@ -264,6 +264,38 @@ async fn an_unreadable_origin_hides_the_event_from_every_device_and_lets_the_wri
     assert_eq!(Viewer::owner().listed(&rig).await.len(), 2);
 }
 
+#[tokio::test]
+async fn an_import_is_recorded_once_however_often_its_commit_is_sent() {
+    let source = Source::full("activity-once");
+    let rig = Rig::new("activity-once").await;
+    let (id, _) = rig.preview(&source).await;
+    let stage = v1::StageImportRequest {
+        meta: cmd_meta(&rig.daemon, 1),
+        manifest_ref: ref_of(MANIFESTS, &id),
+        duplicate_policy: Some(DuplicatePolicy::Skip as i32),
+        selected_item_ids: Vec::new(),
+    };
+    rig.ok(stage).await;
+    let commit = |revision| v1::CommitImportRequest {
+        meta: cmd_meta(&rig.daemon, revision),
+        manifest_ref: ref_of(MANIFESTS, &id),
+    };
+    let request = commit(2);
+    let first = rig.ok(request.clone()).await;
+    let recorded = rows(&rig);
+    let kinds: Vec<_> = recorded.iter().map(|row| row.kind()).collect();
+    assert_eq!(kinds, [ActivityKind::ImportCommitted]);
+
+    let replayed = rig.ok(request).await;
+    assert_eq!(replayed.result, first.result, "the same receipt");
+    assert_eq!(rows(&rig), recorded, "after the replay");
+    for revision in [2, 3] {
+        let again = rig.submit(commit(revision)).await;
+        assert_eq!(again.phase(), v1::ReceiptPhase::Rejected, "{again:?}");
+        assert_eq!(rows(&rig), recorded, "after a new request at {revision}");
+    }
+}
+
 /// Makes the pull request of thread `a` in `source` number 7.
 fn renumber_pull_request(source: &Source) {
     let path = std::path::Path::new(&source.root).join("statev2.sqlite");
@@ -381,9 +413,14 @@ async fn a_removal_with_folded_counts_keeps_the_events_of_others_exactly() {
     assert_eq!(removed.phase(), v1::ReceiptPhase::Completed, "{removed:?}");
 
     let after = rows(&rig);
-    let owned = |row: &v1::ActivityEvent| row.owning_manifest_id.as_ref() == Some(&imported.id);
-    assert!(before.iter().any(owned) && !after.iter().any(owned));
-    let kept: Vec<_> = before.iter().filter(|row| !owned(row)).cloned().collect();
+    let in_import = |row: &v1::ActivityEvent| {
+        row.mission_id.as_ref() == Some(&mission) || row.project_id.as_ref() == Some(&project)
+    };
+    let events = [&before, &after].map(|rows| counted(rows, in_import));
+    assert_eq!(events, [52, 0], "events in the scope of the import");
+    let goes =
+        |row: &v1::ActivityEvent| in_import(row) || row.kind() == ActivityKind::ImportCommitted;
+    let kept: Vec<_> = before.iter().filter(|row| !goes(row)).cloned().collect();
     assert_eq!(after, kept, "the other rows are untouched");
     let elsewhere = |row: &v1::ActivityEvent| row.mission_id.as_ref() == Some(&elsewhere);
     assert_eq!(counted(&after, elsewhere), 40);

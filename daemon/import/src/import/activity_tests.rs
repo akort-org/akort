@@ -105,6 +105,34 @@ fn assert_committed_row(row: &v1::ActivityEvent, manifest_id: &str, title: &str)
         (MANIFESTS, manifest_id)
     );
     assert_eq!((row.subject_title.as_str(), row.count), (title, 1));
+    let place = (&row.mission_id, &row.agent_id, &row.project_id);
+    assert_eq!(place, (&None, &None, &None), "an import has no thread");
+}
+
+#[test]
+fn a_folder_is_named_by_its_own_last_part_or_else_by_its_source() {
+    let mut row = ImportRow {
+        id: "import-1".into(),
+        actor: CREATOR.into(),
+        kind: SourceKind::Dir,
+        path: String::new(),
+        state: State::Committed,
+        record: ImportRecord::default(),
+    };
+    for (path, title) in [
+        ("/home/parent/some-folder", "some-folder"),
+        ("/home/parent/some-folder/", "some-folder"),
+        ("/home/parent/ spaced out ", "spaced out"),
+        ("/home/parent/   ", "Folder"),
+        ("/home/parent/\u{7}\t", "Folder"),
+        ("/", "Folder"),
+    ] {
+        row.path = path.into();
+        assert_eq!(source_title(&row), title, "{path:?}");
+    }
+    row.kind = SourceKind::Repo;
+    row.record.resolved_workspace_root = Some("/home/parent/main".into());
+    assert_eq!(source_title(&row), "main", "the folder it resolved to");
 }
 
 #[test]

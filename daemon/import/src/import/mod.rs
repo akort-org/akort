@@ -690,13 +690,18 @@ fn record_committed(tx: &mut Tx, row: &ImportRow, origin: ImportOrigin) {
 
 /// The folder's own name for a repo or folder, never its path; else the name of the source.
 fn source_title(row: &ImportRow) -> &str {
-    let folder = matches!(row.kind, SourceKind::Repo | SourceKind::Dir).then(|| {
-        let resolved = row.record.resolved_workspace_root.as_deref();
-        akort_host_fs::worktree::workspace_basename(resolved.unwrap_or(&row.path))
-    });
-    folder
-        .flatten()
-        .unwrap_or_else(|| source_display_name(row.kind))
+    let source = source_display_name(row.kind);
+    if !matches!(row.kind, SourceKind::Repo | SourceKind::Dir) {
+        return source;
+    }
+    let resolved = row.record.resolved_workspace_root.as_deref();
+    let folder = Path::new(resolved.unwrap_or(&row.path)).file_name();
+    let name = folder.and_then(|name| name.to_str()).map(str::trim);
+    let is_readable = |name: &&str| name.chars().any(|c| !c.is_whitespace() && !c.is_control());
+    name.filter(is_readable).unwrap_or_else(|| {
+        tracing::warn!(import = %row.id, source, "the imported folder has no readable name; its event names the source");
+        source
+    })
 }
 
 fn manifest_ref(row: &ImportRow) -> Option<v1::Ref> {
