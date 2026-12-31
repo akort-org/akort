@@ -62,6 +62,24 @@ pub struct PendingAgentJump {
     seq: u64,
 }
 
+/// What decides which requests the page lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PageList {
+    view: CommandCenterView,
+    project: Option<String>,
+    inbox_filter: InboxFilter,
+}
+
+impl PageList {
+    fn of(center: &CommandCenter) -> Self {
+        Self {
+            view: center.view,
+            project: center.project.clone(),
+            inbox_filter: center.inbox_filter,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommandCenter {
     pub drawer_open: bool,
@@ -82,6 +100,10 @@ pub struct CommandCenter {
     pub marks: Arc<ActivityMarks>,
     pub seen_recoveries: BTreeSet<String>,
     pub exposed: ExposedRows,
+    /// Requests and recovery batches the page built in its last frame, on screen or not; read it through `drawn_requests`.
+    drawn: Option<BTreeSet<String>>,
+    /// What the page showed in the frame of `drawn`.
+    drawn_page: PageList,
     pub exposure: ExposureState,
     pub(super) update_refresh: UpdateRefreshState,
 }
@@ -113,6 +135,22 @@ impl DesktopSession {
     pub fn open_command_center(&mut self, view: CommandCenterView, cx: &mut Context<Self>) {
         self.center.view = view;
         self.open_home(cx);
+    }
+
+    /// Takes in which requests the page built in a painted frame, and `None` when it is left.
+    pub fn set_drawn_requests(&mut self, drawn: Option<BTreeSet<String>>, cx: &mut Context<Self>) {
+        let page = PageList::of(&self.center);
+        if self.center.drawn != drawn || self.center.drawn_page != page {
+            self.center.drawn = drawn;
+            self.center.drawn_page = page;
+            cx.notify();
+        }
+    }
+
+    /// What the page last reported, or `None` while no frame with its present view and filters was.
+    pub fn drawn_requests(&self) -> Option<&BTreeSet<String>> {
+        let is_current = self.center.drawn_page == PageList::of(&self.center);
+        self.center.drawn.as_ref().filter(|_| is_current)
     }
 
     pub fn close_command_center(&mut self, cx: &mut Context<Self>) {

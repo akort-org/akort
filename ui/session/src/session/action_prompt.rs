@@ -135,10 +135,11 @@ impl DesktopSession {
         }) {
             return None;
         }
+        let listed = self.listed_requests();
         self.owner_requests().into_iter().find(|request| {
             self.prompt_shown_on(request, v1::PromptSurface::Banner)
                 .is_some()
-                && !self.request_is_listed(request_id(request))
+                && !listed.contains(request_id(request))
         })
     }
 
@@ -154,12 +155,11 @@ impl DesktopSession {
                 total_leads: batch.total_leads,
             });
         }
-        let mut excluded = self.center.seen_recoveries.clone();
-        for id in self.snapshot.recovery_batches.keys() {
-            if self.request_is_listed(id) {
-                excluded.insert(id.clone());
-            }
+        if self.snapshot.recovery_batches.is_empty() {
+            return None;
         }
+        let mut excluded = self.listed_requests();
+        excluded.extend(self.center.seen_recoveries.iter().cloned());
         self.snapshot.recovery_banner_except(&excluded)
     }
 

@@ -1,5 +1,7 @@
 //! The Needs you section: requests and paused leads.
 
+use std::collections::BTreeSet;
+
 use crate::command_center::NeedsKey;
 use crate::command_center::scope::{NeedsScope, request_id};
 use crate::session::{CommandCenterView, DesktopSession, ManagementView};
@@ -13,38 +15,47 @@ mod tests;
 pub const DRAWER_NEEDS_LIMIT: usize = 3;
 
 impl DesktopSession {
+    /// Ids of the requests and recovery batches drawn in the drawer or on the page.
+    pub fn listed_requests(&self) -> BTreeSet<String> {
+        if self.center.drawer_open {
+            return ids_of(items(self, &NeedsScope::All, DRAWER_NEEDS_LIMIT));
+        }
+        if self.visible_management() != Some(ManagementView::Home) {
+            return BTreeSet::new();
+        }
+        let scope = self.page_needs_scope();
+        let mut listed = match self.center.view {
+            CommandCenterView::Overview => ids_of(items(self, &scope, OVERVIEW_NEEDS)),
+            CommandCenterView::NeedsYou => {
+                let requests = self.inbox_requests().into_iter();
+                let batch = (scope == NeedsScope::All)
+                    .then(|| self.snapshot.recovery_banner())
+                    .flatten();
+                requests
+                    .map(|request| request_id(request).to_owned())
+                    .chain(batch.map(|batch| batch.recovery_id))
+                    .collect()
+            }
+            CommandCenterView::Ongoing | CommandCenterView::Recent => BTreeSet::new(),
+        };
+        // The page's list is virtual, so a card can be listed and still not be built.
+        if let Some(drawn) = self.drawn_requests() {
+            listed.retain(|id| drawn.contains(id));
+        }
+        listed
+    }
+
     /// Whether `request_id` (a request or recovery batch id) is drawn in the drawer or on the page.
     pub fn request_is_listed(&self, request_id: &str) -> bool {
-        if request_id.is_empty() {
-            return false;
-        }
-        let listed = if self.center.drawer_open {
-            items(self, &NeedsScope::All, DRAWER_NEEDS_LIMIT)
-        } else if self.visible_management() == Some(ManagementView::Home) {
-            let scope = self.page_needs_scope();
-            match self.center.view {
-                CommandCenterView::Overview => items(self, &scope, OVERVIEW_NEEDS),
-                CommandCenterView::NeedsYou => {
-                    let in_inbox = self
-                        .inbox_requests()
-                        .into_iter()
-                        .any(|req| self::request_id(req) == request_id);
-                    let in_recovery = scope == NeedsScope::All
-                        && self
-                            .snapshot
-                            .recovery_banner()
-                            .is_some_and(|banner| banner.recovery_id == request_id);
-                    return in_inbox || in_recovery;
-                }
-                CommandCenterView::Ongoing | CommandCenterView::Recent => return false,
-            }
-        } else {
-            return false;
-        };
-        listed.items.iter().any(|key| match key {
-            NeedsKey::Request(id) | NeedsKey::Recovery(id) => id == request_id,
-        })
+        !request_id.is_empty() && self.listed_requests().contains(request_id)
     }
+}
+
+fn ids_of(needs: NeedsView) -> BTreeSet<String> {
+    let ids = needs.items.into_iter().map(|key| match key {
+        NeedsKey::Request(id) | NeedsKey::Recovery(id) => id,
+    });
+    ids.collect()
 }
 
 /// Items of the section that Overview on the page draws.
