@@ -58,6 +58,12 @@ view = "104-plan"
 size = "1512x960"
 
 [[screen]]
+id = "design-review"
+source = "design/screens/design-review.akdesign"
+view = "w2-inspector"
+size = "1512x960"
+
+[[screen]]
 id = "onboarding-connect"
 source = "design/screens/onboarding-providers.akdesign"
 view = "w2-onboarding-connect"

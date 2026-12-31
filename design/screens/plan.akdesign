@@ -63,8 +63,11 @@ artboard "Plan" id="plan.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
           instance "work::PlanNormal" id="plan.pane.seam" x=23 y=207 position=absolute {
             override "work.plan-card.normal.kind" text="Seam"
             override "work.plan-card.normal.title" text="Position event"
-            override "work.plan-card.normal.owner" text="Events"
+            override "work.plan-card.normal.owner" visible=false
             override "work.plan-card.normal.note" text="9f1c2e0"
+            slot "mark" {
+              instance "work::MarkCodeReady" id="plan.pane.seam.mark"
+            }
             slot "state" {
               instance "prim::StateRunning" id="plan.pane.seam.state" {
                 override "prim.state-pill.running.label" text="Verified"
@@ -84,22 +87,17 @@ artboard "Plan" id="plan.artboard" w=1512 h=960 layout=row fill=$tok.bg.canvas {
             override "work.plan-card.normal.kind" text="Lane"
             override "work.plan-card.normal.title" text="Map view"
             override "work.plan-card.normal.owner" visible=false
-            override "work.plan-card.normal.note" text="2 follow-ups ·…"
+            override "work.plan-card.normal.note" text="2 follow-ups…"
+            slot "mark" {
+              instance "work::MarkRebased" id="plan.pane.map.mark"
+            }
             slot "state" {
               instance "prim::StateRunning" id="plan.pane.map.state" {
                 override "prim.state-pill.running.label" text="Approved"
               }
             }
           }
-          instance "work::PlanAttention" id="plan.pane.location" x=290 y=424 position=absolute {
-            override "work.plan-card.attention.kind" text="Lane"
-            override "work.plan-card.attention.title" text="Location stream"
-            override "work.plan-card.attention.owner" visible=false
-            override "work.plan-card.attention.note" visible=false
-            slot "state" {
-              instance "prim::StateNeedsYou" id="plan.pane.location.state"
-            }
-          }
+          instance "work::PlanReconcile" id="plan.pane.location" x=290 y=424 position=absolute
           instance "work::PlanNormal" id="plan.pane.build" x=558 y=99 position=absolute {
             override "work.plan-card.normal.kind" text="Build"
             override "work.plan-card.normal.title" text="Mobile bundle"

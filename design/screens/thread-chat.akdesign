@@ -25,31 +25,10 @@ artboard "Thread Chat" id="chat.board" w=1512 h=960 layout=row fill=$tok.bg.canv
         }
       }
       frame "Agent" id="chat.agent" w=783 h=886 layout=column {
-        frame "Agent Header" id="chat.agent.header" w=783 h=36 layout=row justify=between items=center px=$tok.space.md pb=$tok.space.line strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
-          stroke $tok.border.hairline
-          frame "Agent Header Lead" id="chat.agent.header.lead" w=hug h=hug layout=row items=center gap=$tok.space.sm {
-            frame "Agent Header Back" id="chat.agent.header.back" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.quiet {
-              icon "arrow-left" id="chat.agent.header.back.icon" size=12 color=$tok.text.muted
-              text "Tree" id="chat.agent.header.back.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
-            }
-            rect "Agent Header Rule" id="chat.agent.header.rule" w=1 h=16 fill=$tok.border.hairline
-            instance "prim::RoleTile" id="chat.agent.header.role"
-            text "Map view" id="chat.agent.header.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
-            instance "prim::BadgeRunning" id="chat.agent.header.state"
-            frame "Agent Header Meta" id="chat.agent.header.meta" w=hug h=19 layout=row items=center px=$tok.space.sm {
-              text "GPT-5 · North" id="chat.agent.header.route" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
-            }
-          }
-          frame "Agent Header Actions" id="chat.agent.header.actions" w=hug h=hug layout=row items=center gap=$tok.space.xs {
-            frame "Agent Header Popout" id="chat.agent.header.popout" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.quiet {
-              icon "external-link" id="chat.agent.header.popout.icon" size=12 color=$tok.text.muted
-              text "Pop out" id="chat.agent.header.popout.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
-            }
-            frame "Agent Header Stop" id="chat.agent.header.stop" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.quiet {
-              icon "square" id="chat.agent.header.stop.icon" size=12 color=$tok.text.muted
-              text "Stop subtree" id="chat.agent.header.stop.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
-            }
-          }
+        instance "conv::ChatHeader" id="chat.agent.header" {
+          override "conv.chat-header.back" visible=false
+          override "conv.chat-header.parent" visible=false
+          override "conv.chat-header.parent-slash" visible=false
         }
         frame "Agent Log" id="chat.agent.log" clip=true w=783 h=850 layout=none {
           instance "conv::TurnCoordinator" id="chat.agent.brief" x=17 y=20 w=748 position=absolute {
@@ -74,19 +53,19 @@ artboard "Thread Chat" id="chat.board" w=1512 h=960 layout=row fill=$tok.bg.canv
             override "conv.tool.done.summary" text="Updated src/map/renderer.rs to hold last known point and preserve cluster bounds"
             override "conv.tool.done.time" text="10:39"
           }
-          instance "conv::ToolPending" id="chat.agent.test" x=57 y=357 position=absolute {
+          instance "conv::ToolPending" id="chat.agent.test" x=57 y=377 position=absolute {
             override "conv.tool.pending.key" text="run_command"
             override "conv.tool.pending.summary" text="cargo test -p delivery replay_keeps_marker"
             override "conv.tool.pending.time" text="10:40"
           }
-          instance "conv::TurnAgent" id="chat.agent.hold" x=17 y=417 w=748 position=absolute {
+          instance "conv::TurnAgent" id="chat.agent.hold" x=17 y=437 w=748 position=absolute {
             override "conv.turn.agent.time" text="10:41"
             override "conv.turn.agent.body" text="Holding last known point during reconnect; waiting on cargo test -p delivery to finish."
           }
-          instance "conv::HandoffRow" id="chat.agent.handoff" x=57 y=486 w=708 position=absolute {
+          instance "conv::HandoffRow" id="chat.agent.handoff" x=57 y=506 w=708 position=absolute {
             override "conv.handoff.label" text="Context handoff · GPT-5 (Studio) → GPT-5 (North) · Auto · quota · 10:42"
           }
-          instance "conv::VerificationCard" id="chat.agent.verification" x=57 y=526 position=absolute
+          instance "conv::VerificationCard" id="chat.agent.verification" x=57 y=546 position=absolute
           instance "conv::ComposerAgent" id="chat.agent.composer" x=17 y=730 position=absolute
         }
       }

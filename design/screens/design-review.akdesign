@@ -1,0 +1,133 @@
+use "components/chrome.akdesign" as chrome
+use "components/conversation.akdesign" as conv
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+artboard "Design Review" id="review.board" w=1512 h=960 layout=row fill=$tok.bg.canvas {
+  instance "chrome::Rail" id="review.rail" {
+    slot "live-row" {
+      instance "chrome::ThreadSelected" id="review.rail.live" {
+        override "chrome.thread-row.selected.count" text="26"
+        override "chrome.thread-row.selected.dot" fill=$tok.state.needs-you
+      }
+    }
+  }
+  frame "Main" id="review.main" w=1280 h=960 layout=column {
+    instance "chrome::ThreadHeader" id="review.header" {
+      override "chrome.thread-header.popout" visible=false
+      slot "tabs" {
+        frame "Panel Tabs" id="review.tabs" w=hug h=30 layout=row items=center gap=$tok.space.hair p=$tok.space.hair strokes-in-layout=true fill=$tok.bg.sidebar radius=$tok.radius.input {
+          stroke $tok.border.card
+          instance "prim::SegmentIdle" id="review.tabs.tree" {
+            override "prim.segment.idle.label" text="Tree"
+          }
+          instance "prim::SegmentIdle" id="review.tabs.grid" {
+            override "prim.segment.idle.label" text="Grid"
+          }
+          instance "prim::SegmentIdle" id="review.tabs.plan" {
+            override "prim.segment.idle.label" text="Plan"
+          }
+          instance "prim::SegmentIdle" id="review.tabs.prs" {
+            override "prim.segment.idle.label" text="PRs"
+          }
+          frame "Tabs Needs You" id="review.tabs.needs-you" w=hug h=24 layout=row items=center gap=$tok.space.snug px=$tok.space.compact radius=$tok.radius.btn {
+            text "Needs you" id="review.tabs.needs-you.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+            instance "prim::CountWarnSmall" id="review.tabs.needs-you.count"
+          }
+          instance "prim::SegmentActive" id="review.tabs.details" {
+            override "prim.segment.active.label" text="Details"
+          }
+        }
+      }
+    }
+    frame "Work" id="review.work" w=1280 h=886 layout=row {
+      instance "conv::CoordinatorPane" id="review.coordinator"
+      frame "Pane" id="review.pane" w=783 h=886 layout=column {
+        frame "Details Toolbar" id="review.toolbar" w=783 h=36 layout=row justify=between items=center px=$tok.space.md {
+          frame "Details Tabs" id="review.toolbar.tabs" w=hug h=hug layout=row items=center gap=$tok.space.hair {
+            instance "prim::DetailsTabIdle" id="review.toolbar.resources" {
+              override "prim.details-tab.idle.label" text="Resources"
+            }
+            instance "prim::DetailsTabIdle" id="review.toolbar.ownership" {
+              override "prim.details-tab.idle.label" text="Ownership"
+            }
+            instance "prim::DetailsTabIdle" id="review.toolbar.contracts" {
+              override "prim.details-tab.idle.label" text="Contracts"
+            }
+            instance "prim::DetailsTabIdle" id="review.toolbar.stages" {
+              override "prim.details-tab.idle.label" text="Stages"
+            }
+            instance "prim::DetailsTabIdle" id="review.toolbar.watcher" {
+              override "prim.details-tab.idle.label" text="Watcher"
+            }
+            instance "prim::DetailsTabIdle" id="review.toolbar.log" {
+              override "prim.details-tab.idle.label" text="Log"
+            }
+            instance "prim::DetailsTabIdle" id="review.toolbar.route" {
+              override "prim.details-tab.idle.label" text="Route"
+            }
+            instance "prim::DetailsTabActive" id="review.toolbar.design"
+          }
+          instance "prim::IconBtn" id="review.toolbar.close" {
+            override "prim.icon-btn.icon" icon="x"
+          }
+        }
+        frame "Agent Scope" id="review.scope" w=783 h=32 layout=row justify=between items=center px=$tok.space.xl pb=$tok.space.line strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+          stroke $tok.border.hairline
+          frame "Agent Scope Lead" id="review.scope.lead" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+            icon "orbit" id="review.scope.icon" size=13 color=$tok.text.muted
+            text "Coordinator" id="review.scope.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+            instance "prim::BadgeWaiting" id="review.scope.state"
+          }
+          text "Claude Opus" id="review.scope.route" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+        }
+        frame "Design Steps" id="review.steps" w=783 h=hug layout=row items=center gap=$tok.space.snug px=$tok.space.lg py=$tok.space.sm strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+          stroke $tok.border.hairline
+          frame "Step Location Stream" id="review.steps.location" w=hug h=24 layout=row items=center gap=$tok.space.xs px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.selected-tint radius=$tok.radius.pill {
+            stroke $tok.brand.primary
+            text "Location stream" id="review.steps.location.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-meta-row
+            instance "prim::IconClock" id="review.steps.location.mark"
+          }
+          frame "Step Map View" id="review.steps.map" w=hug h=24 layout=row items=center gap=$tok.space.xs px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.pill {
+            stroke $tok.border.card
+            text "Map view" id="review.steps.map.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+            instance "prim::IconClock" id="review.steps.map.mark"
+          }
+        }
+        frame "Gate Header" id="review.gate" w=783 h=hug layout=column gap=$tok.space.compact px=$tok.space.lg py=$tok.space.md strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+          stroke $tok.border.hairline
+          frame "Gate Head" id="review.gate.head" w=fill h=hug layout=row justify=between items=center gap=$tok.space.md {
+            frame "Gate Lead" id="review.gate.lead" w=hug h=hug layout=column gap=$tok.space.snug {
+              text "Location stream" id="review.gate.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-title
+              instance "prim::StateNeedsYou" id="review.gate.state" {
+                override "prim.state-pill.needs-you.label" text="Needs a design"
+              }
+            }
+            frame "Gate Actions" id="review.gate.actions" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+              frame "Gate Skip" id="review.gate.skip" w=hug h=28 layout=row justify=center items=center px=$tok.space.card-y radius=$tok.radius.btn {
+                text "Skip review" id="review.gate.skip.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-chrome
+              }
+              instance "prim::BtnPrimary" id="review.gate.attach" {
+                override "prim.action-btn.primary.label" text="Attach a design"
+              }
+              instance "prim::IconBtn" id="review.gate.refresh" {
+                override "prim.icon-btn.icon" icon="rotate-cw"
+              }
+            }
+          }
+          text "This step changes UI files (src/courier/StatusCard.tsx), so it needs a design first." id="review.gate.message" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-meta
+        }
+        frame "Design Empty" id="review.empty" w=783 h=fill layout=column justify=center items=center gap=$tok.space.sm p=$tok.space.xxl {
+          frame "Empty Glyph Slot" id="review.empty.glyph" w=40 h=44 layout=column {
+            frame "Empty Glyph" id="review.empty.tile" w=40 h=40 layout=row justify=center items=center fill=$tok.bg.elevated radius=$tok.radius.input {
+              stroke $tok.border.card
+              icon "drafting-compass" id="review.empty.icon" size=18 color=$tok.text.muted
+            }
+          }
+          text "No design attached" id="review.empty.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-heading
+          text "Attach one above, or wait until an agent does." id="review.empty.body" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-note
+        }
+      }
+    }
+    instance "chrome::StatusBar" id="review.status"
+  }
+}

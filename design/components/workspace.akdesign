@@ -240,12 +240,69 @@ component "ZoomGroup" id="work.zoom" w=102 h=28 layout=row items=center strokes-
     icon "plus" id="work.zoom.in.icon" size=12 color=$tok.text.body
   }
 }
+component-set "PlanMark" id="work.plan-mark" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "MarkCodeReady" id="work.plan-mark.code-ready" w=hug h=18 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.blue radius=$tok.radius.pill {
+    ellipse "MarkCodeReady Dot" id="work.plan-mark.code-ready.dot" w=6 h=6 fill=$tok.state.waiting
+    text "Code ready" id="work.plan-mark.code-ready.label" font="Inter" color=$tok.state.waiting auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "MarkRebased" id="work.plan-mark.rebased" w=hug h=18 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.positive radius=$tok.radius.pill {
+    ellipse "MarkRebased Dot" id="work.plan-mark.rebased.dot" w=6 h=6 fill=$tok.state.running
+    text "Rebased" id="work.plan-mark.rebased.label" font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "MarkNeedsReconcile" id="work.plan-mark.reconcile" w=hug h=18 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.warn radius=$tok.radius.pill {
+    ellipse "MarkNeedsReconcile Dot" id="work.plan-mark.reconcile.dot" w=6 h=6 fill=$tok.state.needs-you
+    text "Needs reconcile" id="work.plan-mark.reconcile.label" font="Inter" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "MarkReconciling" id="work.plan-mark.reconciling" w=hug h=18 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.blue radius=$tok.radius.pill {
+    ellipse "MarkReconciling Dot" id="work.plan-mark.reconciling.dot" w=6 h=6 fill=$tok.state.waiting
+    text "Reconciling…" id="work.plan-mark.reconciling.label" font="Inter" color=$tok.state.waiting auto-resize=width-and-height text-style=@tok.app-tray
+  }
+}
+component-set "PlanGate" id="work.plan-gate" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.card {
+  component "GateNoDesign" id="work.plan-gate.no-design" w=hug h=20 layout=row items=center {
+    text "Needs a design" id="work.plan-gate.no-design.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateToReview" id="work.plan-gate.to-review" w=hug h=20 layout=row items=center {
+    text "Design to review" id="work.plan-gate.to-review.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateChangesRequested" id="work.plan-gate.changes" w=hug h=20 layout=row items=center {
+    text "Changes requested" id="work.plan-gate.changes.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateStepChanged" id="work.plan-gate.step-changed" w=hug h=20 layout=row items=center {
+    text "Step changed" id="work.plan-gate.step-changed.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateFilesChanged" id="work.plan-gate.files-changed" w=hug h=20 layout=row items=center {
+    text "Files changed" id="work.plan-gate.files-changed.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateAttachAgain" id="work.plan-gate.attach-again" w=hug h=20 layout=row items=center {
+    text "Attach again" id="work.plan-gate.attach-again.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateApproved" id="work.plan-gate.approved" w=hug h=20 layout=row items=center {
+    text "Design approved" id="work.plan-gate.approved.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateSkipped" id="work.plan-gate.skipped" w=hug h=20 layout=row items=center {
+    text "Review skipped" id="work.plan-gate.skipped.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateReviewOptional" id="work.plan-gate.review-optional" w=hug h=20 layout=row items=center {
+    text "Design to review, optional" id="work.plan-gate.review-optional.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateChangesOptional" id="work.plan-gate.changes-optional" w=hug h=20 layout=row items=center {
+    text "Changes requested, optional" id="work.plan-gate.changes-optional.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateUnverified" id="work.plan-gate.unverified" w=hug h=20 layout=row items=center {
+    text "Design to review · files not checked" id="work.plan-gate.unverified.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "GateUpdating" id="work.plan-gate.updating" w=hug h=20 layout=row items=center {
+    text "Design approved · updating" id="work.plan-gate.updating.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+  }
+}
 component-set "PlanCard" id="work.plan-card" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
   component "PlanNormal" id="work.plan-card.normal" w=201 h=103 layout=column justify=between px=$tok.space.card-x py=$tok.space.card-y strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
     stroke $tok.border.card
     frame "Plan Card Normal Head" id="work.plan-card.normal.head" w=fill h=19 layout=row justify=between items=center {
       text "Lane" id="work.plan-card.normal.kind" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
       text "Events" id="work.plan-card.normal.owner" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+      slot "mark"
     }
     text "Map view" id="work.plan-card.normal.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
     frame "Plan Card Normal Foot" id="work.plan-card.normal.foot" w=fill h=20 layout=row items=center gap=$tok.space.sm {
@@ -260,6 +317,7 @@ component-set "PlanCard" id="work.plan-card" w=hug h=hug layout=column gap=$tok.
     frame "Plan Card Attention Head" id="work.plan-card.attention.head" w=fill h=19 layout=row justify=between items=center {
       text "Lane" id="work.plan-card.attention.kind" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
       text "Events" id="work.plan-card.attention.owner" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+      slot "mark"
     }
     text "Map view" id="work.plan-card.attention.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
     frame "Plan Card Attention Foot" id="work.plan-card.attention.foot" w=fill h=20 layout=row items=center gap=$tok.space.sm {
@@ -267,6 +325,34 @@ component-set "PlanCard" id="work.plan-card" w=hug h=hug layout=column gap=$tok.
         instance "prim::StateNeedsYou" id="work.plan-card.attention.state"
       }
       text "9f1c2e0" id="work.plan-card.attention.note" w=fill h=hug font="Inter" color=$tok.text.tertiary auto-resize=height text-style=@tok.app-tray
+    }
+  }
+  component "PlanReconcile" id="work.plan-card.reconcile" w=201 h=103 layout=column justify=between px=$tok.space.card-x py=$tok.space.card-y strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+    stroke $tok.border.amber
+    frame "Plan Card Reconcile Head" id="work.plan-card.reconcile.head" w=fill h=19 layout=row justify=between items=center {
+      text "Lane" id="work.plan-card.reconcile.kind" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+      instance "work.plan-mark.reconcile" id="work.plan-card.reconcile.mark"
+    }
+    text "Location stream" id="work.plan-card.reconcile.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    frame "Plan Card Reconcile Foot" id="work.plan-card.reconcile.foot" w=fill h=20 layout=row justify=between items=center {
+      instance "prim::StateNeedsYou" id="work.plan-card.reconcile.state"
+      frame "Plan Card Reconcile Button" id="work.plan-card.reconcile.button" w=hug h=20 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+        stroke $tok.border.amber
+        text "Reconcile" id="work.plan-card.reconcile.button.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-tray
+      }
+    }
+  }
+  component "PlanNeedsDesign" id="work.plan-card.needs-design" w=201 h=103 layout=column justify=between px=$tok.space.card-x py=$tok.space.card-y strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+    stroke $tok.border.amber
+    frame "Plan Card Design Head" id="work.plan-card.needs-design.head" w=fill h=19 layout=row justify=between items=center {
+      text "Lane" id="work.plan-card.needs-design.kind" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-tray
+    }
+    text "Map view" id="work.plan-card.needs-design.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+    frame "Plan Card Design Foot" id="work.plan-card.needs-design.foot" w=fill h=20 layout=row items=center gap=$tok.space.sm {
+      instance "prim::StateWaiting" id="work.plan-card.needs-design.state"
+      slot "gate" {
+        instance "work.plan-gate.no-design" id="work.plan-card.needs-design.gate"
+      }
     }
   }
 }

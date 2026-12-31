@@ -1,0 +1,3 @@
+use "pages/components.akdesign" as components
+use "screens/design-review.akdesign" as screen
+page "Design Review" id="page.design-review" {}

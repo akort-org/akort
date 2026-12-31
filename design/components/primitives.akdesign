@@ -38,6 +38,10 @@ component-set "StatePill" id="prim.state-pill" w=hug h=hug layout=column gap=$to
     ellipse "State Pill Done Dot" id="prim.state-pill.done.dot" w=6 h=6 fill=$tok.state.done
     text "Done" id="prim.state-pill.done.label" font="Inter" color=$tok.state.done auto-resize=width-and-height text-style=@tok.app-tray
   }
+  component "StateFailed" id="prim.state-pill.failed" w=hug h=20 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.rose radius=$tok.radius.pill {
+    ellipse "State Pill Failed Dot" id="prim.state-pill.failed.dot" w=6 h=6 fill=$tok.state.rose
+    text "Failed" id="prim.state-pill.failed.label" font="Inter" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-tray
+  }
   component "StateNeutral" id="prim.state-pill.neutral" w=hug h=20 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.bg.elevated radius=$tok.radius.pill {
     ellipse "State Pill Neutral Dot" id="prim.state-pill.neutral.dot" w=6 h=6 fill=$tok.text.muted
     text "Tool approval" id="prim.state-pill.neutral.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-tray
@@ -49,6 +53,10 @@ component-set "StatePill" id="prim.state-pill" w=hug h=hug layout=column gap=$to
   component "BadgeRunning" id="prim.state-pill.badge-running" w=hug h=20 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.positive radius=$tok.radius.pill {
     icon "loader" id="prim.state-pill.badge-running.icon" size=12 color=$tok.state.running
     text "Running" id="prim.state-pill.badge-running.label" font="Inter" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-tray
+  }
+  component "BadgeWaiting" id="prim.state-pill.badge-waiting" w=hug h=20 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.status.blue radius=$tok.radius.pill {
+    icon "git-fork" id="prim.state-pill.badge-waiting.icon" size=12 color=$tok.state.waiting
+    text "Waiting" id="prim.state-pill.badge-waiting.label" font="Inter" color=$tok.state.waiting auto-resize=width-and-height text-style=@tok.app-tray
   }
   component "BadgeDone" id="prim.state-pill.badge-done" w=hug h=20 layout=row items=center gap=$tok.space.pill px=$tok.space.sm fill=$tok.bg.elevated radius=$tok.radius.pill {
     icon "circle-check" id="prim.state-pill.badge-done.icon" size=12 color=$tok.state.done
@@ -90,6 +98,16 @@ component-set "FilterPill" id="prim.filter-pill" w=hug h=hug layout=column gap=$
     text "Atlas" id="prim.filter-pill.idle.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
   }
 }
+component-set "DetailsTab" id="prim.details-tab" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "DetailsTabActive" id="prim.details-tab.active" w=hug h=24 layout=row justify=center items=center px=$tok.space.snug strokes-in-layout=true fill=$tok.bg.selected-tint radius=$tok.radius.pill {
+    stroke $tok.brand.primary
+    text "Design (2)" id="prim.details-tab.active.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-meta-row
+  }
+  component "DetailsTabIdle" id="prim.details-tab.idle" w=hug h=24 layout=row justify=center items=center px=$tok.space.snug strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.pill {
+    stroke $tok.border.card
+    text "Resources" id="prim.details-tab.idle.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta-row
+  }
+}
 component "Keycap" id="prim.keycap" w=hug h=18 min-w=18 layout=row justify=center items=center px=$tok.space.xs strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.chip {
   stroke $tok.border.line
   text "Ctrl+K" id="prim.keycap.label" font="Inter" color=$tok.text.tertiary align=center auto-resize=width-and-height text-style=@tok.app-counter
@@ -121,6 +139,11 @@ component-set "Avatar" id="prim.avatar" w=hug h=hug layout=column gap=$tok.space
 component "IconHouse" id="prim.house" w=14 h=14 {
   vector "House Glyph" id="prim.house.path" paths=["M8.75 12.25V7.583A0.583 0.583 0 0 0 8.167 7H5.833A0.583 0.583 0 0 0 5.25 7.583V12.25", "M1.75 5.833A1.167 1.167 0 0 1 2.164 4.942L6.247 1.442A1.167 1.167 0 0 1 7.753 1.442L11.836 4.942A1.167 1.167 0 0 1 12.25 5.833V11.083A1.167 1.167 0 0 1 11.083 12.25H2.917A1.167 1.167 0 0 1 1.75 11.083Z"] w=14 h=14 {
     stroke $tok.text.muted weight=1.1667 align=center
+  }
+}
+component "IconClock" id="prim.clock" w=11 h=11 {
+  vector "Clock Glyph" id="prim.clock.path" paths=["M10.083 5.5A4.583 4.583 0 1 1 0.917 5.5A4.583 4.583 0 1 1 10.083 5.5Z", "M5.5 2.75V5.5L7.333 6.417"] w=11 h=11 {
+    stroke $tok.state.needs-you weight=0.9167 align=center cap=round join=round
   }
 }
 component "BrandMark" id="prim.brand-mark" w=20 h=20 layout=none {
@@ -168,5 +191,78 @@ component-set "CheckBox" id="prim.checkbox" w=hug h=hug layout=row gap=$tok.spac
   }
   component "CheckOff" id="prim.checkbox.off" w=18 h=18 layout=row justify=center items=center fill=$tok.bg.elevated radius=$tok.radius.xs {
     stroke $tok.border.subtle
+  }
+}
+component-set "ThreadState" id="prim.thread-state" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "ThreadFailed" id="prim.thread-state.failed" w=215 h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact radius=$tok.radius.btn {
+    frame "Thread Failed Slot" id="prim.thread-state.failed.slot" w=12 h=12 layout=row justify=center items=center {
+      ellipse "Thread Failed Dot" id="prim.thread-state.failed.dot" w=7 h=7 fill=$tok.state.rose
+    }
+    text "Address import" id="prim.thread-state.failed.title" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=truncate max-lines=1 text-style=@tok.app-note
+    text "3" id="prim.thread-state.failed.count" font="Inter" color=$tok.text.tertiary align=right auto-resize=width-and-height text-style=@tok.app-counter
+  }
+  component "ThreadArchived" id="prim.thread-state.archived" w=215 h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact radius=$tok.radius.btn {
+    frame "Thread Archived Slot" id="prim.thread-state.archived.slot" w=12 h=12 layout=row justify=center items=center {
+      ellipse "Thread Archived Dot" id="prim.thread-state.archived.dot" w=7 h=7 fill=$tok.border.idle
+    }
+    text "Search ranking" id="prim.thread-state.archived.title" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=truncate max-lines=1 text-style=@tok.app-note
+  }
+  component "ThreadRename" id="prim.thread-state.rename" w=215 h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+    stroke $tok.border.primary
+    frame "Thread Rename Slot" id="prim.thread-state.rename.slot" w=12 h=12 layout=row justify=center items=center {
+      ellipse "Thread Rename Dot" id="prim.thread-state.rename.dot" w=7 h=7 fill=$tok.state.running
+    }
+    text "Usage export" id="prim.thread-state.rename.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=truncate max-lines=1 text-style=@tok.app-note
+  }
+  component "ThreadHover" id="prim.thread-state.hover" w=215 h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact fill=$tok.bg.elevated radius=$tok.radius.btn {
+    frame "Thread Hover Slot" id="prim.thread-state.hover.slot" w=12 h=12 layout=row justify=center items=center {
+      ellipse "Thread Hover Dot" id="prim.thread-state.hover.dot" w=7 h=7 fill=$tok.state.running
+    }
+    text "Live courier tracking" id="prim.thread-state.hover.title" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=truncate max-lines=1 text-style=@tok.app-note
+    frame "Thread Hover Actions" id="prim.thread-state.hover.actions" x=187 y=4 w=24 h=24 position=absolute layout=row justify=center items=center fill=$tok.bg.elevated radius=$tok.radius.chip {
+      icon "ellipsis" id="prim.thread-state.hover.actions.icon" size=13 color=$tok.text.tertiary
+    }
+  }
+}
+component "ArchivedToggle" id="prim.archived-toggle" w=215 h=28 layout=row items=center gap=$tok.space.snug pr=$tok.space.compact pl=$tok.space.turn radius=$tok.radius.btn {
+  icon "chevron-right" id="prim.archived-toggle.chevron" size=11 color=$tok.text.tertiary
+  text "Archived (2)" id="prim.archived-toggle.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+}
+component-set "ThreadMenu" id="prim.thread-menu" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "MenuIdle" id="prim.thread-menu.idle" w=220 h=hug layout=column gap=$tok.space.hair p=$tok.space.snug strokes-in-layout=true fill=$tok.bg.tonal radius=$tok.radius.input {
+    stroke $tok.border.hover
+    frame "Menu Idle Rename" id="prim.thread-menu.idle.rename" w=fill h=hug min-h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact py=$tok.space.pill fill=$tok.bg.elevated radius=$tok.radius.btn {
+      icon "pencil" id="prim.thread-menu.idle.rename.icon" size=13 color=$tok.text.tertiary
+      text "Rename" id="prim.thread-menu.idle.rename.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+    }
+    frame "Menu Idle Archive" id="prim.thread-menu.idle.archive" w=fill h=hug min-h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact py=$tok.space.pill radius=$tok.radius.btn {
+      icon "archive" id="prim.thread-menu.idle.archive.icon" size=13 color=$tok.text.tertiary
+      text "Archive" id="prim.thread-menu.idle.archive.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+    }
+  }
+  component "MenuBusy" id="prim.thread-menu.busy" w=220 h=hug layout=column gap=$tok.space.hair p=$tok.space.snug strokes-in-layout=true fill=$tok.bg.tonal radius=$tok.radius.input {
+    stroke $tok.border.hover
+    frame "Menu Busy Rename" id="prim.thread-menu.busy.rename" w=fill h=hug min-h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact py=$tok.space.pill fill=$tok.bg.elevated radius=$tok.radius.btn {
+      icon "pencil" id="prim.thread-menu.busy.rename.icon" size=13 color=$tok.text.tertiary
+      text "Rename" id="prim.thread-menu.busy.rename.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+    }
+    frame "Menu Busy Archive" id="prim.thread-menu.busy.archive" w=fill h=hug min-h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact py=$tok.space.pill radius=$tok.radius.btn {
+      icon "archive" id="prim.thread-menu.busy.archive.icon" size=13 color=$tok.text.tertiary
+      frame "Menu Busy Archive Copy" id="prim.thread-menu.busy.archive.copy" w=fill h=hug layout=column {
+        text "Archive" id="prim.thread-menu.busy.archive.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-chrome
+        text "Stop its agents first" id="prim.thread-menu.busy.archive.detail" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+    }
+  }
+  component "MenuArchived" id="prim.thread-menu.archived" w=220 h=hug layout=column gap=$tok.space.hair p=$tok.space.snug strokes-in-layout=true fill=$tok.bg.tonal radius=$tok.radius.input {
+    stroke $tok.border.hover
+    frame "Menu Archived Rename" id="prim.thread-menu.archived.rename" w=fill h=hug min-h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact py=$tok.space.pill fill=$tok.bg.elevated radius=$tok.radius.btn {
+      icon "pencil" id="prim.thread-menu.archived.rename.icon" size=13 color=$tok.text.tertiary
+      text "Rename" id="prim.thread-menu.archived.rename.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+    }
+    frame "Menu Archived Restore" id="prim.thread-menu.archived.restore" w=fill h=hug min-h=32 layout=row items=center gap=$tok.space.sm px=$tok.space.compact py=$tok.space.pill radius=$tok.radius.btn {
+      icon "rotate-ccw" id="prim.thread-menu.archived.restore.icon" size=13 color=$tok.text.tertiary
+      text "Restore" id="prim.thread-menu.archived.restore.label" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-chrome
+    }
   }
 }

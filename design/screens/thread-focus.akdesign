@@ -30,10 +30,12 @@ artboard "Thread Focus" id="focus.artboard" w=1512 h=960 layout=row fill=$tok.bg
             text "Waiting on 4/6 leads" id="focus.log.batch.meta" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
           }
           instance "conv::TurnOwner" id="focus.log.owner" x=288 y=50 w=704 position=absolute {
+            override "conv.turn.owner.copy-button" visible=false
             override "conv.turn.owner.time" text="10:23"
             override "conv.turn.owner.body" text="Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike."
           }
           instance "conv::TurnCoordinator" id="focus.log.plan" x=288 y=141 w=704 position=absolute {
+            override "conv.turn.coordinator.copy-button" visible=false
             override "conv.turn.coordinator.time" text="10:24"
             override "conv.turn.coordinator.body" text="Splitting into Batch 3: Location stream, Map view, Client, Events, and Replay tests. I'll wait for all leads to report back and flag any API contract questions."
           }
@@ -70,6 +72,7 @@ artboard "Thread Focus" id="focus.artboard" w=1512 h=960 layout=row fill=$tok.bg
           }
           instance "conv::HandoffRow" id="focus.log.handoff" x=328 y=524 w=664 position=absolute
           instance "conv::TurnCoordinator" id="focus.log.wait" x=288 y=570 w=704 position=absolute {
+            override "conv.turn.coordinator.copy-button" visible=false
             override "conv.turn.coordinator.time" text="10:43"
             override "conv.turn.coordinator.body" text="Batch 3 · Waiting on 4/6 leads. Map view handed off cleanly to North; Location stream is waiting on the refresh cadence."
           }
