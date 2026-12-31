@@ -227,3 +227,70 @@ fn a_request_settled_at_the_host_leaves_the_row_and_its_button_at_once(cx: &mut 
         );
     });
 }
+
+/// Revision `revision` of an open decision that recommends `option`.
+fn decision(revision: u64, option: &str) -> v1::OwnerRequest {
+    let body = v1::DecisionBody {
+        options: vec![v1::DecisionOption {
+            option_key: option.to_owned(),
+            label: format!("Choose {option}"),
+            recommended: true,
+        }],
+        ..Default::default()
+    };
+    v1::OwnerRequest {
+        r#ref: Some(v1::Ref {
+            id: "one".to_owned(),
+            revision,
+            ..Default::default()
+        }),
+        body: Some(v1::owner_request::Body::Decision(body)),
+        ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn a_host_check_changes_label_and_action_of_an_open_decision_together(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    let kept = SectionCache::default();
+    let first_button = |model: &CenterModel| {
+        let Some(need) = model.needs.items.first() else {
+            panic!("the decision is listed");
+        };
+        let Need::Request { step, .. } = need else {
+            panic!("it is a request");
+        };
+        let RequestStep::Answer(RequestPrimaryAction::DecisionOption { option_key, label }) = step
+        else {
+            panic!("it can be answered at once: {step:?}");
+        };
+        (label.clone(), option_key.clone(), need.offer())
+    };
+    let offer = |revision: u64, option: &str| {
+        let answer = RequestPrimaryAction::DecisionOption {
+            option_key: option.to_owned(),
+            label: format!("Choose {option}"),
+        };
+        Some(Offer::Answer {
+            request_id: "one".to_owned(),
+            revision,
+            step: RequestStep::Answer(answer),
+        })
+    };
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        let put = |next: &mut akort_client::StoreSnapshot| {
+            next.requests = Arc::new([("one".to_owned(), decision(1, "a"))].into());
+        };
+        s.publish_edit_for_test(put, cx);
+        let before = first_button(&CenterModel::of(s, &kept, false));
+        assert_eq!(before, ("Choose a".into(), "a".into(), offer(1, "a")));
+
+        s.keep_host_row_for_test("one", decision(2, "b"), cx);
+        assert_eq!(s.snapshot.requests["one"], decision(1, "a"), "still old");
+        let after = first_button(&CenterModel::of(s, &kept, false));
+        assert_eq!(after, ("Choose b".into(), "b".into(), offer(2, "b")));
+        let now = open_request(s, "one").and_then(|r| Offer::of_request(s, "one", r));
+        assert_eq!(now, offer(2, "b"), "what a click runs is what is painted");
+    });
+}

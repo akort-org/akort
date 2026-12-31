@@ -56,4 +56,16 @@ impl DesktopSession {
         let receipt = v1::Receipt::default();
         self.record_accepted(request_id, &SentAnswer::DenyModel, &receipt);
     }
+
+    /// The host answers a check with this newer version of a request, as it does before the snapshot catches up.
+    #[doc(hidden)]
+    pub fn keep_host_row_for_test(
+        &mut self,
+        request_id: &str,
+        row: v1::OwnerRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.keep_host_row(request_id, row);
+        cx.notify();
+    }
 }

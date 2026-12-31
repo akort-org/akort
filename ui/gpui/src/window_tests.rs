@@ -1,6 +1,7 @@
 //! Tests that draw a real main window or pop-out over the session and the views below it.
 
 mod agent_chat;
+mod command_center;
 mod coordinator;
 mod outgoing;
 mod pins;

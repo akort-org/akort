@@ -191,7 +191,7 @@ impl DesktopSession {
             .count()
     }
 
-    fn keep_host_row(&mut self, request_id: &str, row: v1::OwnerRequest) {
+    pub(super) fn keep_host_row(&mut self, request_id: &str, row: v1::OwnerRequest) {
         let is_news = self.known_request(request_id).is_none_or(|known| {
             revision(&row) > revision(known)
                 || row.resolution.is_some() && known.resolution.is_none()
