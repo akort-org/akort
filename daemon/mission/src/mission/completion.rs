@@ -68,6 +68,10 @@ pub fn finish(
         return Ok(Some(rev));
     }
     child_results::record(tx, agent_id, state, clean_reason(reason))?;
+    let now_ms = tx.now.timestamp_millis();
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.ended_at_ms = Some(now_ms);
+    }
     ask::withdraw_requests(tx, agent_id)?;
     ask::reroute_from(tx, agent_id)?;
     end_holder(tx, agent_id)?;
@@ -94,6 +98,9 @@ pub fn reopen(tx: &mut Tx, agent_id: &str, cause: Cause) -> Result<bool, Rejecti
         _ => return Ok(true),
     }
     set_agent_state(tx, agent_id, AgentState::Waiting)?;
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.ended_at_ms = None;
+    }
     waves::on_member_reopened(tx, agent_id);
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
@@ -235,11 +242,11 @@ fn report_once(tx: &mut Tx, agent_id: &str, key: &str, what: &str) -> Result<(),
     }
 }
 
-const NO_REASON: &str = "no reason was given";
+pub(super) const NO_REASON: &str = "no reason was given";
 const MAX_REASON_BYTES: usize = 512;
 
 /// A reason as it may be stored and shown: bearers go first, so the cut cannot leave part of one. Idempotent.
-fn clean_reason(reason: Option<String>) -> Option<String> {
+pub(super) fn clean_reason(reason: Option<String>) -> Option<String> {
     let reason = reason?;
     let redacted = redact_bearers(reason.trim());
     let cut = truncate_utf8(&redacted, MAX_REASON_BYTES);

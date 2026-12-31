@@ -1,4 +1,4 @@
-//! Periodic and boot-time housekeeping: staged GC, verify orphans, lane reconcile recovery, docs reconcile, watcher runs, event log retention.
+//! Periodic and boot-time housekeeping: ended lease holders, missed completions, worktrees, staged GC, verify orphans, lane reconcile recovery, docs reconcile, watcher runs, event log retention.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,12 +6,17 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tonic::Status;
 
+use akort_daemon_containment::process::holders::sweep_holders;
 use akort_daemon_kernel::staging::sweep_staged;
+use akort_daemon_mission::mission::{checkout, completion};
 
+use crate::checkouts::{self, Sweeper};
 use crate::daemon::AkortDaemon;
 pub use crate::daemon::config::DEFAULT_MAINTENANCE_INTERVAL;
+use crate::error::{Rejection, issue_status};
 use crate::plan_engine::verify::VerifyConfig;
 use crate::retention::Retention;
+use crate::storage::Tx;
 
 /// Floor for the tick period; `tokio::time::interval` panics on zero.
 pub const MIN_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -22,6 +27,11 @@ pub async fn run_maintenance(
     verify: &VerifyConfig,
     now: DateTime<Utc>,
 ) -> Result<(), Status> {
+    end_holders(daemon).await;
+    logged(daemon, "completion_backstop_failed", |tx| {
+        completion::backstop(tx).map(drop)
+    })
+    .await;
     gc_staged(daemon, now).await?;
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
     crate::plan_engine::pipelining::recover(daemon).await?;
@@ -32,16 +42,34 @@ pub async fn run_maintenance(
     crate::watchers::run_due(daemon, now).await
 }
 
-/// Runs once after open, before serving: crash recovery for verify, lane reconciles, docs and watchers.
+/// Ends leases and waiters whose holder has ended.
+async fn end_holders(daemon: &AkortDaemon) {
+    logged(daemon, "lease_sweep_failed", sweep_holders).await;
+}
+
+/// One transaction whose failure is logged and stops nothing else.
+async fn logged(
+    daemon: &AkortDaemon,
+    code: &'static str,
+    step: impl FnOnce(&mut Tx) -> Result<(), Rejection> + Send + 'static,
+) {
+    let done = daemon.host(step).await;
+    if let Err(status) = done.and_then(|done| done.map_err(issue_status)) {
+        tracing::error!(code, %status, "a maintenance step failed; trying again on the next tick");
+    }
+}
+
+/// Runs once after open, before serving: ended lease holders, crash recovery for verify, lane reconciles, docs and watchers.
 pub async fn boot_pass(daemon: &AkortDaemon, verify: &VerifyConfig) -> Result<(), Status> {
     let now = daemon.now();
+    end_holders(daemon).await;
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
     crate::plan_engine::pipelining::recover(daemon).await?;
     crate::docs_watch::reconcile(daemon).await?;
     crate::watchers::recover_stranded(daemon, now).await
 }
 
-/// Ticks `run_maintenance` and an event log pass every `interval` (raised to `MIN_MAINTENANCE_INTERVAL`) until daemon shutdown.
+/// Runs the worktree worker, and ticks `run_maintenance`, the worktree sweep and an event log pass every `interval` (raised to `MIN_MAINTENANCE_INTERVAL`) until daemon shutdown.
 pub fn spawn_maintenance(
     daemon: Arc<AkortDaemon>,
     verify: VerifyConfig,
@@ -56,30 +84,52 @@ pub(crate) fn spawn_with_retention(
     daemon: Arc<AkortDaemon>,
     verify: VerifyConfig,
     interval: Duration,
-    mut retention: Retention,
+    retention: Retention,
 ) -> tokio::task::JoinHandle<()> {
     let interval = interval.max(MIN_MAINTENANCE_INTERVAL);
-    let mut shutdown = daemon.shutdown_receiver();
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick fires immediately; boot_pass already covered startup.
-        ticker.tick().await;
-        let mut next_pass = None;
-        loop {
-            let pass_again = tokio::time::sleep(next_pass.unwrap_or_default());
-            let ticked = tokio::select! {
-                _ = shutdown.wait_for(|stopped| *stopped) => return,
-                _ = ticker.tick() => true,
-                () = pass_again, if next_pass.is_some() => false,
-            };
-            if ticked && let Err(status) = run_maintenance(&daemon, &verify, daemon.now()).await {
-                tracing::warn!(%status, "maintenance tick failed; retrying next tick");
-            }
-            let pruned = retention.pass(&daemon).await;
-            next_pass = retention.next_pass(&pruned);
-        }
+        let ticks = tick(&daemon, &verify, interval, retention);
+        tokio::join!(ticks, checkouts::run(daemon.clone()));
     })
+}
+
+async fn tick(
+    daemon: &AkortDaemon,
+    verify: &VerifyConfig,
+    interval: Duration,
+    mut retention: Retention,
+) {
+    let mut shutdown = daemon.shutdown_receiver();
+    let mut sweeper = Sweeper::default();
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick fires immediately; boot_pass already covered startup.
+    ticker.tick().await;
+    let mut next_pass = None;
+    loop {
+        let pass_again = tokio::time::sleep(next_pass.unwrap_or_default());
+        let ticked = tokio::select! {
+            _ = shutdown.wait_for(|stopped| *stopped) => return,
+            _ = ticker.tick() => true,
+            () = pass_again, if next_pass.is_some() => false,
+        };
+        if ticked && let Err(status) = run_maintenance(daemon, verify, daemon.now()).await {
+            tracing::warn!(%status, "maintenance tick failed; retrying next tick");
+        }
+        if ticked {
+            checkout::WAKE.notify_one();
+            let swept = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                swept = sweeper.sweep(daemon) => swept,
+            };
+            if let Err(status) = swept {
+                tracing::warn!(code = "worktree_sweep_failed", %status, "finished worktrees were not checked; trying again on the next tick");
+            }
+        }
+        let pruned = retention.pass(daemon).await;
+        next_pass = retention.next_pass(&pruned);
+    }
 }
 
 /// Maintenance GC of idle unsealed chunks and aged sealed/consumed batches, skipping live references; returns rows removed.
