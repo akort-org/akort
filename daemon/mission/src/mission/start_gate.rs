@@ -36,6 +36,8 @@ pub(crate) enum StartWait {
     RouteHeld,
     /// Retried by `ResumeTree`.
     Paused,
+    /// The provider rejected the account's login; retried by `credential::retry_held`.
+    LoginRejected,
     /// Retried when the wave wakes its parent.
     Barrier,
     /// Retried when the turn ends.
@@ -62,6 +64,9 @@ impl StartWait {
                     .into()
             }
             Self::Paused => "the mission is paused. It starts when you resume the mission.".into(),
+            Self::LoginRejected => {
+                "the provider rejected the login of the agent's account. It starts after you sign in again, or when another account can run the agent.".into()
+            }
             Self::Barrier => {
                 "the agent waits for its wave to finish. It starts when the wave does.".into()
             }
@@ -113,6 +118,9 @@ pub(crate) fn start_waits(
     }
     if mission_paused(tx, agent_id) {
         return Ok(Some(StartWait::Paused));
+    }
+    if start == Start::NextTurn && scheduler::credential::held_account(tx, agent_id).is_some() {
+        return Ok(Some(StartWait::LoginRejected));
     }
     if start == Start::JoinTurn {
         return Ok(None);

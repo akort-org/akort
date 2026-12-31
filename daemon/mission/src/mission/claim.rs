@@ -1,4 +1,4 @@
-use akort_proto::v1::IssueCode;
+use akort_proto::v1::{self, IssueCode};
 use rusqlite::{OptionalExtension, params};
 
 use super::checkout::{ClaimGate, claim_gate};
@@ -35,6 +35,28 @@ pub fn claim_intent(
     tx: &mut Tx,
     intent_key: &str,
     admission_open: bool,
+) -> Result<IntentClaim, crate::error::Rejection> {
+    claim_through(tx, intent_key, admission_open, claim_gate)
+}
+
+/// Whether the intent starts a turn, so that the agent's folder must be ready; a SendNow steer joins the running one.
+fn starts_turn(action: &AgentDispatchAction) -> bool {
+    match action {
+        AgentDispatchAction::Send { .. } | AgentDispatchAction::RestartAgent { .. } => true,
+        AgentDispatchAction::Steer { method, .. } => match method {
+            v1::SteerMethod::SafeRestart => true,
+            v1::SteerMethod::SendNow => false,
+        },
+        AgentDispatchAction::CancelTurn { .. } => false,
+    }
+}
+
+/// [`claim_intent`] with the folder gate as an argument, so a test can close it.
+fn claim_through(
+    tx: &mut Tx,
+    intent_key: &str,
+    admission_open: bool,
+    folder_gate: impl FnOnce(&mut Tx, &str) -> Result<ClaimGate, crate::error::Rejection>,
 ) -> Result<IntentClaim, crate::error::Rejection> {
     let row: Option<(Option<Vec<u8>>, i64)> = tx
         .sql
@@ -95,16 +117,15 @@ pub fn claim_intent(
         intent.dispatch.action,
         AgentDispatchAction::RestartAgent { .. }
     );
-    let send = matches!(intent.dispatch.action, AgentDispatchAction::Send { .. });
     // An agent whose first route, or re-pin after a resume, was not admitted has no pin: its Send waits for one.
-    if send
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
         && (awaits_spawn_route(tx, &intent.dispatch.agent_id)
             || awaiting_repin(tx, &intent.dispatch.agent_id))
     {
         return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
     }
-    if send || restart {
-        match claim_gate(tx, &intent.dispatch.agent_id)? {
+    if starts_turn(&intent.dispatch.action) {
+        match folder_gate(tx, &intent.dispatch.agent_id)? {
             ClaimGate::Ready => {}
             ClaimGate::Blocked => return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved)),
             // Lane N4 ends the agent here.

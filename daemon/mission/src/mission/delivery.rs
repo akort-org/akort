@@ -23,7 +23,7 @@ use super::{
 };
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
-use crate::scheduler;
+use crate::scheduler::{self, credential};
 use crate::state::{QueuedSendMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -55,6 +55,9 @@ const NO_OWNER_RECORD_REASON: &str =
     "The thread's mission has no owner record, so the message's owner epoch cannot be checked.";
 
 fn is_blocked(tx: &Tx, agent: &v1::Agent, agent_id: &str) -> Result<bool, Rejection> {
+    if credential::held_account(tx, agent_id).is_some() {
+        return Ok(true);
+    }
     let barrier = waits_for_wave(tx, agent_id);
     let busy = match agent_state(agent) {
         // Running alone proves nothing: a resumed agent is Running with its turn already closed.
@@ -192,7 +195,7 @@ fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     }
     // A Steer joins a turn that already runs; every other mode may start one, so it needs a route first.
     if mode != Some(SendDeliveryMode::Steer) {
-        match ensure_send_route(tx, &agent_id)? {
+        match route_unless_held(tx, &agent_id)? {
             SendRoute::Pinned | SendRoute::Pending => {}
             SendRoute::Installed => scheduler::on_route_landed(tx, &agent_id)?,
             SendRoute::Missing(reason) => return Err(no_route(reason)),
@@ -208,7 +211,11 @@ fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
         }
         None | Some(SendDeliveryMode::Auto | SendDeliveryMode::Queue) => {
             if is_blocked(tx, &agent, &agent_id)? {
-                return Err(issue(IssueCode::GateBlocked));
+                let held = credential::held_account(tx, &agent_id);
+                return Err(held.map_or_else(
+                    || issue(IssueCode::GateBlocked),
+                    |account| credential::nobody_admits(tx, account),
+                ));
             }
             let text = read_sealed_text(tx, &message, &stored_target)?;
             dispatch_send_body(
@@ -260,10 +267,18 @@ fn send_in_tx(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     }
 }
 
+/// [`ensure_send_route`], except that a credential hold decides its agent's route itself.
+fn route_unless_held(tx: &mut Tx, agent_id: &str) -> Result<SendRoute, Rejection> {
+    match credential::held_account(tx, agent_id) {
+        Some(_) => Ok(SendRoute::Pending),
+        None => ensure_send_route(tx, agent_id),
+    }
+}
+
 /// Routes the agent for the owner, starts what may start, then refreshes `accepted`: the item just queued may have
 /// moved. One that waits for a route says so on the receipt and in the thread.
 fn promote_into(tx: &mut Tx, agent_id: &str, mut accepted: Accepted) -> Decision {
-    match ensure_send_route(tx, agent_id)? {
+    match route_unless_held(tx, agent_id)? {
         SendRoute::Installed => scheduler::on_route_landed(tx, agent_id)?,
         SendRoute::Pinned | SendRoute::Pending | SendRoute::Missing(_) => {
             super::waves::wake_if_idle(tx, agent_id)?;

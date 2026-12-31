@@ -31,16 +31,13 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
     let state = agent_state(&agent);
     let stopped = state == Some(AgentState::Stopped);
     let owner = !caller_is_agent(tx);
-    let hold = tx
+    let mut hold = tx
         .internal_ref()
         .agents
         .get(&agent_id)
         .and_then(|meta| meta.hold.clone());
     // A credential hold leaves its agent in NeedsYou, or Queued; the other holds never do.
-    let credential_held = matches!(
-        hold.as_ref().map(|hold| &hold.reason),
-        Some(HoldReason::Credential { .. })
-    );
+    let credential_held = credential::held_account(tx, &agent_id).is_some();
     let live = match state {
         Some(AgentState::Running | AgentState::Waiting) => true,
         Some(AgentState::NeedsYou | AgentState::Queued) => credential_held,
@@ -83,6 +80,16 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
             meta.turn_settled = true;
         }
         continue_pending_sends(tx, &agent_id, before)?;
+    }
+    // Before anything below can start work, and for a delegated parent too: the agent moves or the resume is refused.
+    if credential_held && let Some(hold) = hold.take() {
+        if owner {
+            close_held_sends(tx, &agent_id)?;
+            close_unstarted_unreadable_restarts(tx, &agent_id)?;
+        }
+        release_hold(tx, &agent_id, hold)?;
+    }
+    if stopped {
         waves::on_parent_resumed(tx, &agent_id)?;
         waves::on_turn_settled(tx, &agent_id)?;
     }
@@ -98,6 +105,13 @@ pub fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Decision {
     refresh_mission(tx, &mission_id);
     if !mission_id.is_empty() {
         person_work::stamp(tx, &mission_id)?;
+    }
+    if credential_held {
+        let moved = tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
+        return Ok(Accepted::intent(
+            revision(&moved.r#ref),
+            moved.r#ref.clone(),
+        ));
     }
     Ok(Accepted::intent(rev, agent.r#ref))
 }

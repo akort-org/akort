@@ -28,6 +28,22 @@ pub enum HeldRetry {
     Moved,
 }
 
+impl HeldRetry {
+    /// The credential hold is still there, so nothing of the agent may start.
+    pub fn stays(&self) -> bool {
+        matches!(self, Self::Fenced | Self::NobodyAdmits { .. })
+    }
+}
+
+/// The account whose login was rejected, while the agent is held for it. The one test for a credential hold.
+pub(crate) fn held_account<'t>(tx: &'t Tx<'_>, agent_id: &str) -> Option<&'t str> {
+    let meta = tx.internal_ref().agents.get(agent_id)?;
+    match &meta.hold.as_ref()?.reason {
+        HoldReason::Credential { account } => Some(account),
+        HoldReason::Outage { .. } | HoldReason::SettleFailed { .. } => None,
+    }
+}
+
 /// The provider rejected the login of `rejected`. `claim` is the refused claim before acceptance, `None` after it;
 /// `false` means that a fence moved and nothing was written. Refused until lane N9a fills it.
 pub fn credential_rejected(
@@ -40,14 +56,12 @@ pub fn credential_rejected(
     Err(unavailable("a rejected login cannot be recorded yet"))
 }
 
-/// Tries to move an agent with a credential hold to another account. Lane N9a adds the rollover.
+/// Tries to move an agent with a credential hold to another account. Lane N9a adds the rollover. An agent that was
+/// stopped has no pin: the account to leave out is the one the hold names.
 pub fn retry_held(tx: &mut Tx, agent_id: &str) -> Result<HeldRetry, Rejection> {
-    let meta = tx.internal_ref().agents.get(agent_id);
-    let hold = meta.and_then(|meta| meta.hold.as_ref());
-    let Some(HoldReason::Credential { account }) = hold.map(|hold| &hold.reason) else {
+    let Some(account) = held_account(tx, agent_id).map(str::to_owned) else {
         return Ok(HeldRetry::NotHeld);
     };
-    let account = account.clone();
     if fenced(tx, agent_id) {
         tracing::debug!(%agent_id, %account, "a credential hold is not retried behind a fence");
         return Ok(HeldRetry::Fenced);

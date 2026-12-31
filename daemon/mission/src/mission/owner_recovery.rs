@@ -14,6 +14,10 @@ pub(super) fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate:
     if tx.get::<v1::Pin>(agent_id).is_some() {
         return Ok(());
     }
+    if let Some(account) = scheduler::credential::held_account(tx, agent_id) {
+        tracing::info!(%agent_id, %account, "not re-pinned: the credential hold decides the agent's route");
+        return Ok(());
+    }
     let Some(route) = repin_route(tx, agent_id) else {
         return Ok(());
     };
