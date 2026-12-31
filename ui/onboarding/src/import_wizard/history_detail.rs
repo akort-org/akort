@@ -568,8 +568,9 @@ mod tests {
                 item_kind: Some("thread".to_owned()),
                 ..Default::default()
             };
-            let snapshot = Arc::make_mut(&mut s.snapshot);
-            Arc::make_mut(&mut snapshot.import_items).insert("item-1".to_owned(), item);
+            Arc::make_mut(&mut s.snapshot)
+                .apply_import_item(item)
+                .unwrap();
 
             let deselected = HashSet::from(["item-1".to_owned()]);
             stage_manifest_selection(

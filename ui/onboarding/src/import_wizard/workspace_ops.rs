@@ -313,7 +313,9 @@ pub fn trigger_workspace_import_with_advance(
             errors: vec![refusal.to_owned()],
             ..OnboardingBatchState::default()
         };
-        session.report_failure(Failure::shown(refusal), cx);
+        let mut failure = Failure::shown(refusal);
+        failure.inline_error = false;
+        session.report_failure(failure, cx);
         return 0;
     }
     session.last_error = None;

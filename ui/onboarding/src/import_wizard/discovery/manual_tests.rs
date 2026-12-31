@@ -238,6 +238,10 @@ fn continue_says_why_a_changed_staged_import_cannot_go_on(cx: &mut TestAppContex
             batch.errors,
             ["A preview of this source is already running"]
         );
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert!(s.toasts.is_empty());
 
         s.onboarding_workspaces_batch.phase = OnboardingBatchPhase::Running;
         let running = s.onboarding_workspaces_batch.clone();
