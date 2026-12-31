@@ -5,6 +5,7 @@ use gpui::{Modifiers, TestAppContext, size};
 use super::*;
 use akort_client::ActivityFeed;
 use akort_ui_kit::scale_counters::Region;
+use akort_ui_session::test_support::scale::mission_id;
 
 const HEADER: usize = Region::Header as usize;
 const CHAT: usize = Region::Chat as usize;
@@ -114,30 +115,42 @@ fn rows_under_a_toast_stay_unread_until_it_leaves(cx: &mut TestAppContext) {
         }
     });
     app.act(|s, cx| s.toggle_command_center(cx));
-    // One row of the list lies in the middle of the toast; the newest is at the top.
     let covered = unread(&app, 10..30);
-    let below_the_fold = |app: &mut ScaleApp| {
-        app.act(|s, cx| {
-            let toasts: Vec<u64> = s.toasts.iter().map(|toast| toast.id).collect();
-            for toast in toasts {
-                s.dismiss_toast(toast, cx);
-            }
-        });
-        unread(app, 10..30)
-    };
-    let unseen = below_the_fold(&mut app);
+    app.act(|s, cx| {
+        let toasts: Vec<u64> = s.toasts.iter().map(|toast| toast.id).collect();
+        for toast in toasts {
+            s.dismiss_toast(toast, cx);
+        }
+    });
+    let unseen = unread(&app, 10..30);
     assert!(unseen.len() < covered.len(), "{covered:?} then {unseen:?}");
     assert!(!covered.contains(&29), "the newest was in the open");
-    assert_eq!(covered[..unseen.len()], unseen, "only later rows were hidden");
+    assert_eq!(
+        covered[..unseen.len()],
+        unseen,
+        "only later rows were hidden"
+    );
 }
 
 #[gpui::test]
-fn a_press_beside_an_armed_clear_takes_it_back(cx: &mut TestAppContext) {
+fn a_press_beside_an_armed_stop_takes_it_back(cx: &mut TestAppContext) {
     let mut app = open_drawer(cx);
-    let ui = app.root.read_with(&app.vcx, |root, _| root.center_ui.clone());
-    ui.update(&mut app.vcx, |ui, cx| {
-        ui.click_stop("journal-1", cx);
+    // Its row must be drawn, because Stop is disarmed when the row leaves.
+    app.publish(|snapshot| {
+        let missions = Arc::make_mut(&mut snapshot.missions);
+        let mission = missions.get_mut(&mission_id(0)).expect("the thread");
+        mission.counts = Some(v1::AgentCounts {
+            running: 1,
+            ..Default::default()
+        });
     });
+    let ui = app
+        .root
+        .read_with(&app.vcx, |root, _| root.center_ui.clone());
+    ui.update(&mut app.vcx, |ui, cx| {
+        ui.click_stop(&mission_id(0), cx);
+    });
+    app.vcx.run_until_parked();
     let is_armed = |app: &ScaleApp| ui.read_with(&app.vcx, |ui, _| ui.arming.shown().is_some());
     assert!(is_armed(&app));
     let title = app.vcx.debug_bounds("cc-drawer").expect("the drawer");

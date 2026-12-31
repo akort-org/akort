@@ -100,9 +100,8 @@ pub(crate) fn arrange(
             .children(reporters.press_watch);
     }
     // The reporters come last, because the overlays tell in this frame what they cover.
-    let page_reporter = (model.page == Page::Management(ManagementView::Home)).then(|| {
-        home::PageReporter::new(session, reporters.page_covered, &reporters.covers)
-    });
+    let page_reporter = (model.page == Page::Management(ManagementView::Home))
+        .then(|| home::PageReporter::new(session, reporters.page_covered, &reporters.covers));
     root.child(placed(layout.window).child(part(Part::Overlays)))
         .children(page_reporter)
         .children(reporters.center)

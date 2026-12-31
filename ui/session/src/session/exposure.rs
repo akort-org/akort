@@ -49,9 +49,7 @@ impl RecentOnScreen {
             return false;
         };
         let down = point(px(0.0), self.row_stride * index as f32);
-        self.window_active
-            && !self.covered
-            && is_row_on_screen(first + down, visible, &self.covers)
+        self.window_active && !self.covered && is_row_on_screen(first + down, visible, &self.covers)
     }
 }
 
@@ -78,16 +76,18 @@ fn uncovered_area(place: Bounds<Pixels>, covers: &[Bounds<Pixels>]) -> f32 {
     if area(hidden) <= 0.0 {
         return uncovered_area(place, others);
     }
-    let between = |left, top, right, bottom| {
-        Bounds::new(point(left, top), size(right - left, bottom - top))
-    };
+    let between =
+        |left, top, right, bottom| Bounds::new(point(left, top), size(right - left, bottom - top));
     let around = [
         between(place.left(), place.top(), place.right(), hidden.top()),
         between(place.left(), hidden.bottom(), place.right(), place.bottom()),
         between(place.left(), hidden.top(), hidden.left(), hidden.bottom()),
         between(hidden.right(), hidden.top(), place.right(), hidden.bottom()),
     ];
-    around.into_iter().map(|part| uncovered_area(part, others)).sum()
+    around
+        .into_iter()
+        .map(|part| uncovered_area(part, others))
+        .sum()
 }
 
 /// Failures that were never on screen when `clear_recent` asked about them; the second click hands them back.

@@ -37,7 +37,6 @@ fn put_question(app: &mut ScaleApp, revision: u64, option: &str) {
                 option_key: option.to_owned(),
                 label: format!("Choose {option}"),
                 recommended: true,
-                ..Default::default()
             }],
             ..Default::default()
         })),
@@ -178,13 +177,19 @@ fn a_press_that_began_on_another_offer_runs_nothing(cx: &mut TestAppContext) {
     app.vcx.simulate_click(place, Modifiers::default());
     app.vcx.run_until_parked();
     assert!(is_answering(&app));
+
+    let sending = primary(&mut app).center();
+    app.vcx.simulate_click(sending, Modifiers::default());
+    app.vcx.run_until_parked();
+    assert!(drawer_open(&app), "the disabled button opens nothing");
 }
 
 #[gpui::test]
 fn find_over_docs_leaves_the_focus_in_the_drawer_and_closing_gives_it_back(
     cx: &mut TestAppContext,
 ) {
-    let closings: [(&str, fn(&mut ScaleApp)); 4] = [
+    type Close = fn(&mut ScaleApp);
+    let closings: [(&str, Close); 4] = [
         ("escape", |app| press(app, "escape")),
         ("shortcut", |app| press(app, "ctrl-shift-a")),
         ("button", |app| click(app, "cc-drawer-close")),

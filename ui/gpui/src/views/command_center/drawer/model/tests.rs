@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use gpui::TestAppContext;
 
+use super::super::super::rows::{DRAWER_MAX_JOBS, DRAWER_MAX_THREADS};
+use super::sections::cut_ongoing;
 use super::*;
-use akort_ui_session::command_center::{EventClass, Jump, Progress, RecentItem, Severity};
+use akort_ui_session::command_center::{
+    EventClass, Jump, Progress, RecentItem, RecentView, Severity,
+};
 use akort_ui_session::test_support::test_session;
 
 fn recovery(id: &str) -> Need {
@@ -140,6 +146,13 @@ fn unchanged_inputs_give_the_same_sections_and_each_change_only_its_own(cx: &mut
     let kept = SectionCache::default();
     session.update(cx, |s, cx| {
         s.detach_store_feed();
+        // The first snapshot tells the session which connection its answers belong to, a change of its own.
+        let unlinked = s.answers_revision();
+        s.publish_edit_for_test(|_| {}, cx);
+        let linked = s.answers_revision();
+        assert_ne!(unlinked, linked);
+        s.publish_edit_for_test(|_| {}, cx);
+        assert_eq!(linked, s.answers_revision(), "the same connection");
         let changed = |s: &DesktopSession, before: &CenterModel| {
             let now = CenterModel::of(s, &kept, false);
             let changed = (
@@ -172,5 +185,45 @@ fn unchanged_inputs_give_the_same_sections_and_each_change_only_its_own(cx: &mut
         s.active_mission_id = "another".to_owned();
         let (_, thread) = changed(s, &model);
         assert_eq!(thread, (true, false, false));
+    });
+}
+
+#[gpui::test]
+fn a_request_settled_at_the_host_leaves_the_row_and_its_button_at_once(cx: &mut TestAppContext) {
+    let session = test_session(cx, false);
+    let kept = SectionCache::default();
+    session.update(cx, |s, cx| {
+        s.detach_store_feed();
+        let request = v1::OwnerRequest {
+            r#ref: Some(v1::Ref {
+                id: "one".to_owned(),
+                revision: 1,
+                ..Default::default()
+            }),
+            body: Some(v1::owner_request::Body::ModelApproval(Default::default())),
+            ..Default::default()
+        };
+        let put = |next: &mut akort_client::StoreSnapshot| {
+            next.requests = Arc::new([("one".to_owned(), request)].into());
+        };
+        s.publish_edit_for_test(put, cx);
+        let before = CenterModel::of(s, &kept, false);
+        assert_eq!(before.needs.items.len(), 1);
+
+        s.accept_model_denial_for_test("one");
+        let after = CenterModel::of(s, &kept, false);
+        assert!(
+            after.needs.items.is_empty(),
+            "the snapshot still has it open"
+        );
+        assert_eq!(open_request(s, "one"), None);
+        assert!(Rc::ptr_eq(&before.ongoing, &after.ongoing));
+
+        s.publish_edit_for_test(|_| {}, cx);
+        let later = CenterModel::of(s, &kept, false);
+        assert!(
+            Rc::ptr_eq(&after.needs, &later.needs),
+            "nothing new is known"
+        );
     });
 }

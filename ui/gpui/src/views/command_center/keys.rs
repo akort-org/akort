@@ -1,25 +1,25 @@
 //! The drawer's own view state, and what its keys do.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement,
-    KeyDownEvent, MouseDownEvent, MouseUpEvent, ScrollHandle, Styled,
-    Subscription, WeakEntity, canvas, point, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, IntoElement, KeyDownEvent,
+    MouseDownEvent, MouseUpEvent, ScrollHandle, Styled, Subscription, WeakEntity, canvas, point,
+    px,
 };
 
 use super::arming::{Armed, Arming, StopClick, when_stop_expires};
-use super::drawer::model::{Offer, RequestStep, RowKey, drawer_query};
+use super::drawer::model::{Offer, RequestStep, RowKey, drawer_query, open_request};
 use super::exposure::{ExposureReport, ExposureTracker};
 use super::rows::EVENT_ROW_H;
 use crate::views::shell::WindowLayers;
 use akort_ui_kit::shortcuts::is_primary_mod;
 use akort_ui_session::command_center::{
-    Action, Jump, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentItem, RequestPrimaryAction,
-    ongoing, recent,
+    Action, Jump, NeedsKey, OngoingItem, OngoingKey, RecentItem, RequestPrimaryAction, ongoing,
+    recent,
 };
 use akort_ui_session::session::{
     DesktopSession, RecentSurface, SessionEvent, UnseenFailures, is_row_on_screen,
 };
-use akort_ui_work::needs_you::{build_decision_answer, request_id};
+use akort_ui_work::needs_you::build_decision_answer;
 
 #[cfg(test)]
 mod tests;
@@ -416,11 +416,7 @@ fn offer_now(session: &DesktopSession, key: &RowKey) -> Option<Offer> {
             Offer::run(Some(&Action::ResumeRecovery(id.clone())))
         }
         RowKey::Need(NeedsKey::Request(id)) => {
-            let open = session.requests_in(&NeedsScope::All);
-            let request = open
-                .into_iter()
-                .find(|request| request_id(request) == *id)?;
-            Offer::of_request(session, id, request)
+            Offer::of_request(session, id, open_request(session, id)?)
         }
         RowKey::Ongoing(key) => Offer::run(ongoing_of(session, key)?.actions.first()),
         RowKey::Event(_) => Offer::run(event_of(session, key)?.action.as_ref()),

@@ -87,9 +87,11 @@ impl Render for Host {
             .overflow_hidden()
             .child(area.flex_none());
         let reports = Rc::clone(&self.reports);
-        let reporter = self.tracker.reporter(self.covered, &self.covers, move |report, _, _| {
-            reports.borrow_mut().push(report);
-        });
+        let reporter = self
+            .tracker
+            .reporter(self.covered, &self.covers, move |report, _, _| {
+                reports.borrow_mut().push(report);
+            });
         let before_delivery = self.before_delivery.take();
         // Deferred calls run in order, so this one comes before that of the reporter.
         let hook = canvas(
@@ -338,7 +340,10 @@ fn a_list_without_rows_still_reports_its_scroll_area(cx: &mut TestAppContext) {
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].first_event, None);
     let visible = reports[0].visible.expect("the area has a size");
-    assert_eq!((visible.top(), visible.bottom()), (px(0.0), px(LIST_HEIGHT)));
+    assert_eq!(
+        (visible.top(), visible.bottom()),
+        (px(0.0), px(LIST_HEIGHT))
+    );
 }
 
 #[test]
@@ -353,10 +358,22 @@ fn a_row_counts_when_half_of_its_full_area_is_visible() {
     assert!(!is_row_on_screen(row(400.0), clip, &[]));
 
     // An 8 px slice that fills its scroll area is still not half of a 44 px row.
-    assert!(!is_row_on_screen(row(100.0), rect(0.0, 100.0, 300.0, 8.0), &[]));
+    assert!(!is_row_on_screen(
+        row(100.0),
+        rect(0.0, 100.0, 300.0, 8.0),
+        &[]
+    ));
 
-    assert!(is_row_on_screen(row(100.0), rect(0.0, 0.0, 150.0, 600.0), &[]));
-    assert!(!is_row_on_screen(row(100.0), rect(0.0, 0.0, 149.0, 600.0), &[]));
+    assert!(is_row_on_screen(
+        row(100.0),
+        rect(0.0, 0.0, 150.0, 600.0),
+        &[]
+    ));
+    assert!(!is_row_on_screen(
+        row(100.0),
+        rect(0.0, 0.0, 149.0, 600.0),
+        &[]
+    ));
     assert!(!is_row_on_screen(rect(0.0, 100.0, 300.0, 0.0), clip, &[]));
 }
 

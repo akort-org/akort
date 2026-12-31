@@ -1,25 +1,22 @@
 //! What the drawer shows, compared to decide whether it repaints, and the order of its lines.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
-use super::super::rows::{
-    DRAWER_MAX_EVENTS, DRAWER_MAX_JOBS, DRAWER_MAX_REQUESTS, DRAWER_MAX_THREADS,
-};
+use super::super::rows::DRAWER_MAX_EVENTS;
 use crate::v1;
-use akort_ui_session::command_center::ongoing::imports::{self, ImportInputs};
-use akort_ui_session::command_center::recent::RecentInputs;
 use akort_ui_session::command_center::{
     Action, EventKey, NeedsKey, NeedsScope, OngoingItem, OngoingKey, RecentFilter, RecentQuery,
-    RecentView, RequestPrimaryAction, SECTION_ORDER, Section, needs_items, ongoing, recent,
-    safe_primary_action,
+    RequestPrimaryAction, SECTION_ORDER, Section, recent, safe_primary_action,
 };
 use akort_ui_session::session::{AnswerNotice, DesktopSession};
+use akort_ui_work::needs_you::request_id;
 
+mod sections;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use sections::SectionCache;
+use sections::{NeedsInputs, NeedsSection, OngoingInputs, OngoingSection, RecentSection};
 
 /// A row by what it shows, never by its place.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +105,15 @@ fn is_safe(action: &Action) -> bool {
     }
 }
 
+/// The newest version of an open request, for the row as well as for its button.
+pub(crate) fn open_request<'a>(
+    session: &'a DesktopSession,
+    id: &str,
+) -> Option<&'a v1::OwnerRequest> {
+    let open = session.requests_in(&NeedsScope::All);
+    open.into_iter().find(|request| request_id(request) == id)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Need {
     Request {
@@ -129,7 +135,7 @@ impl Need {
         let snapshot = &session.snapshot;
         match key {
             NeedsKey::Request(id) => {
-                let request = snapshot.requests.get(&id)?;
+                let request = open_request(session, &id)?;
                 let source = snapshot.needs_you_source(request);
                 Some(Self::Request {
                     thread_title: source
@@ -177,171 +183,6 @@ pub(crate) fn drawer_query() -> RecentQuery {
         project: None,
         limit: Some(DRAWER_MAX_EVENTS),
     }
-}
-
-type Rows<T> = Arc<BTreeMap<String, T>>;
-
-/// Everything Needs you is built from.
-struct NeedsInputs {
-    requests: Rows<v1::OwnerRequest>,
-    missions: Rows<v1::Mission>,
-    agents: Rows<v1::Agent>,
-    batches: Rows<v1::RecoveryBatch>,
-    dismissed: Arc<BTreeSet<String>>,
-    answers: u64,
-    /// The prompts of the open thread come first.
-    open_thread: String,
-    without_requests: bool,
-}
-
-impl NeedsInputs {
-    fn of(session: &DesktopSession) -> Self {
-        let snapshot = &session.snapshot;
-        Self {
-            requests: Arc::clone(&snapshot.requests),
-            missions: Arc::clone(&snapshot.missions),
-            agents: Arc::clone(&snapshot.agents),
-            batches: Arc::clone(&snapshot.recovery_batches),
-            dismissed: Arc::clone(&snapshot.dismissed_recoveries),
-            answers: session.answers_revision(),
-            open_thread: session.active_mission_id.clone(),
-            without_requests: session.capture_home_zero,
-        }
-    }
-
-    fn are_of(&self, session: &DesktopSession) -> bool {
-        let snapshot = &session.snapshot;
-        Arc::ptr_eq(&self.requests, &snapshot.requests)
-            && Arc::ptr_eq(&self.missions, &snapshot.missions)
-            && Arc::ptr_eq(&self.agents, &snapshot.agents)
-            && Arc::ptr_eq(&self.batches, &snapshot.recovery_batches)
-            && Arc::ptr_eq(&self.dismissed, &snapshot.dismissed_recoveries)
-            && self.answers == session.answers_revision()
-            && self.open_thread == session.active_mission_id
-            && self.without_requests == session.capture_home_zero
-    }
-}
-
-/// Everything Ongoing is built from.
-struct OngoingInputs {
-    missions: Rows<v1::Mission>,
-    waves: Rows<v1::Wave>,
-    agents: Rows<v1::Agent>,
-    update: Option<Arc<v1::UpdateStatus>>,
-    imports: ImportInputs,
-}
-
-impl OngoingInputs {
-    fn of(session: &DesktopSession) -> Self {
-        let snapshot = &session.snapshot;
-        Self {
-            missions: Arc::clone(&snapshot.missions),
-            waves: Arc::clone(&snapshot.waves),
-            agents: Arc::clone(&snapshot.agents),
-            update: snapshot.update_status.clone(),
-            imports: imports::inputs(session),
-        }
-    }
-
-    fn are_of(&self, session: &DesktopSession) -> bool {
-        let snapshot = &session.snapshot;
-        let same_update = match (&self.update, &snapshot.update_status) {
-            (Some(one), Some(two)) => Arc::ptr_eq(one, two),
-            (None, None) => true,
-            _ => false,
-        };
-        same_update
-            && Arc::ptr_eq(&self.missions, &snapshot.missions)
-            && Arc::ptr_eq(&self.waves, &snapshot.waves)
-            && Arc::ptr_eq(&self.agents, &snapshot.agents)
-            && self.imports == imports::inputs(session)
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct NeedsSection {
-    pub(crate) items: Vec<Need>,
-    pub(crate) total: usize,
-}
-
-impl NeedsSection {
-    fn of(session: &DesktopSession) -> Self {
-        let needs = needs_items(session, &NeedsScope::All, DRAWER_MAX_REQUESTS);
-        let keys = needs.items.into_iter();
-        Self {
-            total: needs.total,
-            items: keys.filter_map(|key| Need::of(session, key)).collect(),
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct OngoingSection {
-    /// Jobs, then threads, each cut to its own limit.
-    pub(crate) items: Vec<OngoingItem>,
-    pub(crate) total: usize,
-}
-
-impl OngoingSection {
-    fn of(session: &DesktopSession) -> Self {
-        let items = ongoing::items(session, None);
-        Self {
-            total: items.len(),
-            items: cut_ongoing(items),
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct RecentSection {
-    pub(crate) view: RecentView,
-    /// Events that Clear would dismiss, also those beyond the limit.
-    pub(crate) clearable: usize,
-}
-
-impl RecentSection {
-    fn of(session: &DesktopSession) -> Self {
-        let (feed, marks) = (&session.snapshot.activity, &session.center.marks);
-        let rows = feed.rows.keys().filter(|id| !marks.is_dismissed(id));
-        Self {
-            clearable: rows.count() + session.center.log.len(),
-            view: recent::view(session, &drawer_query()),
-        }
-    }
-}
-
-/// A section between two looks, beside what it was built from.
-struct Kept<I, S>(RefCell<Option<(I, Rc<S>)>>);
-
-impl<I, S> Default for Kept<I, S> {
-    fn default() -> Self {
-        Self(RefCell::new(None))
-    }
-}
-
-impl<I, S> Kept<I, S> {
-    fn read(
-        &self,
-        is_current: impl FnOnce(&I) -> bool,
-        build: impl FnOnce() -> (I, S),
-    ) -> Rc<S> {
-        let mut kept = self.0.borrow_mut();
-        if let Some((_, section)) = kept.as_ref().filter(|(inputs, _)| is_current(inputs)) {
-            return Rc::clone(section);
-        }
-        let (inputs, section) = build();
-        let section = Rc::new(section);
-        *kept = Some((inputs, Rc::clone(&section)));
-        section
-    }
-}
-
-/// Keeps all three sections, so that a look at unchanged inputs builds and allocates nothing.
-#[derive(Default)]
-pub(crate) struct SectionCache {
-    needs: Kept<NeedsInputs, NeedsSection>,
-    ongoing: Kept<OngoingInputs, OngoingSection>,
-    recent: Kept<RecentInputs, RecentSection>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -397,13 +238,6 @@ pub(crate) fn is_thread(item: &OngoingItem) -> bool {
     matches!(item.key, OngoingKey::Thread(_))
 }
 
-fn cut_ongoing(items: Vec<OngoingItem>) -> Vec<OngoingItem> {
-    let (threads, jobs): (Vec<_>, Vec<_>) = items.into_iter().partition(is_thread);
-    let jobs = jobs.into_iter().take(DRAWER_MAX_JOBS);
-    jobs.chain(threads.into_iter().take(DRAWER_MAX_THREADS))
-        .collect()
-}
-
 /// One child of the scroll area. Numbers of rows are places in the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Line {
@@ -434,7 +268,11 @@ impl Line {
 
     pub(crate) fn key(self, model: &CenterModel) -> Option<RowKey> {
         match self {
-            Self::Need(at) => model.needs.items.get(at).map(|need| RowKey::Need(need.key())),
+            Self::Need(at) => model
+                .needs
+                .items
+                .get(at)
+                .map(|need| RowKey::Need(need.key())),
             Self::Ongoing(at) => {
                 let item = model.ongoing.items.get(at)?;
                 Some(RowKey::Ongoing(item.key.clone()))

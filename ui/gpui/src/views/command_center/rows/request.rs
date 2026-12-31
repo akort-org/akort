@@ -160,11 +160,12 @@ pub(crate) fn request_row(
         let primary_selector = primary_id.to_string();
         let label = label.to_owned();
         if answering {
-            actions = actions.child(components::disabled_cta(
-                primary_id,
-                label,
-                "Sending answer",
-            ));
+            // Without this the click would open the card behind the button.
+            actions = actions.child(
+                components::disabled_cta(primary_id, label, "Sending answer")
+                    .debug_selector(move || primary_selector.clone())
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+            );
         } else {
             actions = actions.child(
                 components::primary_button(primary_id, "")

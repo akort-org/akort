@@ -261,7 +261,8 @@ fn closing_the_list_shows_what_was_held(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_error_that_lands_out_of_sight_shows_its_toast_at_once(cx: &mut TestAppContext) {
-    let edits: [(&str, fn(&mut RecentOnScreen)); 10] = [
+    type Edit = fn(&mut RecentOnScreen);
+    let edits: [(&str, Edit); 10] = [
         ("cut off sideways", |l| {
             l.visible = Some(rect(0.0, 100.0, 100.0, 192.0));
         }),
