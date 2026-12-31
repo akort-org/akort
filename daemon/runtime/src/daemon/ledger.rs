@@ -59,6 +59,10 @@ impl LedgerRedact for Option<v1::AccountSource> {
         if let Some(source) = self.as_mut() {
             source.secret_ref.iter_mut().for_each(ledger_scrub::field);
             source.base_url.iter_mut().for_each(ledger_scrub::field);
+            source
+                .client_key_ref
+                .iter_mut()
+                .for_each(ledger_scrub::field);
         }
     }
 }

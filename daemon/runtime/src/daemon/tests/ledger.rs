@@ -75,6 +75,33 @@ fn updater_ledger_bytes_redact_manifest_url_while_idempotency_keeps_it() {
 }
 
 #[test]
+fn account_source_ledger_bytes_drop_every_credential_field() {
+    let source = Some(v1::AccountSource {
+        label: "kept-label".into(),
+        base_url: Some("https://u:sk-url-secret@llm.example.test".into()),
+        secret_ref: Some("sk-management-secret".into()),
+        client_key_ref: Some("sk-client-secret".into()),
+        ..Default::default()
+    });
+    let add = v1::AddAccountSourceRequest {
+        source: source.clone(),
+        ..Default::default()
+    };
+    let update = v1::UpdateAccountSourceRequest {
+        source,
+        ..Default::default()
+    };
+    for ledger in [add.ledger_bytes(), update.ledger_bytes()] {
+        let bytes = ledger.expect("account source commands store redacted bytes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("kept-label"), "{text}");
+        for secret in ["sk-url-secret", "sk-management-secret", "sk-client-secret"] {
+            assert!(!text.contains(secret), "{secret} reached the receipt");
+        }
+    }
+}
+
+#[test]
 fn ledger_scrub_persists_no_part_of_a_secret_bearing_field() {
     for input in [
         "https://llm.example.test:8443",
