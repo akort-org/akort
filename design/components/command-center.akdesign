@@ -1,0 +1,345 @@
+use "components/primitives.akdesign" as prim
+use "tokens/akort.akdesign" as tok
+component-set "Trigger" id="cc.trigger" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.sidebar {
+  component "TriggerIdle" id="cc.trigger.idle" w=28 h=28 layout=row justify=center items=center strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+    stroke $tok.border.card
+    icon "radar" id="cc.trigger.idle.icon" size=13 color=$tok.text.muted
+  }
+  component "TriggerWorking" id="cc.trigger.working" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+    stroke $tok.border.card
+    ellipse "Trigger Working Dot" id="cc.trigger.working.dot" w=7 h=7 fill=$tok.state.running
+    text "3" id="cc.trigger.working.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
+  }
+  component "TriggerNeedsWorking" id="cc.trigger.needs-working" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.xs strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+    stroke $tok.border.card
+    frame "Trigger Needs Segment" id="cc.trigger.needs-working.needs" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.warn radius=$tok.radius.chip {
+      icon "diamond-plus" id="cc.trigger.needs-working.needs.icon" size=13 color=$tok.state.needs-you
+      text "2" id="cc.trigger.needs-working.needs.count" font="JetBrains Mono" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Needs Divider" id="cc.trigger.needs-working.div" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Working Segment" id="cc.trigger.needs-working.work" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.xs {
+      ellipse "Trigger Working Segment Dot" id="cc.trigger.needs-working.work.dot" w=7 h=7 fill=$tok.state.running
+      text "3" id="cc.trigger.needs-working.work.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
+    }
+  }
+  component "TriggerAlert" id="cc.trigger.alert" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.xs strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+    stroke $tok.border.card
+    frame "Trigger Alert Needs" id="cc.trigger.alert.needs" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.warn radius=$tok.radius.chip {
+      icon "diamond-plus" id="cc.trigger.alert.needs.icon" size=13 color=$tok.state.needs-you
+      text "2" id="cc.trigger.alert.needs.count" font="JetBrains Mono" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Alert Div 1" id="cc.trigger.alert.div-1" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Alert Fail" id="cc.trigger.alert.fail" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.rose radius=$tok.radius.chip {
+      icon "circle-x" id="cc.trigger.alert.fail.icon" size=13 color=$tok.state.rose
+      text "1" id="cc.trigger.alert.fail.count" font="JetBrains Mono" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Alert Div 2" id="cc.trigger.alert.div-2" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Alert Work" id="cc.trigger.alert.work" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.xs {
+      ellipse "Trigger Alert Work Dot" id="cc.trigger.alert.work.dot" w=7 h=7 fill=$tok.state.running
+      text "3" id="cc.trigger.alert.work.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
+    }
+  }
+  component "TriggerJob" id="cc.trigger.job" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.xs strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+    stroke $tok.border.card
+    frame "Trigger Job Needs" id="cc.trigger.job.needs" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.warn radius=$tok.radius.chip {
+      icon "diamond-plus" id="cc.trigger.job.needs.icon" size=13 color=$tok.state.needs-you
+      text "2" id="cc.trigger.job.needs.count" font="JetBrains Mono" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Job Div" id="cc.trigger.job.div" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Job Running" id="cc.trigger.job.run" w=hug h=20 layout=row items=center gap=$tok.space.snug px=$tok.space.xs {
+      icon "loader" id="cc.trigger.job.run.icon" size=13 color=$tok.state.running
+      text "Importing Codex" id="cc.trigger.job.run.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
+    }
+  }
+  component "TriggerHover" id="cc.trigger.hover" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.xs strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
+    stroke $tok.border.card
+    frame "Trigger Hover Needs" id="cc.trigger.hover.needs" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.warn radius=$tok.radius.chip {
+      icon "diamond-plus" id="cc.trigger.hover.needs.icon" size=13 color=$tok.state.needs-you
+      text "2" id="cc.trigger.hover.needs.count" font="JetBrains Mono" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Hover Div" id="cc.trigger.hover.div" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Hover Work" id="cc.trigger.hover.work" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.xs {
+      ellipse "Trigger Hover Work Dot" id="cc.trigger.hover.work.dot" w=7 h=7 fill=$tok.state.running
+      text "3" id="cc.trigger.hover.work.count" font="JetBrains Mono" color=$tok.state.running auto-resize=width-and-height text-style=@tok.app-counter
+    }
+  }
+  component "TriggerOpen" id="cc.trigger.open" w=hug h=28 layout=row items=center gap=$tok.space.snug px=$tok.space.xs strokes-in-layout=true fill=$tok.bg.surface-active radius=$tok.radius.btn {
+    stroke $tok.border.card
+    frame "Trigger Open Needs" id="cc.trigger.open.needs" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.warn radius=$tok.radius.chip {
+      icon "diamond-plus" id="cc.trigger.open.needs.icon" size=13 color=$tok.state.needs-you
+      text "2" id="cc.trigger.open.needs.count" font="JetBrains Mono" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Open Div 1" id="cc.trigger.open.div-1" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Open Fail" id="cc.trigger.open.fail" w=hug h=20 layout=row items=center gap=$tok.space.xs px=$tok.space.snug fill=$tok.status.rose radius=$tok.radius.chip {
+      icon "circle-x" id="cc.trigger.open.fail.icon" size=13 color=$tok.state.rose
+      text "4" id="cc.trigger.open.fail.count" font="JetBrains Mono" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-counter
+    }
+    rect "Trigger Open Div 2" id="cc.trigger.open.div-2" w=1 h=14 fill=$tok.border.card
+    frame "Trigger Open Work" id="cc.trigger.open.work" w=hug h=20 layout=row items=center gap=$tok.space.snug px=$tok.space.xs {
+      icon "loader" id="cc.trigger.open.work.icon" size=13 color=$tok.state.running
+      text "Importing Codex" id="cc.trigger.open.work.label" max-w=160 font="Inter" color=$tok.text.body auto-resize=width-and-height-truncate max-lines=1 text-style=@tok.app-meta
+    }
+  }
+}
+component-set "DrawerRequest" id="cc.request" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.tonal {
+  component "DrawerRequestBlocking" id="cc.request.blocking" w=388 h=hug layout=column gap=$tok.space.sm p=$tok.space.md strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+    stroke $tok.border.amber
+    frame "Request Blocking Head" id="cc.request.blocking.head" w=fill h=20 layout=row justify=between items=center gap=$tok.space.sm {
+      frame "Request Blocking Lead" id="cc.request.blocking.lead" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+        icon "diamond-plus" id="cc.request.blocking.icon" size=12 color=$tok.state.needs-you
+        text "Blocking" id="cc.request.blocking.kind" font="Inter" color=$tok.state.needs-you auto-resize=width-and-height text-style=@tok.app-meta
+        text "Live courier tracking" id="cc.request.blocking.thread" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      text "25d" id="cc.request.blocking.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+    }
+    text "How often should we refresh the map?" id="cc.request.blocking.question" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
+    frame "Request Blocking Actions" id="cc.request.blocking.actions" w=fill h=28 layout=row items=center gap=$tok.space.sm {
+      instance "prim::BtnPrimary" id="cc.request.blocking.primary" {
+        override "prim.action-btn.primary.label" text="Every 5s"
+      }
+      instance "prim::BtnSecondary" id="cc.request.blocking.review"
+    }
+  }
+  component "DrawerRequestApproval" id="cc.request.approval" w=388 h=hug layout=column gap=$tok.space.sm p=$tok.space.md strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.card {
+    stroke $tok.border.card
+    frame "Request Approval Head" id="cc.request.approval.head" w=fill h=20 layout=row justify=between items=center gap=$tok.space.sm {
+      frame "Request Approval Lead" id="cc.request.approval.lead" w=hug h=hug layout=row items=center gap=$tok.space.snug {
+        icon "diamond-plus" id="cc.request.approval.icon" size=12 color=$tok.text.muted
+        text "Approval" id="cc.request.approval.kind" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
+        text "Live courier tracking" id="cc.request.approval.thread" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      text "25d" id="cc.request.approval.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+    }
+    text "Allow map snapshots?" id="cc.request.approval.question" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-question
+    frame "Request Approval Actions" id="cc.request.approval.actions" w=fill h=28 layout=row items=center gap=$tok.space.sm {
+      instance "prim::BtnSecondary" id="cc.request.approval.review"
+    }
+  }
+}
+component-set "DrawerJob" id="cc.job" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.tonal {
+  component "DrawerJobBusy" id="cc.job.busy" w=388 h=36 layout=row items=center gap=$tok.space.sm px=$tok.space.sm radius=$tok.radius.btn {
+    icon "loader" id="cc.job.busy.icon" size=13 color=$tok.state.running
+    text "Importing Codex" id="cc.job.busy.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+  }
+  component "DrawerJobProgress" id="cc.job.progress" w=388 h=hug layout=column gap=$tok.space.snug px=$tok.space.sm py=$tok.space.snug radius=$tok.radius.btn {
+    frame "Job Progress Top" id="cc.job.progress.top" w=fill h=hug layout=row justify=between items=center gap=$tok.space.sm {
+      frame "Job Progress Lead" id="cc.job.progress.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+        icon "loader" id="cc.job.progress.icon" size=13 color=$tok.state.running
+        frame "Job Progress Copy" id="cc.job.progress.copy" w=fill h=hug layout=column gap=$tok.space.hair {
+          text "Downloading update" id="cc.job.progress.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-title
+          text "42 of 120 MB" id="cc.job.progress.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-meta
+        }
+      }
+      frame "Job Progress Action" id="cc.job.progress.action" w=hug h=24 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.btn {
+        stroke $tok.border.card
+        text "Cancel" id="cc.job.progress.action.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
+      }
+    }
+    frame "Job Progress Track" id="cc.job.progress.track" w=fill h=2 layout=row items=center fill=$tok.border.line radius=$tok.radius.pill {
+      rect "Job Progress Fill" id="cc.job.progress.fill" w=132 h=2 fill=$tok.state.running radius=$tok.radius.pill
+    }
+  }
+}
+component-set "DrawerThread" id="cc.thread" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.tonal {
+  component "DrawerThreadIdle" id="cc.thread.idle" w=388 h=52 layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm radius=$tok.radius.btn {
+    frame "Thread Idle Lead" id="cc.thread.idle.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      ellipse "Thread Idle Dot" id="cc.thread.idle.dot" w=7 h=7 fill=$tok.state.running
+      frame "Thread Idle Copy" id="cc.thread.idle.copy" w=fill h=hug layout=column gap=$tok.space.hair {
+        text "Search ranking" id="cc.thread.idle.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height-truncate max-lines=1 text-style=@tok.app-title
+        text "4 agents working, 1 waiting" id="cc.thread.idle.summary" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height-truncate max-lines=1 text-style=@tok.app-meta
+      }
+    }
+  }
+  component "DrawerThreadHover" id="cc.thread.hover" w=388 h=52 layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm fill=$tok.bg.elevated radius=$tok.radius.btn {
+    frame "Thread Hover Lead" id="cc.thread.hover.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      ellipse "Thread Hover Dot" id="cc.thread.hover.dot" w=7 h=7 fill=$tok.state.running
+      frame "Thread Hover Copy" id="cc.thread.hover.copy" w=fill h=hug layout=column gap=$tok.space.hair {
+        text "Search ranking" id="cc.thread.hover.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height-truncate max-lines=1 text-style=@tok.app-title
+        text "4 agents working, 1 waiting" id="cc.thread.hover.summary" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height-truncate max-lines=1 text-style=@tok.app-meta
+      }
+    }
+    frame "Thread Hover Actions" id="cc.thread.hover.actions" w=hug h=hug layout=row items=center gap=$tok.space.xs {
+      frame "Thread Hover Pause" id="cc.thread.hover.pause" w=hug h=24 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+        stroke $tok.border.card
+        text "Pause" id="cc.thread.hover.pause.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      frame "Thread Hover Stop" id="cc.thread.hover.stop" w=hug h=24 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+        stroke $tok.border.card
+        text "Stop" id="cc.thread.hover.stop.label" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+    }
+  }
+}
+component-set "DrawerEvent" id="cc.event" w=hug h=hug layout=column gap=$tok.space.md fill=$tok.bg.tonal {
+  component "DrawerEventFailure" id="cc.event.failure" w=388 h=44 layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm radius=$tok.radius.btn {
+    frame "Event Failure Lead" id="cc.event.failure.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      ellipse "Event Failure Unread" id="cc.event.failure.unread" w=6 h=6 fill=$tok.state.rose
+      icon "circle-x" id="cc.event.failure.icon" size=13 color=$tok.state.rose
+      frame "Event Failure Copy" id="cc.event.failure.copy" w=fill h=hug layout=column {
+        text "Address import failed" id="cc.event.failure.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-note
+        text "Atlas · connection reset" id="cc.event.failure.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+      }
+    }
+    text "2m" id="cc.event.failure.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+  }
+  component "DrawerEventFailureHover" id="cc.event.failure-hover" w=388 h=44 layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm fill=$tok.bg.elevated radius=$tok.radius.btn {
+    frame "Event Failure Hover Lead" id="cc.event.failure-hover.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      ellipse "Event Failure Hover Unread" id="cc.event.failure-hover.unread" w=6 h=6 fill=$tok.state.rose
+      icon "circle-x" id="cc.event.failure-hover.icon" size=13 color=$tok.state.rose
+      frame "Event Failure Hover Copy" id="cc.event.failure-hover.copy" w=fill h=hug layout=column {
+        text "Address import failed" id="cc.event.failure-hover.title" w=fill h=hug font="Inter" color=$tok.text.ink auto-resize=height text-style=@tok.app-note
+        text "Atlas · connection reset" id="cc.event.failure-hover.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+      }
+    }
+    frame "Event Failure Hover Trail" id="cc.event.failure-hover.trail" w=hug h=hug layout=row items=center gap=$tok.space.xs {
+      frame "Event Failure Hover Open" id="cc.event.failure-hover.open" w=hug h=24 layout=row justify=center items=center px=$tok.space.sm strokes-in-layout=true fill=$tok.bg.card radius=$tok.radius.btn {
+        stroke $tok.border.card
+        text "Open" id="cc.event.failure-hover.open.label" font="Inter" color=$tok.text.body auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      frame "Event Failure Hover Dismiss" id="cc.event.failure-hover.dismiss" w=24 h=24 layout=row justify=center items=center radius=$tok.radius.btn {
+        icon "x" id="cc.event.failure-hover.dismiss.icon" size=12 color=$tok.text.muted
+      }
+      text "2m" id="cc.event.failure-hover.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+    }
+  }
+  component "DrawerEventRoute" id="cc.event.route" w=388 h=44 layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm radius=$tok.radius.btn {
+    frame "Event Route Lead" id="cc.event.route.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      icon "arrow-left-right" id="cc.event.route.icon" size=13 color=$tok.state.waiting
+      frame "Event Route Copy" id="cc.event.route.copy" w=fill h=hug layout=column {
+        text "Map view moved to Codex" id="cc.event.route.title" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-note
+        text "Live courier tracking" id="cc.event.route.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+      }
+    }
+    text "9m" id="cc.event.route.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+  }
+  component "DrawerEventFinished" id="cc.event.finished" w=388 h=44 layout=row justify=between items=center gap=$tok.space.sm px=$tok.space.sm radius=$tok.radius.btn {
+    frame "Event Finished Lead" id="cc.event.finished.lead" w=fill h=hug layout=row items=center gap=$tok.space.sm {
+      icon "circle-check" id="cc.event.finished.icon" size=13 color=$tok.state.running
+      frame "Event Finished Copy" id="cc.event.finished.copy" w=fill h=hug layout=column {
+        text "Usage export wave finished" id="cc.event.finished.title" w=fill h=hug font="Inter" color=$tok.text.body auto-resize=height text-style=@tok.app-note
+        text "Beacon · 6 of 6 done" id="cc.event.finished.detail" w=fill h=hug font="Inter" color=$tok.text.muted auto-resize=height text-style=@tok.app-tray
+      }
+    }
+    text "18m" id="cc.event.finished.age" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-meta
+  }
+}
+component "DrawerRecentMore" id="cc.recent-more" w=388 h=28 layout=row justify=between items=center px=$tok.space.sm fill=$tok.bg.tonal {
+  text "3 more unread failures" id="cc.recent-more.label" font="Inter" color=$tok.state.rose auto-resize=width-and-height text-style=@tok.app-meta
+  text "View all" id="cc.recent-more.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+}
+component "Drawer" id="cc.drawer" w=420 h=886 layout=column strokes-in-layout=true fill=$tok.bg.tonal stroke-weights=[0, 0, 0, 1] {
+  stroke $tok.border.hover
+  shadow x=0 y=10 blur=15 spread=-3 color=#0000001a
+  shadow x=0 y=4 blur=6 spread=-4 color=#0000001a
+  frame "Drawer Header" id="cc.drawer.header" w=fill h=44 layout=row justify=between items=center px=$tok.space.lg pb=$tok.space.line strokes-in-layout=true stroke-weights=[0, 0, 1, 0] {
+    stroke $tok.border.hairline
+    text "Command Center" id="cc.drawer.title" font="Inter" color=$tok.text.ink auto-resize=width-and-height text-style=@tok.app-heading
+    frame "Drawer Controls" id="cc.drawer.controls" w=hug h=hug layout=row items=center gap=$tok.space.xs {
+      instance "prim::Keycap" id="cc.drawer.esc" {
+        override "prim.keycap.label" text="Esc"
+      }
+      instance "prim::IconBtn" id="cc.drawer.expand" {
+        override "prim.icon-btn.icon" icon="maximize-2"
+      }
+      instance "prim::IconBtn" id="cc.drawer.close" {
+        override "prim.icon-btn.icon" icon="x"
+      }
+    }
+  }
+  frame "Drawer Body" id="cc.drawer.body" clip=true w=fill h=fill layout=column gap=$tok.space.lg p=$tok.space.lg {
+    frame "Drawer Needs Section" id="cc.drawer.needs" w=fill h=hug layout=column gap=$tok.space.sm {
+      frame "Drawer Needs Head" id="cc.drawer.needs.head" w=fill h=28 layout=row justify=between items=center {
+        frame "Drawer Needs Lead" id="cc.drawer.needs.lead" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+          text "NEEDS YOU" id="cc.drawer.needs.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+          instance "prim::CountWarn" id="cc.drawer.needs.count"
+        }
+        text "View all" id="cc.drawer.needs.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      instance "cc.request.blocking" id="cc.drawer.needs.card"
+      instance "cc.request.approval" id="cc.drawer.needs.approval"
+    }
+    frame "Drawer Ongoing Section" id="cc.drawer.ongoing" w=fill h=hug layout=column gap=$tok.space.xs {
+      frame "Drawer Ongoing Head" id="cc.drawer.ongoing.head" w=fill h=28 layout=row justify=between items=center {
+        frame "Drawer Ongoing Lead" id="cc.drawer.ongoing.lead" w=hug h=hug layout=row items=center gap=$tok.space.sm {
+          text "ONGOING" id="cc.drawer.ongoing.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+          instance "prim::CountNeutral" id="cc.drawer.ongoing.count" {
+            override "prim.count-pill.neutral.label" text="4"
+          }
+        }
+        text "View all" id="cc.drawer.ongoing.all" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      instance "cc.job.busy" id="cc.drawer.ongoing.import"
+      instance "cc.thread.idle" id="cc.drawer.ongoing.live" {
+        override "cc.thread.idle.dot" fill=$tok.state.needs-you
+        override "cc.thread.idle.title" text="Live courier tracking"
+        override "cc.thread.idle.summary" text="18 agents working, 6 waiting, 1 queued, 1 waiting for you, wave 4 of 6 done"
+      }
+      instance "cc.thread.idle" id="cc.drawer.ongoing.search"
+      instance "cc.thread.idle" id="cc.drawer.ongoing.usage" {
+        override "cc.thread.idle.title" text="Usage export"
+        override "cc.thread.idle.summary" text="2 agents working"
+      }
+    }
+    frame "Drawer Recent Section" id="cc.drawer.recent" w=fill h=hug layout=column gap=$tok.space.xs {
+      frame "Drawer Recent Head" id="cc.drawer.recent.head" w=fill h=28 layout=row justify=between items=center {
+        text "RECENT" id="cc.drawer.recent.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+        text "Clear" id="cc.drawer.recent.clear" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+      }
+      instance "cc.event.failure" id="cc.drawer.recent.failure"
+      instance "cc.event.route" id="cc.drawer.recent.route"
+      instance "cc.event.finished" id="cc.drawer.recent.finished"
+      instance "cc.event.failure" id="cc.drawer.recent.replay" {
+        override "cc.event.failure.title" text="Replay tests failed"
+        override "cc.event.failure.age" text="26m"
+      }
+      instance "cc.event.failure" id="cc.drawer.recent.geocoder" {
+        override "cc.event.failure.title" text="Geocoder failed"
+        override "cc.event.failure.age" text="41m"
+      }
+      instance "cc.event.failure" id="cc.drawer.recent.tile" {
+        override "cc.event.failure.title" text="Tile cache failed"
+        override "cc.event.failure.age" text="55m"
+      }
+    }
+  }
+}
+component-set "RecentColumn" id="cc.recent-col" w=hug h=hug layout=row gap=$tok.space.md fill=$tok.bg.canvas {
+  component "RecentColumnFilled" id="cc.recent-col.filled" w=320 h=886 layout=column gap=$tok.space.md p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.sidebar stroke-weights=[0, 0, 0, 1] {
+    stroke $tok.border.hairline
+    frame "Recent Col Head" id="cc.recent-col.filled.head" w=fill h=24 layout=row justify=between items=center {
+      text "RECENT" id="cc.recent-col.filled.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+      text "Clear" id="cc.recent-col.filled.clear" font="Inter" color=$tok.text.muted auto-resize=width-and-height text-style=@tok.app-meta
+    }
+    frame "Recent Col Filters" id="cc.recent-col.filled.filters" w=fill h=24 layout=row items=center gap=$tok.space.xs {
+      instance "prim::FilterActive" id="cc.recent-col.filled.all"
+      instance "prim::FilterIdle" id="cc.recent-col.filled.failures" {
+        override "prim.filter-pill.idle.label" text="Failures"
+      }
+      instance "prim::FilterIdle" id="cc.recent-col.filled.finished" {
+        override "prim.filter-pill.idle.label" text="Finished"
+      }
+      instance "prim::FilterIdle" id="cc.recent-col.filled.routes" {
+        override "prim.filter-pill.idle.label" text="Routes"
+      }
+    }
+    frame "Recent Col Rows" id="cc.recent-col.filled.rows" w=fill h=fill layout=column gap=$tok.space.xs {
+      instance "cc.event.failure" id="cc.recent-col.filled.row-1" w=287
+      instance "cc.event.route" id="cc.recent-col.filled.row-2" w=287
+      instance "cc.event.finished" id="cc.recent-col.filled.row-3" w=287
+    }
+  }
+  component "RecentColumnEmpty" id="cc.recent-col.empty" w=320 h=886 layout=column gap=$tok.space.md p=$tok.space.lg strokes-in-layout=true fill=$tok.bg.sidebar stroke-weights=[0, 0, 0, 1] {
+    stroke $tok.border.hairline
+    frame "Recent Col Empty Head" id="cc.recent-col.empty.head" w=fill h=24 layout=row justify=between items=center {
+      text "RECENT" id="cc.recent-col.empty.label" font="Inter" color=$tok.text.tertiary auto-resize=width-and-height text-style=@tok.app-section
+    }
+    frame "Recent Col Empty Body" id="cc.recent-col.empty.body" w=fill h=fill layout=column justify=center items=center gap=$tok.space.sm p=$tok.space.xxl {
+      frame "Recent Col Empty Badge" id="cc.recent-col.empty.badge" w=40 h=40 layout=row justify=center items=center strokes-in-layout=true fill=$tok.bg.elevated radius=$tok.radius.input {
+        stroke $tok.border.card
+        icon "circle-check" id="cc.recent-col.empty.icon" size=18 color=$tok.text.muted
+      }
+      text "All quiet" id="cc.recent-col.empty.title" font="Inter" color=$tok.text.ink align=center auto-resize=width-and-height text-style=@tok.app-heading
+      text "Failures, finished runs and route changes appear here." id="cc.recent-col.empty.note" w=fill h=hug font="Inter" color=$tok.text.muted align=center auto-resize=height text-style=@tok.app-note
+    }
+  }
+}

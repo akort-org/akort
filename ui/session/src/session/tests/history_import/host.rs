@@ -30,6 +30,10 @@ struct Script {
     projects_fail: Mutex<bool>,
     projects_end_early: Mutex<bool>,
     items_end_early: Mutex<bool>,
+    /// The host makes these commits, and their answer is lost when the sender is used or dropped.
+    lost: Mutex<HashMap<String, oneshot::Receiver<()>>>,
+    /// The next look for a receipt fails; the store follows a lost answer with one.
+    receipt_is_lost: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -38,10 +42,17 @@ struct Verdict {
     refusal: Option<v1::Receipt>,
     is_down: bool,
     is_cut_short: bool,
+    lost: Option<oneshot::Receiver<()>>,
 }
 
 impl Script {
     fn judge(&self, request: &dyn Any) -> Verdict {
+        if request.is::<v1::ReceiptQuery>() {
+            return Verdict {
+                is_down: std::mem::take(&mut *self.receipt_is_lost.lock()),
+                ..Default::default()
+            };
+        }
         if request.is::<v1::ListProjectRecordsRequest>() {
             return Verdict {
                 is_down: *self.projects_fail.lock(),
@@ -82,10 +93,12 @@ impl Script {
             ..Default::default()
         });
         let held = self.held.lock().remove(&call);
+        let lost = self.lost.lock().remove(&call);
         self.calls.lock().push(call);
         Verdict {
             held,
             refusal,
+            lost,
             ..Default::default()
         }
     }
@@ -109,6 +122,7 @@ impl ScriptedClient {
     ) -> Rpc<R> {
         let verdict = self.script.judge(&request);
         let inner = self.inner.clone();
+        let script = self.script.clone();
         Box::pin(async move {
             if let Some(held) = verdict.held {
                 // A dropped sender lets the call go as well.
@@ -121,6 +135,11 @@ impl ScriptedClient {
                 return Ok(as_answer(refusal).expect("a receipt"));
             }
             let mut answer = ask(inner.as_ref(), request).await?;
+            if let Some(lost) = verdict.lost {
+                lost.await.ok();
+                *script.receipt_is_lost.lock() = true;
+                return Err(ClientError::Transport("answer lost".into()));
+            }
             let listed = &mut answer as &mut dyn Any;
             let page = if let Some(list) = listed.downcast_mut::<v1::ListProjectRecordsResponse>() {
                 Some(&mut list.page)
@@ -247,6 +266,30 @@ impl Setup {
         let (release, held) = oneshot::channel();
         self.script.held.lock().insert(call.to_owned(), held);
         release
+    }
+
+    /// The host makes the next commit of `id`; its answer is lost when the sender is used or dropped.
+    pub(super) fn lose_commit(&self, id: &str) -> oneshot::Sender<()> {
+        let (lose, lost) = oneshot::channel();
+        let call = format!("commit {id}");
+        self.script.lost.lock().insert(call, lost);
+        lose
+    }
+
+    /// Writes the journal's row about a commit, and waits until the session has it.
+    pub(super) fn record_commit(&self, cx: &mut TestAppContext, manifest_id: &str) {
+        let id = self.controls.record_activity(v1::ActivityEvent {
+            kind: Some(v1::ActivityKind::ImportCommitted as i32),
+            severity: Some(v1::ActivitySeverity::Success as i32),
+            audience: Some(v1::ActivityAudience::HostReaders as i32),
+            subject: Some(v1::Ref {
+                kind: "imports".to_owned(),
+                id: manifest_id.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        self.until(cx, |s| s.snapshot.activity.rows.contains_key(&id));
     }
 
     pub(super) fn end_project_lists_early(&self) {

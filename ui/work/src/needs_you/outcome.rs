@@ -94,9 +94,11 @@ pub fn render_answer_outcomes(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Vec<AnyElement> {
+    let scope = session.needs_scope();
     session
         .answer_outcomes()
         .into_iter()
+        .filter(|(req_id, _)| session.request_id_in_scope(req_id, &scope))
         .map(|(req_id, outcome)| {
             let selector = format!("request-outcome-{req_id}");
             let id = req_id.to_owned();

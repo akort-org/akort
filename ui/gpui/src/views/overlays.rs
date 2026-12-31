@@ -11,30 +11,36 @@ use gpui::{
 use crate::v1;
 use akort_ui_kit::components;
 use akort_ui_kit::layout::{LayoutRects, Rect};
-use akort_ui_kit::shortcuts::{chord, shift_chord};
+use akort_ui_kit::shortcuts::DismissTarget;
 use akort_ui_kit::surface::placed;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::{
-    DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
+    CommandCenterView, DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor,
+    SettingsPage,
 };
 use akort_ui_settings::settings::{self, SearchTarget};
 
 mod account_popover;
 mod action_prompt;
 mod context_menu;
+mod covers;
 mod folder_picker;
 mod import_modal;
 mod new_thread;
+mod palette_items;
 mod palette_settings;
 mod palette_view;
 mod recovery_banner;
 mod route_picker;
+#[cfg(test)]
+mod tests;
 mod thread_recency;
 mod toasts;
 
 pub(crate) use action_prompt::prompt_severity;
 pub use context_menu::handle_context_menu_key_for_window;
+pub(crate) use covers::Covers;
 pub(crate) use folder_picker::{
     next_project_id, resolve_selected_project, validate_submission_selection,
 };
@@ -48,8 +54,8 @@ pub(crate) use new_thread::{
 };
 
 pub(crate) use akort_ui_session::project_index::project_display_name;
+pub use palette_items::build_palette_sections;
 use palette_view::footer_hint;
-use thread_recency::{Recency, cached_thread_recency};
 
 pub const PALETTE_W: f32 = 640.0;
 pub const PALETTE_MAX_H: f32 = 480.0;
@@ -112,7 +118,13 @@ pub(super) fn auto_focus_hook(
             let should_focus = cx
                 .try_global::<OverlayUiStore>()
                 .and_then(|store| store.sessions.get(&session_id))
-                .is_some_and(|s| s.needs_focus(slot));
+                .is_some_and(|s| s.needs_focus(slot))
+                // It waits below a lightbox, which keeps its keys.
+                && !is_lightbox_open_for_window(
+                    Some(window.window_handle().window_id()),
+                    true,
+                    cx,
+                );
             if should_focus {
                 if let Some(state) = cx
                     .global_mut::<OverlayUiStore>()
@@ -163,6 +175,30 @@ pub fn is_lightbox_open_for_window(
         || (is_main_window
             && window_id.is_some()
             && akort_ui_chat::agent_chat::overlays::is_media_overlay_open_for_window(None, cx))
+}
+
+/// The slots a lightbox of the main window can be in: its own, or the one of callers that know no window.
+fn main_lightbox_slots(window_id: WindowId) -> [Option<WindowId>; 2] {
+    [Some(window_id), None]
+}
+
+/// Leaves the focus of lightboxes in the main window to its shell, until the shell calls `release_lightbox_focus`.
+pub(crate) fn own_lightbox_focus(window_id: WindowId, cx: &mut gpui::App) {
+    for slot in main_lightbox_slots(window_id) {
+        akort_ui_chat::agent_chat::overlays::let_shell_own_focus(slot, cx);
+    }
+}
+
+pub(crate) fn release_lightbox_focus(window_id: WindowId, cx: &mut gpui::App) {
+    for slot in main_lightbox_slots(window_id) {
+        akort_ui_chat::agent_chat::overlays::release_shell_focus(slot, cx);
+    }
+}
+
+/// The handle that has the zoom keys of the open lightbox of the main window.
+pub(crate) fn lightbox_focus(window_id: WindowId, cx: &gpui::App) -> Option<FocusHandle> {
+    let mut slots = main_lightbox_slots(window_id).into_iter();
+    slots.find_map(|slot| akort_ui_chat::agent_chat::overlays::open_media_overlay_focus(slot, cx))
 }
 
 pub fn close_lightbox_in_window(
@@ -251,164 +287,204 @@ pub fn render_overlays_for_window(
     palette_focus: Option<&FocusHandle>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    if is_main_window {
+        return render_main_overlays(
+            session,
+            layout,
+            window_id,
+            palette_focus,
+            None,
+            &Covers::default(),
+            cx,
+        );
+    }
     #[cfg(test)]
     akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
-    let mut layers = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
-    let mut any = false;
+    stack(render_context_layer(session, layout, window_id, false, cx))
+}
 
-    if is_main_window {
-        sync_palette_lifecycle(session, cx);
-        new_thread::sync_new_thread_lifecycle(session, cx);
-        route_picker::sync_route_picker_lifecycle(session, cx);
-        let account_open_gen = sync_account_popover_lifecycle(session, cx);
+/// Draws every layer above the Command Center drawer from bottom to top; `shell_menu` is the open header menu.
+pub(crate) fn render_main_overlays(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    window_id: Option<WindowId>,
+    palette_focus: Option<&FocusHandle>,
+    mut shell_menu: Option<AnyElement>,
+    covers: &Covers,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    #[cfg(test)]
+    akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Overlays);
+    covers.begin_render();
+    sync_palette_lifecycle(session, cx);
+    new_thread::sync_new_thread_lifecycle(session, cx);
+    route_picker::sync_route_picker_lifecycle(session, cx);
+    let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
-        let recovery = session
-            .snapshot
-            .recovery_banner()
-            .filter(|b| b.unresolved_count > 0 && !session.recovery_banner_dismissed);
-        if let Some(banner) = &recovery {
-            any = true;
-            layers = layers.child(recovery_banner::render_recovery_banner(
-                session, layout, banner, cx,
-            ));
-        }
-
-        if let Some(banner) =
-            action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), cx)
-        {
-            any = true;
-            layers = layers.child(banner);
-        }
-
-        // Below the import dialog, as Escape closes that one first.
-        if let Some(modal) = action_prompt::render_action_prompt_modal(session, layout, cx) {
-            any = true;
-            layers = layers.child(modal);
-        }
-
-        if session.import_modal_open {
-            any = true;
-            layers = layers
-                .child(
-                    components::scrim("import-modal-scrim", theme::SCRIM_ALPHA)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            s.close_import_modal(cx);
-                        })),
-                )
-                .child(import_modal::render_import_modal(session, layout, cx));
-        }
-
-        if session.command_palette_open {
-            any = true;
-            let session_id = cx.entity_id();
-            layers = layers
-                .child(
-                    components::scrim("palette-scrim", theme::SCRIM_ALPHA)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            set_palette_selected_index(session_id, 0, cx);
-                            s.toggle_command_palette(cx);
-                        })),
-                )
-                .child(palette_view::render_command_palette(
+    let mut layers: Vec<AnyElement> = Vec::new();
+    for target in DismissTarget::LAYERS.into_iter().rev() {
+        match target {
+            DismissTarget::RecoveryDrawer => {
+                layers.extend(render_banners(session, layout, covers, cx))
+            }
+            DismissTarget::ShellDropdown => layers.extend(shell_menu.take()),
+            DismissTarget::ActionPromptModal => {
+                layers.extend(action_prompt::render_action_prompt_modal(
+                    session, layout, cx,
+                ));
+            }
+            DismissTarget::ImportModal if session.import_modal_open => {
+                layers.push(render_import_scrim(cx));
+                layers.push(import_modal::render_import_modal(session, layout, cx));
+            }
+            DismissTarget::CommandPalette if session.command_palette_open => {
+                layers.push(render_palette_scrim(cx));
+                layers.push(palette_view::render_command_palette(
                     session,
                     layout,
                     palette_focus,
                     cx,
                 ));
-        }
-
-        if session.route_picker_open {
-            any = true;
-            layers = layers.child(route_picker::render_route_picker(session, layout, cx));
-        }
-
-        if session.new_thread_popover_open {
-            any = true;
-            layers = layers.child(new_thread::render_new_thread_popover(session, layout, cx));
-        }
-
-        if session.account_popover_open {
-            any = true;
-            layers = layers.child(account_popover::render_account_popover(
-                session,
-                layout,
-                account_open_gen,
-                cx,
-            ));
-        }
-
-        if !session.toasts.is_empty() {
-            any = true;
-            layers = layers.child(toasts::render_toasts(session, layout, cx));
-        }
-
-        // Register Lightbox/media overlays whenever Coordinator is not already mounting the same window slot.
-        if session.full_page_open()
-            && let Some(media) =
-                akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window(
-                    window_id,
-                    layout.type_bump,
+            }
+            DismissTarget::RoutePicker if session.route_picker_open => {
+                layers.push(route_picker::render_route_picker(session, layout, cx));
+            }
+            DismissTarget::NewThreadPopover if session.new_thread_popover_open => {
+                layers.push(new_thread::render_new_thread_popover(session, layout, cx));
+            }
+            DismissTarget::AccountPopover if session.account_popover_open => {
+                layers.push(account_popover::render_account_popover(
+                    session,
+                    layout,
+                    account_open_gen,
                     cx,
-                )
-        {
-            any = true;
-            layers = layers.child(media);
+                ));
+            }
+            DismissTarget::ContextMenu => {
+                if !session.toasts.is_empty() {
+                    layers.push(toasts::render_toasts(session, layout, covers, cx));
+                }
+                layers.extend(render_context_layer(session, layout, window_id, true, cx));
+            }
+            DismissTarget::ImportModal
+            | DismissTarget::CommandPalette
+            | DismissTarget::RoutePicker
+            | DismissTarget::NewThreadPopover
+            | DismissTarget::AccountPopover => {}
+            // Painted below this host, by the drawer's own region and by the page.
+            DismissTarget::CommandCenterDrawer
+            | DismissTarget::QueueEditor
+            | DismissTarget::SettingsMenu
+            | DismissTarget::SettingsSearch
+            | DismissTarget::SidebarDrawer
+            | DismissTarget::Settings
+            | DismissTarget::ManagementView
+            | DismissTarget::InlineAgent
+            | DismissTarget::FocusedSubtree
+            | DismissTarget::SelectedAgent => {}
         }
-        if (window_id.is_some() || (!session.full_page_open() && session.main_window_id.is_some()))
-            && let Some(media) =
-                akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window(
-                    None,
-                    layout.type_bump,
-                    cx,
-                )
-        {
-            any = true;
-            layers = layers.child(media);
-        }
     }
+    // Escape closes a lightbox before every other layer.
+    layers.extend(render_lightbox(session, layout, window_id, cx));
+    stack(layers)
+}
 
-    if let Some(menu) = &session.context_menu
-        && context_menu_visible_in_window(menu, window_id, is_main_window)
-    {
-        any = true;
-        layers = layers
-            .child(
-                placed(layout.window)
-                    .id("context-menu-backdrop")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        if s.context_menu.as_ref().is_some_and(|m| {
-                            context_menu_visible_in_window(m, window_id, is_main_window)
-                        }) {
-                            s.context_menu = None;
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(context_menu::render_context_menu(
-                session,
-                layout,
-                menu,
-                window_id,
-                is_main_window,
-                cx,
-            ));
+fn stack(layers: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    let mut layers = layers.into_iter().peekable();
+    if layers.peek().is_none() {
+        return div().into_any_element();
     }
+    let host = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
+    host.children(layers).into_any_element()
+}
 
-    if any {
-        layers.into_any_element()
-    } else {
-        div().into_any_element()
-    }
+fn render_banners(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    covers: &Covers,
+    cx: &mut Context<DesktopSession>,
+) -> impl Iterator<Item = AnyElement> + use<> {
+    let recovery = session.shown_recovery_banner();
+    let banner = recovery
+        .as_ref()
+        .map(|banner| recovery_banner::render_recovery_banner(session, layout, banner, covers, cx));
+    let prompt =
+        action_prompt::render_action_prompt_banner(session, layout, recovery.as_ref(), covers, cx);
+    banner.into_iter().chain(prompt)
+}
+
+fn render_import_scrim(cx: &mut Context<DesktopSession>) -> AnyElement {
+    components::scrim("import-modal-scrim", theme::SCRIM_ALPHA)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            s.close_import_modal(cx);
+        }))
+        .into_any_element()
+}
+
+fn render_palette_scrim(cx: &mut Context<DesktopSession>) -> AnyElement {
+    let session_id = cx.entity_id();
+    components::scrim("palette-scrim", theme::SCRIM_ALPHA)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            set_palette_selected_index(session_id, 0, cx);
+            s.toggle_command_palette(cx);
+        }))
+        .into_any_element()
+}
+
+/// Lightboxes that the chat is not already mounting for the same window slot.
+fn render_lightbox(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    window_id: Option<WindowId>,
+    cx: &mut Context<DesktopSession>,
+) -> impl Iterator<Item = AnyElement> + use<> {
+    use akort_ui_chat::agent_chat::overlays::render_active_media_overlay_for_window as render;
+    let full_page = session.full_page_open();
+    let bump = layout.type_bump;
+    let own = full_page.then(|| render(window_id, bump, cx)).flatten();
+    let is_shared = window_id.is_some() || (!full_page && session.main_window_id.is_some());
+    let shared = is_shared.then(|| render(None, bump, cx)).flatten();
+    own.into_iter().chain(shared)
+}
+
+fn render_context_layer(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    window_id: Option<WindowId>,
+    is_main_window: bool,
+    cx: &mut Context<DesktopSession>,
+) -> Vec<AnyElement> {
+    let visible = |menu: &&akort_ui_session::session::ContextMenuState| {
+        context_menu_visible_in_window(menu, window_id, is_main_window)
+    };
+    let Some(menu) = session.context_menu.as_ref().filter(visible) else {
+        return Vec::new();
+    };
+    let backdrop = placed(layout.window)
+        .id("context-menu-backdrop")
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            let is_shown = s
+                .context_menu
+                .as_ref()
+                .is_some_and(|m| context_menu_visible_in_window(m, window_id, is_main_window));
+            if is_shown {
+                s.context_menu = None;
+                cx.notify();
+            }
+        }));
+    let menu =
+        context_menu::render_context_menu(session, layout, menu, window_id, is_main_window, cx);
+    vec![backdrop.into_any_element(), menu.into_any_element()]
 }
 
 fn sync_account_popover_lifecycle(
@@ -677,763 +753,6 @@ fn sync_palette_lifecycle(session: &DesktopSession, cx: &mut Context<DesktopSess
     }
 }
 
-fn request_title(req: &v1::OwnerRequest) -> String {
-    match req.body.as_ref() {
-        Some(v1::owner_request::Body::Decision(d)) => d.question.clone(),
-        Some(v1::owner_request::Body::Escalation(e)) => e.question.clone(),
-        Some(v1::owner_request::Body::Grant(g)) => {
-            if g.reason.is_empty() {
-                format!("Grant write access on {}", g.repo_id)
-            } else {
-                g.reason.clone()
-            }
-        }
-        Some(v1::owner_request::Body::Approval(a)) => a.summary.clone(),
-        Some(v1::owner_request::Body::FailedCi(c)) => {
-            format!("CI check failed: {}", c.check_name)
-        }
-        Some(v1::owner_request::Body::ModelApproval(m)) => {
-            let binding = m.binding.clone().unwrap_or_default();
-            format!(
-                "Allow {} ({})",
-                binding.selected_model, binding.reasoning_effort
-            )
-        }
-        Some(v1::owner_request::Body::BrowserOrigin(b)) => b.summary.clone(),
-        Some(v1::owner_request::Body::ActionPrompt(prompt)) => prompt.title.clone(),
-        None => "Pending owner request".to_owned(),
-    }
-}
-
-pub fn build_palette_sections(
-    session: &DesktopSession,
-) -> (Vec<(String, Vec<PaletteEntry>, bool)>, u64) {
-    let (scope, needle) = active_scope(&session.command_palette_query);
-    let needle_lower = needle.to_ascii_lowercase();
-    let matches_query =
-        |text: &str| needle_lower.is_empty() || text.to_ascii_lowercase().contains(&needle_lower);
-
-    let mut active_agents: Vec<&v1::Agent> = session
-        .snapshot
-        .agents
-        .values()
-        .filter(|a| {
-            matches!(
-                DesktopSession::agent_state(a),
-                Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou)
-            )
-        })
-        .collect();
-    active_agents.sort_by(|a, b| {
-        let rank = |st: Option<AgentState>| match st {
-            Some(AgentState::NeedsYou) => 0u8,
-            Some(AgentState::Running) => 1,
-            Some(AgentState::Waiting) => 2,
-            _ => 3,
-        };
-        rank(DesktopSession::agent_state(a))
-            .cmp(&rank(DesktopSession::agent_state(b)))
-            .then_with(|| a.title.cmp(&b.title))
-    });
-
-    let project_labels: HashMap<String, String> = session
-        .all_projects()
-        .into_iter()
-        .filter_map(|p| {
-            let id = p.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
-            if id.is_empty() {
-                return None;
-            }
-            let name = if p.name.trim().is_empty() {
-                project_display_name(&id)
-            } else {
-                p.name.trim().to_owned()
-            };
-            Some((id, name))
-        })
-        .collect();
-    let resolve_project_label = |project_id: &str| -> String {
-        project_labels
-            .get(project_id)
-            .cloned()
-            .unwrap_or_else(|| project_display_name(project_id))
-    };
-
-    let running_count = session
-        .active_mission()
-        .and_then(|m| m.counts)
-        .map_or(active_agents.len() as u64, |c| c.running);
-    let active_project_label = session
-        .active_mission()
-        .map(|m| resolve_project_label(&m.project_id))
-        .unwrap_or_else(|| "Workspace".to_owned());
-    let thread_breadcrumb = session.active_mission().map_or_else(
-        || active_project_label.clone(),
-        |m| format!("{active_project_label} · {}", m.title),
-    );
-
-    let mut sections: Vec<(String, Vec<PaletteEntry>, bool)> = Vec::new();
-    let mut seen_actions: Vec<PaletteAction> = Vec::new();
-
-    if scope.is_none() || scope == Some("t:") {
-        let recency = cached_thread_recency(&session.snapshot);
-        let mut threads: Vec<(&String, &v1::Mission, Recency)> = session
-            .snapshot
-            .missions
-            .iter()
-            .filter(|(_, m)| !m.archived)
-            .map(|(id, m)| (id, m, recency.get(id).copied().unwrap_or_default()))
-            .collect();
-        threads.sort_by(|(a_id, a_m, a_ts), (b_id, b_m, b_ts)| {
-            b_ts.cmp(a_ts)
-                .then_with(|| {
-                    (b_id.as_str() == session.active_mission_id)
-                        .cmp(&(a_id.as_str() == session.active_mission_id))
-                })
-                .then_with(|| a_m.title.cmp(&b_m.title))
-                .then_with(|| a_id.cmp(b_id))
-        });
-
-        let mut thread_entries = Vec::new();
-        for (id, thread, _) in threads
-            .into_iter()
-            .filter(|(_, t, _)| {
-                matches_query(&t.title) || matches_query(&resolve_project_label(&t.project_id))
-            })
-            .take(if scope == Some("t:") { 6 } else { 2 })
-        {
-            let proj = resolve_project_label(&thread.project_id);
-            let action = PaletteAction::SelectThread(id.clone());
-            seen_actions.push(action.clone());
-            thread_entries.push(PaletteEntry {
-                id: format!("palette-thread-{id}"),
-                icon: "layers",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: thread.title.clone(),
-                status: None,
-                shortcut: None,
-                metric: "Thread".to_owned(),
-                breadcrumb: format!("{proj} · {}", thread.title),
-                action,
-            });
-        }
-        if !thread_entries.is_empty() {
-            let label = if scope == Some("t:") {
-                "THREADS".to_owned()
-            } else {
-                "RECENT".to_owned()
-            };
-            sections.push((label, thread_entries, false));
-        }
-    }
-
-    if scope.is_none() {
-        let mut needs_entries = Vec::new();
-        for req in session.snapshot.open_requests().into_iter().take(6) {
-            let title = request_title(req);
-            let source = session.snapshot.needs_you_source(req);
-            let agent_name = source.agent_title.unwrap_or("Agent");
-            let thread_name = source.mission_title.unwrap_or("Thread");
-            if !matches_query(&title) && !matches_query(agent_name) && !matches_query("needs you") {
-                continue;
-            }
-            let req_id = req
-                .r#ref
-                .as_ref()
-                .map_or_else(|| req.source_id.clone(), |r| r.id.clone());
-            needs_entries.push(PaletteEntry {
-                id: format!("palette-needs-{req_id}"),
-                icon: "inbox",
-                icon_color: AgentState::NeedsYou.color(),
-                project_icon: None,
-                title,
-                status: Some(AgentState::NeedsYou),
-                shortcut: None,
-                metric: if req.blocking {
-                    "Blocking".to_owned()
-                } else {
-                    "Needs you".to_owned()
-                },
-                breadcrumb: format!("{thread_name} · {agent_name}"),
-                action: PaletteAction::OpenNeedsYou,
-            });
-            if needs_entries.len() >= 2 {
-                break;
-            }
-        }
-        if !needs_entries.is_empty() {
-            sections.push(("NEEDS YOU".to_owned(), needs_entries, false));
-        }
-    }
-
-    if scope.is_none() || scope == Some("@") {
-        let mut agent_entries = Vec::new();
-        for agent in active_agents
-            .iter()
-            .copied()
-            .filter(|a| matches_query(&a.title) || matches_query(&a.role_key))
-            .take(if scope == Some("@") { 6 } else { 2 })
-        {
-            let id = agent
-                .r#ref
-                .as_ref()
-                .map_or_else(|| agent.title.clone(), |r| r.id.clone());
-            let state = DesktopSession::agent_state(agent).unwrap_or(AgentState::Running);
-            let role_label = capitalize_role(&agent.role_key);
-            let parent_crumb = agent
-                .parent_id
-                .as_deref()
-                .and_then(|pid| session.agent(pid))
-                .map(|p| format!("{} · {role_label}", p.title))
-                .unwrap_or_else(|| format!("{thread_breadcrumb} · {role_label}"));
-            let action = PaletteAction::OpenAgentInline(id.clone());
-            seen_actions.push(action.clone());
-            agent_entries.push(PaletteEntry {
-                id: format!("palette-agent-{id}"),
-                icon: theme::role_icon_name(&agent.role_key),
-                icon_color: theme::BODY,
-                project_icon: None,
-                title: agent.title.clone(),
-                status: Some(state),
-                shortcut: None,
-                metric: role_label,
-                breadcrumb: parent_crumb,
-                action,
-            });
-        }
-        if !agent_entries.is_empty() {
-            sections.push((
-                format!("ACTIVE AGENTS · {running_count}"),
-                agent_entries,
-                true,
-            ));
-        }
-    }
-
-    if scope.is_none() || scope == Some("#") {
-        let mut prs: Vec<(&String, &v1::PullRequest)> = session.snapshot.prs.iter().collect();
-        prs.sort_by(|(_, a), (_, b)| {
-            (b.unresolved_count > 0)
-                .cmp(&(a.unresolved_count > 0))
-                .then_with(|| b.watched.cmp(&a.watched))
-                .then_with(|| b.number.cmp(&a.number))
-        });
-        let mut pr_entries = Vec::new();
-        for (id, pr) in prs {
-            let label = format!("#{} {}", pr.number, pr.branch);
-            if !matches_query(&label) && !matches_query(&pr.repo_id) && !matches_query("pr") {
-                continue;
-            }
-            let action = PaletteAction::OpenPr(id.clone());
-            seen_actions.push(action.clone());
-            pr_entries.push(PaletteEntry {
-                id: format!("palette-pr-{id}"),
-                icon: "git-pull-request",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: label,
-                status: None,
-                shortcut: None,
-                metric: pr.head_sha.clone(),
-                breadcrumb: format!("{} · Pull request", pr.repo_id),
-                action,
-            });
-            if pr_entries.len() >= if scope == Some("#") { 6 } else { 2 } {
-                break;
-            }
-        }
-        if !pr_entries.is_empty() || scope == Some("#") {
-            sections.push(("PRS".to_owned(), pr_entries, false));
-        }
-    }
-
-    if scope == Some("~") {
-        let mut harness_entries = Vec::new();
-        for (id, account) in session.snapshot.accounts.iter().take(6) {
-            let label = format!("{} · {}", account.harness_key, account.label);
-            if !matches_query(&label) {
-                continue;
-            }
-            let pins = session.snapshot.pins_on(id);
-            harness_entries.push(PaletteEntry {
-                id: format!("palette-harness-{id}"),
-                icon: "cpu",
-                icon_color: theme::MUTED,
-                project_icon: None,
-                title: label,
-                status: None,
-                shortcut: None,
-                metric: format!("{pins} pins"),
-                breadcrumb: "Settings / Accounts".to_owned(),
-                action: PaletteAction::OpenAccount(id.clone()),
-            });
-        }
-        sections.push(("HARNESSES".to_owned(), harness_entries, false));
-    }
-
-    if scope.is_none() && !needle_lower.is_empty() {
-        let mut matched_projects: Vec<(bool, String, String, u64, v1::Project)> = session
-            .all_projects()
-            .into_iter()
-            .filter_map(|project| {
-                let r = project.r#ref.as_ref()?;
-                let pid = r.id.trim().to_owned();
-                if pid.is_empty() {
-                    return None;
-                }
-                let title = if project.name.trim().is_empty() {
-                    project_display_name(&pid)
-                } else {
-                    project.name.trim().to_owned()
-                };
-                if !matches_query(&title) && !matches_query(&pid) {
-                    return None;
-                }
-                let archived = project.settings.as_ref().is_some_and(|s| s.archived);
-                Some((archived, title, pid, r.revision, project))
-            })
-            .collect();
-        matched_projects.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.cmp(&b.2))
-        });
-        let mut proj_entries = Vec::new();
-        for (archived, title, pid, revision, project) in matched_projects {
-            let first_thread = session
-                .snapshot
-                .missions
-                .iter()
-                .find(|(_, m)| !m.archived && m.project_id == pid)
-                .map(|(id, _)| id.clone());
-            let action = if archived {
-                PaletteAction::OpenProjectSettings(pid.clone())
-            } else {
-                first_thread
-                    .map(PaletteAction::SelectThread)
-                    .unwrap_or_else(|| PaletteAction::OpenNewThreadForProject(pid.clone()))
-            };
-            if seen_actions.contains(&action) {
-                continue;
-            }
-            seen_actions.push(action.clone());
-            proj_entries.push(PaletteEntry {
-                id: format!("palette-project-{pid}"),
-                icon: "folder",
-                icon_color: theme::ACCENT,
-                project_icon: Some(PaletteProjectIcon {
-                    id: pid.clone(),
-                    name: title.clone(),
-                    settings: project.settings.clone(),
-                    revision,
-                }),
-                title,
-                status: None,
-                shortcut: None,
-                metric: if archived {
-                    "Archived".to_owned()
-                } else {
-                    "Project".to_owned()
-                },
-                breadcrumb: if archived {
-                    format!("{pid} · Archived")
-                } else {
-                    pid
-                },
-                action,
-            });
-            if proj_entries.len() >= 4 {
-                break;
-            }
-        }
-        if !proj_entries.is_empty() {
-            sections.push(("PROJECTS".to_owned(), proj_entries, false));
-        }
-
-        let mut sched_tasks: Vec<&v1::ScheduledTask> =
-            session.snapshot.scheduled_tasks.values().collect();
-        sched_tasks.sort_by_key(|t| (!t.enabled, t.title.to_lowercase(), t.id.clone()));
-        let mut sched_entries = Vec::new();
-        for task in sched_tasks {
-            let summary =
-                akort_ui_session::schedule_form::format_trigger_summary(task.trigger.as_ref());
-            if !matches_query(&task.title)
-                && !matches_query(&task.prompt)
-                && !matches_query(&summary)
-            {
-                continue;
-            }
-            let action = PaletteAction::SelectSchedule(task.id.clone());
-            if seen_actions.contains(&action) {
-                continue;
-            }
-            seen_actions.push(action.clone());
-            let status_label = akort_ui_session::schedule_form::schedule_status(task)
-                .spec()
-                .0;
-            sched_entries.push(PaletteEntry {
-                id: format!("palette-schedule-{}", task.id),
-                icon: "clock",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: task.title.clone(),
-                status: None,
-                shortcut: None,
-                metric: status_label.to_owned(),
-                breadcrumb: summary,
-                action,
-            });
-            if sched_entries.len() >= 4 {
-                break;
-            }
-        }
-        if !sched_entries.is_empty() {
-            sections.push(("SCHEDULES".to_owned(), sched_entries, false));
-        }
-    }
-
-    if scope.is_none() || scope == Some("d:") {
-        let mut doc_entries = Vec::new();
-        for (idx, hit) in session.palette_doc_hits.iter().take(6).enumerate() {
-            let title = if hit.heading.trim().is_empty() {
-                hit.rel_path.clone()
-            } else {
-                format!("{} · {}", hit.heading, hit.rel_path)
-            };
-            let breadcrumb = if hit.snippet.trim().is_empty() {
-                hit.rel_path.clone()
-            } else {
-                hit.snippet.trim().to_owned()
-            };
-            doc_entries.push(PaletteEntry {
-                id: format!("palette-doc-{idx}-{}-{}", hit.doc_id, hit.heading),
-                icon: "file-text",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title,
-                status: None,
-                shortcut: None,
-                metric: "Doc".to_owned(),
-                breadcrumb,
-                action: PaletteAction::OpenDocs,
-            });
-        }
-        if scope == Some("d:") && doc_entries.is_empty() {
-            doc_entries.push(PaletteEntry {
-                id: "palette-doc-open".to_owned(),
-                icon: "file-text",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Open Docs".to_owned(),
-                status: None,
-                shortcut: Some(shift_chord("D")),
-                metric: "Docs".to_owned(),
-                breadcrumb: "Subsystem docs and review guides".to_owned(),
-                action: PaletteAction::OpenDocs,
-            });
-        }
-        if !doc_entries.is_empty() {
-            sections.push(("DOCS".to_owned(), doc_entries, false));
-        }
-    }
-
-    if !needle_lower.is_empty() && scope != Some("d:") {
-        let mut search_entries = Vec::new();
-        for hit in &session.palette_search_hits {
-            if let Some(entry) = palette_entry_from_search_hit(hit, &seen_actions) {
-                seen_actions.push(entry.action.clone());
-                search_entries.push(entry);
-                if search_entries.len() >= 6 {
-                    break;
-                }
-            }
-        }
-        if !search_entries.is_empty() {
-            sections.push(("SEARCH".to_owned(), search_entries, false));
-        }
-    }
-
-    if scope.is_none() || scope == Some(">") {
-        let pause_label = if session.is_paused() {
-            "Resume thread"
-        } else {
-            "Pause thread"
-        };
-        let mut cmd_entries = Vec::new();
-        if matches_query("New thread") {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-new-thread".to_owned(),
-                icon: "plus",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "New thread".to_owned(),
-                status: None,
-                shortcut: Some(chord("N")),
-                metric: "Thread".to_owned(),
-                breadcrumb: "Start a new thread in a worktree or branch".to_owned(),
-                action: PaletteAction::OpenNewThread,
-            });
-        }
-        if matches_query("New project") || matches_query("create project") {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-new-project".to_owned(),
-                icon: "folder",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "New project".to_owned(),
-                status: None,
-                shortcut: None,
-                metric: "Project".to_owned(),
-                breadcrumb: "Bind a local repository or workspace".to_owned(),
-                action: PaletteAction::OpenCreateProject,
-            });
-        }
-        if matches_query("Docs") || matches_query("documentation") {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-docs".to_owned(),
-                icon: "file-text",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Docs".to_owned(),
-                status: None,
-                shortcut: Some(shift_chord("D")),
-                metric: "Docs".to_owned(),
-                breadcrumb: "Subsystem map and review guides".to_owned(),
-                action: PaletteAction::OpenDocs,
-            });
-        }
-        if matches_query("Open Schedules")
-            || matches_query("schedules")
-            || matches_query("cron")
-            || matches_query("timer")
-        {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-open-schedules".to_owned(),
-                icon: "clock",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Open Schedules".to_owned(),
-                status: None,
-                shortcut: Some(shift_chord("S")),
-                metric: "Schedules".to_owned(),
-                breadcrumb: "View and manage recurring and one-shot tasks".to_owned(),
-                action: PaletteAction::OpenSchedules,
-            });
-        }
-        if matches_query("New Schedule")
-            || matches_query("create schedule")
-            || matches_query("schedule task")
-        {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-new-schedule".to_owned(),
-                icon: "clock",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "New Schedule".to_owned(),
-                status: None,
-                shortcut: None,
-                metric: "Schedules".to_owned(),
-                breadcrumb: "Create a recurring or one-shot scheduled task".to_owned(),
-                action: PaletteAction::NewSchedule,
-            });
-        }
-        if matches_query("Import existing work") || matches_query("import wizard") {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-import".to_owned(),
-                icon: "archive",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Import existing work".to_owned(),
-                status: None,
-                shortcut: Some(shift_chord("I")),
-                metric: "Import".to_owned(),
-                breadcrumb: "Preview, stage, and commit imported sessions".to_owned(),
-                action: PaletteAction::OpenImportModal,
-            });
-        }
-        if matches_query("Design Inspector") || matches_query("design gate") {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-design-inspector".to_owned(),
-                icon: "drafting-compass",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Design Inspector".to_owned(),
-                status: None,
-                shortcut: Some(shift_chord("E")),
-                metric: "Design".to_owned(),
-                breadcrumb: "Inspect artifacts, layers, and design gates".to_owned(),
-                action: PaletteAction::OpenDesignInspector,
-            });
-        }
-        if matches_query("Switch model / hand off") || matches_query("route picker") {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-switch-model".to_owned(),
-                icon: "arrow-left-right",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Switch model / hand off".to_owned(),
-                status: None,
-                shortcut: Some(chord("M")),
-                metric: "Handoff".to_owned(),
-                breadcrumb: "Context handoff · Switch model, harness, or account".to_owned(),
-                action: PaletteAction::OpenRoutePicker,
-            });
-        }
-        if matches_query(pause_label) || matches_query("pause tree") || matches_query("resume tree")
-        {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-pause-tree".to_owned(),
-                icon: if session.is_paused() { "play" } else { "pause" },
-                icon_color: theme::MUTED,
-                project_icon: None,
-                title: pause_label.to_owned(),
-                status: None,
-                shortcut: Some(shift_chord("P")),
-                metric: "Thread".to_owned(),
-                breadcrumb: thread_breadcrumb.clone(),
-                action: PaletteAction::TogglePauseTree,
-            });
-        }
-        if session.active_mission().is_some()
-            && (matches_query("Regenerate title") || matches_query("auto title"))
-        {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-regenerate-title".to_owned(),
-                icon: "rotate-cw",
-                icon_color: theme::ACCENT,
-                project_icon: None,
-                title: "Regenerate title".to_owned(),
-                status: None,
-                shortcut: None,
-                metric: "Thread".to_owned(),
-                breadcrumb: format!("{thread_breadcrumb} · Auto-generate title"),
-                action: PaletteAction::RegenerateMissionTitle,
-            });
-        }
-        if active_context_thread_id(session).is_some()
-            && (matches_query("Clear context")
-                || matches_query("/clear")
-                || matches_query("fresh session"))
-        {
-            cmd_entries.push(PaletteEntry {
-                id: "palette-cmd-clear-context".to_owned(),
-                icon: "rotate-ccw",
-                icon_color: theme::MUTED,
-                project_icon: None,
-                title: "Clear context".to_owned(),
-                status: None,
-                shortcut: None,
-                metric: "Thread".to_owned(),
-                breadcrumb: akort_chat_ux::CONTEXT_CLEARED_MARKER_LABEL.to_owned(),
-                action: PaletteAction::ClearContext,
-            });
-        }
-        if !cmd_entries.is_empty() || scope == Some(">") {
-            sections.push(("COMMANDS".to_owned(), cmd_entries, false));
-        }
-    }
-
-    (sections, running_count)
-}
-
-fn palette_entry_from_search_hit(
-    hit: &v1::SearchHit,
-    seen_actions: &[PaletteAction],
-) -> Option<PaletteEntry> {
-    let kind = hit
-        .kind
-        .and_then(|raw| v1::SearchKind::try_from(raw).ok())?;
-    let ref_id = hit.r#ref.as_ref().map(|r| r.id.clone()).unwrap_or_default();
-    let (icon, icon_color, metric, action) = match kind {
-        v1::SearchKind::Mission => (
-            "layers",
-            theme::ACCENT,
-            "Thread",
-            PaletteAction::SelectThread(ref_id.clone()),
-        ),
-        v1::SearchKind::Agent => (
-            hit.role_key.as_deref().map_or("cpu", theme::role_icon_name),
-            theme::BODY,
-            "Agent",
-            PaletteAction::OpenAgentInline(ref_id.clone()),
-        ),
-        v1::SearchKind::Pr => (
-            "git-pull-request",
-            theme::ACCENT,
-            "PR",
-            PaletteAction::OpenPr(ref_id.clone()),
-        ),
-        v1::SearchKind::Request => (
-            "inbox",
-            AgentState::NeedsYou.color(),
-            "Needs you",
-            PaletteAction::OpenNeedsYou,
-        ),
-        v1::SearchKind::Setting => (
-            "settings",
-            theme::MUTED,
-            "Settings",
-            PaletteAction::OpenSettings,
-        ),
-        v1::SearchKind::Stage => (
-            "list-checks",
-            theme::MUTED,
-            "Stage",
-            PaletteAction::OpenDetailsStages,
-        ),
-        v1::SearchKind::Harness
-        | v1::SearchKind::Model
-        | v1::SearchKind::Pool
-        | v1::SearchKind::Account => (
-            "cpu",
-            theme::MUTED,
-            "Route",
-            match kind {
-                v1::SearchKind::Harness => PaletteAction::OpenProvider(ref_id.clone()),
-                v1::SearchKind::Account => PaletteAction::OpenAccount(ref_id.clone()),
-                v1::SearchKind::Model => PaletteAction::OpenModels,
-                _ => PaletteAction::OpenAccounts,
-            },
-        ),
-        v1::SearchKind::Command => {
-            let action = match ref_id.as_str() {
-                "cmd-pause-tree" | "cmd-resume-tree" => PaletteAction::TogglePauseTree,
-                "cmd-open-pr" => PaletteAction::OpenPr(String::new()),
-                _ => return None,
-            };
-            ("zap", theme::MUTED, "Command", action)
-        }
-    };
-    if seen_actions.contains(&action) {
-        return None;
-    }
-    let state = AgentState::from_wire(hit.state);
-    let title = hit
-        .label
-        .replace("mission", "thread")
-        .replace("Mission", "Thread");
-    let breadcrumb = if hit.breadcrumb.trim().is_empty() {
-        metric.to_owned()
-    } else {
-        hit.breadcrumb
-            .replace("mission", "thread")
-            .replace("Mission", "Thread")
-    };
-    Some(PaletteEntry {
-        id: format!("palette-search-{}-{ref_id}", kind as i32),
-        icon,
-        icon_color,
-        project_icon: None,
-        title,
-        status: state,
-        shortcut: hit.shortcut_key.clone().map(SharedString::from),
-        metric: metric.to_owned(),
-        breadcrumb,
-        action,
-    })
-}
-
 pub fn activate_palette_action(
     session: &mut DesktopSession,
     action: PaletteAction,
@@ -1474,7 +793,8 @@ pub fn activate_palette_action(
             session.set_tab(PanelTab::Prs, cx);
         }
         PaletteAction::OpenNeedsYou => {
-            session.set_tab(PanelTab::NeedsYou, cx);
+            session.center.project = None;
+            session.open_command_center(CommandCenterView::NeedsYou, cx);
         }
         PaletteAction::OpenProvider(harness_key) => {
             session.open_settings(SettingsPage::Provider(harness_key), cx);
@@ -1554,1225 +874,5 @@ fn capitalize_role(role: &str) -> String {
     match chars.next() {
         Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
         None => "Agent".to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use akort_client::shadow::atlas::{
-        ACCOUNT_CLAUDE_MAX, ACCOUNT_NORTH, AGENT_MAP_VIEW, AGENT_PR_WATCH, ENV_LOCAL,
-        HARNESS_CLAUDE, HARNESS_CODEX, MISSION_LIVE,
-    };
-    use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
-    use gpui::{
-        AppContext as _, AssetSource, KeyDownEvent, Keystroke, Modifiers, TestAppContext,
-        VisualContext as _, point, size,
-    };
-
-    use super::context_menu::{context_menu_specs, step_context_menu_index};
-    use super::recovery_banner::outcome_badge;
-    use super::*;
-    use crate::RootView;
-    use akort_ui_kit::layout::compute_layout;
-    use akort_ui_kit::perf::layout_tree;
-    use akort_ui_kit::shortcuts::register_keybindings;
-    use akort_ui_session::session::{
-        AgentAction, HandoffContextMode, HandoffTiming, OperationalStopKind, ThreadLaunch,
-        ToastUndoAction, bootstrap_store, is_watcher_paused, operational_stop_kind,
-    };
-    use akort_ui_work::tree::{
-        TreeViewState, build_topology, effective_camera, metrics_for_layout,
-    };
-
-    const UNBOUND_SHORTCUTS: [&str; 7] = ["⇧⌘O", "⇧⌘G", "⇧↵", "Z", "D", "⇧⌘C", "⌘."];
-
-    fn key_down(stroke: &'static str) -> KeyDownEvent {
-        KeyDownEvent {
-            keystroke: Keystroke::parse(stroke).expect("valid keystroke"),
-            is_held: false,
-            prefer_character_input: false,
-        }
-    }
-
-    fn open_test_session(
-        cx: &mut TestAppContext,
-    ) -> (gpui::Entity<DesktopSession>, gpui::VisualTestContext) {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-        );
-        let (store, shadow, mission_id) = rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
-            let scope = DeviceScope {
-                environment_id: ENV_LOCAL.to_owned(),
-                principal_id: "owner-test".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-            let store = AkortStore::new(connected.client.clone(), scope);
-            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
-            (store, connected.shadow, mission_id)
-        });
-        cx.update(register_keybindings);
-        let session =
-            cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
-        let (_root, vcx) =
-            cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
-        let vcx = vcx.clone();
-        vcx.simulate_resize(size(px(1440.0), px(900.0)));
-        vcx.run_until_parked();
-        (session, vcx)
-    }
-
-    #[test]
-    fn context_menu_exposes_exact_ten_actions_with_zero_unbound_shortcuts() {
-        let specs = context_menu_specs(false, true, OperationalStopKind::SingleAgent, false, 0);
-        assert_eq!(specs.len(), 10);
-        let actions: Vec<AgentAction> = specs.iter().map(|s| s.action).collect();
-        assert_eq!(actions, AgentAction::ALL);
-
-        assert!(specs[..8].iter().all(|s| !s.destructive));
-        assert!(specs[8..].iter().all(|s| s.destructive));
-        assert_eq!(specs[0].label, "Open inline");
-        assert_eq!(specs[0].shortcut, Some("↵"));
-        assert!(specs[1..].iter().all(|s| s.shortcut.is_none()));
-        assert_eq!(specs[2].label, "Pin to Grid");
-        assert_eq!(specs[4].action, AgentAction::SwitchModel);
-        assert_eq!(specs[4].label, "Switch model / hand off…");
-        assert_eq!(specs[8].label, "Restart (fresh context)");
-        assert_eq!(specs[9].label, "Stop agent");
-        assert_eq!(specs[9].icon, "square");
-
-        for selected in 0..AgentAction::ALL.len() {
-            for is_pinned in [false, true] {
-                for can_pin in [false, true] {
-                    for stop_kind in [
-                        OperationalStopKind::Watcher,
-                        OperationalStopKind::Subtree,
-                        OperationalStopKind::SingleAgent,
-                    ] {
-                        for paused in [false, true] {
-                            let rows =
-                                context_menu_specs(is_pinned, can_pin, stop_kind, paused, selected);
-                            for (idx, row) in rows.iter().enumerate() {
-                                if let Some(shortcut) = row.shortcut {
-                                    assert!(
-                                        !UNBOUND_SHORTCUTS.contains(&shortcut),
-                                        "unbound shortcut `{shortcut}` advertised on row {idx}"
-                                    );
-                                    assert!(
-                                        shortcut == "↵" || shortcut == "4/4",
-                                        "unexpected shortcut badge `{shortcut}` on row {idx}"
-                                    );
-                                }
-                            }
-                            let pin_full = !is_pinned && !can_pin && selected == 2;
-                            if !pin_full {
-                                assert_eq!(rows[selected].shortcut, Some("↵"));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn context_menu_adapts_pin_state_and_reversible_watcher_labels() {
-        let active_watcher_agent = v1::Agent {
-            role_key: "watcher".to_owned(),
-            state: Some(v1::AgentState::Waiting as i32),
-            ..Default::default()
-        };
-        let paused_watcher_agent = v1::Agent {
-            role_key: "watcher".to_owned(),
-            state: Some(v1::AgentState::Stopped as i32),
-            ..Default::default()
-        };
-        let queued_watcher_agent = v1::Agent {
-            role_key: "watcher".to_owned(),
-            state: Some(v1::AgentState::Queued as i32),
-            ..Default::default()
-        };
-
-        let active = context_menu_specs(
-            true,
-            false,
-            operational_stop_kind(Some(&active_watcher_agent)),
-            is_watcher_paused(&active_watcher_agent),
-            0,
-        );
-        assert_eq!(active[2].label, "Unpin from Grid");
-        assert_eq!(active[2].shortcut, None);
-        assert_eq!(active[9].label, "Pause watcher");
-        assert_eq!(active[9].icon, "pause");
-        assert!(active[9].destructive);
-
-        for agent in [&paused_watcher_agent, &queued_watcher_agent] {
-            let paused = context_menu_specs(
-                false,
-                true,
-                operational_stop_kind(Some(agent)),
-                is_watcher_paused(agent),
-                9,
-            );
-            assert_eq!(paused[9].label, "Resume watcher");
-            assert_eq!(paused[9].icon, "play");
-            assert!(!paused[9].destructive);
-            assert_eq!(paused[9].shortcut, Some("↵"));
-        }
-
-        let lead_at_limit =
-            context_menu_specs(false, false, OperationalStopKind::Subtree, false, 0);
-        assert_eq!(lead_at_limit[2].label, "Pin to Grid");
-        assert_eq!(lead_at_limit[2].shortcut, Some("4/4"));
-        assert_eq!(lead_at_limit[9].label, "Stop subtree");
-        assert_eq!(lead_at_limit[9].icon, "square");
-        assert!(lead_at_limit[9].destructive);
-    }
-
-    #[test]
-    fn context_menu_index_stepping_wraps_cleanly() {
-        assert_eq!(step_context_menu_index(0, -1, 10), 9);
-        assert_eq!(step_context_menu_index(9, 1, 10), 0);
-        assert_eq!(step_context_menu_index(3, 1, 10), 4);
-        assert_eq!(step_context_menu_index(3, -1, 10), 2);
-        assert_eq!(step_context_menu_index(99, 1, 10), 0);
-        assert_eq!(step_context_menu_index(99, -1, 10), 8);
-    }
-
-    #[gpui::test]
-    fn handle_context_menu_key_wraps_ignores_other_keys_and_executes_enter(
-        cx: &mut TestAppContext,
-    ) {
-        let (session, mut vcx) = open_test_session(cx);
-
-        let handled_closed = vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("down"), true, window, cx)
-            })
-        });
-        assert!(!handled_closed);
-
-        session.update(&mut vcx, |s, cx| {
-            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (500.0, 300.0), None, cx);
-        });
-        vcx.run_until_parked();
-
-        assert_eq!(
-            session.read_with(&vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(0)
-        );
-
-        let up_handled = vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("up"), true, window, cx)
-            })
-        });
-        assert!(up_handled);
-        assert_eq!(
-            session.read_with(&vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(9)
-        );
-
-        let down_handled = vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("down"), true, window, cx)
-            })
-        });
-        assert!(down_handled);
-        assert_eq!(
-            session.read_with(&vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(0)
-        );
-
-        for ignored in ["escape", "ctrl-k", "a"] {
-            let handled = vcx.update(|window, cx| {
-                session.update(cx, |s, cx| {
-                    handle_context_menu_key_for_window(s, &key_down(ignored), true, window, cx)
-                })
-            });
-            assert!(!handled, "key `{ignored}` must fall through to root");
-        }
-        assert!(session.read_with(&vcx, |s, _| s.context_menu.is_some()));
-
-        for _ in 0..7 {
-            vcx.update(|window, cx| {
-                session.update(cx, |s, cx| {
-                    assert!(handle_context_menu_key_for_window(
-                        s,
-                        &key_down("down"),
-                        true,
-                        window,
-                        cx
-                    ));
-                })
-            });
-        }
-        assert_eq!(
-            session.read_with(&vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(7)
-        );
-
-        let enter_handled = vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("enter"), true, window, cx)
-            })
-        });
-        assert!(enter_handled);
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(s.context_menu.is_none());
-            assert_eq!(s.status_notice.as_deref(), Some("Copied thread link"));
-        });
-    }
-
-    #[gpui::test]
-    fn context_menu_switch_model_opens_route_picker_for_target_agent(cx: &mut TestAppContext) {
-        let (session, mut vcx) = open_test_session(cx);
-        session.update(&mut vcx, |s, cx| {
-            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (500.0, 300.0), None, cx);
-        });
-        vcx.run_until_parked();
-
-        for _ in 0..4 {
-            vcx.update(|window, cx| {
-                session.update(cx, |s, cx| {
-                    assert!(handle_context_menu_key_for_window(
-                        s,
-                        &key_down("down"),
-                        true,
-                        window,
-                        cx
-                    ));
-                });
-            });
-        }
-        vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                assert!(handle_context_menu_key_for_window(
-                    s,
-                    &key_down("enter"),
-                    true,
-                    window,
-                    cx
-                ));
-            });
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(s.context_menu.is_none());
-            assert!(s.route_picker_open);
-            assert_eq!(s.route_picker_target_agent.as_deref(), Some(AGENT_MAP_VIEW));
-        });
-    }
-
-    #[gpui::test]
-    fn overlay_backdrops_and_cards_occlude_mouse_down_over_tree_cards(cx: &mut TestAppContext) {
-        let (session, mut vcx) = open_test_session(cx);
-
-        let (pr_watch_center, scrim_card_center, picker_backdrop_card_center) =
-            session.read_with(&vcx, |s, _| {
-                let layout = compute_layout(1440.0, 900.0, s.sidebar_collapsed, false);
-                let root_id = s
-                    .active_mission()
-                    .map(|m| m.root_id.clone())
-                    .unwrap_or_default();
-                let metrics = metrics_for_layout(&layout);
-                let topo =
-                    build_topology(&s.snapshot.agents, &root_id, None, false, None, layout.mode);
-                let tree_layout = layout_tree(&topo.nodes, metrics);
-                let camera =
-                    effective_camera(&TreeViewState::default(), &layout, tree_layout.world);
-                let card_center = |id: &str| {
-                    let card = tree_layout.card(id).expect("tree card visible");
-                    let (sx, sy) = camera.world_to_screen((card.rect.x, card.rect.y));
-                    (
-                        layout.panel_body.x + sx + (card.rect.w * camera.zoom) * 0.5,
-                        layout.panel_body.y + sy + (card.rect.h * camera.zoom) * 0.5,
-                    )
-                };
-                let pal_rect = palette_rect(&layout);
-                let rp_rect = route_picker_rect(&layout);
-                let contains = |r: Rect, p: (f32, f32)| {
-                    p.0 >= r.x && p.0 <= r.right() && p.1 >= r.y && p.1 <= r.bottom()
-                };
-                let pr_watch = card_center(AGENT_PR_WATCH);
-                let scrim_card = tree_layout
-                    .cards
-                    .iter()
-                    .map(|c| card_center(&c.id))
-                    .find(|&p| !contains(pal_rect, p))
-                    .expect("tree card behind palette scrim");
-                let picker_card = tree_layout
-                    .cards
-                    .iter()
-                    .map(|c| card_center(&c.id))
-                    .find(|&p| !contains(rp_rect, p))
-                    .expect("tree card behind route picker backdrop");
-                (pr_watch, scrim_card, picker_card)
-            });
-
-        session.update(&mut vcx, |s, cx| {
-            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (24.0, 60.0), None, cx);
-        });
-        vcx.run_until_parked();
-        vcx.simulate_click(
-            point(px(pr_watch_center.0), px(pr_watch_center.1)),
-            Modifiers::default(),
-        );
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(s.context_menu.is_none());
-            assert!(s.inline_agent.is_none());
-            assert_ne!(s.selected_agent_id.as_deref(), Some(AGENT_PR_WATCH));
-        });
-
-        let copy_row_y_offset = 1.0 + 6.0 + 7.0 * 28.0 + 14.0;
-        let menu_anchor = (
-            (pr_watch_center.0 - 40.0).max(0.0),
-            (pr_watch_center.1 - copy_row_y_offset).max(0.0),
-        );
-        session.update(&mut vcx, |s, cx| {
-            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), menu_anchor, None, cx);
-        });
-        vcx.run_until_parked();
-        vcx.simulate_click(
-            point(px(pr_watch_center.0), px(pr_watch_center.1)),
-            Modifiers::default(),
-        );
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(s.context_menu.is_none());
-            assert_eq!(s.status_notice.as_deref(), Some("Copied thread link"));
-            assert!(s.inline_agent.is_none());
-            assert_ne!(s.selected_agent_id.as_deref(), Some(AGENT_PR_WATCH));
-        });
-
-        session.update(&mut vcx, |s, cx| {
-            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (24.0, 60.0), None, cx);
-        });
-        vcx.run_until_parked();
-        vcx.simulate_mouse_down(
-            point(px(pr_watch_center.0), px(pr_watch_center.1)),
-            MouseButton::Right,
-            Modifiers::default(),
-        );
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert_eq!(
-                s.context_menu.as_ref().map(|m| m.agent_id.as_str()),
-                Some(AGENT_MAP_VIEW)
-            );
-        });
-        session.update(&mut vcx, |s, cx| {
-            s.context_menu = None;
-            cx.notify();
-        });
-        vcx.run_until_parked();
-
-        session.update(&mut vcx, |s, cx| {
-            s.command_palette_open = true;
-            cx.notify();
-        });
-        vcx.run_until_parked();
-        vcx.simulate_click(
-            point(px(scrim_card_center.0), px(scrim_card_center.1)),
-            Modifiers::default(),
-        );
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.command_palette_open);
-            assert!(s.inline_agent.is_none());
-        });
-
-        session.update(&mut vcx, |s, cx| {
-            s.route_picker_open = true;
-            cx.notify();
-        });
-        vcx.run_until_parked();
-        vcx.simulate_click(
-            point(
-                px(picker_backdrop_card_center.0),
-                px(picker_backdrop_card_center.1),
-            ),
-            Modifiers::default(),
-        );
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.route_picker_open);
-            assert!(s.inline_agent.is_none());
-        });
-    }
-
-    #[test]
-    fn context_menu_bounds_flip_and_clamp_inside_viewport() {
-        let layout = compute_layout(1440.0, 900.0, false, false);
-        let normal = menu_rect(&layout, (400.0, 200.0), MENU_H);
-        assert_eq!(normal, Rect::new(400.0, 200.0, MENU_W, MENU_H));
-
-        let flipped = menu_rect(&layout, (1400.0, 860.0), MENU_H);
-        assert_eq!(
-            flipped,
-            Rect::new(1400.0 - MENU_W, 860.0 - MENU_H, MENU_W, MENU_H)
-        );
-        assert!(flipped.right() <= layout.window.w);
-        assert!(flipped.bottom() <= layout.window.h);
-
-        let overflow = menu_rect(&layout, (1900.0, 1400.0), MENU_H);
-        assert!(overflow.x >= 0.0 && overflow.right() <= layout.window.w);
-        assert!(overflow.y >= 0.0 && overflow.bottom() <= layout.window.h);
-
-        let negative = menu_rect(&layout, (-50.0, -30.0), MENU_H);
-        assert_eq!(negative.x, 0.0);
-        assert_eq!(negative.y, 0.0);
-    }
-
-    #[test]
-    fn overlay_lucide_icons_exist_in_bundled_assets() {
-        let assets = akort_ui_kit::assets::AkortAssets;
-        let mut icons = vec![
-            "search",
-            "layers",
-            "arrow-right",
-            "arrow-left-right",
-            "git-pull-request",
-            "git-branch",
-            "folder-git-2",
-            "monitor",
-            "cpu",
-            "play",
-            "pause",
-            "plus",
-            "inbox",
-            "x",
-            "chevron-down",
-            "chevron-right",
-            "user-round",
-            "shield-check",
-            "info",
-            "settings",
-            "check",
-            "circle-check",
-            "circle-x",
-            "rotate-ccw",
-            theme::RECONNECTING.glyph,
-        ];
-        for stop_kind in [
-            OperationalStopKind::Watcher,
-            OperationalStopKind::Subtree,
-            OperationalStopKind::SingleAgent,
-        ] {
-            for paused in [false, true] {
-                for spec in context_menu_specs(false, true, stop_kind, paused, 0) {
-                    icons.push(spec.icon);
-                }
-            }
-        }
-        for name in icons {
-            let path = components::icon_path(name);
-            assert!(
-                assets.load(&path).unwrap().is_some(),
-                "missing bundled overlay icon: {path}"
-            );
-        }
-    }
-
-    #[test]
-    fn palette_selection_and_scope_cycling_behave_predictably() {
-        assert_eq!(step_palette_index(0, 1, 3), 1);
-        assert_eq!(step_palette_index(1, 1, 3), 2);
-        assert_eq!(step_palette_index(2, 1, 3), 0);
-        assert_eq!(step_palette_index(0, -1, 3), 2);
-        assert_eq!(step_palette_index(0, 1, 0), 0);
-
-        assert_eq!(active_scope("/slash-cmd"), (None, "/slash-cmd"));
-        assert_eq!(active_scope("t: courier"), (Some("t:"), "courier"));
-        assert_eq!(active_scope("T:courier"), (Some("t:"), "courier"));
-
-        let mut query = "map".to_owned();
-        cycle_palette_scope(&mut query, false);
-        assert_eq!(query, "> map");
-        cycle_palette_scope(&mut query, false);
-        assert_eq!(query, "@ map");
-        cycle_palette_scope(&mut query, false);
-        assert_eq!(query, "# map");
-        cycle_palette_scope(&mut query, false);
-        assert_eq!(query, "t: map");
-        cycle_palette_scope(&mut query, true);
-        assert_eq!(query, "# map");
-        cycle_palette_scope(&mut query, true);
-        assert_eq!(query, "@ map");
-        cycle_palette_scope(&mut query, true);
-        assert_eq!(query, "> map");
-        cycle_palette_scope(&mut query, true);
-        assert_eq!(query, "map");
-    }
-
-    #[test]
-    fn recovery_outcome_badges_use_plain_human_labels() {
-        assert_eq!(
-            outcome_badge(Some(
-                v1::RecoveryOutcomeStatus::RecoveryOutcomeResumed as i32
-            ))
-            .0,
-            "Resumed"
-        );
-        assert_eq!(
-            outcome_badge(Some(
-                v1::RecoveryOutcomeStatus::RecoveryOutcomeStillPaused as i32
-            ))
-            .0,
-            "Paused"
-        );
-        assert_eq!(
-            outcome_badge(Some(
-                v1::RecoveryOutcomeStatus::RecoveryOutcomeFailedRetryable as i32
-            ))
-            .0,
-            "Needs retry"
-        );
-        assert_eq!(
-            outcome_badge(Some(
-                v1::RecoveryOutcomeStatus::RecoveryOutcomeSkipped as i32
-            ))
-            .0,
-            "Skipped"
-        );
-        assert_eq!(outcome_badge(None).0, "Paused");
-    }
-
-    #[gpui::test]
-    fn command_palette_defaults_include_needs_you_prs_commands_and_zero_mission_jargon(
-        cx: &mut TestAppContext,
-    ) {
-        let (session, vcx) = open_test_session(cx);
-        let (sections, _) = session.read_with(&vcx, |s, _| build_palette_sections(s));
-        let headers: Vec<&str> = sections.iter().map(|(h, _, _)| h.as_str()).collect();
-        assert!(headers.contains(&"RECENT"));
-        assert!(headers.contains(&"NEEDS YOU"));
-        assert!(headers.contains(&"PRS"));
-        assert!(headers.contains(&"COMMANDS"));
-
-        let recent_entries = &sections
-            .iter()
-            .find(|(h, _, _)| h == "RECENT")
-            .expect("RECENT section")
-            .1;
-        assert_eq!(
-            recent_entries[0].action,
-            PaletteAction::SelectThread(MISSION_LIVE.to_owned())
-        );
-
-        let cmd_entries = &sections
-            .iter()
-            .find(|(h, _, _)| h == "COMMANDS")
-            .expect("COMMANDS section")
-            .1;
-        assert!(cmd_entries.iter().any(|e| {
-            e.title == "New thread"
-                && e.shortcut.as_ref() == Some(&chord("N"))
-                && e.action == PaletteAction::OpenNewThread
-        }));
-        assert!(cmd_entries.iter().any(|e| {
-            e.title == "Switch model / hand off"
-                && e.shortcut.as_ref() == Some(&chord("M"))
-                && e.action == PaletteAction::OpenRoutePicker
-        }));
-
-        for (header, entries, _) in &sections {
-            assert!(!header.to_ascii_lowercase().contains("mission"));
-            for entry in entries {
-                assert!(!entry.title.to_ascii_lowercase().contains("mission"));
-                assert!(!entry.metric.to_ascii_lowercase().contains("mission"));
-                assert!(!entry.breadcrumb.to_ascii_lowercase().contains("mission"));
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn command_palette_text_input_handles_typing_tab_scope_and_enter_execution(
-        cx: &mut TestAppContext,
-    ) {
-        let (session, mut vcx) = open_test_session(cx);
-        session.update(&mut vcx, |s, cx| s.toggle_command_palette(cx));
-        vcx.run_until_parked();
-
-        vcx.update(|window, cx| {
-            let input = input_for(
-                PALETTE_INPUT_KEY,
-                TextInputConfig::single_line("Search threads, agents, PRs, or commands…"),
-                cx,
-            );
-            input.update(cx, |i, cx| i.focus(window, cx));
-        });
-        vcx.run_until_parked();
-
-        vcx.simulate_input("new thread");
-        assert_eq!(
-            session.read_with(&vcx, |s, _| s.command_palette_query.clone()),
-            "new thread"
-        );
-
-        vcx.simulate_keystrokes("tab");
-        assert_eq!(
-            session.read_with(&vcx, |s, _| s.command_palette_query.clone()),
-            "> new thread"
-        );
-
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.command_palette_open);
-            assert!(s.new_thread_popover_open);
-        });
-    }
-
-    #[gpui::test]
-    fn new_thread_popover_auto_focuses_dismisses_on_scrim_and_creates_thread(
-        cx: &mut TestAppContext,
-    ) {
-        let (session, mut vcx) = open_test_session(cx);
-        let initial_missions = session.read_with(&vcx, |s, _| s.snapshot.missions.len());
-
-        session.read_with(&vcx, |s, _| {
-            let projects = new_thread::available_projects(s);
-            assert_eq!(projects[0].label, "Atlas");
-            assert!(projects.iter().any(|p| p.label == "Beacon"));
-            let worktrees = new_thread::available_worktrees(s);
-            assert_eq!(worktrees.len(), 2);
-            assert_eq!(worktrees[0].label, "New worktree");
-            assert_eq!(worktrees[0].policy, v1::WorktreePolicy::IsolatedPerLane);
-            assert_eq!(worktrees[1].label, "Current branch");
-            assert_eq!(worktrees[1].policy, v1::WorktreePolicy::SharedCheckout);
-            let envs = new_thread::available_environments(s);
-            assert_eq!(envs.len(), 1);
-            assert_eq!(envs[0].label, "Local");
-            assert_eq!(envs[0].id, s.snapshot.environment_id);
-            let routes = new_thread::available_starting_routes(s, &envs[0].id);
-            assert!(routes[0].label.starts_with("Default · "));
-            assert!(routes[0].route.is_some());
-        });
-
-        session.update(&mut vcx, |s, cx| s.open_new_thread_popover(cx));
-        vcx.run_until_parked();
-
-        let prompt_focused = vcx.update(|window, cx| {
-            let input = input_for(
-                new_thread::NEW_THREAD_INPUT_KEY,
-                TextInputConfig::composer("What do you want to work on? (optional)"),
-                cx,
-            );
-            input.read(cx).is_focused(window)
-        });
-        assert!(prompt_focused, "new-thread-prompt must auto-focus on open");
-
-        vcx.simulate_click(point(px(20.0), px(20.0)), Modifiers::default());
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.new_thread_popover_open);
-            assert_eq!(s.snapshot.missions.len(), initial_missions);
-        });
-
-        session.update(&mut vcx, |s, cx| s.open_new_thread_popover(cx));
-        vcx.run_until_parked();
-        vcx.simulate_input("Wire handoff metrics");
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
-        let (rt, store) = session.read_with(&vcx, |s, _| {
-            assert!(s.new_thread_popover_open);
-            assert!(s.new_thread_submitting);
-            (s.rt.clone(), s.store.clone())
-        });
-        let prompt_preserved_in_flight = vcx.update(|_, cx| {
-            input_for(
-                new_thread::NEW_THREAD_INPUT_KEY,
-                TextInputConfig::composer("What do you want to work on? (optional)"),
-                cx,
-            )
-            .read(cx)
-            .text()
-            .to_owned()
-        });
-        assert_eq!(prompt_preserved_in_flight, "Wire handoff metrics");
-        rt.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                store.wait_for(|snap| {
-                    snap.missions
-                        .values()
-                        .any(|m| m.title.contains("Wire handoff metrics"))
-                }),
-            )
-            .await
-            .expect("created thread arrives in store")
-            .expect("store stream alive");
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.new_thread_popover_open);
-            assert!(!s.new_thread_submitting);
-            assert!(
-                s.toasts
-                    .iter()
-                    .any(|t| t.title.as_ref() == "Thread created"),
-                "creating a thread should push a confirmation toast"
-            );
-        });
-
-        session.update(&mut vcx, |s, cx| s.open_new_thread_popover(cx));
-        vcx.run_until_parked();
-        assert!(session.read_with(&vcx, |s, _| s.new_thread_popover_open));
-        let tertiary = if cfg!(target_os = "macos") {
-            "cmd-shift-enter"
-        } else {
-            "ctrl-shift-enter"
-        };
-        vcx.simulate_keystrokes(tertiary);
-        vcx.run_until_parked();
-        rt.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                store.wait_for(move |snap| snap.missions.len() >= initial_missions + 2),
-            )
-            .await
-            .expect("empty thread arrives in store")
-            .expect("store stream alive");
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.new_thread_popover_open);
-            assert!(!s.new_thread_submitting);
-            assert!(
-                s.snapshot
-                    .missions
-                    .values()
-                    .any(|m| m.title == "New thread"),
-                "an empty prompt must create a thread with the placeholder title"
-            );
-        });
-
-        // Verify rejected CreateMission preserves both popover and prompt input text.
-        session.update(&mut vcx, |s, cx| s.open_new_thread_popover(cx));
-        vcx.run_until_parked();
-        vcx.simulate_input("Keep this prompt on failure");
-        let input_for_err = vcx.update(|_, cx| {
-            input_for(
-                new_thread::NEW_THREAD_INPUT_KEY,
-                TextInputConfig::composer("What do you want to work on? (optional)"),
-                cx,
-            )
-        });
-        let input_for_cb = input_for_err.clone();
-        session.update(&mut vcx, |s, cx| {
-            s.create_thread_with_callback(
-                "proj-nonexistent".to_owned(),
-                v1::WorktreePolicy::IsolatedPerLane,
-                s.default_interaction_mode,
-                ENV_LOCAL.to_owned(),
-                "Keep this prompt on failure".to_owned(),
-                None,
-                cx,
-                move |launch, cx| {
-                    let accepted = launch == ThreadLaunch::Accepted;
-                    if accepted {
-                        input_for_cb.update(cx, |i, cx| i.sync_external("", cx));
-                    }
-                    accepted
-                },
-            );
-        });
-        rt.block_on(async {
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(s.new_thread_popover_open);
-            assert!(!s.new_thread_submitting);
-            assert!(
-                s.toasts
-                    .iter()
-                    .any(|t| t.kind == akort_ui_session::session::ToastKind::Error),
-                "rejected thread creation must show Error toast"
-            );
-        });
-        assert_eq!(
-            vcx.update(|_, cx| input_for_err.read(cx).text().to_owned()),
-            "Keep this prompt on failure"
-        );
-        store.close();
-    }
-
-    #[gpui::test]
-    fn route_picker_lists_live_quotas_auto_selects_context_mode_and_dispatches_handoff(
-        cx: &mut TestAppContext,
-    ) {
-        let (session, mut vcx) = open_test_session(cx);
-        let candidates = session.read_with(&vcx, |s, _| {
-            route_picker::build_route_candidates(&s.snapshot, Some(AGENT_MAP_VIEW), "")
-        });
-        assert!(
-            candidates.len() >= 5,
-            "expected live connected routes, got {}",
-            candidates.len()
-        );
-
-        let north = candidates
-            .iter()
-            .find(|c| c.account_key == ACCOUNT_NORTH)
-            .expect("codex north candidate");
-        assert_eq!(north.quota_remaining_pct, Some(62));
-        assert!(
-            north.quota_label.starts_with("62% left · resets "),
-            "unexpected quota label: {}",
-            north.quota_label
-        );
-        assert!(north.is_current);
-
-        let claude_max = candidates
-            .iter()
-            .find(|c| c.harness_key == HARNESS_CLAUDE && c.account_key == ACCOUNT_CLAUDE_MAX)
-            .expect("claude max candidate");
-        assert_eq!(claude_max.quota_remaining_pct, Some(88));
-        assert!(
-            claude_max.quota_label.starts_with("88% left · resets "),
-            "unexpected quota label: {}",
-            claude_max.quota_label
-        );
-
-        let now = 1_800_000_000_i64;
-        let mut future_quota = v1::QuotaWindow {
-            used_fraction: 0.38,
-            ..Default::default()
-        };
-        future_quota.measured_at.get_or_insert_default().seconds = now - 7_200;
-        future_quota.resets_at.get_or_insert_default().seconds = now + 3 * 3600 + 13 * 60;
-        assert_eq!(
-            route_picker::format_quota_window_at(&future_quota, now),
-            (62, "62% left · resets 3h 13m".to_owned())
-        );
-        let mut past_quota = v1::QuotaWindow {
-            used_fraction: 0.38,
-            ..Default::default()
-        };
-        past_quota.measured_at.get_or_insert_default().seconds = now - 7_200;
-        past_quota.resets_at.get_or_insert_default().seconds = now - 60;
-        let (past_pct, past_label) = route_picker::format_quota_window_at(&past_quota, now);
-        assert_eq!(past_pct, 62);
-        assert!(past_label.contains("UTC") && !past_label.contains("1h"));
-
-        let laptop = compute_layout(1440.0, 900.0, false, false);
-        let clamped = route_picker::clamped_route_picker_rect(&laptop);
-        assert_eq!(clamped.x, 244.0);
-        assert_eq!(clamped.w, 464.0);
-        assert!(
-            clamped.right() <= laptop.panel.x,
-            "clamped route picker ({}) must not overlap right panel ({})",
-            clamped.right(),
-            laptop.panel.x
-        );
-
-        let ag = candidates
-            .iter()
-            .find(|c| c.harness_key == "antigravity")
-            .expect("antigravity candidate");
-        assert_eq!(
-            ag.quota_remaining_pct, None,
-            "must never fabricate quota when snapshot has no QuotaWindow"
-        );
-
-        session.update(&mut vcx, |s, cx| {
-            s.open_route_picker_for(Some(AGENT_MAP_VIEW.to_owned()), cx);
-        });
-        vcx.run_until_parked();
-
-        let search_focused = vcx.update(|window, cx| {
-            let input = input_for(
-                route_picker::ROUTE_PICKER_INPUT_KEY,
-                TextInputConfig::single_line("Search models, harnesses, or accounts…"),
-                cx,
-            );
-            input.read(cx).is_focused(window)
-        });
-        assert!(
-            search_focused,
-            "route-picker-search must auto-focus on open"
-        );
-
-        vcx.simulate_keystrokes("down");
-        vcx.run_until_parked();
-        let after_down = vcx.update(|_, cx| {
-            cx.global::<OverlayUiStore>()
-                .sessions
-                .get(&session.entity_id())
-                .map(|s| s.route_picker.selected_index)
-        });
-        assert_eq!(after_down, Some(1));
-        assert_eq!(
-            route_picker::route_list_child_index(&candidates, 0),
-            Some(1)
-        );
-
-        vcx.simulate_input("codex team");
-        let mode_same_harness = vcx.update(|_, cx| {
-            cx.global::<OverlayUiStore>()
-                .sessions
-                .get(&session.entity_id())
-                .map(|s| s.route_picker.context_mode)
-        });
-        assert_eq!(
-            mode_same_harness,
-            Some(HandoffContextMode::FullContext),
-            "same-harness target auto-selects FullContext"
-        );
-
-        vcx.update(|_, cx| {
-            let input = input_for(
-                route_picker::ROUTE_PICKER_INPUT_KEY,
-                TextInputConfig::single_line("Search models, harnesses, or accounts…"),
-                cx,
-            );
-            input.update(cx, |i, cx| i.clear(cx));
-        });
-        vcx.run_until_parked();
-        vcx.simulate_input("claude opus max");
-        let mode_cross_harness = vcx.update(|_, cx| {
-            cx.global::<OverlayUiStore>()
-                .sessions
-                .get(&session.entity_id())
-                .map(|s| s.route_picker.context_mode)
-        });
-        assert_eq!(
-            mode_cross_harness,
-            Some(HandoffContextMode::SmartSummary),
-            "cross-harness target auto-selects SmartSummary"
-        );
-
-        let filtered = session.read_with(&vcx, |s, _| {
-            route_picker::build_route_candidates(
-                &s.snapshot,
-                Some(AGENT_MAP_VIEW),
-                "claude opus max",
-            )
-        });
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].harness_key, HARNESS_CLAUDE);
-
-        session.update(&mut vcx, |s, cx| {
-            route_picker::confirm_candidate(
-                s,
-                &filtered[0],
-                HandoffTiming::Immediate,
-                HandoffContextMode::SmartSummary,
-                cx,
-            );
-        });
-        vcx.run_until_parked();
-        let (rt, store) = session.read_with(&vcx, |s, _| {
-            assert!(!s.route_picker_open);
-            assert!(s.route_picker_target_agent.is_none());
-            (s.rt.clone(), s.store.clone())
-        });
-        rt.block_on(async {
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                store.wait_for(|snap| {
-                    snap.pins
-                        .get(AGENT_MAP_VIEW)
-                        .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX)
-                }),
-            )
-            .await
-            .expect("immediate handoff repins agent in store")
-            .expect("store stream alive");
-        });
-        store.close();
-
-        let _ = HARNESS_CODEX;
-    }
-
-    #[gpui::test]
-    fn account_popover_renders_and_dismisses_on_outside_click(cx: &mut TestAppContext) {
-        let (session, mut vcx) = open_test_session(cx);
-        session.update(&mut vcx, |s, cx| {
-            s.toggle_account_popover(cx);
-        });
-        vcx.run_until_parked();
-        assert!(session.read_with(&vcx, |s, _| s.account_popover_open));
-
-        vcx.simulate_click(point(px(1200.0), px(200.0)), Modifiers::default());
-        vcx.run_until_parked();
-        assert!(!session.read_with(&vcx, |s, _| s.account_popover_open));
-
-        session.update(&mut vcx, |s, cx| {
-            s.toggle_account_popover(cx);
-            s.open_settings(SettingsPage::Machines, cx);
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.account_popover_open);
-            assert!(s.settings_open);
-            assert_eq!(s.settings_page, SettingsPage::Machines);
-        });
-    }
-
-    #[gpui::test]
-    fn toasts_render_and_support_hover_undo_and_dismiss(cx: &mut TestAppContext) {
-        let (session, mut vcx) = open_test_session(cx);
-        let (info_id, undo_id, err_id) = session.update(&mut vcx, |s, cx| {
-            let a = s.push_info_toast("Thread created", None, cx);
-            let b = s.push_undo_toast(
-                "Staged switch to Claude Opus",
-                "Undo",
-                ToastUndoAction::CancelStagedHandoff {
-                    agent_id: AGENT_MAP_VIEW.to_owned(),
-                },
-                cx,
-            );
-            let c = s.push_error_toast("Sync failed", Some("Timeout".into()), cx);
-            (a, b, c)
-        });
-        vcx.run_until_parked();
-
-        session.update(&mut vcx, |s, cx| {
-            s.set_toast_hovered(info_id, true, cx);
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(s.toasts.iter().any(|t| t.id == info_id && t.hovered));
-        });
-
-        session.update(&mut vcx, |s, cx| {
-            s.trigger_toast_action(undo_id, cx);
-            s.dismiss_toast(err_id, cx);
-        });
-        vcx.run_until_parked();
-        session.read_with(&vcx, |s, _| {
-            assert!(!s.toasts.iter().any(|t| t.id == undo_id));
-            assert!(!s.toasts.iter().any(|t| t.id == err_id));
-            assert!(s.toasts.iter().any(|t| t.id == info_id));
-        });
-    }
-
-    #[gpui::test]
-    fn window_scoped_context_menu_keys_and_palette_index_are_isolated_per_window(
-        cx: &mut TestAppContext,
-    ) {
-        use crate::views::popout::PopoutView;
-        use akort_ui_session::session::WindowKey;
-
-        let (session, mut main_vcx) = open_test_session(cx);
-        let session_id = session.entity_id();
-        let main_win_id = main_vcx.window_handle().window_id();
-        let mission_id = session.read_with(&main_vcx, |s, _| s.active_mission_id.clone());
-        let (_popout, popout_vcx) = cx.add_window_view(|window, cx| {
-            PopoutView::new(session.clone(), WindowKey::tree(mission_id), window, cx)
-        });
-        let mut popout_vcx = popout_vcx.clone();
-        let popout_win_id = popout_vcx.window_handle().window_id();
-        assert_ne!(main_win_id, popout_win_id);
-
-        session.update(&mut main_vcx, |s, cx| {
-            s.command_palette_open = true;
-            cx.notify();
-        });
-        main_vcx.run_until_parked();
-        session.update(&mut main_vcx, |_, cx| {
-            set_palette_selected_index(session_id, 2, cx);
-        });
-        popout_vcx.run_until_parked();
-        let preserved = main_vcx.update(|_, cx| {
-            cx.global::<OverlayUiStore>()
-                .sessions
-                .get(&session_id)
-                .map(|s| s.palette_selected_index)
-        });
-        assert_eq!(preserved, Some(2));
-        session.update(&mut main_vcx, |s, cx| {
-            s.command_palette_open = false;
-            cx.notify();
-        });
-
-        session.update(&mut main_vcx, |s, cx| {
-            s.open_context_menu_in_window(AGENT_MAP_VIEW.to_owned(), (300.0, 200.0), None, cx);
-        });
-        let popout_handled_unscoped = popout_vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("down"), false, window, cx)
-            })
-        });
-        assert!(!popout_handled_unscoped);
-        assert_eq!(
-            session.read_with(&main_vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(0)
-        );
-        let main_handled_unscoped = main_vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("down"), true, window, cx)
-            })
-        });
-        assert!(main_handled_unscoped);
-        assert_eq!(
-            session.read_with(&main_vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(1)
-        );
-
-        session.update(&mut popout_vcx, |s, cx| {
-            s.open_context_menu_in_window(
-                AGENT_PR_WATCH.to_owned(),
-                (260.0, 220.0),
-                Some(popout_win_id),
-                cx,
-            );
-        });
-        let main_handled_popout_menu = main_vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("down"), true, window, cx)
-            })
-        });
-        assert!(!main_handled_popout_menu);
-        assert_eq!(
-            session.read_with(&popout_vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(0)
-        );
-        let popout_handled_own_menu = popout_vcx.update(|window, cx| {
-            session.update(cx, |s, cx| {
-                handle_context_menu_key_for_window(s, &key_down("up"), false, window, cx)
-            })
-        });
-        assert!(popout_handled_own_menu);
-        assert_eq!(
-            session.read_with(&popout_vcx, |s, _| s
-                .context_menu
-                .as_ref()
-                .map(|m| m.selected_index)),
-            Some(9)
-        );
     }
 }

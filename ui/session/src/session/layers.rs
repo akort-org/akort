@@ -3,7 +3,9 @@
 use gpui::Context;
 
 use super::DesktopSession;
-use akort_ui_kit::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
+use akort_ui_kit::shortcuts::{
+    DismissState, DismissTarget, resolve_dismiss_state, resolve_page_cover,
+};
 
 impl DesktopSession {
     /// The layer Escape unwinds next; thread state counts only while the thread is on screen.
@@ -22,8 +24,9 @@ impl DesktopSession {
             command_palette_open: self.command_palette_open,
             import_modal_open: self.import_modal_open,
             action_prompt_modal_open: self.active_action_prompt_modal().is_some(),
+            command_center_drawer_open: self.center.drawer_open,
             shell_dropdown_open,
-            recovery_drawer_open: self.recovery_drawer_open,
+            recovery_drawer_open: self.recovery_drawer_takes_escape(),
             queue_editor_open: self.queue_editor_open && thread_visible,
             drawer_open: self.drawer_open,
             settings_menu_open: self.full_page_open() && self.settings_menu.is_some(),
@@ -35,9 +38,9 @@ impl DesktopSession {
         }
     }
 
-    /// The overlay that covers the page and owns the keyboard, if any.
+    /// The topmost overlay that covers the page and so holds the focus, if any.
     pub fn top_overlay(&self) -> Option<DismissTarget> {
-        resolve_dismiss_state(&self.dismiss_state(false)).filter(|target| target.covers_page())
+        resolve_page_cover(&self.dismiss_state(false))
     }
 
     /// True when an overlay owned by the main window should suppress main-window primary CTAs.
@@ -65,8 +68,9 @@ impl DesktopSession {
             DismissTarget::ActionPromptModal => {
                 self.dismiss_active_action_prompt_modal(cx);
             }
+            DismissTarget::CommandCenterDrawer => self.center.drawer_open = false,
             DismissTarget::ShellDropdown => {}
-            DismissTarget::RecoveryDrawer => self.recovery_drawer_open = false,
+            DismissTarget::RecoveryDrawer => self.close_recovery_drawer(cx),
             DismissTarget::QueueEditor => self.queue_editor_open = false,
             DismissTarget::SidebarDrawer => self.set_drawer_open(false, cx),
             DismissTarget::SettingsMenu => self.settings_menu = None,

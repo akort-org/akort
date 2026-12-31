@@ -83,6 +83,8 @@ impl DesktopSession {
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.reset_palette_search_state();
+        self.center.drawer_open = false;
+        self.center.pending_agent_jump = None;
         self.import_modal_open = true;
         self.refresh_imports(cx);
         cx.notify();
@@ -166,11 +168,58 @@ impl DesktopSession {
         cx.notify();
     }
 
-    pub fn dismiss_recovery_banner(&mut self, cx: &mut Context<Self>) {
-        self.recovery_banner_dismissed = true;
-        if let Some(banner) = self.snapshot.recovery_banner() {
-            self.store.dismiss_recovery(&banner.recovery_id);
+    pub fn open_recovery_drawer(&mut self, recovery_id: String, cx: &mut Context<Self>) {
+        self.center.drawer_open = false;
+        self.center.recovery_drawer_batch = Some(recovery_id);
+        self.recovery_drawer_open = true;
+        cx.notify();
+    }
+
+    pub fn close_recovery_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.recovery_drawer_open || self.center.recovery_drawer_batch.is_some() {
+            self.recovery_drawer_open = false;
+            self.center.recovery_drawer_batch = None;
+            cx.notify();
         }
+    }
+
+    /// The batch whose drawer is drawn; one that has left the snapshot is not.
+    pub fn open_recovery_drawer_id(&self) -> Option<&str> {
+        let batch = self.center.recovery_drawer_batch.as_deref();
+        batch.filter(|id| {
+            self.recovery_drawer_open && self.snapshot.recovery_batches.contains_key(*id)
+        })
+    }
+
+    /// The flag without a batch, which only tests set, still takes one Escape.
+    pub(super) fn recovery_drawer_takes_escape(&self) -> bool {
+        self.open_recovery_drawer_id().is_some()
+            || (self.recovery_drawer_open && self.center.recovery_drawer_batch.is_none())
+    }
+
+    pub fn active_recovery_banner(&self) -> Option<akort_client::RecoveryBanner> {
+        if let Some(batch) = self
+            .open_recovery_drawer_id()
+            .and_then(|id| self.snapshot.recovery_batches.get(id))
+        {
+            return Some(akort_client::RecoveryBanner {
+                recovery_id: batch.recovery_id.clone(),
+                unresolved_count: batch.unresolved_count,
+                total_leads: batch.total_leads,
+            });
+        }
+        self.snapshot
+            .recovery_banner_except(&self.center.seen_recoveries)
+    }
+
+    /// Dismisses the batch the banner showed, even if a newer one has arrived since.
+    pub fn dismiss_recovery_banner(&mut self, recovery_id: &str, cx: &mut Context<Self>) {
+        if self.center.recovery_drawer_batch.as_deref() == Some(recovery_id) {
+            self.center.recovery_drawer_batch = None;
+            self.recovery_drawer_open = false;
+        }
+        self.center.seen_recoveries.insert(recovery_id.to_owned());
+        self.store.dismiss_recovery(recovery_id);
         cx.notify();
     }
 }

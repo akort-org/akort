@@ -1,18 +1,21 @@
 //! What each signal costs, and store changes that reach past the snapshot.
 
+use std::time::Duration;
+
 use gpui::{TestAppContext, VisualTestContext};
 
 use super::*;
 use crate::views::popout::PopoutView;
 use crate::views::shell::root::AGE_TICK;
+use crate::window_tests::scale::once;
 use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
-use akort_ui_session::session::{DesktopSession, StagedHandoff, WindowKey};
+use akort_ui_kit::scale_counters::{REGIONS, Region};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, StagedHandoff, WindowKey};
 use akort_ui_session::test_support::scale::{coordinator_id, mission_id, put_row};
 use akort_ui_work::tree::hover::TreeWindowRegistry;
 
 /// Regions that draw on any notify; the rail, header and status compare what they show.
-const UNCOMPARED: [usize; 6] = [0, 0, 1, 1, 0, 1];
-const PANEL_ONLY: [usize; 6] = [0, 0, 0, 1, 0, 0];
+const UNCOMPARED: [Region; 3] = [Region::Chat, Region::Panel, Region::Overlays];
 
 #[gpui::test]
 fn a_store_change_that_drops_a_staged_switch_counts_as_a_notify(cx: &mut TestAppContext) {
@@ -38,7 +41,7 @@ fn a_store_change_that_drops_a_staged_switch_counts_as_a_notify(cx: &mut TestApp
         };
         Arc::make_mut(&mut snapshot.pins).insert(agent.clone(), pin);
     });
-    assert_eq!(app.take_counts().renders, UNCOMPARED);
+    assert_eq!(app.take_counts().renders, once(&UNCOMPARED));
     app.session.read_with(&app.vcx, |session, _| {
         assert!(session.staged_handoffs.is_empty());
     });
@@ -60,7 +63,8 @@ fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAp
     });
     assert!(app.vcx.debug_bounds("home-composer-field").is_some());
     assert_eq!(notified.get(), 1);
-    assert_eq!(app.take_counts().renders, [1, 1, 0, 0, 0, 1]);
+    let page = once(&[Region::Rail, Region::Header, Region::Overlays]);
+    assert_eq!(app.take_counts().renders, page);
     assert_fresh(&mut app, "landed on Home");
 }
 
@@ -68,7 +72,8 @@ fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAp
 fn closed_overlays_ignore_the_store(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.publish(|snapshot| add_request(snapshot, "request-1"));
-    assert_eq!(app.take_counts().renders, [1, 1, 1, 1, 0, 0]);
+    let readers = once(&[Region::Rail, Region::Header, Region::Chat, Region::Panel]);
+    assert_eq!(app.take_counts().renders, readers);
 }
 
 #[gpui::test]
@@ -98,7 +103,15 @@ fn every_open_overlay_follows_the_store(cx: &mut TestAppContext) {
         });
         app.take_counts();
         app.publish(|snapshot| put_row(snapshot, 1, 90, "A background row".to_owned()));
-        assert_eq!(app.take_counts().renders[5], 1, "{name}");
+        // Only the palette orders threads by their newest row.
+        let for_a_row = usize::from(name == "palette");
+        let renders = app.take_counts().renders;
+        assert_eq!(renders[Region::Overlays as usize], for_a_row, "{name}, row");
+        assert_fresh(&mut app, name);
+        app.take_counts();
+        app.publish(|snapshot| add_request(snapshot, "request-1"));
+        let renders = app.take_counts().renders;
+        assert_eq!(renders[Region::Overlays as usize], 1, "{name}, request");
         assert_fresh(&mut app, name);
     }
 }
@@ -108,10 +121,70 @@ fn ages_are_drawn_again_on_every_tick(cx: &mut TestAppContext) {
     let mut app = open(cx);
     for _ in 0..2 {
         app.vcx.executor().advance_clock(AGE_TICK);
-        assert_eq!(app.take_counts().renders, PANEL_ONLY);
+        assert_eq!(app.take_counts().renders, once(&[Region::Panel]));
     }
     app.vcx.executor().advance_clock(AGE_TICK / 2);
-    assert_eq!(app.take_counts().renders, [0; 6]);
+    assert_eq!(app.take_counts().renders, [0; REGIONS]);
+}
+
+/// Runs the timers due within `time`, then the callbacks for the next frame, and returns how many there were.
+fn next_frame_after(app: &mut ScaleApp, time: Duration) -> usize {
+    app.vcx.executor().advance_clock(time);
+    app.vcx.run_until_parked();
+    let asked = app.vcx.update(|window, cx| window.simulate_next_frame(cx));
+    app.vcx.run_until_parked();
+    asked
+}
+
+/// Only the header's loader may turn, on whichever surface the job is listed as well.
+#[gpui::test]
+fn a_running_download_repaints_only_the_header(cx: &mut TestAppContext) {
+    type Show = fn(&mut DesktopSession, &mut gpui::Context<DesktopSession>);
+    let surfaces: [(&str, bool, Show); 4] = [
+        ("thread", false, |_, _| {}),
+        ("overview", true, |s, cx| {
+            s.open_command_center(CommandCenterView::Overview, cx);
+        }),
+        ("ongoing", true, |s, cx| {
+            s.open_command_center(CommandCenterView::Ongoing, cx);
+        }),
+        ("drawer", true, |s, cx| s.toggle_command_center(cx)),
+    ];
+    for (name, lists_job, show) in surfaces {
+        for reduce_motion in [true, false] {
+            let at = format!("{name}, reduce motion: {reduce_motion}");
+            let mut app = open(cx);
+            app.vcx.update(|_, cx| cx.set_reduce_motion(reduce_motion));
+            app.publish(|snapshot| {
+                snapshot.update_status = Some(Arc::new(v1::UpdateStatus {
+                    phase: Some(v1::UpdatePhase::Staging as i32),
+                    progress: Some(v1::UpdateProgress {
+                        downloaded_bytes: 40,
+                        total_bytes: 100,
+                    }),
+                    ..Default::default()
+                }));
+            });
+            app.act(show);
+            let job = app.vcx.debug_bounds("cc-job-update");
+            assert_eq!(job.is_some(), lists_job, "{at}");
+            // The drawer's entrance ends well within these frames.
+            for _ in 0..5 {
+                next_frame_after(&mut app, Duration::from_millis(100));
+            }
+            app.take_counts();
+            for _ in 0..20 {
+                let asked = next_frame_after(&mut app, Duration::from_millis(500));
+                assert_eq!(asked, 0, "{at}: something asks for every frame");
+            }
+            let mut renders = app.take_counts().renders;
+            let header = std::mem::take(&mut renders[Region::Header as usize]);
+            assert_eq!(renders, [0; REGIONS], "{at}");
+            assert_eq!(header == 0, reduce_motion, "{at}: {header}");
+            // An open window would add its age tick to the counts of the next one.
+            app.vcx.update(|window, _| window.remove_window());
+        }
+    }
 }
 
 /// The lightbox learns a new window size only while it is drawn, so it needs a second frame.
@@ -177,7 +250,7 @@ fn a_gliding_reveal_ends_on_a_fresh_picture(cx: &mut TestAppContext) {
             .default_global::<TreeWindowRegistry>()
             .slot_mut(window_id);
         let tween = slot.camera_tween.as_mut().expect("the camera glides");
-        tween.started_at -= std::time::Duration::from_secs(1);
+        tween.started_at -= Duration::from_secs(1);
         assert!(window.simulate_next_frame(cx) > 0);
     });
     assert_ne!(before, text_of(&picture(&mut app)));

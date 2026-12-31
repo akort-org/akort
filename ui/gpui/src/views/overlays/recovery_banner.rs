@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::v1;
@@ -35,6 +35,7 @@ pub(super) fn render_recovery_banner(
     session: &DesktopSession,
     layout: &LayoutRects,
     banner: &akort_client::RecoveryBanner,
+    covers: &super::Covers,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
@@ -45,14 +46,23 @@ pub(super) fn render_recovery_banner(
         .filter(|((rid, _), _)| rid == &banner.recovery_id)
         .map(|(_, o)| o)
         .collect();
-    let drawer_open = session.recovery_drawer_open;
+    let drawer_open = session.open_recovery_drawer_id() == Some(banner.recovery_id.as_str());
+    // Buttons belong to the batch they were painted for, so a click never reaches a newer one.
+    let button_id = |name: &str| SharedString::from(format!("{name}-{}", banner.recovery_id));
+    let toggle_id = banner.recovery_id.clone();
+    let resume_id = banner.recovery_id.clone();
+    let dismiss_id = banner.recovery_id.clone();
     let banner_w = 560.0_f32.min((layout.window.w - 24.0).max(320.0));
     let x = (layout.window.w - banner_w - 16.0).max(8.0).round();
     let y = (layout.chrome.bottom() + 8.0).round();
-    let headline = format!(
-        "Connection restored · {} leads paused",
-        banner.unresolved_count
-    );
+    let headline = if banner.unresolved_count == 0 {
+        "Connection restored · all leads resumed".to_owned()
+    } else {
+        format!(
+            "Connection restored · {} leads paused",
+            banner.unresolved_count
+        )
+    };
 
     let mut card = div()
         .flex()
@@ -106,29 +116,37 @@ pub(super) fn render_recovery_banner(
                             .h(px(24.0))
                             .px(px(8.0))
                             .on_click(cx.listener(
-                                |s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = !s.recovery_drawer_open;
-                                    cx.notify();
+                                move |s, _: &ClickEvent, _, cx| {
+                                    if s.open_recovery_drawer_id() == Some(toggle_id.as_str()) {
+                                        s.close_recovery_drawer(cx);
+                                    } else {
+                                        s.open_recovery_drawer(toggle_id.clone(), cx);
+                                    }
                                 },
                             )),
                         )
                         .child(
-                            components::secondary_button("recovery-resume-all", "Resume all")
-                                .h(px(24.0))
-                                .border_color(theme::RECONNECT)
-                                .text_color(theme::RECONNECT)
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = true;
-                                    s.resume_all_recovery(cx);
-                                })),
+                            components::secondary_button(
+                                button_id("recovery-resume-all"),
+                                "Resume all",
+                            )
+                            .h(px(24.0))
+                            .border_color(theme::RECONNECT)
+                            .text_color(theme::RECONNECT)
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
+                                    s.open_recovery_drawer(resume_id.clone(), cx);
+                                    s.resume_all_recovery(&resume_id, cx);
+                                },
+                            )),
                         )
                         .child(
-                            components::secondary_button("recovery-dismiss", "Dismiss")
+                            components::secondary_button(button_id("recovery-dismiss"), "Dismiss")
                                 .h(px(24.0))
                                 .px(px(8.0))
-                                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                    s.recovery_drawer_open = false;
-                                    s.dismiss_recovery_banner(cx);
+                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                    s.close_recovery_drawer(cx);
+                                    s.dismiss_recovery_banner(&dismiss_id, cx);
                                 })),
                         ),
                 ),
@@ -153,6 +171,7 @@ pub(super) fn render_recovery_banner(
                 rows.push((lead_id.clone(), status, detail));
             }
         }
+        let retry_id = banner.recovery_id.clone();
         let mut drawer = div()
             .flex()
             .flex_col()
@@ -237,13 +256,16 @@ pub(super) fn render_recovery_banner(
                     ),
                 ))
                 .child(
-                    components::secondary_button("recovery-retry-unresolved", "Retry unresolved")
-                        .h(px(24.0))
-                        .border_color(theme::RECONNECT)
-                        .text_color(theme::RECONNECT)
-                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.resume_all_recovery(cx);
-                        })),
+                    components::secondary_button(
+                        button_id("recovery-retry-unresolved"),
+                        "Retry unresolved",
+                    )
+                    .h(px(24.0))
+                    .border_color(theme::RECONNECT)
+                    .text_color(theme::RECONNECT)
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.resume_all_recovery(&retry_id, cx);
+                    })),
                 ),
         );
         card = card.child(drawer);
@@ -257,5 +279,6 @@ pub(super) fn render_recovery_banner(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .child(card)
+        .child(covers.probe())
         .into_any_element()
 }

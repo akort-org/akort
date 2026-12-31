@@ -1,7 +1,13 @@
 //! A region that misses a change keeps its old picture, so each drawn frame is compared with a full redraw.
 
+mod drawer_entrance;
+mod drawer_layers;
+mod drawer_repaints;
 mod during_draw;
 mod header_status;
+mod inbox_reveal;
+mod inbox_sight;
+mod lightbox_focus;
 mod rail;
 mod routes;
 mod signals;
@@ -14,6 +20,7 @@ use gpui::{Quad, TestAppContext, px, size};
 use super::frame::header_rect;
 use super::{Part, layout_for};
 use crate::v1;
+use crate::views::command_center::drawer::drawer_rect;
 use crate::window_tests::scale::ScaleApp;
 use akort_ui_chat::agent_chat::overlays::MediaPreviewItem;
 use akort_ui_kit::layout::{LayoutRects, Rect};
@@ -70,6 +77,7 @@ fn rect_of(part: Part, layout: &LayoutRects) -> Rect {
         Part::Chat => layout.coordinator,
         Part::Panel => layout.panel,
         Part::Status => layout.status,
+        Part::Center => drawer_rect(layout),
         Part::Drawer | Part::Overlays => layout.window,
     }
 }

@@ -2,9 +2,11 @@
 
 mod action_prompt;
 mod actions;
+mod command_center;
 mod home;
 mod home_navigation;
 pub(crate) mod home_support;
+mod idle_repaints;
 mod inbox_choice;
 mod inbox_selection;
 mod keyboard;
@@ -21,5 +23,6 @@ mod overlay_focus;
 mod pr_diff_close;
 mod setup_skip;
 mod shell_chrome;
+mod startup;
 mod thread_launch;
 mod thread_mode;

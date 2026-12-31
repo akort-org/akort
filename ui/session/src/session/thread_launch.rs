@@ -43,6 +43,7 @@ pub(super) struct LaunchOrigin {
 impl DesktopSession {
     pub(super) fn note_navigation(&mut self) {
         self.navigation_gen = self.navigation_gen.wrapping_add(1);
+        self.center.drawer_open = false;
         self.release_grid_turns(&None);
     }
 
@@ -84,14 +85,6 @@ impl DesktopSession {
             }
         };
         let label = offer.is_some().then(|| "Open thread".into());
-        self.push_toast(
-            ToastKind::Info,
-            "Thread created",
-            None,
-            label,
-            offer,
-            None,
-            cx,
-        );
+        self.push_toast(ToastKind::Info, "Thread created", None, label, offer, cx);
     }
 }

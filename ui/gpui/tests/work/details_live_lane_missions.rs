@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::details_support::Harness;
-use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
+use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE, NODE_MAP_VIEW};
 use akort_client::v1;
 
 const LANE: &str = "lane-of-the-owner";
@@ -145,5 +145,102 @@ fn a_cut_node_list_says_so_in_both_tabs() {
         show(&mut h, tab);
         assert!(h.shown(CUT), "{tab}");
     }
+    h.close();
+}
+
+#[test]
+fn details_action_retry_clears_last_error_after_visiting_another_mission() {
+    const CONFIRM: &str = "details-files-confirm-grant-fresh";
+    let mut h = open(true);
+    show(&mut h, "details-tab-Ownership");
+    h.scripts.release_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::OwnershipUncertain as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    h.click(RELEASE);
+    h.click(CONFIRM);
+    h.redraw();
+    let error = h.session.read_with(&h.vcx, |s, _| s.last_error.clone());
+    assert_eq!(error.as_deref(), Some("release files: ownership uncertain"));
+
+    // Visiting another mission drops `slot.action_error` for MISSION_LIVE.
+    h.change(|s| s.active_mission_id = "mission-other".to_owned());
+    h.redraw();
+    h.change(|s| s.active_mission_id = MISSION_LIVE.to_owned());
+    h.redraw();
+
+    h.scripts.release_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        ..Default::default()
+    });
+    h.click(RELEASE);
+    h.click(CONFIRM);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+    });
+    h.close();
+}
+
+#[test]
+fn grant_and_release_with_matching_id_do_not_clear_each_others_error() {
+    const SHARED_ID: &str = NODE_MAP_VIEW;
+    const RELEASE_SHARED: &str = "details-files-release-node-map-view";
+    const CONFIRM_SHARED: &str = "details-files-confirm-node-map-view";
+    const ADD_SHARED: &str = "details-files-add-node-map-view";
+    const SEND_GRANT: &str = "details-files-grant";
+    let mut h = Harness::open(false);
+    h.scripts.list_file_locks.reply(v1::ListFileLocksResponse {
+        rows: vec![v1::FileLock {
+            r#ref: reference("file_locks", FILE),
+            repo_id: "repo-live".to_owned(),
+            canonical_path: FILE.to_owned(),
+            holder_lane_id: SHARED_ID.to_owned(),
+            ownership_version: 1,
+            grant_ref: reference("grants", SHARED_ID),
+            acquired_at: None,
+        }],
+        ..Default::default()
+    });
+
+    show(&mut h, "details-tab-Ownership");
+    h.scripts.release_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(v1::Issue {
+            code: Some(v1::IssueCode::OwnershipUncertain as i32),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    h.click(RELEASE_SHARED);
+    h.click(CONFIRM_SHARED);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("release files: ownership uncertain")
+        );
+    });
+
+    h.scripts.grant_files.settle(v1::Receipt {
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        ..Default::default()
+    });
+    h.click(ADD_SHARED);
+    h.vcx.simulate_input("src/live/other.rs");
+    h.click(SEND_GRANT);
+    h.redraw();
+    assert_eq!(h.scripts.grant_files.calls().len(), 1);
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(
+            s.last_error.as_deref(),
+            Some("release files: ownership uncertain"),
+            "granting a file on a lane with the same id must not clear the release error"
+        );
+    });
     h.close();
 }

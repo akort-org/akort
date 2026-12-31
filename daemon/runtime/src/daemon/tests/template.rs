@@ -37,8 +37,20 @@ fn rotation(hexed: &str) -> v1::SpkiRotationRecord {
     v1::SpkiRotationRecord::decode(bytes.as_slice()).expect("a rotation record")
 }
 
-/// Rewrites the stream epoch, the per-open columns, and the key and signature of the host-key record.
-fn normalized(table: &str, epoch: &str, mut row: BTreeMap<String, Value>) -> String {
+/// What each open makes up at random, with what stands for it: the stream epoch, and the UUID in every journal row id.
+fn made_up(daemon: &AkortDaemon) -> Vec<(String, &'static str)> {
+    let mut made_up = vec![(daemon.stream_epoch().to_owned(), "<epoch>")];
+    let ids: Vec<String> = daemon.read(|state| state.tables.activity.keys().cloned().collect());
+    for id in ids {
+        let (cursor, uuid) = id.split_once('-').expect("a cursor and a UUID");
+        assert_eq!((cursor.len(), uuid.len()), (20, 32), "{id}");
+        made_up.push((uuid.to_owned(), "<journal row>"));
+    }
+    made_up
+}
+
+/// Rewrites what is [`made_up`], the per-open columns, and the key and signature of the host-key record.
+fn normalized(table: &str, made_up: &[(String, &str)], mut row: BTreeMap<String, Value>) -> String {
     if table == "event_log" {
         let (Some(Value::Integer(codec)), Some(Value::Blob(body))) =
             (row.remove("codec"), row.remove("body"))
@@ -62,19 +74,26 @@ fn normalized(table: &str, epoch: &str, mut row: BTreeMap<String, Value>) -> Str
     }
     for value in row.values_mut() {
         match value {
-            Value::Text(text) => *text = text.replace(epoch, "<epoch>"),
+            Value::Text(text) => *text = without(text, made_up),
             Value::Blob(bytes) => {
-                while let Some(at) = bytes
-                    .windows(epoch.len())
-                    .position(|window| window == epoch.as_bytes())
-                {
-                    bytes[at..at + epoch.len()].fill(b'#');
+                for (value, _) in made_up {
+                    while let Some(at) = bytes
+                        .windows(value.len())
+                        .position(|window| window == value.as_bytes())
+                    {
+                        bytes[at..at + value.len()].fill(b'#');
+                    }
                 }
             }
             Value::Null | Value::Integer(_) | Value::Real(_) => {}
         }
     }
     format!("{row:?}")
+}
+
+fn without(text: &str, made_up: &[(String, &str)]) -> String {
+    let replace = |text: String, (value, name): &(String, &str)| text.replace(value, name);
+    made_up.iter().fold(text.to_owned(), replace)
 }
 
 fn query(conn: &Connection, sql: &str) -> Vec<BTreeMap<String, Value>> {
@@ -95,6 +114,7 @@ fn query(conn: &Connection, sql: &str) -> Vec<BTreeMap<String, Value>> {
 /// Every table's rows, plus the schema and the pragmas the file itself records.
 fn contents(daemon: &AkortDaemon) -> BTreeMap<String, Vec<String>> {
     let conn = Connection::open(daemon.database_path()).expect("open");
+    let made_up = made_up(daemon);
     let mut contents = BTreeMap::new();
     for pragma in [
         "journal_mode",
@@ -120,7 +140,7 @@ fn contents(daemon: &AkortDaemon) -> BTreeMap<String, Vec<String>> {
             let rows = query(&conn, &format!("SELECT * FROM \"{name}\""));
             let mut rows: Vec<String> = rows
                 .into_iter()
-                .map(|row| normalized(name, daemon.stream_epoch(), row))
+                .map(|row| normalized(name, &made_up, row))
                 .collect();
             rows.sort();
             contents.insert(name.clone(), rows);
@@ -144,7 +164,10 @@ fn assert_same(fresh: &AkortDaemon, templated: &AkortDaemon) {
     assert_eq!(fresh.head(), templated.head());
     let internal = |daemon: &AkortDaemon| daemon.read(|state| state.internal.clone());
     assert!(internal(fresh) == internal(templated), "the internal state");
-    let tables = |daemon: &AkortDaemon| daemon.read(|state| format!("{:?}", state.tables));
+    let tables = |daemon: &AkortDaemon| {
+        let tables = daemon.read(|state| format!("{:?}", state.tables));
+        without(&tables, &made_up(daemon))
+    };
     assert!(tables(fresh) == tables(templated), "the served tables");
 }
 
@@ -251,6 +274,13 @@ fn a_templated_open_equals_a_fresh_one() {
         let fresh = AkortDaemon::open(config(&fresh_dir, seeded)).expect("open a fresh daemon");
         let templated = open_in(&run.0, config(&dir, seeded)).expect("open on a template");
         assert_same(&fresh, &templated);
+        let journal: Vec<_> = fresh.read(|state| {
+            let rows = state.tables.activity.values();
+            rows.map(|row| (row.kind(), row.agent_id.clone())).collect()
+        });
+        let rollover = v1::ActivityKind::RouteRollover;
+        let recorded = seeded.then(|| (rollover, Some(ids::AGENT_MAP_VIEW.to_owned())));
+        assert_eq!(journal, Vec::from_iter(recorded), "the seed's one event");
         if seeded {
             assert_own_homes(&fresh);
             assert_own_homes(&templated);

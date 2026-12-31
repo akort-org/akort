@@ -254,7 +254,7 @@ fn leaving_returns_to_where_settings_was_opened(cx: &mut TestAppContext) {
     let title = shell.read(|s| s.active_mission().expect("a thread").title.clone());
     let origins = [
         (None, title.as_str()),
-        (Some(ManagementView::Home), "Home"),
+        (Some(ManagementView::Home), "Command Center"),
         (Some(ManagementView::Docs), "Docs"),
         (Some(ManagementView::Schedules), "Schedules"),
         (Some(ManagementView::Usage), "Usage"),

@@ -12,9 +12,18 @@ use crate::views::shell::settings_header::SettingsHeader;
 use crate::views::sidebar::thread_state;
 use akort_ui_kit::project_icon::project_wants_favicon;
 use akort_ui_kit::theme::AgentState;
+use akort_ui_session::command_center::{Pulse, pulse};
 use akort_ui_session::favicon_cache::{FaviconCache, FaviconState, favicon_cache_key};
 use akort_ui_session::project_index::project_display_name;
-use akort_ui_session::session::{DesktopSession, PanelTab};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, ManagementView, PanelTab};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PageSegments {
+    pub(crate) view: CommandCenterView,
+    pub(crate) needs: usize,
+    pub(crate) ongoing: usize,
+    pub(crate) recent_unread: usize,
+}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct HeaderModel {
@@ -22,6 +31,11 @@ pub(crate) struct HeaderModel {
     /// Decides, with the window size, whether the header offers to expand the rail.
     sidebar_collapsed: bool,
     pub(crate) content: HeaderContent,
+    pub(crate) pulse: Pulse,
+    pub(crate) center_drawer_open: bool,
+    pub(crate) show_trigger: bool,
+    pub(crate) reduce_motion: bool,
+    pub(crate) page_segments: Option<PageSegments>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -175,6 +189,18 @@ fn popout_available(session: &DesktopSession) -> bool {
 
 impl HeaderModel {
     pub(crate) fn of(session: &DesktopSession, requests: &OpenRequests, cx: &App) -> Self {
+        let pulse = requests.pulse(session);
+        let management = session.visible_management();
+        let show_trigger = !matches!(management, Some(ManagementView::Onboarding(_)));
+        let page_segments = (management == Some(ManagementView::Home)).then(|| {
+            let (needs, ongoing, recent_unread) = requests.page_counts(session, &pulse);
+            PageSegments {
+                view: session.center.view,
+                needs,
+                ongoing,
+                recent_unread,
+            }
+        });
         let content = match PageHeader::for_session(session) {
             Some(page) => HeaderContent::Page(page),
             None if session.settings_open => HeaderContent::Settings(SettingsHeader::of(session)),
@@ -184,6 +210,11 @@ impl HeaderModel {
             drawer_open: session.drawer_open,
             sidebar_collapsed: session.sidebar_collapsed,
             content,
+            pulse,
+            center_drawer_open: session.center.drawer_open,
+            show_trigger,
+            reduce_motion: cx.reduce_motion(),
+            page_segments,
         }
     }
 }
@@ -209,7 +240,7 @@ impl ThreadHeader {
                 .map(|c| (c.done, c.running + c.waiting + c.needs_you + c.done))
                 .filter(|(_, total)| *total > 0),
             paused,
-            requests: requests.count(session),
+            requests: requests.tab_count(session),
             active_tab: session.active_tab,
             panel_collapsed: session.panel_collapsed,
             popout_available: popout_available(session),
@@ -228,6 +259,8 @@ pub(crate) struct MenuModel {
     /// The header's buttons right of Pause, under which the menu opens.
     pub(crate) popout_available: bool,
     pub(crate) full_page_open: bool,
+    pub(crate) pulse: Pulse,
+    pub(crate) show_trigger: bool,
 }
 
 impl MenuModel {
@@ -245,6 +278,11 @@ impl MenuModel {
                 .or_else(|| session.coordinator_thread_id()),
             popout_available: popout_available(session),
             full_page_open: session.full_page_open(),
+            pulse: pulse(session),
+            show_trigger: !matches!(
+                session.visible_management(),
+                Some(ManagementView::Onboarding(_))
+            ),
         })
     }
 }

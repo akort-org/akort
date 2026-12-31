@@ -39,6 +39,7 @@ fn make_live(store: AkortStore) -> AkortStore {
             interest_id: "environment".into(),
             generation: 1,
             snapshot_cursor: 0,
+            stream_epoch: "one".into(),
         };
         state.table.on_frame(v1::ServerFrame {
             frame: Some(Frame::Ready(ready)),

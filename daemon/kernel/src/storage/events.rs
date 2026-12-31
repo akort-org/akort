@@ -34,6 +34,7 @@ pub fn change_identity(change: &Change) -> (String, String) {
         Change::PullRequest(v) => (v1::PullRequest::KIND, ref_id(&v.r#ref)),
         Change::ScheduledTask(v) => (v1::ScheduledTask::KIND, v.id.clone()),
         Change::Project(v) => (v1::Project::KIND, ref_id(&v.r#ref)),
+        Change::Activity(v) => (v1::ActivityEvent::KIND, ref_id(&v.r#ref)),
         Change::Deleted(r) | Change::Invalidated(r) => return (r.kind.clone(), r.id.clone()),
     };
     (kind.to_owned(), id)

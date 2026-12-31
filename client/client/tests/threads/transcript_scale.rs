@@ -292,6 +292,7 @@ impl AkortClient for ScriptedPeer {
                         interest_id: request.interest_id,
                         generation: request.generation,
                         snapshot_cursor: 0,
+                        stream_epoch: "epoch-1".into(),
                     });
                     let _ = tx.send(server_frame(ready)).await;
                 }

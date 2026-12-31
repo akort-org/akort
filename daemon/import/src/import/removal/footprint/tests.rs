@@ -212,6 +212,7 @@ fn every_entity_kind_and_state_field_has_a_class() {
         fallback_entries capabilities roles mcp_servers quotas usage environments routes devices
         leases waiters handoffs host_receipts processes recovery_batches recovery_leads stages
         stage_checks artifacts chunks watcher_runs contracts log_chunks scheduled_tasks
+        activity
     );
     assert_eq!(kinds, listed(ENTITY_KINDS));
     let fields = fields!(

@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use crate::favicon_cache::FaviconCache;
-use crate::session::{DesktopSession, SettingsPage};
+use crate::session::{DesktopSession, SettingsPage, failures::Failure};
 use crate::v1;
 
 /// The project's own revision after the command, read from the entity the receipt names.
@@ -72,7 +72,7 @@ impl DesktopSession {
         expected_revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        self.update_project_settings_with_callback(
+        self.submit_project_settings(
             project_id,
             name,
             archived,
@@ -82,6 +82,7 @@ impl DesktopSession {
             set_tracked_folders,
             tracked_folders,
             expected_revision,
+            |message| Failure::action(message, None),
             cx,
             |_, _, _| {},
         );
@@ -103,6 +104,38 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
     ) {
+        self.submit_project_settings(
+            project_id,
+            name,
+            archived,
+            set_icon,
+            icon,
+            favicon_path,
+            set_tracked_folders,
+            tracked_folders,
+            expected_revision,
+            Failure::shown,
+            cx,
+            on_done,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_project_settings(
+        &mut self,
+        project_id: String,
+        name: Option<String>,
+        archived: Option<bool>,
+        set_icon: bool,
+        icon: Option<v1::ProjectIcon>,
+        favicon_path: Option<String>,
+        set_tracked_folders: bool,
+        tracked_folders: Vec<v1::TrackedFolder>,
+        expected_revision: Option<u64>,
+        make_failure: impl FnOnce(String) -> Failure + 'static,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(&mut Self, Result<Option<u64>, String>, &mut Context<Self>) + 'static,
+    ) {
         let rpc = self.store.update_project(
             &project_id,
             name,
@@ -114,19 +147,25 @@ impl DesktopSession {
             tracked_folders,
             expected_revision.filter(|&rev| rev > 0),
         );
-        self.run_receipt_with_result("update project", rpc, cx, move |session, result, cx| {
-            let outcome = match result {
-                Ok(receipt) => {
-                    let committed = committed_revision(&receipt, &project_id);
-                    cx.default_global::<FaviconCache>().invalidate(&project_id);
-                    session.apply_store_snapshot(session.store.snapshot(), cx);
-                    session.refresh_projects(cx);
-                    Ok(committed)
-                }
-                Err(err) => Err(err),
-            };
-            on_done(session, outcome, cx);
-        });
+        self.run_receipt_with_result(
+            "update project",
+            rpc,
+            make_failure,
+            cx,
+            move |session, result, cx| {
+                let outcome = match result {
+                    Ok(receipt) => {
+                        let committed = committed_revision(&receipt, &project_id);
+                        cx.default_global::<FaviconCache>().invalidate(&project_id);
+                        session.apply_store_snapshot(session.store.snapshot(), cx);
+                        session.refresh_projects(cx);
+                        Ok(committed)
+                    }
+                    Err(err) => Err(err),
+                };
+                on_done(session, outcome, cx);
+            },
+        );
     }
 
     pub fn toggle_project_archived(

@@ -19,13 +19,9 @@ fn approve_control(ctx: &PrContext<'_>, cx: &mut Context<DesktopSession>) -> Any
     components::secondary_button("pr-approve", "Approve PR")
         .on_click(cx.listener(move |session, _, _, cx| {
             if pr_id.is_empty() || head.is_empty() {
-                session.push_toast(
-                    ToastKind::Error,
+                session.push_error_toast(
                     "Cannot approve PR",
                     Some(SharedString::from("Missing PR reference or head SHA")),
-                    None,
-                    None,
-                    None,
                     cx,
                 );
             } else {
@@ -144,15 +140,11 @@ pub(super) fn open_pr_owner_or_toast(
 ) {
     let opened = owner_agent_id.is_some_and(|id| session.open_agent_inline_by_id(id, cx));
     if !opened {
-        session.push_toast(
-            ToastKind::Error,
+        session.push_error_toast(
             "No owning agent available",
             Some(SharedString::from(
                 "This PR is not currently bound to a live agent in the thread.",
             )),
-            None,
-            None,
-            None,
             cx,
         );
     }

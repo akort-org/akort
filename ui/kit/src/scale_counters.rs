@@ -16,10 +16,11 @@ pub enum Region {
     Panel,
     Status,
     Overlays,
+    Center,
 }
 
 #[doc(hidden)]
-pub const REGIONS: usize = 6;
+pub const REGIONS: usize = 7;
 
 #[derive(Clone, Copy, Debug)]
 #[doc(hidden)]

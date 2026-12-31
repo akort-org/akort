@@ -79,7 +79,7 @@ impl ProviderListing {
                 let rows = std::mem::take(&mut page.providers);
                 (Some(admit_descriptors(rows)), Ok(page))
             }
-            Err(error @ ClientError::Unauthorized(_)) => {
+            Err(error @ (ClientError::OwnerOnly(_) | ClientError::Unauthorized(_))) => {
                 tracing::warn!(
                     event = "provider_catalog_denied",
                     "this device may not list the host's providers"

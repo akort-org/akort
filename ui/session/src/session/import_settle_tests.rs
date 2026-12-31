@@ -42,7 +42,7 @@ impl Fixture {
         let (rt, _, session) = shadow_session(cx);
         session.update(cx, |s, _| {
             s.detach_store_feed();
-            s.last_error = Some("send: offline".into());
+            s.set_last_error_for_test(Some("send: offline".into()));
             s.status_notice = Some("Saved".into());
         });
         Self {

@@ -284,6 +284,7 @@ pub(crate) fn render_approval_item(
 
     let mut side = row_side(bump).children(time_label(time, bump));
     if is_open {
+        let req_id = notice.request_id.clone();
         side = side.child(
             components::secondary_button(
                 SharedString::from(format!("agent-chat-approval-{item_key}")),
@@ -291,7 +292,7 @@ pub(crate) fn render_approval_item(
             )
             .h(px(24.0))
             .px(px(10.0))
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx))),
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| s.open_request(&req_id, cx))),
         );
     }
     let icon_color = if is_open {

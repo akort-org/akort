@@ -446,3 +446,60 @@ fn two_windows_on_different_missions_do_not_refetch_in_a_loop() {
     assert_eq!(fetches_for(&h, MISSION_SEARCH), search + 1);
     h.close();
 }
+
+#[test]
+fn dismissing_refusal_strip_and_retrying_clear_only_reconciles_own_error() {
+    let mut h = open(|host| {
+        answer_per_mission(host);
+        let rejected = v1::Receipt {
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::GateBlocked as i32),
+                ..Default::default()
+            }),
+            ..receipt(v1::ReceiptPhase::Rejected)
+        };
+        answer(host, rejected);
+    });
+    h.click(BUTTON);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error.as_deref(), Some("Reconcile: blocked"));
+    });
+
+    // Dismissing the refusal strip clears its own shared error.
+    h.click("plan-reconcile-dismiss");
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+    });
+
+    // Dismissing the strip does not clear an unrelated error.
+    h.click(BUTTON);
+    h.redraw();
+    h.session.update(&mut h.vcx, |s, _| {
+        s.set_last_error_for_test(Some("unrelated error".into()));
+    });
+    h.click("plan-reconcile-dismiss");
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error.as_deref(), Some("unrelated error"));
+    });
+
+    // Even if local state was dropped (e.g. visiting another mission), a successful retry clears the owned error.
+    h.click(BUTTON);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error.as_deref(), Some("Reconcile: blocked"));
+    });
+    h.change(|s| s.active_mission_id = MISSION_SEARCH.to_owned());
+    h.redraw();
+    h.change(|s| s.active_mission_id = MISSION_LIVE.to_owned());
+    h.redraw();
+    answer(&h.scripts, receipt(v1::ReceiptPhase::Accepted));
+    h.click(BUTTON);
+    h.redraw();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+    });
+    h.close();
+}

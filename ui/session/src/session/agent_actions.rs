@@ -4,7 +4,7 @@ use akort_client::{Command, ScenarioInput};
 use gpui::{ClipboardItem, Context, Window};
 
 use super::{
-    AgentAction, AgentTarget, DesktopSession, DetailsSubView, GRID_PIN_LIMIT_ERROR,
+    AgentAction, AgentTarget, DesktopSession, DetailsSubView, Failure, GRID_PIN_LIMIT_ERROR,
     OperationalStopKind, PanelTab, PinGridOutcome, agent, operational_stop_kind,
     pin_or_toggle_grid_agent,
 };
@@ -33,9 +33,8 @@ fn not_started_title(count: u64) -> String {
 }
 
 impl DesktopSession {
-    pub fn stop_all_agents(&mut self, cx: &mut Context<Self>) {
-        let mission_id = self.active_mission_id.clone();
-        let rpc = self.store.stop_all(&mission_id);
+    pub fn stop_mission(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.stop_all(mission_id);
         self.run_receipt_with_toast(
             "stop all",
             rpc,
@@ -45,9 +44,13 @@ impl DesktopSession {
         );
     }
 
-    pub fn resume_active_tree(&mut self, cx: &mut Context<Self>) {
-        let mission_id = self.active_mission_id.clone();
-        let rpc = self.store.resume_tree(&mission_id);
+    pub fn pause_thread(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.pause_tree(mission_id);
+        self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn resume_thread(&mut self, mission_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.resume_tree(mission_id);
         self.run_receipt_with_toast(
             "resume thread",
             rpc,
@@ -55,6 +58,16 @@ impl DesktopSession {
             cx,
             |_, _, _| {},
         );
+    }
+
+    pub fn stop_all_agents(&mut self, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        self.stop_mission(&mission_id, cx);
+    }
+
+    pub fn resume_active_tree(&mut self, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        self.resume_thread(&mission_id, cx);
     }
 
     pub fn run_ready_lanes(&mut self, node_ids: Vec<String>, cx: &mut Context<Self>) {
@@ -111,18 +124,18 @@ impl DesktopSession {
         let outcome = pin_or_toggle_grid_agent(&mut self.pinned_grid_ids, agent_id);
         match outcome {
             PinGridOutcome::Pinned => {
-                self.last_error = None;
+                self.clear_last_error();
                 self.status_notice = Some("Pinned to Grid".to_owned());
                 self.selected_agent_id = Some(agent_id.to_owned());
                 self.set_tab(PanelTab::Grid, cx);
             }
             PinGridOutcome::Unpinned => {
-                self.last_error = None;
+                self.clear_last_error();
                 self.status_notice = Some("Unpinned from Grid".to_owned());
                 cx.notify();
             }
             PinGridOutcome::AtLimit => {
-                self.fail(GRID_PIN_LIMIT_ERROR, cx);
+                self.report_failure(Failure::action(GRID_PIN_LIMIT_ERROR, None), cx);
             }
         }
         outcome
@@ -185,7 +198,7 @@ impl DesktopSession {
             AgentAction::CopyThreadLink => {
                 let link = target.canonical_thread_link();
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
-                self.last_error = None;
+                self.clear_last_error();
                 self.status_notice = Some("Copied thread link".to_owned());
                 cx.notify();
                 true
@@ -219,12 +232,11 @@ impl DesktopSession {
 
     pub fn pause_or_resume_tree(&mut self, cx: &mut Context<Self>) {
         let mission = self.active_mission_id.clone();
-        let rpc = if self.is_paused() {
-            self.store.resume_tree(&mission)
+        if self.is_paused() {
+            self.resume_thread(&mission, cx);
         } else {
-            self.store.pause_tree(&mission)
-        };
-        self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
+            self.pause_thread(&mission, cx);
+        }
     }
 
     pub fn triage_follow_up(
@@ -246,18 +258,21 @@ impl DesktopSession {
     }
 
     /// Resume all: resolves the full unresolved set by cursor and submits bounded groups with fresh keys.
-    pub fn resume_all_recovery(&mut self, cx: &mut Context<Self>) {
-        let Some(banner) = self.snapshot.recovery_banner() else {
-            return;
-        };
-        let rpc = self.store.retry_unresolved(&banner.recovery_id);
-        self.run("resume all", rpc, cx, |_, _, _| {});
+    pub fn resume_all_recovery(&mut self, recovery_id: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.retry_unresolved(recovery_id);
+        self.run("resume all", rpc, cx, |session, resumed, cx| {
+            if let Err(error) = resumed.refresh {
+                let text = format!("refresh recovery after resuming: {error}");
+                session.report_failure(Failure::read(text), cx);
+            }
+        });
     }
 
     /// Shadow demo controls only; a gRPC session has no fault driver.
     pub fn inject_scenario(&mut self, input: ScenarioInput, cx: &mut Context<Self>) {
         let Some(shadow) = self.shadow.clone() else {
-            return self.fail("scenario: Shadow controls unavailable on gRPC", cx);
+            let text = "scenario: Shadow controls unavailable on gRPC";
+            return self.report_failure(Failure::action(text, None), cx);
         };
         self.run("scenario", shadow.inject(input), cx, |_, _, _| {});
     }

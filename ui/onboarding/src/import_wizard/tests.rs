@@ -724,3 +724,55 @@ fn build_workspace_import_plan_splits_open_and_history_with_has_history(
         )));
     });
 }
+
+#[gpui::test]
+fn a_second_workspace_is_planned_although_the_journal_has_the_commit(
+    cx: &mut gpui::TestAppContext,
+) {
+    use akort_client::shadow::atlas::IMPORT_SHADOW_CODEX as MANIFEST;
+    use akort_ui_session::session::WorkspaceImportOp;
+    use std::sync::Arc;
+
+    let reference = |kind: &str, id: &str| v1::Ref {
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        ..Default::default()
+    };
+    let row_id = format!("{:020}-{:032x}", 1, 1);
+    let row = v1::ActivityEvent {
+        r#ref: Some(reference("activity", &row_id)),
+        kind: Some(v1::ActivityKind::ImportCommitted as i32),
+        severity: Some(v1::ActivitySeverity::Success as i32),
+        subject: Some(reference("imports", MANIFEST)),
+        ..Default::default()
+    };
+    let session = akort_ui_session::test_support::test_session(cx, false);
+    session.update(cx, |s, cx| {
+        s.apply_initial_view("imports").expect("a known view");
+        s.detach_store_feed();
+        s.publish_edit_for_test(
+            |next| {
+                let manifests = Arc::make_mut(&mut next.import_manifests);
+                let manifest = manifests.get_mut(MANIFEST).expect("listed");
+                manifest.status = Some(v1::ImportStatus::Staged as i32);
+                let items = Arc::make_mut(&mut next.import_items).values_mut();
+                let own = items.filter(|item| item.manifest_id == MANIFEST);
+                for (at, item) in own.enumerate() {
+                    item.disposition = Some(v1::ImportItemDisposition::New as i32);
+                    item.selected = Some(at == 0);
+                    let root = if at == 0 { "/repos/a" } else { "/repos/b" };
+                    item.workspace_root = Some(root.to_owned());
+                }
+                Arc::make_mut(&mut next.activity).rows = [(row_id, row)].into();
+            },
+            cx,
+        );
+        set_selected_workspace_paths(["/repos/b".to_owned()], cx);
+        let (plan, selected) = build_workspace_import_plan(s, cx);
+        assert_eq!(selected, 1);
+        let is_planned = plan.history.iter().any(|op| {
+            matches!(op, WorkspaceImportOp::RestageAndCommit { manifest_ref, .. } if manifest_ref.id == MANIFEST)
+        });
+        assert!(is_planned, "{:?}", plan.history);
+    });
+}

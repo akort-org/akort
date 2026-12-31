@@ -20,10 +20,11 @@ use akort_ui_kit::theme::{self, radius};
 use akort_ui_session::project_index::ProjectIndex;
 use akort_ui_session::session::{DesktopSession, ThreadLaunch};
 
-use super::{col, content_width, row, state};
+use super::{PAGE_W, col, content_width, row, select_project, state};
 
 const INPUT_KEY: &str = "home-composer";
-const STACKED_BELOW: f32 = 920.0;
+/// Below the full page width the text field would get less than 200 px beside the controls.
+const STACKED_BELOW: f32 = PAGE_W;
 const EMPTY_PROMPT: &str = "Describe what you want to work on first.";
 
 pub fn composer_input(cx: &mut App) -> Entity<TextInput> {
@@ -50,11 +51,12 @@ struct Target {
 }
 
 impl Target {
-    /// A selection that vanished stays selected, so nothing else takes its place unasked.
+    /// The page's filter comes first. A selection that vanished stays selected, so nothing else takes its place unasked.
     fn resolve(session: &DesktopSession, cx: &mut Context<DesktopSession>) -> Self {
         let st = state(cx);
+        let filter = &session.center.project;
         Self {
-            selected: [&st.composer_project, &st.project_filter, &st.draft_project]
+            selected: [filter, &st.composer_project, &st.draft_project]
                 .into_iter()
                 .find_map(Clone::clone),
             projects: available_projects(session),
@@ -324,10 +326,13 @@ fn render_project_chip(
             .cursor_pointer()
             .tooltip(components::text_tooltip("Switch project"))
             .child(components::icon("chevron-down", 12.0, theme::TERTIARY))
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                let st = state(cx);
-                st.composer_project = next.clone();
-                st.error = None;
+            .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                if session.center.project.is_some() {
+                    select_project(session, next.clone(), cx);
+                } else {
+                    state(cx).composer_project = next.clone();
+                }
+                state(cx).error = None;
                 cx.notify();
             }));
     }

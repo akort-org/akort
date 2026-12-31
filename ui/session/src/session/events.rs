@@ -7,7 +7,7 @@ use super::DesktopSession;
 /// Separate from `cx.notify()`, which means UI state changed, because gpui merges the notifies of one flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEvent {
-    /// `DesktopSession::snapshot` was replaced by a newer store revision.
+    /// The snapshot was replaced by a newer store revision, or only the read marks of events changed.
     StoreChanged,
 }
 

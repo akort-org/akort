@@ -1,13 +1,25 @@
 //! Deterministic boards the capture harness opens by view stem.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, PR_248, PROJECT_ATLAS, THREAD_MAP_VIEW,
+    AGENT_MAP_VIEW, HARNESS_ANTIGRAVITY, HARNESS_CODEX, MISSION_LIVE, MISSION_USAGE, PR_248,
+    PROJECT_ATLAS, PROJECT_BEACON, THREAD_MAP_VIEW,
 };
+use akort_client::{ClientError, StoreSnapshot};
 
 use super::{
-    AgentTarget, ContextMenuState, DesktopSession, DetailsSubView, ManagementView, OnboardingStep,
-    PanelTab, PlanSubView, PrSubTab, SettingsAnchor, SettingsPage, VIEW_STEMS,
+    AgentTarget, CommandCenterView, ContextMenuState, DesktopSession, DetailsSubView,
+    HistoryImportPhase, ManagementView, OnboardingStep, PanelTab, PlanSubView, PrSubTab,
+    SettingsAnchor, SettingsPage, VIEW_STEMS,
 };
+use crate::v1;
+
+/// The import and the journal rows that only the drawer's board shows.
+const CAPTURED: &str = "captured-command-center";
+/// How long a board waits for its events; the simulated host sends them at once.
+const EVENTS_DEADLINE: Duration = Duration::from_secs(5);
 
 impl DesktopSession {
     // ---- deterministic boards -------------------------------------------
@@ -38,6 +50,7 @@ impl DesktopSession {
         self.capture_hover_agent = None;
         self.capture_menu_agent = None;
         self.reset_page_state();
+        self.reset_command_center(view_stem);
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.reset_palette_search_state();
@@ -157,6 +170,24 @@ impl DesktopSession {
                 tab = PanelTab::Tree;
                 self.portrait_fraction = 0.45;
             }
+            "w2-home" => {
+                self.dev_mode = false;
+                self.seed_command_center(view_stem, false, home_events());
+                management = Some(ManagementView::Home);
+            }
+            "w2-command-center-drawer" => {
+                self.dev_mode = false;
+                if self.shadow.is_some() {
+                    self.active_mission_id = MISSION_LIVE.to_owned();
+                } else {
+                    tracing::warn!(
+                        stem = view_stem,
+                        "keeping the current thread; the Atlas thread exists only on the simulated host"
+                    );
+                }
+                self.seed_command_center(view_stem, true, drawer_events());
+                self.center.drawer_open = true;
+            }
             stem if stem.starts_with("w2-onboarding-connect") => {
                 self.dev_mode = false;
                 self.active_mission_id.clear();
@@ -204,6 +235,165 @@ impl DesktopSession {
     }
 }
 
+fn captured_row(
+    kind: v1::ActivityKind,
+    severity: v1::ActivitySeverity,
+    detail: &str,
+) -> v1::ActivityEvent {
+    v1::ActivityEvent {
+        kind: Some(kind as i32),
+        severity: Some(severity as i32),
+        audience: Some(v1::ActivityAudience::HostReaders as i32),
+        subject: Some(v1::Ref {
+            kind: "capture".to_owned(),
+            id: CAPTURED.to_owned(),
+            ..Default::default()
+        }),
+        detail: detail.to_owned(),
+        ..Default::default()
+    }
+}
+
+fn atlas_failure(agent: &str) -> v1::ActivityEvent {
+    v1::ActivityEvent {
+        agent_title: agent.to_owned(),
+        project_id: Some(PROJECT_ATLAS.to_owned()),
+        project_name: "Atlas".to_owned(),
+        ..captured_row(
+            v1::ActivityKind::AgentFailed,
+            v1::ActivitySeverity::Error,
+            "connection reset",
+        )
+    }
+}
+
+/// The three events of the home page's design, oldest first, by their age in minutes.
+fn home_events() -> Vec<(i64, v1::ActivityEvent)> {
+    use v1::{ActivityKind as Kind, ActivitySeverity as Severity};
+    vec![
+        (
+            18,
+            v1::ActivityEvent {
+                mission_id: Some(MISSION_USAGE.to_owned()),
+                mission_title: "Usage export".to_owned(),
+                project_id: Some(PROJECT_BEACON.to_owned()),
+                project_name: "Beacon".to_owned(),
+                ..captured_row(Kind::WaveFinished, Severity::Success, "6 of 6 done")
+            },
+        ),
+        (
+            9,
+            v1::ActivityEvent {
+                agent_title: "Map view".to_owned(),
+                subject_title: "Codex".to_owned(),
+                ..captured_row(
+                    Kind::RouteRollover,
+                    Severity::Warning,
+                    "Live courier tracking",
+                )
+            },
+        ),
+        (2, atlas_failure("Address import")),
+    ]
+}
+
+/// The events of the drawer's design, oldest first, by their age in minutes.
+fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
+    let mut events = vec![
+        (55, atlas_failure("Tile cache")),
+        (41, atlas_failure("Geocoder")),
+        (26, atlas_failure("Replay tests")),
+    ];
+    events.extend(home_events());
+    events
+}
+
+impl DesktopSession {
+    /// Closes the drawer and takes back what an earlier board put into it.
+    fn reset_command_center(&mut self, stem: &str) {
+        self.center.drawer_open = false;
+        self.center.view = CommandCenterView::default();
+        self.center.project = None;
+        self.center.inbox_filter = Default::default();
+        self.center.reveal_request = None;
+        self.history_import.remove(CAPTURED);
+        let ids = std::mem::take(&mut self.center.captured_events);
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(shadow) = self.shadow.clone() {
+            for id in &ids {
+                shadow.delete_activity(id);
+            }
+            let gone = ids.clone();
+            self.wait_for_events(stem, move |snapshot| {
+                gone.iter()
+                    .all(|id| !snapshot.activity.rows.contains_key(id))
+            });
+        } else {
+            tracing::warn!(
+                stem,
+                count = ids.len(),
+                "cannot remove seeded drawer events without the simulated host"
+            );
+        }
+        let has_mark = ids
+            .iter()
+            .any(|id| self.center.marks.is_read(id) || self.center.marks.is_dismissed(id));
+        if has_mark {
+            let marks = Arc::make_mut(&mut self.center.marks);
+            for id in &ids {
+                marks.read.remove(id);
+                marks.dismissed.remove(id);
+            }
+        }
+    }
+
+    fn seed_command_center(
+        &mut self,
+        stem: &str,
+        with_import: bool,
+        events: Vec<(i64, v1::ActivityEvent)>,
+    ) {
+        let Some(shadow) = self.shadow.clone() else {
+            tracing::warn!(
+                stem,
+                "this board is only filled in on the simulated host; recent events stay as they are"
+            );
+            return;
+        };
+        if with_import {
+            self.history_import
+                .put_staged(CAPTURED, "Codex", HistoryImportPhase::Running);
+        }
+        let now = chrono::Utc::now();
+        let ids: Vec<String> = events
+            .into_iter()
+            .map(|(minutes, mut event)| {
+                // Half a minute more, so that the age still reads the same when the board is drawn.
+                let at = now - chrono::Duration::seconds(minutes * 60 + 30);
+                event.occurred_at = Some(akort_proto::utc_to_timestamp(at));
+                shadow.record_activity(event)
+            })
+            .collect();
+        self.center.captured_events.extend(ids.iter().cloned());
+        self.wait_for_events(stem, move |snapshot| {
+            ids.iter().all(|id| snapshot.activity.rows.contains_key(id))
+        });
+    }
+
+    fn wait_for_events(
+        &mut self,
+        stem: &str,
+        is_there: impl Fn(&StoreSnapshot) -> bool + Send + 'static,
+    ) {
+        self.read_from_host(stem, async move |store| {
+            let arrived = tokio::time::timeout(EVENTS_DEADLINE, store.wait_for(is_there)).await;
+            arrived.map_err(|_| ClientError::Transport("the events did not arrive".to_owned()))?
+        });
+    }
+}
+
 /// The Settings page a stem captures.
 fn settings_stem(stem: &str) -> Option<SettingsPage> {
     Some(match stem {
@@ -225,4 +415,217 @@ fn settings_stem(stem: &str) -> Option<SettingsPage> {
         "settings-project" => SettingsPage::Project(PROJECT_ATLAS.to_owned()),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use akort_client::shadow::atlas::MISSION_LIVE;
+    use gpui::TestAppContext;
+
+    use super::CAPTURED;
+    use crate::command_center::{EventKey, RecentQuery, ongoing, pulse, recent};
+    use crate::test_support::test_session;
+    use crate::v1;
+
+    #[gpui::test]
+    fn the_drawer_board_shows_its_events_and_leaves_none_behind(cx: &mut TestAppContext) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            let before = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            s.apply_initial_view("w2-onboarding-connect").unwrap();
+            assert!(s.active_mission_id.is_empty());
+
+            for _ in 0..2 {
+                s.apply_initial_view("w2-command-center-drawer").unwrap();
+                assert_eq!(s.active_mission_id, MISSION_LIVE);
+                assert!(s.center.drawer_open && s.active_management.is_none());
+                assert_eq!(ongoing::jobs(s)[0].title, "Importing Codex");
+                assert_eq!(pulse(s).unread_failures, before.0.unread_failures + 4);
+                let shown = recent::items(s, &RecentQuery::default());
+                let titles: Vec<_> = shown.iter().map(|item| item.title.as_str()).collect();
+                let newest = [
+                    "Address import failed",
+                    "Map view moved to Codex",
+                    "Usage export wave finished",
+                ];
+                assert_eq!(titles[..3], newest);
+                assert_eq!(titles.len(), before.1 + 6);
+                let marks = Arc::make_mut(&mut s.center.marks);
+                for key in shown[0].keys.iter() {
+                    if let EventKey::Host(id) = key {
+                        marks.read.insert(id.clone());
+                    }
+                }
+            }
+            s.apply_initial_view("w2-tree").unwrap();
+            assert!(!s.center.drawer_open);
+            assert_eq!(s.active_mission_id, MISSION_LIVE);
+            let after = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            assert_eq!(after, before);
+        });
+    }
+
+    #[gpui::test]
+    fn the_home_board_shows_three_events_without_import_and_leaves_none_behind(
+        cx: &mut TestAppContext,
+    ) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            let before = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            for _ in 0..2 {
+                s.apply_initial_view("w2-home").unwrap();
+                assert_eq!(
+                    s.active_management,
+                    Some(crate::session::ManagementView::Home)
+                );
+                assert!(!s.center.drawer_open);
+                assert!(ongoing::jobs(s).is_empty());
+                assert_eq!(pulse(s).unread_failures, before.0.unread_failures + 1);
+                assert_eq!(pulse(s).job, None);
+                let shown = recent::items(s, &RecentQuery::default());
+                let titles: Vec<_> = shown.iter().map(|item| item.title.as_str()).collect();
+                assert_eq!(
+                    titles[..3],
+                    [
+                        "Address import failed",
+                        "Map view moved to Codex",
+                        "Usage export wave finished",
+                    ]
+                );
+                assert_eq!(titles.len(), before.1 + 3);
+                let marks = Arc::make_mut(&mut s.center.marks);
+                for key in shown[0].keys.iter() {
+                    if let EventKey::Host(id) = key {
+                        marks.read.insert(id.clone());
+                    }
+                }
+            }
+            s.apply_initial_view("w2-home-zero").unwrap();
+            assert_eq!(
+                s.active_management,
+                Some(crate::session::ManagementView::Home)
+            );
+            assert!(s.owner_requests().is_empty());
+            assert!(ongoing::jobs(s).is_empty());
+            assert_eq!(pulse(s).unread_failures, before.0.unread_failures);
+            assert_eq!(recent::items(s, &RecentQuery::default()).len(), before.1);
+            assert_eq!((*s.center.marks), before.2);
+
+            s.apply_initial_view("w2-tree").unwrap();
+            let after = (
+                pulse(s),
+                recent::items(s, &RecentQuery::default()).len(),
+                (*s.center.marks).clone(),
+            );
+            assert_eq!(after, before);
+        });
+    }
+
+    #[gpui::test]
+    fn a_second_session_reset_leaves_rows_it_did_not_seed_alone(cx: &mut TestAppContext) {
+        let first = test_session(cx, false);
+        first.update(cx, |s, _| {
+            s.apply_initial_view("w2-command-center-drawer").unwrap();
+            assert_eq!(s.center.captured_events.len(), 6);
+        });
+        drop(first);
+
+        let second = test_session(cx, false);
+        second.update(cx, |s, _| {
+            let shadow = s.shadow.clone().expect("test session uses shadow");
+            let unseeded = shadow.record_activity(v1::ActivityEvent {
+                kind: Some(v1::ActivityKind::AgentFailed as i32),
+                severity: Some(v1::ActivitySeverity::Error as i32),
+                audience: Some(v1::ActivityAudience::HostReaders as i32),
+                subject: Some(v1::Ref {
+                    kind: "capture".to_owned(),
+                    id: CAPTURED.to_owned(),
+                    ..Default::default()
+                }),
+                detail: "left by another caller".to_owned(),
+                ..Default::default()
+            });
+            let wanted = unseeded.clone();
+            s.wait_for_events("test", move |snapshot| {
+                snapshot.activity.rows.contains_key(&wanted)
+            });
+
+            s.apply_initial_view("w2-tree").unwrap();
+            assert!(s.snapshot.activity.rows.contains_key(&unseeded));
+        });
+    }
+
+    #[gpui::test]
+    fn without_a_shadow_the_drawer_board_keeps_the_current_thread(cx: &mut TestAppContext) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            s.shadow = None;
+            s.active_mission_id = "real-daemon-thread".to_owned();
+            s.apply_initial_view("w2-command-center-drawer").unwrap();
+            assert_eq!(s.active_mission_id, "real-daemon-thread");
+            assert!(s.center.drawer_open);
+            assert!(s.center.captured_events.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn switching_boards_after_a_partial_arrival_deletes_all_seeded_rows_and_marks(
+        cx: &mut TestAppContext,
+    ) {
+        let session = test_session(cx, false);
+        session.update(cx, |s, _| {
+            let shadow = s.shadow.clone().expect("test session uses shadow");
+            let seeded_ids = {
+                // Entering the runtime makes `read_from_host` skip waiting, leaving arrival partial.
+                let _guard = s.rt.enter();
+                s.apply_initial_view("w2-command-center-drawer").unwrap();
+                s.center.captured_events.clone()
+            };
+            assert_eq!(seeded_ids.len(), 6);
+            // Wait for at least two rows so the snapshot holds a partial subset before switching.
+            let subset = [seeded_ids[0].clone(), seeded_ids[1].clone()];
+            s.wait_for_events("partial", move |snapshot| {
+                subset
+                    .iter()
+                    .all(|id| snapshot.activity.rows.contains_key(id))
+            });
+            let mut partial = (*s.snapshot).clone();
+            for id in &seeded_ids[2..] {
+                Arc::make_mut(&mut partial.activity).rows.remove(id);
+            }
+            s.snapshot = Arc::new(partial);
+            let marks = Arc::make_mut(&mut s.center.marks);
+            for id in &seeded_ids[..3] {
+                marks.read.insert(id.clone());
+            }
+            for id in &seeded_ids[3..] {
+                marks.dismissed.insert(id.clone());
+            }
+
+            s.apply_initial_view("w2-tree").unwrap();
+            for id in &seeded_ids {
+                assert!(
+                    !shadow.delete_activity(id),
+                    "seeded row {id} should already be gone from the host journal"
+                );
+                assert!(!s.snapshot.activity.rows.contains_key(id));
+                assert!(!s.center.marks.is_read(id));
+                assert!(!s.center.marks.is_dismissed(id));
+            }
+        });
+    }
 }

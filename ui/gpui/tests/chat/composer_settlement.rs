@@ -330,7 +330,7 @@ impl Chat {
     fn click(&mut self, selector: &'static str) {
         self.h
             .session
-            .update(&mut self.h.vcx, |s, _| s.toasts.clear());
+            .update(&mut self.h.vcx, |s, _| s.clear_toasts_for_test());
         self.h.vcx.update(|window, _| window.refresh());
         self.h.vcx.run_until_parked();
         let bounds = self

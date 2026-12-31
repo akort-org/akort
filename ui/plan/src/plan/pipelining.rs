@@ -15,7 +15,9 @@ pub(super) use panel::{beside_list, over_canvas};
 
 use crate::details::live::slot::{Due, Load, Slot};
 use crate::v1;
-use akort_ui_session::session::{DesktopSession, ReceiptOutcome, WindowKey, classify_receipt};
+use akort_ui_session::session::{
+    DesktopSession, ErrorOwner, Failure, ReceiptOutcome, WindowKey, classify_receipt,
+};
 
 const PAGE_SIZE: u32 = 200;
 /// Pages read per fetch; rows past them are reported through `Rows::cut`.
@@ -269,6 +271,13 @@ pub(super) fn watch(session: &DesktopSession, mission_id: &str, cx: &mut Context
     }
 }
 
+fn reconcile_error_owner(mission_id: &str, node_id: &str) -> ErrorOwner {
+    ErrorOwner::PlanReconcile {
+        mission_id: mission_id.to_owned(),
+        node_id: node_id.to_owned(),
+    }
+}
+
 /// Asks the host to reconcile `node_id` of `mission_id`, once per run.
 fn reconcile(
     session: &DesktopSession,
@@ -284,6 +293,7 @@ fn reconcile(
     };
     state.asked.insert(node_id.to_owned(), Asked::Sending);
     state.refused = None;
+    let owner = reconcile_error_owner(mission_id, node_id);
     // No expected revision: the command is idempotent, and any other edit of the node would refuse the click.
     let command = Command::ReconcileUpstream(v1::ReconcileUpstreamRequest {
         meta: Some(v1::CommandMeta {
@@ -313,10 +323,11 @@ fn reconcile(
         this.update(cx, |session, cx| {
             if let Some(reason) = &refusal {
                 tracing::warn!(%reason, %node_id, "reconcile was not accepted");
-                session.status_notice = None;
+                session.report_failure(Failure::shown(reason.clone()).with_owner(owner), cx);
+            } else {
+                session.clear_error_of(&owner);
+                cx.notify();
             }
-            session.last_error = refusal.clone();
-            cx.notify();
             let Some(state) = self::state(&mission_id, cx) else {
                 return;
             };

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service ActivityService {
+  rpc GetActivity(GetActivityRequest) returns (ActivityJournal);
+}
+
+enum ActivityKind {
+  ACTIVITY_KIND_AGENT_FAILED = 0;
+  ACTIVITY_KIND_ROUTE_ROLLOVER = 1;
+  ACTIVITY_KIND_ROUTE_STOPPED = 2;
+  ACTIVITY_KIND_ROUTE_FAILBACK = 3;
+  ACTIVITY_KIND_PR_MERGED = 4;
+  ACTIVITY_KIND_PR_MERGE_FAILED = 5;
+  ACTIVITY_KIND_LEADS_RESUMED = 6;
+  ACTIVITY_KIND_ACCOUNT_DISCONNECTED = 7;
+  ACTIVITY_KIND_THREAD_FINISHED = 8;
+  ACTIVITY_KIND_WAVE_FINISHED = 9;
+  ACTIVITY_KIND_SCHEDULED_RUN_STARTED = 10;
+  ACTIVITY_KIND_SCHEDULED_RUN_FAILED = 11;
+  ACTIVITY_KIND_IMPORT_COMMITTED = 12;
+  ACTIVITY_KIND_UPDATE_INSTALLED = 13;
+  ACTIVITY_KIND_UPDATE_ROLLED_BACK = 14;
+  ACTIVITY_KIND_UPDATE_FAILED = 15;
+  ACTIVITY_KIND_EVENTS_NOT_RECORDED = 16;
+}
+
+enum ActivitySeverity {
+  ACTIVITY_SEVERITY_INFO = 0;
+  ACTIVITY_SEVERITY_SUCCESS = 1;
+  ACTIVITY_SEVERITY_WARNING = 2;
+  ACTIVITY_SEVERITY_ERROR = 3;
+}
+
+enum ActivityAudience {
+  ACTIVITY_AUDIENCE_OWNER = 0;
+  ACTIVITY_AUDIENCE_PRINCIPAL = 1;
+  ACTIVITY_AUDIENCE_HOST_READERS = 2;
+}
+
+message ActivityEvent {
+  Ref ref = 1;
+  optional ActivityKind kind = 2;
+  optional ActivitySeverity severity = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+  optional string mission_id = 5;
+  string mission_title = 6;
+  optional string agent_id = 7;
+  string agent_title = 8;
+  optional string project_id = 9;
+  string project_name = 10;
+  Ref subject = 11;
+  string subject_title = 12;
+  string detail = 13;
+  uint32 count = 14;
+  optional ActivityAudience audience = 15;
+  string principal_id = 16;
+  uint64 evicted_through = 17;
+  optional string owning_manifest_id = 18;
+}
+
+message GetActivityRequest {
+  Target target = 1;
+}
+
+message ActivityJournal {
+  repeated ActivityEvent rows = 1;
+  Cursor at = 2;
+  uint64 evicted_through = 3;
+}

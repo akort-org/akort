@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use akort_client::StoreSnapshot;
-use gpui::Context;
+use gpui::{Context, SharedString};
 
 use super::request_answers::SentAnswer;
-use super::{DesktopSession, interests};
+use super::{DesktopSession, ToastKind, ToastUndoAction, interests};
 use crate::v1;
 
 #[doc(hidden)]
@@ -55,5 +55,41 @@ impl DesktopSession {
     pub fn accept_model_denial_for_test(&mut self, request_id: &str) {
         let receipt = v1::Receipt::default();
         self.record_accepted(request_id, &SentAnswer::DenyModel, &receipt);
+    }
+
+    /// The host answers a check with this newer version of a request, as it does before the snapshot catches up.
+    #[doc(hidden)]
+    pub fn keep_host_row_for_test(
+        &mut self,
+        request_id: &str,
+        row: v1::OwnerRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.keep_host_row(request_id, row);
+        cx.notify();
+    }
+
+    #[doc(hidden)]
+    pub fn set_last_error_for_test(&mut self, error: Option<String>) {
+        self.last_error.set_for_test(error);
+    }
+
+    #[doc(hidden)]
+    pub fn push_toast_for_test(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action_label: Option<SharedString>,
+        undo: Option<ToastUndoAction>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.push_toast(kind, title, detail, action_label, undo, cx)
+    }
+
+    #[doc(hidden)]
+    pub fn clear_toasts_for_test(&mut self) {
+        self.toasts.clear();
+        self.toast_timers.clear_for_test();
     }
 }

@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use super::activity::ACTIVITY_KIND;
 use super::bounded::{guide_pr_id, rid};
 use super::load::ScopedRows;
 use super::request_rows::request_row;
 use super::scoped_rows::ScopedRow;
 use super::{Inner, SEEN_EVENT_IDS, State};
+use crate::sync::Collection;
 use crate::v1;
 use crate::v1::event::Change;
 
@@ -15,6 +17,11 @@ impl State {
         }
         let mut min_applied: Option<u64> = None;
         for status in self.table.statuses() {
+            // The journal delivers no projects, and a host may not serve it at all.
+            let spec = self.table.spec(&status.interest_id);
+            if spec.is_some_and(|spec| spec.collection == Collection::Activity) {
+                continue;
+            }
             if status.phase != crate::sync::InterestPhase::Live {
                 return None;
             }
@@ -164,6 +171,16 @@ impl State {
     #[cfg(test)]
     pub(super) fn apply_event(&mut self, event: v1::Event) {
         self.apply_event_at(event, 0);
+    }
+
+    /// Applies the event of the delta at cursor `at`; `applied` is where the interest stands after its whole batch.
+    pub(super) fn apply_delta(&mut self, event: v1::Event, at: u64, applied: u64) {
+        match event.change {
+            // The journal reports what a command did elsewhere, so it never settles the command.
+            Some(Change::Activity(row)) => self.view.apply_activity(row, at),
+            Some(Change::Deleted(r)) if r.kind == ACTIVITY_KIND => self.view.delete_activity(&r.id),
+            _ => self.apply_event_at(event, applied),
+        }
     }
 
     pub(super) fn apply_event_at(&mut self, event: v1::Event, fallback_cursor: u64) {

@@ -15,11 +15,14 @@ mod capture_models;
 mod capture_onboarding;
 mod capture_settings;
 mod chat_ux;
+mod command_center;
 mod design;
 mod doc_library;
 mod docs;
 mod drafts;
 mod events;
+mod exposure;
+mod failures;
 mod grants;
 mod history_import;
 mod history_reconcile;
@@ -35,6 +38,7 @@ mod layers;
 mod lifecycle;
 mod named_sign_in;
 mod navigation;
+mod notice_log;
 #[doc(hidden)]
 pub mod older_pages;
 mod palette;
@@ -89,8 +93,15 @@ pub use chat_ux::turns::TURN_ITEMS_READ;
 #[doc(hidden)]
 pub use chat_ux::{Followed, OutgoingExtras, QueueItemBase, Retry, SubmissionStatus};
 pub use chat_ux::{OutgoingMessage, OutgoingPhase};
+pub use command_center::{
+    ActivityMarks, CommandCenter, CommandCenterView, DeviceLogEntry, ExposedRows,
+};
 use drafts::coordinator_thread_id_in_snapshot;
 pub use events::SessionEvent;
+pub use exposure::{
+    ExposureState, RecentOnScreen, RecentSurface, UnseenFailures, is_row_on_screen,
+};
+pub use failures::{ErrorOwner, Failure, FailureToast, LastError};
 pub use history_import::{
     HistoryImportPhase, HistoryImportSource, HistoryImportState, HistoryImportSummary,
     WorkspaceImportPlan,
@@ -112,6 +123,7 @@ pub use request_answers::AnswerNotice;
 pub use schedules::SchedulesUi;
 pub use settings_nav::{SettingsAnchor, SettingsPage};
 pub use thread_launch::ThreadLaunch;
+pub use toasts::Toasts;
 pub use types::{
     AccountCopy, AccountCopyFailure, AccountCopyRequest, AccountCopyState, AccountsBatch,
     ContextMenuState, DetailsSubView, ManagementView, OnboardingBatchPhase, OnboardingBatchState,
@@ -153,6 +165,8 @@ pub struct DesktopSession {
     /// Their history, imported in the background; it outlives setup.
     pub history_import: HistoryImportState,
     history_runner: history_import::HistoryRunner,
+    /// The journal last searched for commits; holding it keeps its address from being reused.
+    followed_journal: Option<Arc<akort_client::ActivityFeed>>,
     /// Previews sent and not answered yet, by request id.
     open_previews: HashMap<String, v1::Ref>,
     onboarding_accounts_batch_seq: u64,
@@ -209,9 +223,9 @@ pub struct DesktopSession {
     pub pending_reveal_agent: Option<String>,
     pub recovery_drawer_open: bool,
     pub queue_editor_open: bool,
-    pub toasts: Vec<ToastItem>,
+    pub toasts: Toasts,
     next_toast_id: u64,
-    toast_timer_gen: HashMap<u64, u64>,
+    toast_timers: toasts::ToastTimers,
     pub capture_hover_agent: Option<String>,
     pub capture_menu_agent: Option<String>,
     #[doc(hidden)]
@@ -243,7 +257,7 @@ pub struct DesktopSession {
     pub import_modal_open: bool,
     pub route_picker_open: bool,
     pub context_menu: Option<ContextMenuState>,
-    pub recovery_banner_dismissed: bool,
+    pub center: CommandCenter,
     pub tree_zoom: f32,
     pub tree_pan: (f32, f32),
     pub tree_camera_custom: bool,
@@ -258,11 +272,11 @@ pub struct DesktopSession {
     unfinished_switch: Option<navigation::UnfinishedSwitch>,
     /// Bumped whenever the main window moves to another page, tab, thread or inline chat.
     navigation_gen: u64,
-    request_answers: request_answers::RequestAnswers,
+    request_answers: request_answers::Counted<request_answers::RequestAnswers>,
     /// Requests whose banner or modal was closed here; they stay open in Needs you.
     dismissed_action_prompt_overlays: HashSet<String>,
     /// Last failed mutation or window open, shown until the next success.
-    pub last_error: Option<String>,
+    pub last_error: LastError,
     pub status_notice: Option<String>,
 
     _store_listener: Task<()>,

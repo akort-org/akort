@@ -10,12 +10,12 @@ pub(crate) mod turns;
 
 use std::sync::Arc;
 
-use akort_client::{ClientError, QueueEdit, Rpc, StoreSnapshot};
+use akort_client::{ClientError, QueueEdit, StoreSnapshot};
 use gpui::{App, Context};
 
-use super::DesktopSession;
 #[cfg(any(test, feature = "test-support"))]
 use super::interests::COORDINATOR_QUEUE;
+use super::{DesktopSession, failures::Failure};
 use crate::composer::delivery::{self, ActiveTurn, TurnState};
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
@@ -28,6 +28,11 @@ use request::Delivery;
 use submission::Outgoing;
 #[doc(hidden)]
 pub use submission::SubmissionStatus;
+
+enum ReplaceOutcome {
+    Superseded,
+    Sent(Box<Result<v1::Receipt, ClientError>>),
+}
 
 /// The version of a queued prompt that an editor was opened on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,22 +244,52 @@ impl DesktopSession {
         on_done: impl FnOnce(&mut Self, Option<v1::Receipt>, &mut Context<Self>) + 'static,
     ) {
         let store = self.store.clone();
-        let rpc: Rpc<v1::Receipt> = Box::pin(async move {
+        let handle = self.rt.spawn(async move {
             if base.is_superseded(&store.snapshot()) {
-                return Err(ClientError::Conflict(
-                    "this prompt changed; nothing was saved".to_owned(),
-                ));
+                return ReplaceOutcome::Superseded;
             }
-            store
-                .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
-                .await
+            ReplaceOutcome::Sent(Box::new(
+                store
+                    .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
+                    .await,
+            ))
         });
-        self.run_receipt_with_result("edit queue", rpc, cx, move |session, result, cx| {
-            if let Err(message) = &result {
-                session.push_error_toast(message.clone(), None, cx);
-            }
-            on_done(session, result.ok(), cx);
-        });
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                let receipt = match outcome {
+                    Ok(ReplaceOutcome::Superseded) => {
+                        session.report_failure(
+                            Failure::input(
+                                "edit queue: conflict: this prompt changed; nothing was saved",
+                            ),
+                            cx,
+                        );
+                        None
+                    }
+                    Ok(ReplaceOutcome::Sent(sent)) => session
+                        .settle_receipt_outcome(
+                            "edit queue",
+                            Ok(*sent),
+                            |message| Failure::action(message, None),
+                            cx,
+                        )
+                        .ok(),
+                    Err(join) => session
+                        .settle_receipt_outcome(
+                            "edit queue",
+                            Err(join),
+                            |message| Failure::action(message, None),
+                            cx,
+                        )
+                        .ok(),
+                };
+                on_done(session, receipt, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Final: the client holds only a preview of the prompt, so views confirm first and offer no Undo.
@@ -279,8 +314,10 @@ impl DesktopSession {
     pub fn rename_mission(&mut self, mission_id: String, title: String, cx: &mut Context<Self>) {
         let trimmed = title.trim().to_owned();
         if trimmed.is_empty() {
-            self.fail("rename thread: title cannot be empty", cx);
-            self.push_error_toast("Thread title cannot be empty", None, cx);
+            self.report_failure(
+                Failure::input("Thread title cannot be empty").with_toast(),
+                cx,
+            );
             return;
         }
         let expected_rev = self

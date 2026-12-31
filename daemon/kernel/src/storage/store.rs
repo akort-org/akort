@@ -302,6 +302,7 @@ pub fn run_detached<R>(
         file_lock_before: Default::default(),
         mesh_effects: Vec::new(),
         rollback_hooks: RollbackHooks::default(),
+        journal: Default::default(),
     };
     let result = decide(&mut tx);
     let refusal = tx.refusal();

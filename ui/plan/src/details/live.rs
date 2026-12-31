@@ -18,7 +18,9 @@ use slot::{Due, Slot};
 
 use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::form::notice;
-use akort_ui_session::session::{DesktopSession, ReceiptOutcome, classify_receipt};
+use akort_ui_session::session::{
+    DesktopSession, ErrorOwner, Failure, ReceiptOutcome, classify_receipt,
+};
 
 /// One tab's data: what to fetch and where it is kept.
 pub(super) trait Feed: Sized + Send + Sync + 'static {
@@ -128,6 +130,15 @@ pub(super) fn watch<F: Feed>(
     }
 }
 
+/// Records a form or precondition error on the tab without logging a failure or showing a toast.
+pub(super) fn set_action_error<F: Feed>(
+    message: impl Into<String>,
+    cx: &mut Context<DesktopSession>,
+) {
+    slot::<F>(cx).action_error = Some(message.into());
+    cx.notify();
+}
+
 /// Submits `command` through the store, then refetches the tab, also after a rejection. One action per tab at a time.
 pub(super) fn act<F: Feed>(
     session: &DesktopSession,
@@ -140,9 +151,15 @@ pub(super) fn act<F: Feed>(
     if slot.busy.is_some() {
         return;
     }
-    slot.busy = Some(key.into());
+    let key = key.into();
+    slot.busy = Some(key.clone());
     slot.action_error = None;
     let mission_id = slot.mission_id.clone();
+    let owner = ErrorOwner::DetailsAction {
+        mission_id: mission_id.clone(),
+        tab: F::NOUN,
+        key,
+    };
     let task = session.rt.spawn(session.store.submit(command));
     cx.notify();
     cx.spawn(async move |this, cx| {
@@ -159,9 +176,10 @@ pub(super) fn act<F: Feed>(
         this.update(cx, |session, cx| {
             if let Some(reason) = &error {
                 tracing::warn!(%reason, action = label, "details action failed");
-                session.status_notice = None;
+                session.report_failure(Failure::shown(reason.clone()).with_owner(owner), cx);
+            } else {
+                session.clear_error_of(&owner);
             }
-            session.last_error = error.clone();
             let slot = self::slot::<F>(cx);
             slot.busy = None;
             if slot.mission_id == mission_id {

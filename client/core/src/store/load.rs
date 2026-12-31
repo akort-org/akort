@@ -1,6 +1,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use super::activity::check_answer;
 use super::bounded::{admit_rows, rid, rrev, upsert};
 use super::listing::{ListReport, ListSource};
 use super::page_reads::PageRead;
@@ -17,7 +18,7 @@ use crate::{ClientError, v1};
 pub(super) fn optional<T>(result: Result<T, ClientError>) -> Result<Option<T>, ClientError> {
     match result {
         Ok(value) => Ok(Some(value)),
-        Err(ClientError::Unauthorized(_)) => Ok(None),
+        Err(ClientError::OwnerOnly(_) | ClientError::Unauthorized(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -55,6 +56,7 @@ pub(super) enum Loaded {
     PrHunks(ScopedRows<v1::Hunk>),
     Markers(ScopedRows<v1::Marker>),
     ScheduledTasks(ScopedRows<v1::ScheduledTask>, Option<v1::Cursor>),
+    Activity(v1::ActivityJournal),
 }
 
 /// One listing of a scoped collection: `scope` is the PR, file or thread id the interest targets, if any.
@@ -102,7 +104,11 @@ impl Inner {
         error: &ClientError,
     ) {
         let mut state = self.state.lock();
-        match state.table.load_failed(&interest_id, generation, error) {
+        let failure = state.table.load_failed(&interest_id, generation, error);
+        let spec = state.table.spec(&interest_id);
+        let is_journal = spec.is_some_and(|spec| spec.collection == Collection::Activity);
+        let is_news = failure.is_some() && is_journal && state.view.note_activity_load_failed();
+        match failure {
             None => {}
             Some(LoadFailure::Stop(frame)) => {
                 tracing::error!(%error, interest = %interest_id, "snapshot load failed for good; the next connection tries again");
@@ -112,6 +118,9 @@ impl Inner {
             Some(LoadFailure::Retry { attempt }) => {
                 let delay = backoff(attempt);
                 tracing::warn!(%error, interest = %interest_id, attempt, ?delay, "snapshot load failed; starting over");
+                if is_news {
+                    self.publish(&mut state);
+                }
                 let weak = Arc::downgrade(self);
                 tokio::spawn(load_again(weak, interest_id, generation, delay));
             }
@@ -165,6 +174,18 @@ impl Inner {
                     state.follow_feeds();
                     state.send(frame);
                 }
+                return;
+            }
+            let refused = rows.iter().find_map(|row| match row {
+                Loaded::Activity(journal) => {
+                    let subscribed = state.table.subscribed_epoch(&interest_id);
+                    check_answer(journal, subscribed, cut).err()
+                }
+                _ => None,
+            });
+            if let Some(error) = refused {
+                drop(state);
+                self.end_failed_load(interest_id, generation, &error);
                 return;
             }
             if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
@@ -404,6 +425,10 @@ impl Inner {
                         generation_fetch,
                         listed,
                     ),
+                    Loaded::Activity(journal) => {
+                        let head = journal.at.as_ref().map_or(cut, |at| at.cursor);
+                        state.view.install_activity(journal, head);
+                    }
                     Loaded::ScheduledTasks(listed, list_at) => {
                         let filter = ScheduledTasksFilter::from_spec(&spec);
                         let effective_at = list_at
@@ -427,8 +452,8 @@ impl Inner {
                     }
                 }
             }
-            for event in events {
-                state.apply_event_at(event, cursor);
+            for (at, event) in events {
+                state.apply_delta(event, at, cursor);
             }
             if let Some(read) = page_read {
                 read.finish(&mut state);

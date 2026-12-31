@@ -46,11 +46,13 @@ fn dispatched(h: &Harness, method: &str) -> u64 {
 /// The titles shown so far, dismissed so that no toast covers the composer.
 fn take_toasts(h: &mut Harness) -> Vec<String> {
     let shown = h.session.update(&mut h.vcx, |s, cx| {
+        let titles = s.toasts.iter().map(|t| t.title.to_string()).collect();
+        s.clear_toasts_for_test();
         cx.notify();
-        std::mem::take(&mut s.toasts)
+        titles
     });
     h.vcx.run_until_parked();
-    shown.iter().map(|t| t.title.to_string()).collect()
+    shown
 }
 
 fn paste_image(h: &mut Harness) {

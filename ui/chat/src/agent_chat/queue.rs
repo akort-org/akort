@@ -84,7 +84,7 @@ pub(super) fn render_status_banner(
                         .cursor_pointer()
                         .child(components::icon("x", 12.0, theme::MUTED))
                         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                            s.last_error = None;
+                            s.clear_last_error();
                             cx.notify();
                         })),
                 )

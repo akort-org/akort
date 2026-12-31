@@ -12,8 +12,8 @@ use akort_daemon_updater::updater::control::{
     read_current_schema_version, read_handoff_marker_locked, read_persisted_state,
     record_handoff_publish_error, record_runtime_error, recover_pending_desktop_handoff_locked,
     remove_handoff_file_locked, runtime_for, settle_pending_update_receipt, stage_policy_for,
-    try_acquire_desktop_handoff_lock, try_begin_stage, update_ref, wait_for_post_commit,
-    wait_for_shutdown, write_persisted_state,
+    store_update_state, try_acquire_desktop_handoff_lock, try_begin_stage, update_ref,
+    wait_for_post_commit, wait_for_shutdown,
 };
 use akort_daemon_updater::updater::manifest::{
     MAX_ARTIFACT_SIZE_BYTES, ManifestVerifyOptions, RELEASE_SIGNING_PUBLIC_KEY_B64URL,
@@ -103,7 +103,7 @@ async fn settle_desktop_apply(
                 };
                 settle_pending_update_receipt(tx, receipt, state.revision, outcome);
             }
-            write_persisted_state(tx.sql, &state)?;
+            store_update_state(tx, &state)?;
             clear_error_overlay(&state_dir);
             Ok(true)
         })
@@ -504,6 +504,24 @@ async fn reconcile_handoff_for_status(
     .flatten()
 }
 
+/// Settles a desktop handoff whose outcome the supervisor has written; best effort, so an error never fails the caller.
+pub(crate) async fn settle_finished_handoff(
+    daemon: &AkortDaemon,
+    persisted: &PersistedUpdateState,
+) -> bool {
+    match reconcile_handoff_for_status(daemon, persisted).await {
+        Some(ReconciledHandoff::AlreadyConsumed(update_id)) => {
+            settle_desktop_handoff(daemon, &update_id).await.is_ok()
+        }
+        Some(ReconciledHandoff::Failed { update_id, error }) => {
+            settle_desktop_handoff_failed(daemon, &update_id, &error)
+                .await
+                .is_ok()
+        }
+        _ => false,
+    }
+}
+
 pub async fn get_update_status(
     daemon: &AkortDaemon,
     actor: &Actor,
@@ -526,18 +544,7 @@ pub async fn get_update_status(
 
     // Status never queues behind post-commit work or a held handoff lock; the overlay and cancel_epoch reconcile it.
     let state_dir = daemon.state_dir().to_path_buf();
-    // Best effort: a transient reconciliation error never fails status.
-    let settled = match reconcile_handoff_for_status(daemon, &persisted).await {
-        Some(ReconciledHandoff::AlreadyConsumed(update_id)) => {
-            settle_desktop_handoff(daemon, &update_id).await.is_ok()
-        }
-        Some(ReconciledHandoff::Failed { update_id, error }) => {
-            settle_desktop_handoff_failed(daemon, &update_id, &error)
-                .await
-                .is_ok()
-        }
-        _ => false,
-    };
+    let settled = settle_finished_handoff(daemon, &persisted).await;
     if settled {
         persisted = daemon
             .read_sql_authorized(actor, ReadScope::OwnerOnly, read_persisted_state)
@@ -550,7 +557,7 @@ pub async fn get_update_status(
         .as_ref()
         .map(PersistedCandidate::identity);
 
-    let (active_progress, completed_bg, error_overlay) = {
+    let (active_progress, completed_bg, is_starting, error_overlay) = {
         let rt = runtime_for(&state_dir);
         let guard = rt.inner.lock();
         let progress = guard.active_stage.as_ref().and_then(|s| {
@@ -581,7 +588,9 @@ pub async fn get_update_status(
                     })
                     .map(|(_, _, msg)| msg.clone())
             });
-        (progress, completed, overlay)
+        let mut dispatches = guard.pending_dispatches.values();
+        let is_starting = dispatches.any(|(stage, _)| stage.is_some() && *stage == avail_identity);
+        (progress, completed, is_starting, overlay)
     };
 
     let mut staged = persisted.staged.clone();
@@ -616,6 +625,7 @@ pub async fn get_update_status(
             }
         }
     } else if persisted.phase == v1::UpdatePhase::Staging as i32
+        && !is_starting
         && let Some(avail) = persisted.available.as_ref()
     {
         // Restart reconciliation: inspect staged metadata or resumable partial progress on disk.

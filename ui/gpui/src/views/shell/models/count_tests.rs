@@ -42,7 +42,7 @@ impl Harness<'_> {
     fn assert_open(&self, expected: usize, step: &str) {
         self.session.read_with(self.cx, |session, _| {
             assert_eq!(session.owner_requests().len(), expected, "{step}");
-            assert_eq!(self.count.count(session), expected, "{step}");
+            assert_eq!(self.count.pulse(session).needs, expected, "{step}");
         });
     }
 }

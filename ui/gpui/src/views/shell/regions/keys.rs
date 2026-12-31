@@ -1,5 +1,6 @@
 //! What each region compares to decide whether a store change concerns it.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use akort_client::{
@@ -8,7 +9,11 @@ use akort_client::{
 };
 
 use akort_ui_kit::shortcuts::DismissTarget;
-use akort_ui_session::session::{AgentTarget, DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::command_center::recent::{self, RecentInputs};
+use akort_ui_session::command_center::{Pulse, pulse};
+use akort_ui_session::session::{
+    AgentTarget, CommandCenterView, DesktopSession, ManagementView, PanelTab,
+};
 use akort_ui_work::tree::{ThreadFacts, thread_facts_below};
 
 /// Everything in a snapshot but the transcript. Holding the snapshot keeps its addresses from being reused.
@@ -45,6 +50,12 @@ impl PartialEq for SnapshotArcs {
             thread_summaries: _,
             // Changes with every message the owner sends; compared by `ChatKey`.
             request_rows: _,
+            // Changes with every journal event; no region behind this key draws the journal.
+            activity: _,
+            // Tells the session to read the update status again; nothing draws it.
+            update_status_invalidations: _,
+            // Tells the session of a reconnect; what the user sees of it is `connection`.
+            live_connections: _,
             // Private lookup tables, derived from `requests` and `import_items`.
             indexes: _,
             environment_id,
@@ -333,10 +344,49 @@ impl ChatKey {
     }
 }
 
+/// Reuses the last `Arc<str>` while the selected project id stays the same, so key hits allocate nothing.
+fn shared_project(project: Option<&str>) -> Option<Arc<str>> {
+    let id = project?;
+    thread_local! {
+        static LAST: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    }
+    LAST.with(|cell| {
+        let mut last = cell.borrow_mut();
+        if let Some(cached) = last.as_ref().filter(|cached| cached.as_ref() == id) {
+            return Some(Arc::clone(cached));
+        }
+        let shared: Arc<str> = Arc::from(id);
+        *last = Some(Arc::clone(&shared));
+        Some(shared)
+    })
+}
+
+/// What the Command Center page reads beside the snapshot.
+#[derive(Clone, PartialEq)]
+struct CenterPageKey {
+    /// Also has the imports, which Ongoing lists.
+    recent: RecentInputs,
+    view: CommandCenterView,
+    project: Option<Arc<str>>,
+}
+
+impl CenterPageKey {
+    fn of(session: &DesktopSession) -> Self {
+        let center = &session.center;
+        Self {
+            recent: recent::inputs(session),
+            view: center.view,
+            project: shared_project(center.project.as_deref()),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct PanelKey {
     snapshot: SnapshotArcs,
     rows: PageRows,
+    /// `None` on every other page, so a journal event repaints none of them.
+    center: Option<CenterPageKey>,
     page: Page,
 }
 
@@ -346,6 +396,8 @@ impl PanelKey {
         Self {
             snapshot: SnapshotArcs::of(session),
             rows: page.rows(session),
+            center: (page == Page::Management(ManagementView::Home))
+                .then(|| CenterPageKey::of(session)),
             page,
         }
     }
@@ -354,16 +406,27 @@ impl PanelKey {
 #[derive(Clone, PartialEq)]
 pub(crate) enum OverlayKey {
     Closed,
-    /// The palette orders threads by their newest row.
-    Open(SnapshotArcs, AllRowsKey),
+    Open {
+        snapshot: SnapshotArcs,
+        /// Only while the palette is open, which orders threads by their newest row.
+        rows: Option<AllRowsKey>,
+        /// Only while the Pause menu is open: the trigger's width, which moves the menu, follows from it.
+        pulse: Option<Pulse>,
+    },
 }
 
 impl OverlayKey {
-    pub(crate) fn of(session: &DesktopSession, showing: bool) -> Self {
+    pub(crate) fn of(session: &DesktopSession, showing: bool, menu_open: bool) -> Self {
         if !showing {
             return Self::Closed;
         }
-        Self::Open(SnapshotArcs::of(session), AllRowsKey::of(&session.snapshot))
+        Self::Open {
+            snapshot: SnapshotArcs::of(session),
+            rows: session
+                .command_palette_open
+                .then(|| AllRowsKey::of(&session.snapshot)),
+            pulse: menu_open.then(|| pulse(session)),
+        }
     }
 }
 
@@ -377,6 +440,8 @@ pub(crate) struct RootModel {
     pub(crate) settings_visit: Option<u64>,
     pub(crate) mission_id: String,
     pub(crate) drawer_open: bool,
+    /// The Command Center drawer, not the sidebar one.
+    pub(crate) center_open: bool,
     pub(crate) top_overlay: Option<DismissTarget>,
 }
 
@@ -389,6 +454,7 @@ impl RootModel {
             settings_visit: session.settings_open.then(|| session.settings_visit_seq()),
             mission_id: session.active_mission_id.clone(),
             drawer_open: session.drawer_open,
+            center_open: session.center.drawer_open,
             top_overlay: session.top_overlay(),
         }
     }

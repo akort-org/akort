@@ -5,8 +5,8 @@ use gpui::{App, Context};
 
 use crate::v1;
 use akort_ui_session::session::{
-    DesktopSession, HistoryImportState, OnboardingBatchPhase, OnboardingBatchState, OnboardingStep,
-    WorkspaceImportOp, WorkspaceImportPlan,
+    DesktopSession, Failure, HistoryImportState, OnboardingBatchPhase, OnboardingBatchState,
+    OnboardingStep, WorkspaceImportOp, WorkspaceImportPlan,
 };
 
 use super::detect::DetectedImportSource;
@@ -313,10 +313,12 @@ pub fn trigger_workspace_import_with_advance(
             errors: vec![refusal.to_owned()],
             ..OnboardingBatchState::default()
         };
-        cx.notify();
+        let mut failure = Failure::shown(refusal);
+        failure.inline_error = false;
+        session.report_failure(failure, cx);
         return 0;
     }
-    session.last_error = None;
+    session.clear_last_error();
     session.run_workspace_import_plan(plan, advance_on_success, cx);
     selected_count
 }

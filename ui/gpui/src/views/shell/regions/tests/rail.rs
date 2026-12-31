@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use gpui::{Bounds, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point};
+use gpui::{
+    Bounds, Context, Entity, Modifiers, Pixels, ScrollDelta, ScrollEvent, TestAppContext, point,
+};
 
 use super::*;
 use crate::views::shell::ShellUiState;
@@ -10,7 +12,7 @@ use crate::views::shell::models::rail::{RailModel, RailState};
 use crate::views::sidebar::RailContent;
 use akort_ui_kit::scale_counters::{Counts, Surface};
 use akort_ui_session::favicon_cache::{FaviconCache, favicon_cache_key};
-use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, ManagementView, PanelTab};
 use akort_ui_session::test_support::scale::{mission_id, put_row};
 
 const RAIL: usize = Part::Rail as usize;
@@ -160,8 +162,8 @@ fn every_input_changes_the_model(cx: &mut TestAppContext) {
         ("page", |app| {
             app.act(|s, cx| s.open_management(Some(ManagementView::Docs), cx));
         }),
-        ("needs you tab", |app| {
-            act(app, |s| s.active_tab = PanelTab::NeedsYou);
+        ("needs you page", |app| {
+            app.act(|s, cx| s.open_command_center(CommandCenterView::NeedsYou, cx));
         }),
         ("settings", |app| act(app, |s| s.settings_open = true)),
         ("import", |app| act(app, |s| s.import_modal_open = true)),
@@ -197,6 +199,26 @@ fn every_input_changes_the_model(cx: &mut TestAppContext) {
         assert!(before != model(&mut app), "{name}");
         app.vcx.update(|window, _| window.remove_window());
     }
+}
+
+#[gpui::test]
+fn the_needs_you_row_marks_its_page_and_not_a_threads_tab(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let state = RailState::new(Some(shell_ui(&app)), false);
+    let mut marked = |change: fn(&mut DesktopSession, &mut Context<DesktopSession>)| {
+        app.act(change);
+        let session = app.session.clone();
+        let model = app.vcx.update(|_, cx| state.model(session.read(cx), cx));
+        (model.home_active, model.needs_you_active)
+    };
+    assert_eq!(
+        marked(|s, cx| s.set_tab(PanelTab::NeedsYou, cx)),
+        (false, false)
+    );
+    let overview = marked(|s, cx| s.open_command_center(CommandCenterView::Overview, cx));
+    assert_eq!(overview, (true, false));
+    let needs_you = marked(|s, cx| s.open_command_center(CommandCenterView::NeedsYou, cx));
+    assert_eq!(needs_you, (false, true));
 }
 
 #[gpui::test]

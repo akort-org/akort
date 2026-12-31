@@ -1,4 +1,5 @@
 mod commands;
+mod connections;
 mod design;
 mod efficiency;
 mod feeds;
@@ -15,6 +16,7 @@ mod pins;
 mod prefetched_pages;
 mod provider_rows;
 mod queue_message;
+mod recovery;
 mod repeated_message;
 mod replace;
 mod request_rows;

@@ -1,10 +1,15 @@
 //! Import manifests: listing, previewing, staging, committing and removing them.
 
-use akort_client::{AkortStore, Command, PendingCommand, PendingPhase, Rpc};
+use std::sync::Arc;
+
+use akort_client::{ActivityFeed, AkortStore, Command, PendingCommand, PendingPhase, Rpc};
 use gpui::Context;
 
 use super::receipts::BackgroundCall;
-use super::{DesktopSession, ReceiptOutcome, classify_receipt, sorted_import_manifests};
+use super::{
+    DesktopSession, DeviceLogEntry, ErrorOwner, Failure, ReceiptOutcome, classify_receipt,
+    sorted_import_manifests,
+};
 use crate::v1;
 
 /// How a preview request ended, as far as the host said.
@@ -60,6 +65,21 @@ fn previewed_manifest(label: &str, receipt: v1::Receipt) -> Result<v1::Ref, Stri
             .ok_or_else(|| format!("{label}: the receipt names no import manifest")),
         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => Err(message),
     }
+}
+
+/// The manifest of a wizard commit that failed; a history import has Retry and stays until its source succeeds.
+fn failed_commit(entry: &DeviceLogEntry) -> Option<&str> {
+    let is_history = entry.action.is_some();
+    entry.manifest_id.as_deref().filter(|_| !is_history)
+}
+
+/// Whether the host's journal tells that it committed this manifest.
+fn is_commit_recorded(journal: &ActivityFeed, manifest_id: &str) -> bool {
+    let committed = Some(v1::ActivityKind::ImportCommitted as i32);
+    journal.rows.values().any(|row| {
+        let subject = row.subject.as_ref();
+        row.kind == committed && subject.is_some_and(|subject| subject.id == manifest_id)
+    })
 }
 
 impl DesktopSession {
@@ -251,16 +271,50 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         self.run_receipt(label, rpc, cx, move |s, receipt, cx| {
-            s.refresh_imports(cx);
-            let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
-            if let Some(manifest_ref) = refresh_ref {
-                s.refresh_import_items(manifest_ref, cx);
-            }
-            if matches!(label, "commit import" | "remove import") {
-                s.refresh_projects(cx);
-                crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
-            }
+            s.read_back_import(label, manifest_ref, receipt, cx);
         });
+    }
+
+    fn read_back_import(
+        &mut self,
+        label: &'static str,
+        manifest_ref: Option<v1::Ref>,
+        receipt: v1::Receipt,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_imports(cx);
+        let refresh_ref = manifest_ref.or_else(|| receipt_manifest(receipt));
+        if let Some(manifest_ref) = refresh_ref {
+            self.refresh_import_items(manifest_ref, cx);
+        }
+        if matches!(label, "commit import" | "remove import") {
+            self.refresh_projects(cx);
+            crate::mcp_servers::invalidate_mcp_cache(cx.entity_id());
+        }
+    }
+
+    /// Runs with every applied snapshot; does nothing while the journal is the same.
+    pub(super) fn follow_import_journal(&mut self, cx: &mut Context<Self>) {
+        let journal = &self.snapshot.activity;
+        let followed = self.followed_journal.as_ref();
+        if !followed.is_some_and(|followed| Arc::ptr_eq(followed, journal)) {
+            self.followed_journal = Some(journal.clone());
+            self.drop_recorded_commit_failures(cx);
+        }
+    }
+
+    /// The host's row about a wizard commit replaces what this device said when that commit failed here; it changes nothing else.
+    fn drop_recorded_commit_failures(&mut self, cx: &mut Context<Self>) {
+        let journal = self.snapshot.activity.clone();
+        self.remove_log_entries(
+            |entry| failed_commit(entry).is_some_and(|id| is_commit_recorded(&journal, id)),
+            cx,
+        );
+        let shown = self.last_error.failed_commit();
+        if shown.is_some_and(|id| is_commit_recorded(&journal, id)) {
+            self.clear_last_error();
+            cx.notify();
+        }
     }
 
     pub fn preview_import(&mut self, source_ref: v1::Ref, cx: &mut Context<Self>) {
@@ -296,8 +350,21 @@ impl DesktopSession {
     }
 
     pub fn commit_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {
+        let label = "commit import";
         let rpc = self.store.commit_import(manifest_ref.clone());
-        self.run_import_receipt("commit import", Some(manifest_ref), rpc, cx);
+        let manifest_id = manifest_ref.id.clone();
+        let make_failure = move |message| {
+            Failure::action(message, None)
+                .with_manifest(manifest_id.as_str())
+                .with_owner(ErrorOwner::ImportCommit { manifest_id })
+        };
+        self.run_receipt_with_result(label, rpc, make_failure, cx, move |s, result, cx| {
+            match result {
+                Ok(receipt) => s.read_back_import(label, Some(manifest_ref), receipt, cx),
+                // The row can be there before the failure.
+                Err(_) => s.drop_recorded_commit_failures(cx),
+            }
+        });
     }
 
     pub fn cancel_import(&mut self, manifest_ref: v1::Ref, cx: &mut Context<Self>) {

@@ -24,7 +24,8 @@ pub(super) enum Head {
     Top,
     Outcomes,
     Composer,
-    Requests,
+    Needs,
+    Background,
     Threads,
 }
 
@@ -226,7 +227,7 @@ impl HomeScroll {
             self.splice(&old_keys, &rows.keys(), composer);
         }
         let same_heights = same_cards && old.is_some_and(|old| old.same_heights(rows));
-        // Nothing tells when a block above the cards changes height; there are at most five.
+        // Nothing tells when a block above the cards changes height; there are at most six.
         let stale = if same_heights {
             rows.heads.len()
         } else {
@@ -254,6 +255,9 @@ impl RenderOnce for HomeList {
         } = self;
         let scroll = window.use_keyed_state("home-list", cx, |_, _| HomeScroll::new());
         let state = scroll.update(cx, |scroll, _| scroll.sync(&page.rows, &composer));
+        if page.to_top {
+            state.scroll_to(ListOffset::default());
+        }
         let rows = list(state, move |ix, _, cx| {
             session.update(cx, |session, cx| page.render_row(ix, session, cx))
         });

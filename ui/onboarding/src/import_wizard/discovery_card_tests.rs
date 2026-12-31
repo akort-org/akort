@@ -327,9 +327,18 @@ fn a_held_source_disables_its_preview_button(cx: &mut TestAppContext) {
     setup.click_and_answer(PREVIEW);
     let error = |setup: &mut Setup| {
         let live = &setup.live;
-        live.update(&mut setup.vcx, |s, _| s.last_error.take())
+        live.update(&mut setup.vcx, |s, _| {
+            let error = s.last_error.clone();
+            s.clear_last_error();
+            error
+        })
     };
     assert!(error(&mut setup).is_some_and(|e| e.contains("host down")));
+    setup.live.update(&mut setup.vcx, |s, _| {
+        assert_eq!(s.center.log.len(), 1);
+        assert_eq!(s.center.log[0].times, 1);
+        assert!(s.toasts.is_empty());
+    });
     setup.draw();
     setup.click_and_answer(PREVIEW);
     assert_eq!(error(&mut setup), None, "a disabled button does nothing");

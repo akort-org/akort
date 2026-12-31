@@ -21,6 +21,11 @@ use super::chrome::panel_toggle_available;
 use super::{DOCS_SEARCH_INPUT_KEY, RootView, ShellRegion, layout_for};
 
 impl RootView {
+    /// Whether a layer lies over the page, so that no shortcut may move the focus there.
+    fn is_page_covered(&self, cx: &Context<Self>) -> bool {
+        self.layers.page_cover(self.session.read(cx), cx).is_some()
+    }
+
     pub(super) fn restore_prior_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prev) = self.prior_focus.take() {
             prev.focus(window, cx);
@@ -190,6 +195,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The quote takes the keyboard to a composer, which a layer over the page would hide.
+        if self.is_page_covered(cx) {
+            return;
+        }
         if agent_chat::quote_active_assistant_selection(window, cx) {
             self.session.update(cx, |_, cx| cx.notify());
         }
@@ -329,7 +338,7 @@ impl RootView {
             && !ks.modifiers.platform
             && !ks.modifiers.alt
             && session.settings_open
-            && !session.main_window_overlay_open()
+            && !self.is_page_covered(cx)
             && !akort_ui_kit::text_input::is_any_text_input_focused(window, cx)
     }
 
@@ -359,7 +368,7 @@ impl RootView {
         let session = self.session.read(cx);
         if ks.modifiers.modified()
             || !session.settings_searching()
-            || session.main_window_overlay_open()
+            || self.is_page_covered(cx)
             || akort_ui_kit::text_input::is_any_text_input_focused(window, cx)
         {
             return false;
@@ -402,7 +411,7 @@ impl RootView {
             && !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt
-            && !self.session.read(cx).main_window_overlay_open()
+            && !self.is_page_covered(cx)
         {
             self.cycle_region(ks.modifiers.shift, window, cx);
             cx.stop_propagation();
@@ -423,6 +432,23 @@ impl RootView {
         }
         if ks.modifiers.shift {
             match ks.key.as_str() {
+                "a" => {
+                    let onboarding = matches!(
+                        self.session.read(cx).visible_management(),
+                        Some(ManagementView::Onboarding(_))
+                    );
+                    if !onboarding {
+                        if !event.is_held {
+                            self.shell_ui.update(cx, |ui, cx| {
+                                if ui.close_menus() {
+                                    cx.notify();
+                                }
+                            });
+                            self.session.update(cx, |s, cx| s.toggle_command_center(cx));
+                        }
+                        cx.stop_propagation();
+                    }
+                }
                 "g" => {
                     self.session.update(cx, |s, cx| {
                         let target_agent = s
@@ -478,8 +504,12 @@ impl RootView {
         {
             cx.stop_propagation();
         } else if ks.key == "f" {
-            let in_docs = self.session.read(cx).active_management == Some(ManagementView::Docs);
-            if in_docs {
+            let session = self.session.read(cx);
+            let in_docs = session.active_management == Some(ManagementView::Docs);
+            if in_docs && self.is_page_covered(cx) {
+                // The field is below that layer.
+                cx.stop_propagation();
+            } else if in_docs {
                 let docs_input = input_for(
                     DOCS_SEARCH_INPUT_KEY,
                     TextInputConfig::single_line("Search docs…"),

@@ -65,6 +65,7 @@ impl AkortStore {
                 cursor_write: tokio::sync::Mutex::new(()),
                 turns: Default::default(),
                 setup: Default::default(),
+                marks: Default::default(),
                 flush_cursors_now: Arc::new(Notify::new()),
                 pinned_threads,
             }),
@@ -157,6 +158,11 @@ impl AkortStore {
     /// Registers (or replaces) an interest; its snapshot loads at the server's cut and later deltas apply in order.
     pub fn open_interest(&self, spec: InterestSpec) {
         self.inner.state.submit(Operation::OpenInterest(spec));
+    }
+
+    /// Opens `spec` again if its load failed for good; does nothing when a click or a reconnect has already started a load.
+    pub fn reopen_failed_interest(&self, spec: InterestSpec) {
+        self.inner.state.submit(Operation::ReopenFailed(spec));
     }
 
     pub fn close_interest(&self, interest_id: &str) {

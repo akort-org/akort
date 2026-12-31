@@ -3,13 +3,24 @@
 use gpui::{TestAppContext, VisualTestContext, px, size};
 
 use crate::views::popout::PopoutView;
-use crate::window_tests::scale::ScaleApp;
+use crate::window_tests::scale::{ScaleApp, once};
 use akort_ui_chat::agent_chat::quote_active_assistant_selection;
 use akort_ui_chat::agent_chat::selectable_text::{ActiveAssistantSelection, select_in_thread};
 use akort_ui_chat::coordinator::coordinator_composer_focus_handle;
 use akort_ui_kit::repaint::{chat, forget_windows, panel, registered_windows};
+use akort_ui_kit::scale_counters::Region;
 use akort_ui_session::session::WindowKey;
 use akort_ui_session::test_support::scale::{Scale, mission_id, thread_id};
+
+/// The Command Center drawer is closed and draws nothing.
+const EVERY_REGION_ONCE: [Region; 6] = [
+    Region::Rail,
+    Region::Header,
+    Region::Chat,
+    Region::Panel,
+    Region::Status,
+    Region::Overlays,
+];
 
 fn open(cx: &mut TestAppContext) -> ScaleApp {
     let scale = Scale {
@@ -32,9 +43,9 @@ fn registered(cx: &TestAppContext) -> usize {
 fn only_the_named_surface_is_drawn_again(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.vcx.update(panel);
-    assert_eq!(app.take_counts().renders, [0, 0, 0, 1, 0, 0]);
+    assert_eq!(app.take_counts().renders, once(&[Region::Panel]));
     app.vcx.update(chat);
-    assert_eq!(app.take_counts().renders, [0, 0, 1, 0, 0, 0]);
+    assert_eq!(app.take_counts().renders, once(&[Region::Chat]));
 }
 
 #[gpui::test]
@@ -42,7 +53,7 @@ fn a_window_without_surfaces_is_drawn_whole(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.vcx.update(|_, cx| forget_windows(cx));
     app.vcx.update(panel);
-    assert_eq!(app.take_counts().renders, [1; 6]);
+    assert_eq!(app.take_counts().renders, once(&EVERY_REGION_ONCE));
 }
 
 #[gpui::test]
@@ -61,7 +72,7 @@ fn a_pop_out_repaints_itself_and_is_forgotten_when_closed(cx: &mut TestAppContex
     vcx.update(panel);
     let counts = app.take_counts();
     // Its overlay host was drawn; no region of the main window was.
-    assert_eq!(counts.renders, [0, 0, 0, 0, 0, 1]);
+    assert_eq!(counts.renders, once(&[Region::Overlays]));
 
     vcx.update(|window, _| window.remove_window());
     vcx.run_until_parked();
@@ -87,5 +98,8 @@ fn a_quote_repaints_both_conversations_and_nothing_else(cx: &mut TestAppContext)
     app.take_counts();
     let quoted = app.vcx.update(quote_active_assistant_selection);
     assert!(quoted);
-    assert_eq!(app.take_counts().renders, [0, 0, 1, 1, 0, 0]);
+    assert_eq!(
+        app.take_counts().renders,
+        once(&[Region::Chat, Region::Panel])
+    );
 }

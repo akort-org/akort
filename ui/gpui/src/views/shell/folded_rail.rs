@@ -10,7 +10,7 @@ use akort_ui_kit::brand;
 use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::shortcuts::{chord, shift_chord};
 use akort_ui_kit::theme::{self, AgentState, radius};
-use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, ManagementView};
 
 use super::models::rail::RailModel;
 use super::rail::{rail_icon_button, render_account_avatar_button};
@@ -44,8 +44,10 @@ pub(super) fn render_folded_rail(
         )
         .child(
             folded_nav_button("folded-home", "house", home_active)
-                .tooltip(components::text_tooltip("Home"))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
+                .tooltip(components::text_tooltip("Command Center"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    s.open_command_center(CommandCenterView::Overview, cx);
+                })),
         )
         .child(
             folded_nav_button("folded-search", "search", false)
@@ -90,8 +92,10 @@ pub(super) fn folded_frame(cx: &mut Context<DesktopSession>) -> Div {
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(brand::pin_block_mark(24.0))
-                .tooltip(components::text_tooltip("Home"))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
+                .tooltip(components::text_tooltip("Command Center"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    s.open_command_center(CommandCenterView::Overview, cx);
+                })),
         )
 }
 
@@ -108,8 +112,11 @@ pub(super) fn folded_needs(model: &RailModel, cx: &mut Context<DesktopSession>) 
                 .min_w(px(16.0))
                 .px(px(4.0))
         }))
-        .tooltip(components::tooltip_with_shortcut("Needs you", chord("5")))
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)))
+        .tooltip(components::text_tooltip("Needs you"))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            s.center.project = None;
+            s.open_command_center(CommandCenterView::NeedsYou, cx);
+        }))
 }
 
 pub(super) fn folded_footer(model: &RailModel, cx: &mut Context<DesktopSession>) -> Div {

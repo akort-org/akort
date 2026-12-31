@@ -1,4 +1,4 @@
-const PROTOS: [&str; 17] = [
+const PROTOS: [&str; 18] = [
     "common",
     "project",
     "mission",
@@ -16,4 +16,5 @@ const PROTOS: [&str; 17] = [
     "update",
     "schedule",
     "desktop",
+    "activity",
 ];

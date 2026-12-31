@@ -1,9 +1,10 @@
 //! Reads on one pooled connection whose WAL snapshot equals the projection they start from.
 
-use akort_daemon_authz::authz::{self, ReadScope, UnknownBridge, Viewer};
-use akort_proto::v1;
+use akort_daemon_authz::authz::{self, ActorKind, ReadScope, UnknownBridge, Viewer};
+use akort_proto::{REFUSAL_METADATA_KEY, REFUSAL_OWNER_ONLY, v1};
 use rusqlite::Connection;
 use tonic::Status;
+use tonic::metadata::MetadataValue;
 
 use super::{Actor, AkortDaemon};
 use crate::error::DaemonError;
@@ -27,6 +28,18 @@ fn in_snapshot<A, R>(
     let result = after(first, &tx);
     tx.rollback()?;
     result
+}
+
+/// Tells a paired device by a marker that this host never serves it the read, unlike a revoked credential.
+fn mark_owner_only(mut refusal: Status, actor: &Actor, scope: &ReadScope) -> Status {
+    if matches!(
+        (&actor.kind, scope),
+        (ActorKind::Device, ReadScope::OwnerOnly)
+    ) {
+        let marker = MetadataValue::from_static(REFUSAL_OWNER_ONLY);
+        refusal.metadata_mut().insert(REFUSAL_METADATA_KEY, marker);
+    }
+    refusal
 }
 
 impl AkortDaemon {
@@ -59,7 +72,8 @@ impl AkortDaemon {
             let now_ms = clock.now().timestamp_millis();
             authz::verify_actor_active_at(sql, state, &actor, now_ms, unknown_bridge)?;
             let viewer = Viewer::resolve(sql, &actor);
-            authz::authorize_read(state, &viewer, &scope)?;
+            authz::authorize_read(state, &viewer, &scope)
+                .map_err(|refusal| mark_owner_only(refusal, &actor, &scope))?;
             under_state(state, &viewer, sql)
         };
         self.read_snapshot(authorized, move |first, sql| {

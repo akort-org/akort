@@ -602,6 +602,7 @@ impl AkortClient for HookedClient {
                             interest_id: sub.interest_id.clone(),
                             generation: sub.generation,
                             snapshot_cursor: 0,
+                            stream_epoch: akort_client::shadow::atlas::STREAM_EPOCH.into(),
                         };
                         let caught = v1::CaughtUpFrame {
                             interest_id: sub.interest_id,

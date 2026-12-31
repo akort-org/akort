@@ -10,10 +10,10 @@ use akort_client::{AkortStore, ShadowControls, StoreSnapshot};
 use gpui::{App, Context};
 
 use super::{
-    AccountsBatch, COORDINATOR_TRANSCRIPT, DesktopSession, DetailsSubView, HistoryImportState,
-    OnboardingBatchState, PanelTab, PlanSubView, PrSubTab, SchedulesUi, SessionEvent, SettingsPage,
-    WindowSlot, chat_ux, default_workflow_stages, history_import::HistoryRunner,
-    interests::COORDINATOR_QUEUE, pr_guides,
+    AccountsBatch, COORDINATOR_TRANSCRIPT, CommandCenter, DesktopSession, DetailsSubView,
+    HistoryImportState, LastError, OnboardingBatchState, PanelTab, PlanSubView, PrSubTab,
+    SchedulesUi, SessionEvent, SettingsPage, Toasts, WindowSlot, chat_ux, default_workflow_stages,
+    history_import::HistoryRunner, interests::COORDINATOR_QUEUE, pr_guides,
 };
 use crate::v1;
 
@@ -101,6 +101,7 @@ impl DesktopSession {
             onboarding_workspaces_batch: OnboardingBatchState::default(),
             history_import: HistoryImportState::default(),
             history_runner: HistoryRunner::default(),
+            followed_journal: None,
             open_previews: HashMap::new(),
             onboarding_accounts_batch_seq: 0,
             named_sign_ins: Vec::new(),
@@ -150,9 +151,9 @@ impl DesktopSession {
             pending_reveal_agent: None,
             recovery_drawer_open: false,
             queue_editor_open: false,
-            toasts: Vec::new(),
+            toasts: Toasts::new(),
             next_toast_id: 0,
-            toast_timer_gen: HashMap::new(),
+            toast_timers: Default::default(),
             capture_hover_agent: None,
             capture_menu_agent: None,
             capture_settings_state: None,
@@ -182,7 +183,7 @@ impl DesktopSession {
             import_modal_open: false,
             route_picker_open: false,
             context_menu: None,
-            recovery_banner_dismissed: false,
+            center: CommandCenter::default(),
             tree_zoom: 1.0,
             tree_pan: (0.0, 0.0),
             tree_camera_custom: false,
@@ -197,7 +198,7 @@ impl DesktopSession {
             navigation_gen: 0,
             request_answers: Default::default(),
             dismissed_action_prompt_overlays: HashSet::new(),
-            last_error: None,
+            last_error: LastError::none(),
             status_notice: None,
             _store_listener: store_listener,
             _window_closed: window_closed,
@@ -215,6 +216,9 @@ impl DesktopSession {
             .and_then(|thread| session.store.snapshot().drafts.get(&thread).cloned())
             .unwrap_or_default();
         session.load_setup_choice(cx);
+        session.take_restored_marks(cx);
+        cx.observe_self(|session, _| session.drop_left_reveal())
+            .detach();
         session
     }
 
@@ -274,13 +278,23 @@ impl DesktopSession {
         for agent_id in advanced_local {
             self.staged_handoffs.remove(&agent_id);
         }
+        let seen_connections = self.snapshot.live_connections;
         self.snapshot = next;
+        self.center
+            .seen_recoveries
+            .retain(|id| self.snapshot.recovery_batches.contains_key(id));
         if self.advance_mission_switch() {
             cx.notify();
         }
         self.reconcile_delivery_selections(cx);
         self.settle_resolved_answers(cx);
         self.reconcile_backend_queued_handoffs(cx);
+        self.sync_update_status_on_snapshot(seen_connections, cx);
+        self.follow_activity(cx);
+        self.follow_import_journal(cx);
+        self.restore_arrived_targets();
+        self.settle_pending_agent_jump(cx);
+        self.drop_left_reveal();
         true
     }
 }

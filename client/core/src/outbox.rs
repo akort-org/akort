@@ -4,6 +4,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::client::Rpc;
+use crate::store::ActivityMarks;
 use crate::v1;
 
 /// Binds local state to one environment, paired principal and device.
@@ -35,6 +36,9 @@ pub struct LocalState {
     pub cursors: BTreeMap<String, AppliedCursor>,
     pub intents: BTreeMap<String, PendingIntent>,
     pub setup_skipped: bool,
+    pub activity_marks: ActivityMarks,
+    /// Set when persisted marks were refused as malformed; not serialized to disk.
+    pub activity_marks_refused: Option<String>,
     /// What a caller's own request ids were first used for, by id; kept after the request settles.
     pub identities: BTreeMap<String, String>,
 }
@@ -53,6 +57,10 @@ pub struct LocalBatch {
     pub put_identities: Vec<(String, String)>,
     /// `None` leaves the stored choice as it is.
     pub setup_skipped: Option<bool>,
+    /// `None` leaves the stored marks as they are.
+    pub activity_marks: Option<ActivityMarks>,
+    /// Monotonic save sequence assigned by the caller; `0` applies unconditionally.
+    pub activity_marks_seq: u64,
 }
 
 impl LocalBatch {
@@ -65,6 +73,8 @@ impl LocalBatch {
             settled: Vec::new(),
             put_identities: Vec::new(),
             setup_skipped: None,
+            activity_marks: None,
+            activity_marks_seq: 0,
         }
     }
 }
@@ -79,6 +89,7 @@ pub trait DeviceStorage: Send + Sync + 'static {
 #[derive(Debug, Default, Clone)]
 pub struct MemoryDeviceStorage {
     states: Arc<Mutex<BTreeMap<DeviceScope, LocalState>>>,
+    marks_seq: Arc<Mutex<BTreeMap<DeviceScope, u64>>>,
     commits: Arc<Mutex<u64>>,
 }
 
@@ -105,7 +116,9 @@ impl DeviceStorage for MemoryDeviceStorage {
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
         {
             let mut states = self.states.lock();
-            let state = states.entry(batch.scope).or_default();
+            let mut seqs = self.marks_seq.lock();
+            let scope = batch.scope;
+            let state = states.entry(scope.clone()).or_default();
             for cursor in batch.put_cursors {
                 state.cursors.insert(cursor.interest_id.clone(), cursor);
             }
@@ -123,6 +136,16 @@ impl DeviceStorage for MemoryDeviceStorage {
             }
             if let Some(skipped) = batch.setup_skipped {
                 state.setup_skipped = skipped;
+            }
+            if let Some(marks) = batch.activity_marks {
+                let last = seqs.entry(scope).or_default();
+                if batch.activity_marks_seq == 0 || batch.activity_marks_seq >= *last {
+                    if batch.activity_marks_seq > *last {
+                        *last = batch.activity_marks_seq;
+                    }
+                    state.activity_marks = marks;
+                    state.activity_marks_refused = None;
+                }
             }
             *self.commits.lock() += 1;
         }

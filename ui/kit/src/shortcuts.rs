@@ -75,6 +75,7 @@ pub enum DismissTarget {
     CommandPalette,
     ImportModal,
     ActionPromptModal,
+    CommandCenterDrawer,
     ShellDropdown,
     RecoveryDrawer,
     QueueEditor,
@@ -88,6 +89,35 @@ pub enum DismissTarget {
 }
 
 impl DismissTarget {
+    /// Every layer from top to bottom: the one order for painting, Escape, keys and what counts as covered.
+    pub const LAYERS: [Self; 19] = [
+        Self::ContextMenu,
+        Self::AccountPopover,
+        Self::NewThreadPopover,
+        Self::RoutePicker,
+        Self::CommandPalette,
+        Self::ImportModal,
+        Self::ActionPromptModal,
+        Self::ShellDropdown,
+        Self::RecoveryDrawer,
+        Self::CommandCenterDrawer,
+        Self::QueueEditor,
+        Self::SettingsMenu,
+        Self::SettingsSearch,
+        Self::SidebarDrawer,
+        Self::Settings,
+        Self::ManagementView,
+        Self::InlineAgent,
+        Self::FocusedSubtree,
+        Self::SelectedAgent,
+    ];
+
+    /// Whether this layer is painted over every page: the Command Center drawer and all above it.
+    pub fn lies_over_page(self) -> bool {
+        let place = |layer| Self::LAYERS.iter().position(|other| *other == layer);
+        place(self) <= place(Self::CommandCenterDrawer)
+    }
+
     /// Overlays that cover the page behind them, so they own the keyboard while open.
     pub const fn covers_page(self) -> bool {
         matches!(
@@ -99,6 +129,7 @@ impl DismissTarget {
                 | Self::CommandPalette
                 | Self::ImportModal
                 | Self::ActionPromptModal
+                | Self::CommandCenterDrawer
         )
     }
 }
@@ -113,6 +144,7 @@ pub struct DismissState {
     pub command_palette_open: bool,
     pub import_modal_open: bool,
     pub action_prompt_modal_open: bool,
+    pub command_center_drawer_open: bool,
     pub shell_dropdown_open: bool,
     pub recovery_drawer_open: bool,
     pub queue_editor_open: bool,
@@ -125,47 +157,42 @@ pub struct DismissState {
     pub management_open: bool,
 }
 
-/// What is drawn on top first, then a settings search, the visible page and the state of the thread underneath.
-pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
-    if state.context_menu_open {
-        Some(DismissTarget::ContextMenu)
-    } else if state.account_popover_open {
-        Some(DismissTarget::AccountPopover)
-    } else if state.new_thread_popover_open {
-        Some(DismissTarget::NewThreadPopover)
-    } else if state.route_picker_open {
-        Some(DismissTarget::RoutePicker)
-    } else if state.command_palette_open {
-        Some(DismissTarget::CommandPalette)
-    } else if state.import_modal_open {
-        Some(DismissTarget::ImportModal)
-    } else if state.action_prompt_modal_open {
-        Some(DismissTarget::ActionPromptModal)
-    } else if state.shell_dropdown_open {
-        Some(DismissTarget::ShellDropdown)
-    } else if state.recovery_drawer_open {
-        Some(DismissTarget::RecoveryDrawer)
-    } else if state.queue_editor_open {
-        Some(DismissTarget::QueueEditor)
-    } else if state.settings_menu_open {
-        Some(DismissTarget::SettingsMenu)
-    } else if state.settings_search_active {
-        Some(DismissTarget::SettingsSearch)
-    } else if state.drawer_open {
-        Some(DismissTarget::SidebarDrawer)
-    } else if state.settings_open {
-        Some(DismissTarget::Settings)
-    } else if state.management_open {
-        Some(DismissTarget::ManagementView)
-    } else if state.inline_agent_open {
-        Some(DismissTarget::InlineAgent)
-    } else if state.focused_subtree_active {
-        Some(DismissTarget::FocusedSubtree)
-    } else if state.selected_agent_active {
-        Some(DismissTarget::SelectedAgent)
-    } else {
-        None
+impl DismissState {
+    const fn is_open(&self, target: DismissTarget) -> bool {
+        match target {
+            DismissTarget::ContextMenu => self.context_menu_open,
+            DismissTarget::AccountPopover => self.account_popover_open,
+            DismissTarget::NewThreadPopover => self.new_thread_popover_open,
+            DismissTarget::RoutePicker => self.route_picker_open,
+            DismissTarget::CommandPalette => self.command_palette_open,
+            DismissTarget::ImportModal => self.import_modal_open,
+            DismissTarget::ActionPromptModal => self.action_prompt_modal_open,
+            DismissTarget::ShellDropdown => self.shell_dropdown_open,
+            DismissTarget::RecoveryDrawer => self.recovery_drawer_open,
+            DismissTarget::CommandCenterDrawer => self.command_center_drawer_open,
+            DismissTarget::QueueEditor => self.queue_editor_open,
+            DismissTarget::SettingsMenu => self.settings_menu_open,
+            DismissTarget::SettingsSearch => self.settings_search_active,
+            DismissTarget::SidebarDrawer => self.drawer_open,
+            DismissTarget::Settings => self.settings_open,
+            DismissTarget::ManagementView => self.management_open,
+            DismissTarget::InlineAgent => self.inline_agent_open,
+            DismissTarget::FocusedSubtree => self.focused_subtree_active,
+            DismissTarget::SelectedAgent => self.selected_agent_active,
+        }
     }
+}
+
+/// The topmost open layer, which Escape unwinds.
+pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
+    let mut layers = DismissTarget::LAYERS.into_iter();
+    layers.find(|target| state.is_open(*target))
+}
+
+/// The topmost open layer that covers the page, also below a menu or banner that does not.
+pub fn resolve_page_cover(state: &DismissState) -> Option<DismissTarget> {
+    let mut layers = DismissTarget::LAYERS.into_iter();
+    layers.find(|target| target.covers_page() && state.is_open(*target))
 }
 
 pub fn root_keybindings() -> Vec<KeyBinding> {
@@ -288,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_precedence_unwinds_all_eighteen_layers_in_order() {
+    fn escape_precedence_unwinds_all_nineteen_layers_in_order() {
         let mut state = DismissState {
             settings_search_active: true,
             context_menu_open: true,
@@ -298,6 +325,7 @@ mod tests {
             command_palette_open: true,
             import_modal_open: true,
             action_prompt_modal_open: true,
+            command_center_drawer_open: true,
             shell_dropdown_open: true,
             recovery_drawer_open: true,
             queue_editor_open: true,
@@ -323,6 +351,7 @@ mod tests {
                 DismissTarget::CommandPalette => state.command_palette_open = false,
                 DismissTarget::ImportModal => state.import_modal_open = false,
                 DismissTarget::ActionPromptModal => state.action_prompt_modal_open = false,
+                DismissTarget::CommandCenterDrawer => state.command_center_drawer_open = false,
                 DismissTarget::ShellDropdown => state.shell_dropdown_open = false,
                 DismissTarget::RecoveryDrawer => state.recovery_drawer_open = false,
                 DismissTarget::QueueEditor => state.queue_editor_open = false,
@@ -335,30 +364,48 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            unwound,
-            vec![
-                DismissTarget::ContextMenu,
-                DismissTarget::AccountPopover,
-                DismissTarget::NewThreadPopover,
-                DismissTarget::RoutePicker,
-                DismissTarget::CommandPalette,
-                DismissTarget::ImportModal,
-                DismissTarget::ActionPromptModal,
-                DismissTarget::ShellDropdown,
-                DismissTarget::RecoveryDrawer,
-                DismissTarget::QueueEditor,
-                DismissTarget::SettingsMenu,
-                DismissTarget::SettingsSearch,
-                DismissTarget::SidebarDrawer,
-                DismissTarget::Settings,
-                DismissTarget::ManagementView,
-                DismissTarget::InlineAgent,
-                DismissTarget::FocusedSubtree,
-                DismissTarget::SelectedAgent,
-            ]
-        );
+        assert_eq!(unwound, DismissTarget::LAYERS);
         assert_eq!(resolve_dismiss_state(&DismissState::default()), None);
+    }
+
+    #[test]
+    fn the_drawer_and_all_above_it_lie_over_the_page() {
+        let over = DismissTarget::LAYERS.map(DismissTarget::lies_over_page);
+        let drawer = over.iter().filter(|over| **over).count();
+        assert!(over[..drawer].iter().all(|over| *over));
+        assert_eq!(
+            DismissTarget::LAYERS[drawer - 1],
+            DismissTarget::CommandCenterDrawer
+        );
+        let covering = DismissTarget::LAYERS
+            .into_iter()
+            .filter(|l| l.covers_page());
+        assert!(covering.into_iter().all(DismissTarget::lies_over_page));
+    }
+
+    #[test]
+    fn a_layer_above_the_drawer_goes_first_and_leaves_it_the_page() {
+        let drawer = DismissState {
+            command_center_drawer_open: true,
+            ..Default::default()
+        };
+        let with_menu = DismissState {
+            shell_dropdown_open: true,
+            ..drawer
+        };
+        let with_recovery = DismissState {
+            recovery_drawer_open: true,
+            ..drawer
+        };
+        for (state, top) in [
+            (drawer, DismissTarget::CommandCenterDrawer),
+            (with_menu, DismissTarget::ShellDropdown),
+            (with_recovery, DismissTarget::RecoveryDrawer),
+        ] {
+            assert_eq!(resolve_dismiss_state(&state), Some(top));
+            let cover = resolve_page_cover(&state);
+            assert_eq!(cover, Some(DismissTarget::CommandCenterDrawer));
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use gpui::{
     size,
 };
 
-use akort_ui_session::session::{DesktopSession, WindowKey, WindowSlot};
+use akort_ui_session::session::{DesktopSession, Failure, WindowKey, WindowSlot};
 
 use super::PopoutView;
 
@@ -47,7 +47,8 @@ pub fn open_popout_window(
                 }
                 Err(error) => {
                     session.window_registry.remove(&key);
-                    session.last_error = Some(format!("open window: {error}"));
+                    session
+                        .report_failure(Failure::action(format!("open window: {error}"), None), cx);
                 }
             }
             cx.notify();

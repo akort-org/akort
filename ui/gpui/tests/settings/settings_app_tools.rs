@@ -294,7 +294,7 @@ fn each_update_step_calls_its_rpc(cx: &mut TestAppContext) {
             status.available = Some(candidate("9.9.9"));
             status.staged = (phase == Phase::Staged).then(|| candidate("9.9.9"));
         });
-        page.act(|s, _| s.last_error = None);
+        page.act(|s, _| s.clear_last_error());
         page.click_and_drive(format!("settings-update-{step}"));
         // The shadow host has no release to offer, so its refusal names the call that reached it.
         let answer = page.act(|s, _| s.last_error.clone()).unwrap_or_default();

@@ -12,7 +12,7 @@ use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::layout::LayoutRects;
 use akort_ui_kit::shortcuts::{chord, shift_chord};
 use akort_ui_kit::theme::{self, AgentState, radius};
-use akort_ui_session::session::{DesktopSession, ManagementView, PanelTab};
+use akort_ui_session::session::{CommandCenterView, DesktopSession, ManagementView};
 
 use super::folded_rail::render_folded_rail;
 use super::models::rail::RailModel;
@@ -77,8 +77,16 @@ fn render_expanded_rail(
             s.open_new_thread_popover(cx);
         }));
 
-    let home_row = rail_nav_row("rail-home", "house", "Home", model.home_active, bump)
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx)));
+    let home_row = rail_nav_row(
+        "rail-home",
+        "house",
+        "Command Center",
+        model.home_active,
+        bump,
+    )
+    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+        s.open_command_center(CommandCenterView::Overview, cx);
+    }));
 
     let search_row = rail_nav_row("rail-search", "search", "Search", false, bump)
         .child(components::keycap(chord("K")))
@@ -167,8 +175,10 @@ pub(super) fn brand_row(model: &RailModel, bump: f32, cx: &mut Context<DesktopSe
                     components::text(theme::size::HEADING + bump, theme::INK, "Akort")
                         .font_weight(FontWeight::SEMIBOLD),
                 )
-                .tooltip(components::text_tooltip("Home"))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.open_home(cx))),
+                .tooltip(components::text_tooltip("Command Center"))
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    s.open_command_center(CommandCenterView::Overview, cx);
+                })),
         )
         .child(collapse_btn)
 }
@@ -180,7 +190,10 @@ pub(super) fn needs_row(
 ) -> Stateful<Div> {
     let (needs_active, requests) = (model.needs_you_active, model.open_requests);
     let mut needs_row = rail_nav_row("rail-needs-you", "inbox", "Needs you", needs_active, bump)
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)));
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            s.center.project = None;
+            s.open_command_center(CommandCenterView::NeedsYou, cx);
+        }));
     if requests > 0 {
         needs_row = needs_row.child(components::count_pill(requests, Tone::Warn));
     }

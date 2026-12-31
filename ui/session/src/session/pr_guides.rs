@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use gpui::Context;
 
-use super::DesktopSession;
+use super::{
+    DesktopSession,
+    failures::{ErrorOwner, Failure},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuideLoad {
@@ -53,6 +56,10 @@ impl DesktopSession {
         cx.notify();
         let handle = self.rt.spawn(self.store.review_guide(pr_id));
         let pr_id = pr_id.to_owned();
+        let owner = ErrorOwner::PrGuide {
+            environment_id: key.0.clone(),
+            pr_id: pr_id.clone(),
+        };
         cx.spawn(async move |this, cx| {
             let load = match handle.await {
                 Ok(Ok(listed)) if listed.rows.is_empty() && !listed.complete => {
@@ -66,10 +73,12 @@ impl DesktopSession {
                 match &load {
                     GuideLoad::Failed(reason) => {
                         tracing::warn!(%reason, %pr_id, "PR guide request failed");
-                        session.status_notice = None;
-                        session.last_error = Some(format!("refresh PR guide: {reason}"));
+                        session.report_failure(
+                            Failure::shown(format!("refresh PR guide: {reason}")).with_owner(owner),
+                            cx,
+                        );
                     }
-                    _ => session.last_error = None,
+                    _ => session.clear_error_of(&owner),
                 }
                 session.apply_store_snapshot(session.store.snapshot(), cx);
                 let refetch = session

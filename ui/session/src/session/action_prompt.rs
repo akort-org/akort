@@ -34,7 +34,7 @@ pub fn parse_action_prompt_route(route: &str) -> Option<ActionPromptRouteTarget>
     ))
 }
 
-fn request_id(request: &v1::OwnerRequest) -> &str {
+pub(super) fn request_id(request: &v1::OwnerRequest) -> &str {
     request.r#ref.as_ref().map_or("", |r| r.id.as_str())
 }
 
@@ -95,7 +95,14 @@ impl DesktopSession {
                 self.answer_request(request_id, answer, cx);
                 return;
             }
-            Some(Behavior::NavigateRoute(route)) => self.navigate_action_prompt_route(route, cx),
+            Some(Behavior::NavigateRoute(route)) => {
+                if parse_action_prompt_route(route) == Some(ActionPromptRouteTarget::NeedsYou) {
+                    self.open_request(request_id, cx);
+                    true
+                } else {
+                    self.navigate_action_prompt_route(route, cx)
+                }
+            }
             Some(Behavior::OpenDocUrl(url)) => self.open_action_prompt_doc_url(url, cx),
             None | Some(Behavior::Resolve(false)) => {
                 tracing::warn!(
@@ -117,6 +124,43 @@ impl DesktopSession {
 
     pub fn active_action_prompt_modal(&self) -> Option<(v1::OwnerRequest, v1::ActionPromptBody)> {
         self.active_action_prompt(v1::PromptSurface::Modal)
+    }
+
+    /// The first eligible banner prompt whose row is not currently drawn in the drawer or on the page.
+    pub fn shown_prompt_banner(&self) -> Option<&v1::OwnerRequest> {
+        let mut cached = self.snapshot.requests.values();
+        if !cached.any(|request| {
+            self.prompt_shown_on(request, v1::PromptSurface::Banner)
+                .is_some()
+        }) {
+            return None;
+        }
+        let listed = self.listed_requests();
+        self.owner_requests().into_iter().find(|request| {
+            self.prompt_shown_on(request, v1::PromptSurface::Banner)
+                .is_some()
+                && !listed.contains(request_id(request))
+        })
+    }
+
+    /// The recovery banner to draw: an open recovery drawer's own batch, else the newest unseen batch not currently listed.
+    pub fn shown_recovery_banner(&self) -> Option<akort_client::RecoveryBanner> {
+        if let Some(batch) = self
+            .open_recovery_drawer_id()
+            .and_then(|id| self.snapshot.recovery_batches.get(id))
+        {
+            return Some(akort_client::RecoveryBanner {
+                recovery_id: batch.recovery_id.clone(),
+                unresolved_count: batch.unresolved_count,
+                total_leads: batch.total_leads,
+            });
+        }
+        if self.snapshot.recovery_batches.is_empty() {
+            return None;
+        }
+        let mut excluded = self.listed_requests();
+        excluded.extend(self.center.seen_recoveries.iter().cloned());
+        self.snapshot.recovery_banner_except(&excluded)
     }
 
     /// Hides the banner or modal of a request on this device; the request stays open.
@@ -377,6 +421,178 @@ mod tests {
             assert_eq!(s.settings_page, SettingsPage::Tools);
             assert_eq!(s.settings_anchor, Some(SettingsAnchor::Section("mcp")));
             assert_eq!(s.owner_requests().len(), 1, "a link answers nothing");
+        });
+    }
+
+    fn banner_at(id: &str, mission: Option<&str>, created_at_secs: i64) -> v1::OwnerRequest {
+        v1::OwnerRequest {
+            created_at: Some(akort_proto::utc_to_timestamp(
+                chrono::DateTime::from_timestamp(created_at_secs, 0).unwrap(),
+            )),
+            ..prompt(id, v1::PromptSurface::Banner, mission)
+        }
+    }
+
+    fn recovery_batch(id: &str, unresolved: u64, created_at_secs: i64) -> v1::RecoveryBatch {
+        v1::RecoveryBatch {
+            recovery_id: id.to_owned(),
+            unresolved_count: unresolved,
+            total_leads: unresolved,
+            created_at: Some(akort_proto::utc_to_timestamp(
+                chrono::DateTime::from_timestamp(created_at_secs, 0).unwrap(),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn shown_prompt_banner_returns_fourth_prompt_when_drawer_lists_first_three(
+        cx: &mut TestAppContext,
+    ) {
+        let session = session_with(
+            cx,
+            vec![
+                banner_at("p1", Some("m1"), 1),
+                banner_at("p2", Some("m1"), 2),
+                banner_at("p3", Some("m1"), 3),
+                banner_at("p4", Some("m1"), 4),
+            ],
+        );
+        session.update(cx, |s, cx| {
+            s.publish_edit_for_test(
+                |next| {
+                    let mission = v1::Mission {
+                        r#ref: Some(v1::Ref {
+                            id: "m1".to_owned(),
+                            ..Default::default()
+                        }),
+                        project_id: "proj-a".to_owned(),
+                        ..Default::default()
+                    };
+                    next.missions = Arc::new([("m1".to_owned(), mission)].into_iter().collect());
+                },
+                cx,
+            );
+            s.active_mission_id = "m1".to_owned();
+            s.center.drawer_open = true;
+
+            assert_eq!(s.shown_prompt_banner().map(request_id), Some("p4"));
+
+            s.dismiss_action_prompt_overlay("p4", cx);
+            assert_eq!(s.shown_prompt_banner().map(request_id), None);
+        });
+    }
+
+    #[gpui::test]
+    fn shown_prompt_banner_is_none_when_all_prompts_are_listed(cx: &mut TestAppContext) {
+        let session = session_with(
+            cx,
+            vec![
+                banner_at("p1", Some("m1"), 1),
+                banner_at("p2", Some("m1"), 2),
+                banner_at("p3", Some("m1"), 3),
+            ],
+        );
+        session.update(cx, |s, cx| {
+            s.publish_edit_for_test(
+                |next| {
+                    let mission = v1::Mission {
+                        r#ref: Some(v1::Ref {
+                            id: "m1".to_owned(),
+                            ..Default::default()
+                        }),
+                        project_id: "proj-a".to_owned(),
+                        ..Default::default()
+                    };
+                    next.missions = Arc::new([("m1".to_owned(), mission)].into_iter().collect());
+                },
+                cx,
+            );
+            s.active_mission_id = "m1".to_owned();
+            s.center.drawer_open = true;
+
+            assert_eq!(s.shown_prompt_banner().map(request_id), None);
+        });
+    }
+
+    #[gpui::test]
+    fn shown_prompt_banner_shows_prompt_outside_page_project_filter(cx: &mut TestAppContext) {
+        let session = session_with(
+            cx,
+            vec![
+                banner_at("p-in", Some("m1"), 1),
+                banner_at("p-out", None, 2),
+            ],
+        );
+        session.update(cx, |s, cx| {
+            s.publish_edit_for_test(
+                |next| {
+                    let mission = v1::Mission {
+                        r#ref: Some(v1::Ref {
+                            id: "m1".to_owned(),
+                            ..Default::default()
+                        }),
+                        project_id: "proj-a".to_owned(),
+                        ..Default::default()
+                    };
+                    next.missions = Arc::new([("m1".to_owned(), mission)].into_iter().collect());
+                },
+                cx,
+            );
+            s.active_mission_id = "m1".to_owned();
+            s.center.project = Some("proj-a".to_owned());
+            s.open_command_center(crate::session::CommandCenterView::Overview, cx);
+
+            assert!(s.request_is_listed("p-in"));
+            assert!(!s.request_is_listed("p-out"));
+            assert_eq!(s.shown_prompt_banner().map(request_id), Some("p-out"));
+        });
+    }
+
+    #[gpui::test]
+    fn shown_recovery_banner_surfaces_older_batch_when_newer_is_listed(cx: &mut TestAppContext) {
+        let session = session_with(cx, Vec::new());
+        session.update(cx, |s, cx| {
+            s.publish_edit_for_test(
+                |next| {
+                    let mission = v1::Mission {
+                        r#ref: Some(v1::Ref {
+                            id: "m1".to_owned(),
+                            ..Default::default()
+                        }),
+                        project_id: "proj-a".to_owned(),
+                        ..Default::default()
+                    };
+                    next.missions = Arc::new([("m1".to_owned(), mission)].into_iter().collect());
+                    next.recovery_batches = Arc::new(
+                        [
+                            ("rec-old".to_owned(), recovery_batch("rec-old", 1, 10)),
+                            ("rec-new".to_owned(), recovery_batch("rec-new", 2, 20)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    );
+                },
+                cx,
+            );
+            s.active_mission_id = "m1".to_owned();
+            s.center.drawer_open = true;
+
+            assert!(s.request_is_listed("rec-new"));
+            assert!(!s.request_is_listed("rec-old"));
+            assert_eq!(
+                s.shown_recovery_banner().map(|b| b.recovery_id),
+                Some("rec-old".to_owned())
+            );
+
+            s.center.seen_recoveries.insert("rec-old".to_owned());
+            assert_eq!(s.shown_recovery_banner(), None);
+
+            s.open_recovery_drawer("rec-new".to_owned(), cx);
+            assert_eq!(
+                s.shown_recovery_banner().map(|b| b.recovery_id),
+                Some("rec-new".to_owned())
+            );
         });
     }
 }

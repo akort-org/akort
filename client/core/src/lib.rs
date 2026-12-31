@@ -43,9 +43,9 @@ pub use outbox::{
 pub use pairing::{PendingContext, PendingPair};
 pub use search::parse_query;
 pub use store::{
-    AccountSourceStatus, AgentRouteState, AkortStore, ConnectionState, DelegationEfficiency,
-    INLINE_COMPACT_SELECTION, MAX_ACCOUNT_SOURCE_ROW_BYTES, MAX_ACCOUNT_SOURCES,
-    MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES,
+    AccountSourceStatus, ActivityFeed, ActivityMarks, AgentRouteState, AkortStore, ConnectionState,
+    DelegationEfficiency, INLINE_COMPACT_SELECTION, MAX_ACCOUNT_SOURCE_ROW_BYTES,
+    MAX_ACCOUNT_SOURCES, MAX_ACTION_PROMPT_REQUEST_ROW_BYTES, MAX_BROWSER_ORIGIN_REQUEST_ROW_BYTES,
     MAX_DESIGN_ARTIFACT_ROW_BYTES, MAX_DESIGN_ARTIFACTS, MAX_DESIGN_GATE_ROW_BYTES,
     MAX_DESIGN_GATES, MAX_IMPORT_ITEM_ROW_BYTES, MAX_IMPORT_ITEMS, MAX_IMPORT_MANIFEST_ROW_BYTES,
     MAX_IMPORT_MANIFESTS, MAX_MODEL_APPROVAL_POLICIES, MAX_MODEL_APPROVAL_POLICY_ROW_BYTES,
@@ -55,7 +55,7 @@ pub use store::{
     MAX_THREAD_READ_GRANT_ROW_BYTES, MAX_THREAD_READ_GRANTS, MAX_UPDATE_STATUS_ROW_BYTES,
     NamedLoginOutcome, NeedsYouKind, NeedsYouSource, PagedList, PendingCommand, PendingPhase,
     PendingPreview, ProviderListing, QueueEdit, QueueEntry, RecoveryBanner, RequestRows,
-    SendOptions, StoreIndexes, StoreSnapshot, ThreadPin, account_provider,
+    ResumedRecovery, SendOptions, StoreIndexes, StoreSnapshot, ThreadPin, account_provider,
     estimate_account_source_row_bytes, estimate_design_artifact_row_bytes,
     estimate_design_gate_row_bytes, estimate_import_item_row_bytes,
     estimate_import_manifest_row_bytes, estimate_model_approval_policy_row_bytes,

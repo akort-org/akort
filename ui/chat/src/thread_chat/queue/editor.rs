@@ -6,7 +6,7 @@ use gpui::{App, Entity, Global, Subscription, WindowId};
 
 use super::*;
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
-use akort_ui_session::session::{AgentPresentation, QueueItemBase};
+use akort_ui_session::session::{AgentPresentation, Failure, QueueItemBase};
 
 /// The daemon cuts queue previews at this many bytes, on a character boundary.
 const PREVIEW_LIMIT: usize = 4096;
@@ -183,7 +183,10 @@ fn save(session: &mut DesktopSession, surface: &EditSurface, cx: &mut Context<De
     let (id, base, input) = (editing.id, editing.base.clone(), editing.input.clone());
     let text = input.read(cx).text().to_owned();
     if text.trim().is_empty() {
-        session.push_error_toast("A queued prompt can't be empty", None, cx);
+        session.report_failure(
+            Failure::input("A queued prompt can't be empty").with_toast(),
+            cx,
+        );
         return;
     }
     let saving = editing.saving.is_some();

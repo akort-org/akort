@@ -93,7 +93,11 @@ pub(super) fn render_model_history(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let resolved = resolved_model_approvals(&session.snapshot);
+    let scope = session.needs_scope();
+    let resolved: Vec<_> = resolved_model_approvals(&session.snapshot)
+        .into_iter()
+        .filter(|(req, _, _)| session.request_in_scope(req, &scope))
+        .collect();
     let relaxed: Vec<&v1::ModelApprovalPolicy> = session
         .model_approval_policies()
         .into_iter()

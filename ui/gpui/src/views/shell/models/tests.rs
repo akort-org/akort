@@ -116,7 +116,7 @@ fn the_header_model_follows_every_store_input(cx: &mut TestAppContext) {
     });
     assert!(matches!(
         header(&app, &memo).content,
-        HeaderContent::Page(page) if page.title == "Home" && page.exit.is_none()
+        HeaderContent::Page(page) if page.title == "Command Center" && page.exit.is_none()
     ));
 }
 

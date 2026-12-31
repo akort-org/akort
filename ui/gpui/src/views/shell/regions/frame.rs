@@ -5,11 +5,13 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, WeakEntity, div, px,
 };
 
+use crate::views::home;
+use crate::views::overlays::Covers;
 use crate::views::shell::{PORTRAIT_DRAWER_W, RootView};
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::surface::{local, placed};
 use akort_ui_kit::theme;
-use akort_ui_session::session::DesktopSession;
+use akort_ui_session::session::{DesktopSession, ManagementView};
 
 use super::keys::{Page, RootModel};
 
@@ -22,6 +24,8 @@ pub(crate) enum Part {
     Chat,
     Panel,
     Status,
+    /// The Command Center drawer, over every page.
+    Center,
     Overlays,
 }
 
@@ -33,12 +37,26 @@ pub(crate) struct Splitter {
     pub(crate) hovered: bool,
 }
 
+/// What reports which rows are on screen; it paints outside the cached parts, so in every frame.
+#[derive(Default)]
+pub(crate) struct Reporters {
+    /// A layer lies over the page; the open Command Center drawer counts.
+    pub(crate) page_covered: bool,
+    /// Banners and toasts over parts of the window.
+    pub(crate) covers: Covers,
+    /// The drawer's own reporter, while it is open.
+    pub(crate) center: Option<AnyElement>,
+    /// Takes an armed button of the drawer back on any press.
+    pub(crate) press_watch: Option<AnyElement>,
+}
+
 /// Arranges the parts that `model` shows. It runs in every drawn frame, so it reads no row of anything.
 pub(crate) fn arrange(
     model: &RootModel,
     layout: &LayoutRects,
     splitter: &Splitter,
     session: &Entity<DesktopSession>,
+    reporters: Reporters,
     mut part: impl FnMut(Part) -> AnyElement,
 ) -> AnyElement {
     let mut root = div()
@@ -76,7 +94,17 @@ pub(crate) fn arrange(
     if layout.mode == LayoutMode::Portrait && model.drawer_open {
         root = root.child(render_portrait_drawer(layout, session, part(Part::Drawer)));
     }
+    if model.center_open {
+        root = root
+            .child(placed(layout.window).child(part(Part::Center)))
+            .children(reporters.press_watch);
+    }
+    // The reporters come last, because the overlays tell in this frame what they cover.
+    let page_reporter = (model.page == Page::Management(ManagementView::Home))
+        .then(|| home::PageReporter::new(session, reporters.page_covered, &reporters.covers));
     root.child(placed(layout.window).child(part(Part::Overlays)))
+        .children(page_reporter)
+        .children(reporters.center)
         .into_any_element()
 }
 

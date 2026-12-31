@@ -1,9 +1,12 @@
 //! Store interests the main window opens, and waiting for them to go live.
 
 use akort_client::shadow::atlas::MISSION_LIVE;
-use akort_client::{AkortStore, StoreSnapshot};
+use akort_client::{AkortStore, Collection, InterestPhase, InterestSpec, StoreSnapshot};
 
+use super::DesktopSession;
 use crate::v1;
+
+const ACTIVITY: &str = "activity";
 
 /// Store is live and the environment-wide interest has applied its snapshot.
 pub fn settled(snapshot: &StoreSnapshot) -> bool {
@@ -28,7 +31,6 @@ pub(super) fn interest_live_at_least(
 }
 
 pub(super) fn open_mission_tree_interest(store: &AkortStore, mission_id: &str, root_id: &str) {
-    use akort_client::{Collection, InterestSpec};
     store.open_interest(InterestSpec {
         interest_id: "tree".to_owned(),
         collection: Collection::Agents,
@@ -47,7 +49,6 @@ pub(super) const COORDINATOR_TRANSCRIPT: &str = "coordinator-transcript";
 pub(super) const COORDINATOR_QUEUE: &str = "coordinator-queue";
 
 pub(super) fn open_coordinator_thread_interests(store: &AkortStore, thread_id: &str) {
-    use akort_client::{Collection, InterestSpec};
     for (interest_id, collection) in [
         (COORDINATOR_QUEUE, Collection::Queue),
         (COORDINATOR_TRANSCRIPT, Collection::Transcript),
@@ -114,10 +115,40 @@ pub async fn sync_mission_interests(
     Ok(())
 }
 
+fn activity_interest() -> InterestSpec {
+    InterestSpec {
+        interest_id: ACTIVITY.to_owned(),
+        collection: Collection::Activity,
+        target: v1::Target::default(),
+        filter: String::new(),
+        page_size: 0,
+    }
+}
+
+/// Any other failed load starts over by itself; this one waits for the next connection or for `reload_activity`.
+fn activity_load_stopped(snapshot: &StoreSnapshot) -> bool {
+    snapshot
+        .interest(ACTIVITY)
+        .is_none_or(|journal| matches!(journal.phase, InterestPhase::Failed(_)))
+}
+
+impl DesktopSession {
+    /// Whether loading the journal has stopped, so that `reload_activity` would start it again.
+    pub fn can_reload_activity(&self) -> bool {
+        activity_load_stopped(&self.snapshot)
+    }
+
+    /// Loads the journal again after a permanent failure; the store does nothing while a load runs or is due.
+    pub fn reload_activity(&self) {
+        self.store.reopen_failed_interest(activity_interest());
+    }
+}
+
 /// Starts the store and opens the main window's interests in dependency order: environment, the
 /// mission tree, then the Coordinator queue and transcript. Returns the active mission ID (empty when none).
 pub async fn bootstrap_store(store: &AkortStore) -> Result<String, akort_client::ClientError> {
     store.open_environment_interest();
+    store.open_interest(activity_interest());
     store.start();
     let snapshot = store.wait_for(settled).await?;
     let Some(mission) = snapshot

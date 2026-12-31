@@ -6,6 +6,7 @@ mod design;
 mod docs;
 mod imports;
 mod lifecycle;
+mod marks;
 mod messages;
 mod missions;
 mod plan;
@@ -16,4 +17,7 @@ mod scheduled_tasks;
 mod setup;
 mod updates;
 
+pub use marks::ActivityMarks;
+pub(super) use marks::MarksState;
+pub use recovery::ResumedRecovery;
 pub(super) use setup::SetupChoice;

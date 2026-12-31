@@ -36,9 +36,13 @@ pub(super) fn render_needs_you_strip(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
-    let open = session.snapshot.open_requests();
+    let open = session.requests_in(&session.tab_needs_scope());
     let count = open.len();
     let request = open.into_iter().next()?;
+    let single_id = (count == 1)
+        .then(|| request.r#ref.as_ref().map(|r| r.id.clone()))
+        .flatten()
+        .filter(|id| !id.is_empty());
     let source = session
         .agent(&request.source_id)
         .map(|a| a.title.as_str())
@@ -92,8 +96,12 @@ pub(super) fn render_needs_you_strip(
                     ),
             )
             .child(components::icon("chevron-right", 14.0, amber))
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                s.set_tab(PanelTab::NeedsYou, cx);
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if let Some(ref id) = single_id {
+                    s.open_request(id, cx);
+                } else {
+                    s.set_tab(PanelTab::NeedsYou, cx);
+                }
             }))
             .into_any_element(),
     )

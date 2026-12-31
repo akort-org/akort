@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::{App, ClipboardEntry, Context, Global};
 
 use super::{citations, delivery, draft_quotes};
-use crate::session::{AgentTarget, DesktopSession};
+use crate::session::{AgentTarget, DesktopSession, Failure};
 use crate::v1;
 use akort_ui_kit::images::decode::{
     self, DecodeError, MAX_IMAGE_BYTES, SupportedImageFormat, max_bytes_for_format,
@@ -190,15 +190,10 @@ impl StagedComposerAttachment {
                     match applied {
                         UploadApplyResult::Uploaded(_) => cx.notify(),
                         UploadApplyResult::Failed(reason) => {
-                            let message = format!("upload attachment: {reason}");
-                            session.status_notice = None;
-                            session.last_error = Some(message);
-                            session.push_error_toast(
-                                "Attachment upload failed",
-                                Some(reason.into()),
+                            session.report_failure(
+                                Failure::action("Attachment upload failed", Some(reason)),
                                 cx,
                             );
-                            cx.notify();
                         }
                         UploadApplyResult::Stale => {}
                     }

@@ -1,5 +1,6 @@
 //! The parts of the main window: what each draws and the key it compares on a store change.
 
+mod center;
 mod header;
 mod hosts;
 mod rail;
@@ -10,6 +11,7 @@ use gpui::{AnyElement, App, Context};
 use akort_ui_kit::layout::LayoutRects;
 use akort_ui_session::session::DesktopSession;
 
+pub(crate) use center::Center;
 pub(crate) use header::Header;
 pub(crate) use hosts::{Chat, Overlays, Panel};
 pub(crate) use rail::Rail;

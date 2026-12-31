@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package akort.v1;
 
+import "akort/v1/activity.proto";
 import "akort/v1/common.proto";
 import "akort/v1/environment.proto";
 import "akort/v1/mesh.proto";
@@ -55,6 +56,7 @@ message SubscribeReady {
   string interest_id = 1;
   uint64 generation = 2;
   uint64 snapshot_cursor = 3;
+  string stream_epoch = 4; // the epoch snapshot_cursor counts in; always set
 }
 
 message DeltaFrame {
@@ -112,5 +114,6 @@ message Event {
     PullRequest pull_request = 23;
     ScheduledTask scheduled_task = 24;
     Project project = 25;
+    ActivityEvent activity = 26;
   }
 }

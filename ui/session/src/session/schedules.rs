@@ -5,6 +5,7 @@ use gpui::Context;
 
 use super::{
     DesktopSession, ManagementView, ReceiptOutcome, SCHEDULE_CREATE_BUSY_KEY, classify_receipt,
+    failures::{ErrorOwner, Failure, client_error_failure},
     settled,
 };
 use crate::v1;
@@ -22,24 +23,34 @@ pub struct SchedulesUi {
     pub list_error: Option<String>,
     /// The host has answered a request for every schedule, so no rows means there are none.
     pub is_listed: bool,
+    list_seq: u64,
+    list_settled_seq: u64,
 }
 
-fn recorded_run(task: Option<&v1::ScheduledTask>) -> Result<String, String> {
+enum RunCheck {
+    Started(String),
+    HostFailed(String),
+    Unconfirmed(String),
+}
+
+fn recorded_run(task: Option<&v1::ScheduledTask>) -> RunCheck {
     use v1::ScheduledTaskRunStatus as Run;
     let Some(task) = task else {
-        return Err("The run was requested, but this schedule no longer exists".to_owned());
+        return RunCheck::Unconfirmed(
+            "The run was requested, but this schedule no longer exists".to_owned(),
+        );
     };
     let status = task.last_run_status.and_then(|raw| Run::try_from(raw).ok());
     match status {
-        Some(Run::Succeeded | Run::Running) => Ok("Schedule run started".to_owned()),
-        Some(Run::Failed) => Err(format!(
+        Some(Run::Succeeded | Run::Running) => RunCheck::Started("Schedule run started".to_owned()),
+        Some(Run::Failed) => RunCheck::HostFailed(format!(
             "“{}” did not start: {}",
             task.title,
             task.last_error
                 .as_deref()
                 .unwrap_or("no reason was recorded")
         )),
-        Some(Run::Never) | None => Err(format!(
+        Some(Run::Never) | None => RunCheck::Unconfirmed(format!(
             "“{}” was asked to run, but no run is recorded",
             task.title
         )),
@@ -59,6 +70,8 @@ impl DesktopSession {
 
     pub fn refresh_scheduled_tasks(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
         const LABEL: &str = "refresh scheduled tasks";
+        self.schedules_ui.list_seq += 1;
+        let seq = self.schedules_ui.list_seq;
         self.schedules_ui.list_error = None;
         cx.notify();
         let is_full_list = project_id.is_none();
@@ -72,15 +85,24 @@ impl DesktopSession {
                 Err(join) => Some(join.to_string()),
             };
             this.update(cx, |session, cx| {
+                // The store has the rows of an overtaken answer too; only its failure is out of date.
+                session.schedules_ui.is_listed |= is_full_list && failure.is_none();
+                if seq < session.schedules_ui.list_settled_seq {
+                    cx.notify();
+                    return;
+                }
+                session.schedules_ui.list_settled_seq = seq;
                 match &failure {
-                    None => session.last_error = None,
+                    None => session.clear_error_of(&ErrorOwner::ScheduledTaskList),
                     Some(reason) => {
                         tracing::warn!(%reason, action = LABEL, "schedule list request failed");
-                        session.status_notice = None;
-                        session.last_error = Some(format!("{LABEL}: {reason}"));
+                        session.report_failure(
+                            Failure::shown(format!("{LABEL}: {reason}"))
+                                .with_owner(ErrorOwner::ScheduledTaskList),
+                            cx,
+                        );
                     }
                 }
-                session.schedules_ui.is_listed |= is_full_list && failure.is_none();
                 session.schedules_ui.list_error = failure;
                 cx.notify();
             })
@@ -144,6 +166,7 @@ impl DesktopSession {
                 self.refresh_projects(cx);
             }
         } else {
+            self.note_navigation();
             cx.notify();
         }
     }
@@ -182,7 +205,7 @@ impl DesktopSession {
                 match outcome {
                     Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
                         ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
-                            session.last_error = None;
+                            session.clear_last_error();
                             if surface_form_error {
                                 session.clear_schedule_form_errors();
                             }
@@ -194,33 +217,28 @@ impl DesktopSession {
                         }
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
                             if surface_form_error {
                                 session.schedule_form_error = Some(message.clone());
                             }
-                            session.push_error_toast(message, None, cx);
+                            session.report_failure(Failure::action(message, None), cx);
                         }
                     },
                     Ok(Err(error)) => {
-                        let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
+                        let failure =
+                            client_error_failure(label, &error, |m| Failure::action(m, None));
                         if surface_form_error {
-                            session.schedule_form_error = Some(message.clone());
+                            session.schedule_form_error = Some(failure.inline_text());
                         }
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(failure, cx);
                     }
                     Err(join) => {
                         let message = format!("{label}: {join}");
                         tracing::warn!(%join, action = label, "mutation task failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
                         if surface_form_error {
                             session.schedule_form_error = Some(message.clone());
                         }
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                 }
                 cx.notify();
@@ -317,27 +335,49 @@ impl DesktopSession {
         cx.spawn(async move |this, cx| {
             let outcome = match handle.await {
                 Ok(Ok(listed)) => recorded_run(listed.rows.iter().find(|t| t.id == task_id)),
-                Ok(Err(error)) => Err(format!("Could not confirm that the run started: {error}")),
-                Err(join) => Err(format!("Could not confirm that the run started: {join}")),
+                Ok(Err(error)) => RunCheck::Unconfirmed(format!(
+                    "Could not confirm that the run started: {error}"
+                )),
+                Err(join) => {
+                    RunCheck::Unconfirmed(format!("Could not confirm that the run started: {join}"))
+                }
             };
             this.update(cx, |session, cx| {
                 session.schedule_busy_ids.remove(&task_id);
-                match outcome {
-                    Ok(message) => {
-                        session.push_info_toast(message, None, cx);
-                    }
-                    Err(message) => {
-                        tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
-                    }
-                }
+                session.apply_run_check(outcome, cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn apply_run_check(&mut self, outcome: RunCheck, cx: &mut Context<Self>) {
+        match outcome {
+            RunCheck::Started(message) => {
+                self.push_info_toast(message, None, cx);
+            }
+            RunCheck::HostFailed(message) => {
+                tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
+                // The host already wrote a ScheduledRunFailed journal row.
+                let mut failure = Failure::action(message, None);
+                failure.log = false;
+                self.report_failure(failure, cx);
+            }
+            RunCheck::Unconfirmed(message) => {
+                tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
+                self.report_failure(Failure::action(message, None), cx);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn report_recorded_run(
+        &mut self,
+        task: Option<&v1::ScheduledTask>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_run_check(recorded_run(task), cx);
     }
 
     pub fn delete_scheduled_task(&mut self, task_id: String, cx: &mut Context<Self>) {

@@ -5,8 +5,8 @@ use gpui::{AppContext as _, Context};
 use super::{
     AgentTarget, COORDINATOR_TRANSCRIPT, DesktopSession, ManagementView, OnboardingStep, PanelTab,
     close_coordinator_thread_interests, close_inline_interest_pair, drafts::join_drafts,
-    interests::COORDINATOR_QUEUE, open_coordinator_thread_interests, open_inline_interest_pair,
-    open_mission_tree_interest,
+    failures::Failure, interests::COORDINATOR_QUEUE, open_coordinator_thread_interests,
+    open_inline_interest_pair, open_mission_tree_interest,
 };
 
 /// What a mission switch still waits for a snapshot to name.
@@ -296,8 +296,11 @@ impl DesktopSession {
             if let Err(error) = saved.await {
                 tracing::warn!(%error, skipped, "the setup choice was not saved");
                 this.update(cx, |session, cx| {
-                    session.last_error = Some(format!("Couldn't save your setup choice: {error}"));
-                    cx.notify();
+                    session.report_failure(
+                        Failure::action(format!("Couldn't save your setup choice: {error}"), None)
+                            .keep_status_notice(),
+                        cx,
+                    );
                 })
                 .ok();
             }
@@ -316,9 +319,14 @@ impl DesktopSession {
             this.update(cx, |session, cx| {
                 if let Err(error) = outcome {
                     tracing::warn!(%error, "the setup choice is unreadable; setup stays closed");
-                    session.last_error = Some(format!("Couldn't read your setup choice: {error}"));
+                    session.report_failure(
+                        Failure::action(format!("Couldn't read your setup choice: {error}"), None)
+                            .keep_status_notice(),
+                        cx,
+                    );
+                } else {
+                    cx.notify();
                 }
-                cx.notify();
             })
             .ok();
         })

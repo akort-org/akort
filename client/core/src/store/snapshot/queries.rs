@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::store::bounded::{rid, rrev};
 use crate::store::{
@@ -10,10 +10,17 @@ use crate::v1;
 impl StoreSnapshot {
     /// The banner, driven solely by the confirmed `RecoveryBatch.unresolved_count`.
     pub fn recovery_banner(&self) -> Option<RecoveryBanner> {
+        self.recovery_banner_except(&BTreeSet::new())
+    }
+
+    /// The newest unresolved batch that is neither dismissed nor in `seen`.
+    pub fn recovery_banner_except(&self, seen: &BTreeSet<String>) -> Option<RecoveryBanner> {
         self.recovery_batches
             .values()
             .filter(|b| {
-                b.unresolved_count > 0 && !self.dismissed_recoveries.contains(&b.recovery_id)
+                b.unresolved_count > 0
+                    && !self.dismissed_recoveries.contains(&b.recovery_id)
+                    && !seen.contains(&b.recovery_id)
             })
             .max_by(|a, b| {
                 let at = |x: &v1::RecoveryBatch| x.created_at.as_ref().map_or(0, |t| t.seconds);

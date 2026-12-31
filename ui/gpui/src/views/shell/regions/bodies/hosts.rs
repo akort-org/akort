@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Styled, WindowId, div,
+    Styled, WindowId, div, prelude::FluentBuilder as _,
 };
 
 use super::super::keys::{ChatKey, OverlayKey, Page, PanelKey};
@@ -16,6 +16,7 @@ use akort_ui_chat::agent_chat;
 use akort_ui_chat::coordinator::{CoordinatorUiState, render_coordinator_with_state};
 use akort_ui_docs::docs;
 use akort_ui_kit::layout::{LayoutRects, Rect};
+use akort_ui_kit::shortcuts::DismissTarget;
 use akort_ui_onboarding::onboarding;
 use akort_ui_plan::details;
 use akort_ui_plan::plan;
@@ -138,23 +139,22 @@ pub(crate) struct Overlays {
     pub(crate) palette_focus: Option<FocusHandle>,
     /// Focused while an overlay owns the keyboard.
     pub(crate) overlay_focus: Option<FocusHandle>,
+    /// Learns where banners and toasts lie.
+    pub(crate) covers: overlays::Covers,
 }
 
 impl Overlays {
-    /// True when `render` draws anything; it must name every layer that `render_overlays_for_window` has.
+    /// True when `render` draws anything; it must name every layer that `render_main_overlays` has, and no other.
     fn is_showing(&self, session: &DesktopSession, cx: &App) -> bool {
         let menu_in_window = session.context_menu.as_ref().is_some_and(|menu| {
             self.window_id
                 .is_none_or(|window_id| menu.matches_window(window_id, true))
         });
-        let recovery_banner = !session.recovery_banner_dismissed
-            && session
-                .snapshot
-                .recovery_banner()
-                .is_some_and(|banner| banner.unresolved_count > 0);
+        let recovery_banner = session.shown_recovery_banner().is_some();
+        let prompt_banner = session.shown_prompt_banner().is_some();
         menu_in_window
             || recovery_banner
-            || session.active_action_prompt_banner().is_some()
+            || prompt_banner
             || session.active_action_prompt_modal().is_some()
             || session.import_modal_open
             || session.command_palette_open
@@ -174,7 +174,11 @@ impl RegionBody for Overlays {
     type Key = OverlayKey;
 
     fn key(&self, session: &DesktopSession, cx: &App) -> OverlayKey {
-        OverlayKey::of(session, self.is_showing(session, cx))
+        let menu_open = self
+            .shell_ui
+            .as_ref()
+            .is_some_and(|ui| ui.read(cx).has_open_menu());
+        OverlayKey::of(session, self.is_showing(session, cx), menu_open)
     }
 
     fn render(
@@ -183,23 +187,33 @@ impl RegionBody for Overlays {
         layout: &LayoutRects,
         cx: &mut Context<DesktopSession>,
     ) -> AnyElement {
-        let menus = self
+        let menu = self
             .shell_ui
             .as_ref()
             .filter(|_| Page::of(session) != Page::Onboarding)
             .and_then(|ui| Some((ui, MenuModel::of(session, ui.read(cx))?)))
-            .map(|(ui, menu)| render_shell_dropdowns(&menu, layout, ui, cx));
-        let layers = overlays::render_overlays_for_window(
+            .map(|(ui, menu)| render_shell_dropdowns(&menu, layout, ui, cx))
+            .map(|menu| {
+                let host = div().absolute().inset_0().child(menu);
+                // Its rows and backdrop let clicks through, which must not reach the drawer's rows.
+                let host = host.when(session.center.drawer_open, |host| host.occlude());
+                host.into_any_element()
+            });
+        let layers = overlays::render_main_overlays(
             session,
             layout,
             self.window_id,
-            true,
             self.palette_focus.as_ref(),
+            menu,
+            &self.covers,
             cx,
         );
-        // Without an open overlay the host is not focusable, so clicks fall through.
+        let draws_top = session
+            .top_overlay()
+            .is_some_and(|top| top != DismissTarget::CommandCenterDrawer);
+        // Without an overlay of its own the host is not focusable, so clicks fall through, also to the drawer.
         let host = match &self.overlay_focus {
-            Some(focus) if session.main_window_overlay_open() => div()
+            Some(focus) if draws_top => div()
                 .absolute()
                 .inset_0()
                 .track_focus(focus)
@@ -207,10 +221,6 @@ impl RegionBody for Overlays {
                 .into_any_element(),
             _ => layers,
         };
-        div()
-            .size_full()
-            .children(menus)
-            .child(host)
-            .into_any_element()
+        div().size_full().child(host).into_any_element()
     }
 }

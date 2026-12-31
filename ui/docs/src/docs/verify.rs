@@ -6,6 +6,7 @@ use gpui::{Entity, EntityId, Global};
 
 use super::*;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
+use akort_ui_session::session::Failure;
 
 const LABEL: &str = "Mark as checked";
 const HELP: &str = "Paste the commit you checked this doc against";
@@ -116,8 +117,13 @@ pub(super) fn submit(session: &mut DesktopSession, cx: &mut Cx) {
     }
     cx.notify();
     let pid = project_id.clone();
-    session.docs_mark_verified_then(&project_id, &doc_id, &commit, cx, move |s, result, cx| {
-        match result {
+    session.docs_mark_verified_then(
+        &project_id,
+        &doc_id,
+        &commit,
+        Failure::shown,
+        cx,
+        move |s, result, cx| match result {
             Ok(()) => {
                 close(cx);
                 reload(s, &pid, cx);
@@ -127,8 +133,8 @@ pub(super) fn submit(session: &mut DesktopSession, cx: &mut Cx) {
                     (form.submitting, form.error) = (false, Some(reason));
                 }
             }
-        }
-    });
+        },
+    );
 }
 
 /// The button, or nothing while this doc's form is open.
@@ -192,6 +198,7 @@ pub(super) fn render_action(
             &pid.clone(),
             &doc_id,
             &commit.sha,
+            |message| Failure::action(message, None),
             cx,
             move |s, result, cx| {
                 if result.is_ok() {

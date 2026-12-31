@@ -3,8 +3,10 @@
 use gpui::{TestAppContext, WindowId};
 
 use super::*;
+use crate::window_tests::scale::once;
 use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
-use akort_ui_session::session::{ManagementView, PanelTab, SettingsPage};
+use akort_ui_kit::scale_counters::Region;
+use akort_ui_session::session::{Failure, ManagementView, PanelTab, SettingsPage};
 use akort_ui_session::test_support::scale::{coordinator_id, put_row, thread_id};
 
 const PAGE_PARTS: [Part; 6] = [
@@ -16,6 +18,23 @@ const PAGE_PARTS: [Part; 6] = [
     Part::Overlays,
 ];
 
+/// A journal row, which only the Command Center lists.
+fn add_failed_agent(snapshot: &mut StoreSnapshot) {
+    let id = format!("{:020}-{:032x}", 7, 7);
+    let row = v1::ActivityEvent {
+        r#ref: Some(v1::Ref {
+            id: id.clone(),
+            kind: "activity".to_owned(),
+            ..Default::default()
+        }),
+        kind: Some(v1::ActivityKind::AgentFailed as i32),
+        severity: Some(v1::ActivitySeverity::Error as i32),
+        count: 1,
+        ..Default::default()
+    };
+    Arc::make_mut(&mut snapshot.activity).rows.insert(id, row);
+}
+
 /// Changes one store input that `part` shows.
 fn change_store(part: Part, snapshot: &mut StoreSnapshot) {
     match part {
@@ -23,6 +42,7 @@ fn change_store(part: Part, snapshot: &mut StoreSnapshot) {
         Part::Chat => add_queue_item(snapshot, "queue-1", thread_id(0)),
         Part::Panel => set_agent_state(snapshot, "worker-0000", v1::AgentState::NeedsYou),
         Part::Status => offer_update(snapshot),
+        Part::Center => add_failed_agent(snapshot),
         Part::Overlays => add_recovery(snapshot, "recovery-1"),
     }
 }
@@ -37,6 +57,7 @@ fn change_ui(part: Part, app: &mut ScaleApp) {
             Part::Chat => open_lightbox_for_window(Some(window_id), shot(), cx),
             Part::Panel => session.active_tab = PanelTab::Grid,
             Part::Status => session.dev_mode = !session.dev_mode,
+            Part::Center => session.report_failure(Failure::action("Pause failed", None), cx),
             Part::Overlays => open_lightbox_for_window(None, shot(), cx),
         }
         cx.notify();
@@ -99,7 +120,8 @@ fn shell_ui_repaints_its_two_readers(cx: &mut TestAppContext) {
             cx.notify();
         });
         app.vcx.run_until_parked();
-        assert_eq!(app.take_counts().renders, [1, 0, 0, 0, 0, 1]);
+        let readers = once(&[Region::Rail, Region::Overlays]);
+        assert_eq!(app.take_counts().renders, readers);
     });
 
     assert_eq!(app.vcx.debug_bounds("thread-menu"), None);
@@ -112,7 +134,11 @@ fn shell_ui_repaints_its_two_readers(cx: &mut TestAppContext) {
     assert!(app.vcx.debug_bounds("thread-menu").is_some());
     app.take_counts();
     app.publish(|snapshot| add_request(snapshot, "request-1"));
-    assert_eq!(app.take_counts().renders[5], 1, "the menu shows the store");
+    assert_eq!(
+        app.take_counts().renders[Region::Overlays as usize],
+        1,
+        "the menu shows the store"
+    );
 }
 
 #[gpui::test]
@@ -177,7 +203,16 @@ fn every_region_follows_a_resize(cx: &mut TestAppContext) {
         resize(&mut app, width, height);
         let renders = app.take_counts().renders;
         // The rail gives way to a drawer in portrait.
-        assert!(renders[1..].iter().all(|count| *count > 0), "{renders:?}");
+        for region in [
+            Region::Header,
+            Region::Chat,
+            Region::Panel,
+            Region::Status,
+            Region::Overlays,
+        ] {
+            assert!(renders[region as usize] > 0, "{region:?}: {renders:?}");
+        }
+        assert_eq!(renders[Region::Center as usize], 0, "a closed drawer");
         assert_fresh(&mut app, "resize");
         app.publish(|snapshot| add_request(snapshot, &format!("request-{}", ix + 2)));
         assert_fresh(&mut app, "store change after a resize");
@@ -193,6 +228,23 @@ fn the_portrait_drawer_shows_a_store_change(cx: &mut TestAppContext) {
     assert_shows(&mut app, Part::Drawer, "request in the drawer", |app| {
         app.publish(|snapshot| add_request(snapshot, "request-1"));
     });
+}
+
+#[gpui::test]
+fn the_command_center_drawer_shows_store_and_ui_changes(cx: &mut TestAppContext) {
+    for from_store in [true, false] {
+        let mut app = open(cx);
+        // Its entrance follows the clock, so two pictures of it differ.
+        app.vcx.update(|_, cx| cx.set_reduce_motion(true));
+        app.act(|session, cx| session.toggle_command_center(cx));
+        assert_shows(&mut app, Part::Center, "drawer", |app| {
+            if from_store {
+                app.publish(|snapshot| change_store(Part::Center, snapshot));
+            } else {
+                change_ui(Part::Center, app);
+            }
+        });
+    }
 }
 
 /// Pages whose key leaves the transcript out must not show any of it.

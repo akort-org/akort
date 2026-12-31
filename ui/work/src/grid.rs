@@ -22,9 +22,7 @@ use akort_ui_kit::layout::{LayoutRects, PANEL_TOOLBAR_H};
 use akort_ui_kit::shortcuts;
 use akort_ui_kit::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use akort_ui_kit::theme::{self, AgentState};
-use akort_ui_session::session::{
-    DesktopSession, MAX_GRID_PINS, PopoutSurface, ToastKind, WindowKey,
-};
+use akort_ui_session::session::{DesktopSession, MAX_GRID_PINS, PopoutSurface, WindowKey};
 
 #[derive(Default)]
 struct GridUiState {
@@ -117,15 +115,11 @@ fn send_pane_draft(
         session.set_thread_draft(&target.thread_id, text.clone(), cx);
         session.submit_pane_draft(&target, &text, false, cx);
     } else {
-        session.push_toast(
-            ToastKind::Error,
+        session.push_error_toast(
             "Unable to send message",
             Some(SharedString::from(format!(
                 "Agent {agent_id} is unavailable"
             ))),
-            None,
-            None,
-            None,
             cx,
         );
     }
@@ -158,15 +152,11 @@ fn steer_pane_draft(
         session.set_thread_draft(&target.thread_id, text.clone(), cx);
         session.submit_pane_draft(&target, &text, true, cx);
     } else {
-        session.push_toast(
-            ToastKind::Error,
+        session.push_error_toast(
             "Unable to steer agent",
             Some(SharedString::from(format!(
                 "Agent {agent_id} is unavailable"
             ))),
-            None,
-            None,
-            None,
             cx,
         );
     }

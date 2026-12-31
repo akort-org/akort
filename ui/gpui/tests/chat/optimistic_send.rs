@@ -239,8 +239,8 @@ fn a_failed_send_waits_in_its_row_while_newer_text_is_in_the_composer(cx: &mut T
     set_draft(&mut chat.h, &chat.tid.clone(), "");
     chat.h.vcx.run_until_parked();
     chat.h.session.update(&mut chat.h.vcx, |s, _| {
-        s.last_error = None;
-        s.toasts.clear();
+        s.clear_last_error();
+        s.clear_toasts_for_test();
     });
     chat.fail_after_typing("Other");
     chat.click("outgoing-dismiss");

@@ -14,9 +14,11 @@ use akort_ui_kit::repaint::Surfaces;
 use akort_ui_session::session::{DesktopSession, SessionEvent};
 
 use super::{ShellUiState, layout_for};
+use crate::views::command_center::keys::CenterUi;
+use crate::views::overlays::Covers;
 
-pub(super) use bodies::{Chat, Header, Overlays, Panel, Rail, RegionBody, Status};
-pub(super) use frame::{Part, Splitter, arrange};
+pub(super) use bodies::{Center, Chat, Header, Overlays, Panel, Rail, RegionBody, Status};
+pub(super) use frame::{Part, Reporters, Splitter, arrange};
 use keys::OverlayKey;
 pub(super) use keys::RootModel;
 
@@ -25,6 +27,7 @@ pub(super) type HeaderRegion = Region<Header>;
 pub(super) type ChatRegion = Region<Chat>;
 pub(super) type PanelRegion = Region<Panel>;
 pub(super) type StatusRegion = Region<Status>;
+pub(super) type CenterRegion = Region<Center>;
 pub(super) type OverlayRegion = Region<Overlays>;
 
 /// Draws one part of the window; the window reuses its last frame until it notifies.
@@ -99,6 +102,14 @@ impl<B: RegionBody> Render for Region<B> {
     }
 }
 
+/// The view state that regions share with the root.
+pub(super) struct SharedUi<'a> {
+    pub(super) shell: &'a Entity<ShellUiState>,
+    pub(super) coordinator: &'a Entity<CoordinatorUiState>,
+    pub(super) center: &'a Entity<CenterUi>,
+    pub(super) covers: &'a Covers,
+}
+
 /// Every region of one main window.
 pub(super) struct Regions {
     rail: Entity<RailRegion>,
@@ -107,19 +118,25 @@ pub(super) struct Regions {
     chat: Entity<ChatRegion>,
     panel: Entity<PanelRegion>,
     status: Entity<StatusRegion>,
+    center: Entity<CenterRegion>,
     overlays: Entity<OverlayRegion>,
 }
 
 impl Regions {
     pub(super) fn open(
         session: &Entity<DesktopSession>,
-        shell_ui: &Entity<ShellUiState>,
-        coordinator_ui: &Entity<CoordinatorUiState>,
+        ui: &SharedUi<'_>,
         palette_focus: &FocusHandle,
         overlay_focus: &FocusHandle,
         window: &Window,
         cx: &mut App,
     ) -> Self {
+        let SharedUi {
+            shell: shell_ui,
+            coordinator: coordinator_ui,
+            center: center_ui,
+            covers,
+        } = *ui;
         let rail = |in_drawer, cx: &mut App| {
             let body = Rail::new(Some(shell_ui.clone()), in_drawer);
             Region::reading(Region::open(session, body, cx), shell_ui, cx)
@@ -133,6 +150,7 @@ impl Regions {
             window_id: Some(window.window_handle().window_id()),
             palette_focus: Some(palette_focus.clone()),
             overlay_focus: Some(overlay_focus.clone()),
+            covers: covers.clone(),
         };
         Self {
             rail: rail(false, cx),
@@ -141,6 +159,10 @@ impl Regions {
             chat: Region::reading(Region::open(session, chat, cx), coordinator_ui, cx),
             panel: Region::open(session, Panel, cx),
             status: Region::open(session, Status::default(), cx),
+            center: {
+                let body = Center::new(center_ui.clone());
+                Region::reading(Region::open(session, body, cx), center_ui, cx)
+            },
             overlays: Region::reading(Region::open(session, overlays, cx), shell_ui, cx),
         }
     }
@@ -160,6 +182,7 @@ impl Regions {
             Part::Chat => AnyView::from(self.chat.clone()),
             Part::Panel => AnyView::from(self.panel.clone()),
             Part::Status => AnyView::from(self.status.clone()),
+            Part::Center => AnyView::from(self.center.clone()),
             Part::Overlays => AnyView::from(self.overlays.clone()),
         };
         view.cached(StyleRefinement::default().size_full())
@@ -169,6 +192,9 @@ impl Regions {
     /// Repaints the regions that show how long ago, or how soon, something is.
     pub(super) fn refresh_ages(&self, cx: &mut App) {
         cx.notify(self.panel.entity_id());
+        if self.center.read(cx).key.is_some() {
+            cx.notify(self.center.entity_id());
+        }
         if self.overlays.read(cx).key != OverlayKey::Closed {
             cx.notify(self.overlays.entity_id());
         }

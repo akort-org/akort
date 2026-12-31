@@ -1,6 +1,9 @@
 use akort_mesh::canon;
 use akort_mesh::pake::PakeError;
-use akort_proto::ConversionError;
+use akort_proto::{ConversionError, REFUSAL_METADATA_KEY, REFUSAL_OWNER_ONLY};
+
+#[cfg(test)]
+mod tests;
 
 /// Transport, authorization, protocol, page-cut and storage failures; rejections and provider errors stay in generated messages.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -9,6 +12,9 @@ pub enum ClientError {
     Transport(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
+    /// The host keeps this read for its owner and will not serve it to a paired device.
+    #[error("owner only: {0}")]
+    OwnerOnly(String),
     #[error("incompatible protocol: {0}")]
     IncompatibleProtocol(String),
     #[error("invalid argument: {0}")]
@@ -59,6 +65,8 @@ impl ClientError {
             Self::Transport(_) | Self::Closed => false,
             // A grant can arrive while the session is open.
             Self::Unauthorized(_) => false,
+            // A paired device never becomes the owner.
+            Self::OwnerOnly(_) => true,
             // The host does not serve this call.
             Self::IncompatibleProtocol(_) => true,
             // The request or its answer breaks a rule of the protocol, and a repeat is the same request.
@@ -83,7 +91,10 @@ impl From<tonic::Status> for ClientError {
     fn from(status: tonic::Status) -> Self {
         use tonic::Code;
         let message = status.message().to_owned();
+        let refusal = status.metadata().get(REFUSAL_METADATA_KEY);
+        let is_owner_only = refusal.is_some_and(|value| value == REFUSAL_OWNER_ONLY);
         match status.code() {
+            Code::PermissionDenied if is_owner_only => Self::OwnerOnly(message),
             Code::Unauthenticated | Code::PermissionDenied => Self::Unauthorized(message),
             Code::Unimplemented => Self::IncompatibleProtocol(message),
             Code::InvalidArgument | Code::OutOfRange => Self::InvalidArgument(message),

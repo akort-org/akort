@@ -1,5 +1,6 @@
 //! View seam: each surface renders inside `Entity<DesktopSession>::update`, so `cx.listener` mutates the shared session directly.
 
+pub mod command_center;
 pub mod home;
 pub mod overlays;
 pub mod popout;

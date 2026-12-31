@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use akort_client::{
-    AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, PendingIntent,
-    Rpc,
+    ActivityMarks, AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState,
+    PendingIntent, Rpc,
 };
 
 use crate::handoff::fsutil::{
@@ -26,7 +26,21 @@ const MAX_SETTLED_IDENTITIES: usize = 1024;
 const MAX_STORAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BRIDGE_TOKEN_BYTES: u64 = 4096;
 
-type PersistedScopes = BTreeMap<DeviceScope, LocalState>;
+#[derive(Debug, Clone, Default)]
+struct PersistedScope {
+    state: LocalState,
+    /// Original refused `activity_marks` JSON value, written back verbatim until a marks save succeeds.
+    raw_activity_marks: Option<Value>,
+}
+
+type PersistedScopes = BTreeMap<DeviceScope, PersistedScope>;
+
+#[derive(Debug, Default)]
+struct StorageState {
+    scopes: Option<PersistedScopes>,
+    /// Last accepted marks save sequence per scope, kept even when the scope entry is removed.
+    marks_seq: BTreeMap<DeviceScope, u64>,
+}
 
 /// Ensures `dir` exists as a real non-symlink directory, using mode `0700` on Unix when creating it.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -155,7 +169,7 @@ pub fn mirror_bridge_token(
 #[derive(Debug, Clone)]
 pub struct FileDeviceStorage {
     path: PathBuf,
-    state: Arc<Mutex<Option<PersistedScopes>>>,
+    state: Arc<Mutex<StorageState>>,
 }
 
 impl FileDeviceStorage {
@@ -175,7 +189,7 @@ impl FileDeviceStorage {
         reject_if_symlink(&path)?;
         Ok(Self {
             path,
-            state: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(StorageState::default())),
         })
     }
 
@@ -212,31 +226,45 @@ impl FileDeviceStorage {
             .state
             .lock()
             .map_err(|_| ClientError::DeviceStorage("device storage lock poisoned".to_owned()))?;
-        if guard.is_none() {
-            *guard = Some(self.load_from_disk()?);
+        if guard.scopes.is_none() {
+            guard.scopes = Some(self.load_from_disk()?);
         }
         Ok(guard
+            .scopes
             .as_ref()
             .and_then(|scopes| scopes.get(scope))
-            .cloned()
+            .map(|entry| entry.state.clone())
             .unwrap_or_default())
     }
 
     fn commit_sync(&self, batch: LocalBatch) -> Result<(), ClientError> {
+        if let Some(marks) = &batch.activity_marks
+            && let Err(reason) = marks.validate()
+        {
+            return Err(ClientError::DeviceStorage(reason));
+        }
         let mut guard = self
             .state
             .lock()
             .map_err(|_| ClientError::DeviceStorage("device storage lock poisoned".to_owned()))?;
-        if guard.is_none() {
-            *guard = Some(self.load_from_disk()?);
+        if guard.scopes.is_none() {
+            guard.scopes = Some(self.load_from_disk()?);
         }
-        let mut next = guard.as_ref().cloned().unwrap_or_default();
-        let changed = apply_batch(&mut next, batch);
+        let mut next = guard.scopes.as_ref().cloned().unwrap_or_default();
+        let mut next_seq = guard.marks_seq.clone();
+        let changed = apply_batch(&mut next, &mut next_seq, batch);
         if changed {
             let encoded = encode_scopes(&next);
+            if encoded.len() as u64 > MAX_STORAGE_BYTES {
+                return Err(ClientError::DeviceStorage(format!(
+                    "encoded device storage is {} bytes (max {MAX_STORAGE_BYTES})",
+                    encoded.len()
+                )));
+            }
             write_private_atomic(&self.path, &encoded).map_err(ClientError::DeviceStorage)?;
         }
-        *guard = Some(next);
+        guard.scopes = Some(next);
+        guard.marks_seq = next_seq;
         Ok(())
     }
 }
@@ -265,41 +293,64 @@ async fn run_blocking<T: Send + 'static>(
     }
 }
 
-fn apply_batch(scopes: &mut PersistedScopes, batch: LocalBatch) -> bool {
+fn apply_batch(
+    scopes: &mut PersistedScopes,
+    marks_seq: &mut BTreeMap<DeviceScope, u64>,
+    batch: LocalBatch,
+) -> bool {
     let mut changed = false;
     let scope = batch.scope;
     let entry = scopes.entry(scope.clone()).or_default();
     for cursor in batch.put_cursors {
-        if entry.cursors.get(&cursor.interest_id) != Some(&cursor) {
-            entry.cursors.insert(cursor.interest_id.clone(), cursor);
+        if entry.state.cursors.get(&cursor.interest_id) != Some(&cursor) {
+            entry
+                .state
+                .cursors
+                .insert(cursor.interest_id.clone(), cursor);
             changed = true;
         }
     }
     for intent in batch.put_intents {
-        if entry.intents.get(&intent.client_request_id) != Some(&intent) {
+        if entry.state.intents.get(&intent.client_request_id) != Some(&intent) {
             entry
+                .state
                 .intents
                 .insert(intent.client_request_id.clone(), intent);
             changed = true;
         }
     }
     for (id, identity) in batch.put_identities {
-        changed |= entry.identities.get(&id) != Some(&identity);
-        entry.identities.insert(id, identity);
+        changed |= entry.state.identities.get(&id) != Some(&identity);
+        entry.state.identities.insert(id, identity);
     }
     for id in batch.remove_intents {
-        changed |= entry.intents.remove(&id).is_some();
+        changed |= entry.state.intents.remove(&id).is_some();
         // Without a receipt the host never took it, so the id is free again.
         if !batch.settled.iter().any(|r| r.client_request_id == id) {
-            changed |= entry.identities.remove(&id).is_some();
+            changed |= entry.state.identities.remove(&id).is_some();
         }
     }
-    changed |= drop_oldest_identities(entry);
+    changed |= drop_oldest_identities(&mut entry.state);
     if let Some(skipped) = batch.setup_skipped {
-        changed |= entry.setup_skipped != skipped;
-        entry.setup_skipped = skipped;
+        changed |= entry.state.setup_skipped != skipped;
+        entry.state.setup_skipped = skipped;
     }
-    if *entry == LocalState::default() {
+    if let Some(marks) = batch.activity_marks {
+        let last = marks_seq.entry(scope.clone()).or_default();
+        let stale = batch.activity_marks_seq != 0 && batch.activity_marks_seq < *last;
+        if !stale {
+            if batch.activity_marks_seq > *last {
+                *last = batch.activity_marks_seq;
+            }
+            changed |= entry.state.activity_marks != marks
+                || entry.raw_activity_marks.is_some()
+                || entry.state.activity_marks_refused.is_some();
+            entry.state.activity_marks = marks;
+            entry.state.activity_marks_refused = None;
+            entry.raw_activity_marks = None;
+        }
+    }
+    if entry.state == LocalState::default() && entry.raw_activity_marks.is_none() {
         scopes.remove(&scope);
     }
     changed
@@ -323,7 +374,8 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
     let mut out = String::from("{\"schema_version\":");
     out.push_str(&STORAGE_SCHEMA_VERSION.to_string());
     out.push_str(",\"scopes\":[");
-    for (scope_idx, (scope, state)) in scopes.iter().enumerate() {
+    for (scope_idx, (scope, entry)) in scopes.iter().enumerate() {
+        let state = &entry.state;
         if scope_idx > 0 {
             out.push(',');
         }
@@ -374,6 +426,13 @@ fn encode_scopes(scopes: &PersistedScopes) -> Vec<u8> {
         if state.setup_skipped {
             out.push_str(",\"setup_skipped\":true");
         }
+        if let Some(raw) = &entry.raw_activity_marks {
+            out.push_str(",\"activity_marks\":");
+            encode_json_value(&mut out, raw);
+        } else if !state.activity_marks.is_empty() {
+            out.push_str(",\"activity_marks\":");
+            out.push_str(&escape_string(&state.activity_marks.to_storage_string()));
+        }
         out.push('}');
     }
     out.push_str("]}\n");
@@ -395,8 +454,12 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
             principal_id: take_string(&mut obj, "principal_id")?,
             device_id: take_string(&mut obj, "device_id")?,
         };
+        let (activity_marks, activity_marks_refused, raw_activity_marks) =
+            take_optional_activity_marks(&mut obj);
         let mut state = LocalState {
             setup_skipped: take_optional_bool(&mut obj, "setup_skipped")?,
+            activity_marks,
+            activity_marks_refused,
             ..LocalState::default()
         };
         for cursor_val in take_array(&mut obj, "cursors")? {
@@ -452,7 +515,11 @@ fn decode_scopes(raw: &[u8]) -> Result<PersistedScopes, String> {
                 return Err(format!("duplicate identity `{client_request_id}`"));
             }
         }
-        if scopes.insert(scope, state).is_some() {
+        let entry = PersistedScope {
+            state,
+            raw_activity_marks,
+        };
+        if scopes.insert(scope, entry).is_some() {
             return Err("duplicate scope entry".to_owned());
         }
     }
@@ -507,6 +574,63 @@ fn take_optional_bool(fields: &mut Vec<(String, Value)>, key: &str) -> Result<bo
     }
 }
 
+/// Absent marks load empty; malformed or oversized marks are refused while preserving the raw value.
+fn take_optional_activity_marks(
+    fields: &mut Vec<(String, Value)>,
+) -> (ActivityMarks, Option<String>, Option<Value>) {
+    let Some(at) = fields.iter().position(|(k, _)| k == "activity_marks") else {
+        return (ActivityMarks::default(), None, None);
+    };
+    let value = fields.remove(at).1;
+    match value {
+        Value::String(raw) => match ActivityMarks::from_storage_string(&raw) {
+            Ok(marks) => (marks, None, None),
+            Err(reason) => (
+                ActivityMarks::default(),
+                Some(reason),
+                Some(Value::String(raw)),
+            ),
+        },
+        other => (
+            ActivityMarks::default(),
+            Some("field `activity_marks` is not a string".to_owned()),
+            Some(other),
+        ),
+    }
+}
+
+fn encode_json_value(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(n),
+        Value::String(s) => out.push_str(&escape_string(s)),
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                encode_json_value(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            out.push('{');
+            for (idx, (k, v)) in fields.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&escape_string(k));
+                out.push(':');
+                encode_json_value(out, v);
+            }
+            out.push('}');
+        }
+    }
+}
+
 fn take_u32(fields: &mut Vec<(String, Value)>, key: &str) -> Result<u32, String> {
     match take_field(fields, key)? {
         Value::Number(n) if !n.contains(['.', 'e', 'E', '-']) => n
@@ -554,486 +678,4 @@ fn decode_hex(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::future::Future;
-
-    use akort_client::{AkortStore, BackendMode, ScenarioInput, connect, v1};
-
-    use super::*;
-    use crate::handoff::tests::TempDir;
-
-    fn block_on<F: Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(future)
-    }
-
-    fn scope(env: &str, device: &str) -> DeviceScope {
-        DeviceScope {
-            environment_id: env.to_owned(),
-            principal_id: "owner".to_owned(),
-            device_id: device.to_owned(),
-        }
-    }
-
-    #[test]
-    fn round_trips_cursors_and_intents_across_reopen() {
-        let dir = TempDir::new("storage-roundtrip");
-        let s1 = scope("env-local", "desktop-1");
-        let s2 = scope("env-studio", "desktop-1");
-        let payload: Vec<u8> = (0u8..=255).collect();
-
-        let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-        assert_eq!(storage.path(), dir.path().join(DEVICE_STORAGE_FILE));
-        assert_eq!(
-            block_on(storage.load(s1.clone())).unwrap(),
-            LocalState::default()
-        );
-
-        let mut b1 = LocalBatch::new(s1.clone());
-        b1.put_cursors.push(AppliedCursor {
-            interest_id: "env".to_owned(),
-            stream_epoch: "epoch-7".to_owned(),
-            cursor: 42,
-        });
-        b1.put_intents.push(PendingIntent {
-            client_request_id: "req-1".to_owned(),
-            method: "send".to_owned(),
-            payload: payload.clone(),
-        });
-        block_on(storage.commit(b1)).unwrap();
-
-        let mut b2 = LocalBatch::new(s2.clone());
-        b2.put_cursors.push(AppliedCursor {
-            interest_id: "mission-1".to_owned(),
-            stream_epoch: "epoch-2".to_owned(),
-            cursor: 9,
-        });
-        block_on(storage.commit(b2)).unwrap();
-        drop(storage);
-
-        let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-        let loaded1 = block_on(reopened.load(s1.clone())).unwrap();
-        assert_eq!(loaded1.cursors.len(), 1);
-        assert_eq!(loaded1.cursors["env"].cursor, 42);
-        assert_eq!(loaded1.cursors["env"].stream_epoch, "epoch-7");
-        assert_eq!(loaded1.intents.len(), 1);
-        assert_eq!(loaded1.intents["req-1"].method, "send");
-        assert_eq!(loaded1.intents["req-1"].payload, payload);
-
-        let loaded2 = block_on(reopened.load(s2.clone())).unwrap();
-        assert_eq!(loaded2.cursors["mission-1"].cursor, 9);
-        assert!(loaded2.intents.is_empty());
-
-        let mut remove = LocalBatch::new(s1.clone());
-        remove.remove_intents.push("req-1".to_owned());
-        block_on(reopened.commit(remove)).unwrap();
-        drop(reopened);
-
-        let reopened_again = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-        let loaded_after = block_on(reopened_again.load(s1)).unwrap();
-        assert!(loaded_after.intents.is_empty());
-        assert_eq!(loaded_after.cursors["env"].cursor, 42);
-    }
-
-    #[test]
-    fn identities_are_written_with_their_intent_and_outlive_only_a_settled_one() {
-        let dir = TempDir::new("storage-identities");
-        let s = scope("env-local", "desktop-1");
-        let reload = || {
-            let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-            block_on(reopened.load(s.clone())).unwrap()
-        };
-        let commit = |batch: LocalBatch| {
-            let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-            block_on(storage.commit(batch)).unwrap();
-        };
-        let mut put = LocalBatch::new(s.clone());
-        for id in ["req-settled", "req-dropped"] {
-            put.put_intents.push(PendingIntent {
-                client_request_id: id.to_owned(),
-                method: "send".to_owned(),
-                payload: vec![1],
-            });
-            put.put_identities
-                .push((id.to_owned(), format!("first \"use\" of {id}")));
-        }
-        commit(put);
-        let loaded = reload();
-        assert_eq!(loaded.intents.len(), 2);
-        assert_eq!(
-            loaded.identities["req-settled"],
-            "first \"use\" of req-settled"
-        );
-        assert_eq!(loaded.identities.len(), 2);
-
-        let mut remove = LocalBatch::new(s.clone());
-        remove.remove_intents = vec!["req-settled".to_owned(), "req-dropped".to_owned()];
-        remove.settled.push(v1::Receipt {
-            client_request_id: "req-settled".to_owned(),
-            ..Default::default()
-        });
-        commit(remove);
-        let loaded = reload();
-        assert!(loaded.intents.is_empty());
-        let kept: Vec<&String> = loaded.identities.keys().collect();
-        assert_eq!(kept, ["req-settled"]);
-
-        let mut many = LocalBatch::new(s.clone());
-        many.put_identities = (0..MAX_SETTLED_IDENTITIES)
-            .map(|i| (format!("s-{i:05}"), "use".to_owned()))
-            .collect();
-        commit(many);
-        let loaded = reload();
-        assert_eq!(loaded.identities.len(), MAX_SETTLED_IDENTITIES);
-        assert!(!loaded.identities.contains_key("req-settled"));
-    }
-
-    #[test]
-    fn a_scope_that_only_holds_a_skipped_setup_survives_reopen_until_it_is_cleared() {
-        let dir = TempDir::new("storage-setup-skipped");
-        let open = || {
-            let connected = block_on(connect(BackendMode::Shadow)).unwrap();
-            let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
-            AkortStore::with_storage(connected.client, scope("env-local", "desktop-1"), storage)
-        };
-        let read = || std::fs::read_to_string(dir.path().join(DEVICE_STORAGE_FILE)).unwrap();
-
-        let store = open();
-        block_on(store.load_setup_skipped()).unwrap();
-        assert_eq!(store.setup_skipped(), Some(false));
-        block_on(store.set_setup_skipped(true)).unwrap();
-        assert!(read().contains("\"setup_skipped\":true"));
-
-        let reopened = open();
-        block_on(reopened.restore_outbox()).unwrap();
-        assert_eq!(reopened.setup_skipped(), Some(true));
-        block_on(reopened.set_setup_skipped(false)).unwrap();
-        assert!(!read().contains("setup_skipped"));
-
-        let cleared = open();
-        block_on(cleared.load_setup_skipped()).unwrap();
-        assert_eq!(cleared.setup_skipped(), Some(false));
-    }
-
-    #[test]
-    fn a_file_without_the_setup_field_loads_and_keeps_its_rows() {
-        let dir = TempDir::new("storage-before-setup");
-        let old = br#"{"schema_version":2,"scopes":[{"environment_id":"e","principal_id":"owner","device_id":"d","cursors":[{"interest_id":"env","stream_epoch":"ep","cursor":7}],"intents":[],"identities":[]}]}"#;
-        std::fs::write(dir.path().join(DEVICE_STORAGE_FILE), old).unwrap();
-        let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-        let loaded = block_on(storage.load(scope("e", "d"))).unwrap();
-        assert!(!loaded.setup_skipped);
-        assert_eq!(loaded.cursors["env"].cursor, 7);
-
-        let mut skip = LocalBatch::new(scope("e", "d"));
-        skip.setup_skipped = Some(true);
-        block_on(storage.commit(skip)).unwrap();
-        let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-        let loaded = block_on(reopened.load(scope("e", "d"))).unwrap();
-        assert!(loaded.setup_skipped);
-        assert_eq!(loaded.cursors["env"].cursor, 7);
-    }
-
-    #[test]
-    fn atomic_write_enforces_0600_perms_and_leaves_no_temp_files() {
-        let dir = TempDir::new("storage-perms");
-        let nested = dir.path().join("private-state");
-        let storage = FileDeviceStorage::in_state_dir(&nested).unwrap();
-        let mut batch = LocalBatch::new(scope("env-local", "desktop-local"));
-        batch.put_intents.push(PendingIntent {
-            client_request_id: "req-perm".to_owned(),
-            method: "send".to_owned(),
-            payload: vec![1, 2, 3, 4],
-        });
-        block_on(storage.commit(batch)).unwrap();
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let file_mode = std::fs::metadata(storage.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(file_mode, 0o600, "desktop-device.json must be 0600");
-            let dir_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
-            assert_eq!(dir_mode, 0o700, "created state dir must be 0700");
-        }
-
-        let entries: Vec<String> = std::fs::read_dir(&nested)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec![DEVICE_STORAGE_FILE.to_owned()]);
-    }
-
-    #[test]
-    fn corrupt_or_truncated_json_fails_closed_without_overwriting() {
-        let cases: &[(&str, &[u8])] = &[
-            ("truncated", b"{\"schema_version\":2,\"scopes\":["),
-            ("bad_version", b"{\"schema_version\":99,\"scopes\":[]}"),
-            ("bad_hex", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"zz\"}],\"identities\":[]}]}"),
-            ("odd_hex", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[{\"client_request_id\":\"r\",\"method\":\"queue\",\"payload_hex\":\"abc\"}],\"identities\":[]}]}"),
-            ("bad_setup_skipped", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[],\"setup_skipped\":1}]}"),
-            ("missing_identities", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[]}]}"),
-            ("non_utf8", &[0xff, 0xfe, 0x00]),
-            ("duplicate_scope", b"{\"schema_version\":2,\"scopes\":[{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[]},{\"environment_id\":\"e\",\"principal_id\":\"p\",\"device_id\":\"d\",\"cursors\":[],\"intents\":[],\"identities\":[]}]}"),
-        ];
-        for (name, bytes) in cases {
-            let dir = TempDir::new(&format!("storage-corrupt-{name}"));
-            let path = dir.path().join(DEVICE_STORAGE_FILE);
-            std::fs::write(&path, bytes).unwrap();
-            let storage = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-            let load_err = block_on(storage.load(scope("e", "d"))).unwrap_err();
-            assert!(
-                matches!(load_err, ClientError::DeviceStorage(_)),
-                "{name}: expected DeviceStorage error, got {load_err:?}"
-            );
-            let mut batch = LocalBatch::new(scope("e", "d"));
-            batch.put_intents.push(PendingIntent {
-                client_request_id: "r2".to_owned(),
-                method: "send".to_owned(),
-                payload: vec![9],
-            });
-            let commit_err = block_on(storage.commit(batch)).unwrap_err();
-            assert!(
-                matches!(commit_err, ClientError::DeviceStorage(_)),
-                "{name}: commit must fail closed on corrupt file, got {commit_err:?}"
-            );
-            assert_eq!(
-                std::fs::read(&path).unwrap(),
-                *bytes,
-                "{name}: corrupt file must not be overwritten"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_target_and_symlink_parent_are_refused() {
-        use std::os::unix::fs::symlink;
-
-        let dir = TempDir::new("storage-symlink");
-        let real_file = dir.path().join("outside.json");
-        std::fs::write(&real_file, b"{\"schema_version\":2,\"scopes\":[]}").unwrap();
-        let linked_target = dir.path().join(DEVICE_STORAGE_FILE);
-        symlink(&real_file, &linked_target).unwrap();
-        assert!(FileDeviceStorage::in_state_dir(dir.path()).is_err());
-
-        let parent_dir = TempDir::new("storage-symlink-parent");
-        let real_dir = parent_dir.path().join("real");
-        std::fs::create_dir_all(&real_dir).unwrap();
-        let linked_dir = parent_dir.path().join("link");
-        symlink(&real_dir, &linked_dir).unwrap();
-        assert!(FileDeviceStorage::in_state_dir(&linked_dir).is_err());
-
-        let swapped_dir = TempDir::new("storage-symlink-swap");
-        let storage = FileDeviceStorage::in_state_dir(swapped_dir.path()).unwrap();
-        symlink(&real_file, swapped_dir.path().join(DEVICE_STORAGE_FILE)).unwrap();
-        assert!(matches!(
-            block_on(storage.load(scope("e", "d"))),
-            Err(ClientError::DeviceStorage(_))
-        ));
-        let mut batch = LocalBatch::new(scope("e", "d"));
-        batch.put_intents.push(PendingIntent {
-            client_request_id: "r1".to_owned(),
-            method: "send".to_owned(),
-            payload: vec![1],
-        });
-        assert!(matches!(
-            block_on(storage.commit(batch)),
-            Err(ClientError::DeviceStorage(_))
-        ));
-    }
-
-    #[test]
-    fn concurrent_commits_serialize_without_losing_updates() {
-        let dir = TempDir::new("storage-concurrent");
-        let storage = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
-        let s = scope("env-local", "desktop-local");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut handles = Vec::new();
-            for i in 0..16u64 {
-                let st = storage.clone();
-                let sc = s.clone();
-                handles.push(tokio::spawn(async move {
-                    let mut batch = LocalBatch::new(sc);
-                    batch.put_intents.push(PendingIntent {
-                        client_request_id: format!("req-{i:02}"),
-                        method: "send".to_owned(),
-                        payload: vec![i as u8],
-                    });
-                    batch.put_cursors.push(AppliedCursor {
-                        interest_id: format!("interest-{i:02}"),
-                        stream_epoch: "ep".to_owned(),
-                        cursor: i + 1,
-                    });
-                    st.commit(batch).await.unwrap();
-                }));
-            }
-            for h in handles {
-                h.await.unwrap();
-            }
-        });
-        drop(storage);
-
-        let reopened = FileDeviceStorage::in_state_dir(dir.path()).unwrap();
-        let state = block_on(reopened.load(s)).unwrap();
-        assert_eq!(state.intents.len(), 16);
-        assert_eq!(state.cursors.len(), 16);
-        for i in 0..16u64 {
-            assert_eq!(state.intents[&format!("req-{i:02}")].payload, vec![i as u8]);
-            assert_eq!(state.cursors[&format!("interest-{i:02}")].cursor, i + 1);
-        }
-    }
-
-    #[test]
-    fn store_outbox_intents_and_receipts_survive_restart_and_reconcile() {
-        let dir = TempDir::new("storage-outbox-restart");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let connected = connect(BackendMode::Shadow).await.unwrap();
-            let controls = connected.shadow.clone().unwrap();
-            let env_id = akort_client::shadow::atlas::ENV_LOCAL.to_owned();
-            let thread_id = akort_client::shadow::atlas::THREAD_COORDINATOR.to_owned();
-            let dev_scope = DeviceScope {
-                environment_id: env_id.clone(),
-                principal_id: "owner".to_owned(),
-                device_id: "desktop-local".to_owned(),
-            };
-
-            let storage1 = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
-            let store1 = AkortStore::with_storage(
-                connected.client.clone(),
-                dev_scope.clone(),
-                storage1.clone(),
-            );
-            controls.inject(ScenarioInput::LoseNextReply).await.unwrap();
-            let receipt = store1
-                .queue_message(&thread_id, "persist across restart")
-                .await
-                .unwrap();
-            assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
-            assert!(
-                storage1
-                    .load(dev_scope.clone())
-                    .await
-                    .unwrap()
-                    .intents
-                    .is_empty(),
-                "settled receipt clears intent from disk"
-            );
-
-            let target = v1::Target {
-                environment_id: env_id.clone(),
-                thread_id: Some(thread_id.clone()),
-                ..Default::default()
-            };
-            let staged_ref = store1
-                .stage_for(
-                    v1::StagePurpose::MessageBody,
-                    v1::Target {
-                        environment_id: env_id.clone(),
-                        ..Default::default()
-                    },
-                    b"queued before crash".to_vec(),
-                )
-                .await
-                .unwrap();
-            let req_id = "01950000-0000-7000-8000-000000000001";
-            let pending_req = v1::SendRequest {
-                meta: Some(v1::CommandMeta {
-                    client_request_id: req_id.to_owned(),
-                    target: Some(target),
-                    expected_revision: 0,
-                    device_id: "desktop-local".to_owned(),
-                }),
-                message_ref: Some(staged_ref),
-                delivery_mode: Some(v1::SendDeliveryMode::Queue as i32),
-                ..Default::default()
-            };
-            let mut batch = LocalBatch::new(dev_scope.clone());
-            batch.put_intents.push(PendingIntent {
-                client_request_id: req_id.to_owned(),
-                method: "send".to_owned(),
-                payload: akort_client::Command::Send(pending_req).encode(),
-            });
-            storage1.commit(batch).await.unwrap();
-            drop(store1);
-            drop(storage1);
-
-            let storage2 = Arc::new(FileDeviceStorage::in_state_dir(dir.path()).unwrap());
-            assert!(
-                storage2
-                    .load(dev_scope.clone())
-                    .await
-                    .unwrap()
-                    .intents
-                    .contains_key(req_id)
-            );
-            let store2 = AkortStore::with_storage(
-                connected.client.clone(),
-                dev_scope.clone(),
-                storage2.clone(),
-            );
-            let restored = store2.restore_outbox().await.unwrap();
-            assert_eq!(restored.len(), 1);
-            assert_eq!(restored[0].client_request_id, req_id);
-            assert_eq!(restored[0].phase, Some(v1::ReceiptPhase::Completed as i32));
-            assert!(
-                storage2.load(dev_scope).await.unwrap().intents.is_empty(),
-                "reconciled outbox intent is cleared after restart"
-            );
-        });
-    }
-
-    #[test]
-    fn bridge_token_validation_and_atomic_mirror_enforce_0600_and_reject_unsafe_targets() {
-        let dir = TempDir::new("storage-bridge");
-        let secret = "ab".repeat(32);
-        let bearer = format!("akort-bridge:tok-1:{secret}");
-        let src = dir.path().join(BRIDGE_TOKEN_FILE);
-        write_private_atomic(&src, bearer.as_bytes()).unwrap();
-        assert!(has_valid_bridge_token(dir.path()));
-
-        let dest_dir = dir.path().join("browser-host");
-        let dest = dest_dir.join(BRIDGE_TOKEN_FILE);
-        mirror_bridge_token(&src, &dest, "tok-1").unwrap();
-        assert_eq!(std::fs::read_to_string(&dest).unwrap(), bearer);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-
-        assert!(mirror_bridge_token(&src, &dest, "wrong-id").is_err());
-        assert!(mirror_bridge_token(&src, &dest_dir.join(SESSION_TOKEN_FILE), "tok-1").is_err());
-        assert!(validate_bridge_token("not-a-bridge-token").is_err());
-        assert!(validate_bridge_token("akort-bridge::abcd").is_err());
-        assert!(validate_bridge_token("akort-bridge:tok:nothex!").is_err());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let victim = dir.path().join("victim.token");
-            std::fs::write(&victim, b"untouched").unwrap();
-            let link = dir.path().join("link.token");
-            symlink(&victim, &link).unwrap();
-            assert!(mirror_bridge_token(&src, &link, "tok-1").is_err());
-            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
-        }
-    }
-}
+mod tests;
