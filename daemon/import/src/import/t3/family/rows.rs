@@ -6,7 +6,7 @@ use rusqlite::Row;
 use super::RowSource;
 use super::evidence::{Evidence, Member, SubLink, Thread};
 use crate::import::t3::raw::Relation;
-use crate::import::t3::reader::{MAX_ID_BYTES, Query, ReadError, Reader, id_too_long_sql};
+use crate::import::t3::reader::{Query, ReadError, Reader, id_too_long_sql};
 use crate::import::t3::schema::Schema;
 use crate::import::t3::threads::bounds::whole_sql;
 use crate::import::t3::threads::sql::{
@@ -118,26 +118,28 @@ pub(super) fn sub_columns(schema: &Schema) -> String {
     format!("{child}, {parent}, {id}, {started}, {too_long}")
 }
 
-/// Adds the row of `sub_columns` from `at`; true when an id in it is over the limit.
-pub(super) fn sub_row(row: &Row<'_>, at: usize, found: &mut Evidence) -> rusqlite::Result<bool> {
-    let child: Option<String> = row.get(at)?;
+/// Adds the row of `sub_columns` after the row number; true when an id in it is over the limit.
+pub(super) fn sub_row(row: &Row<'_>, found: &mut Evidence) -> rusqlite::Result<bool> {
+    let child: Option<String> = row.get(1)?;
     let link = SubLink {
-        parent: row.get(at + 1)?,
-        id: row.get::<_, Option<String>>(at + 2)?.unwrap_or_default(),
-        started: row.get::<_, Option<String>>(at + 3)?.unwrap_or_default(),
+        parent: row.get(2)?,
+        id: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        started: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
     };
     if let Some(child) = child.filter(|child| !child.is_empty())
         && link.parent.as_deref() != Some(child.as_str())
     {
         found.add_sub(child, link);
     }
-    row.get(at + 4)
+    row.get(5)
 }
 
-/// The key of a page, or NULL when it cannot be compared with the next one or is over the limit.
-pub(super) fn key_sql(column: &str) -> String {
+/// The statement of `pages`; its cursor is a row number, so no key, however long, leaves SQLite.
+pub(super) fn pages_sql(table: &str, key: &str, columns: &str, filter: &str) -> String {
     format!(
-        "CASE WHEN typeof({column}) = 'text' AND length(CAST({column} AS BLOB)) <= {MAX_ID_BYTES} THEN {column} END"
+        "SELECT rowid, {columns} FROM {table}
+         WHERE {key} > COALESCE((SELECT {key} FROM {table} WHERE rowid = ?1), '') {filter}
+         ORDER BY {key} LIMIT ?2"
     )
 }
 
@@ -151,7 +153,7 @@ pub(super) enum Pages {
     Unreadable,
 }
 
-/// Reads up to `cap` rows by key, with bindings for the last key, the limit and the rows to skip.
+/// Reads up to `cap` rows of a `pages_sql` statement; `on_row` says whether an id is over the limit.
 pub(super) fn pages(
     reader: &Reader<'_>,
     query: &Query<'_>,
@@ -159,50 +161,38 @@ pub(super) fn pages(
     page: usize,
     mut on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
 ) -> Pages {
-    let (mut after, mut skip, mut read, mut long) = (String::new(), 0, 0, 0);
-    let mut is_first = true;
+    let (mut last, mut read, mut long) = (None::<i64>, 0, 0);
     let outcome = loop {
         // At the cap, one more row tells a cut read from a complete one.
         let limit = page.min(cap - read);
-        let limits = (sql_int(limit.max(1)), sql_int(skip));
+        let rows = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
         let next = Query {
             name: query.name,
             sql: query.sql,
         };
-        let keys = reader.family_rows(next, &[&after, &limits.0, &limits.1], |row| {
+        let found = reader.family_rows(next, &[&last, &rows], |row| {
             if limit > 0 {
                 long += usize::from(on_row(row)?);
             }
-            row.get::<_, Option<String>>(0)
+            row.get::<_, i64>(0)
         });
-        let mut keys = match keys {
-            Ok(keys) => keys,
-            Err(ReadError::NoIndex(_) | ReadError::Sql) if is_first => break Pages::Unreadable,
+        let found = match found {
+            Ok(found) => found,
+            Err(ReadError::NoIndex(_) | ReadError::Sql) if last.is_none() => {
+                break Pages::Unreadable;
+            }
             Err(_) => break Pages::Partial,
         };
-        is_first = false;
-        if limit == 0 && !keys.is_empty() {
+        if limit == 0 && !found.is_empty() {
             warn_capped("umcode_family_capped", query.name, read + 1, read);
             break Pages::Partial;
         }
-        let found = keys.len();
-        if found < limit.max(1) {
+        if found.len() < limit.max(1) {
             break Pages::Complete;
         }
-        read += found;
-        match keys.iter().rposition(Option::is_some) {
-            Some(at) => {
-                after = keys.swap_remove(at).unwrap_or_default();
-                skip = found - 1 - at;
-            }
-            // Rows without a usable key are passed by number.
-            None => skip += found,
-        }
+        read += found.len();
+        last = found.last().copied();
     };
     reader.ids_too_long(query.name, long);
     outcome
-}
-
-fn sql_int(count: usize) -> i64 {
-    i64::try_from(count).unwrap_or(i64::MAX)
 }

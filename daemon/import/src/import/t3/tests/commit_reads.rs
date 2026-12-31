@@ -224,7 +224,7 @@ fn commit_reads_neither_scan_nor_sort_beyond_the_named_statements() {
             "max(ifnull(updated_at",
             "WHERE subagent_id = ?1",
             "WHERE provider_thread_id = ?1",
-            "WHERE subagent_id > ?1",
+            "WHERE subagent_id > COALESCE(",
             "FROM projection_thread_pull_requests",
             "FROM \"projection_projects\"",
         ] {
@@ -233,7 +233,7 @@ fn commit_reads_neither_scan_nor_sort_beyond_the_named_statements() {
         }
         for part in [
             "fork_orch_plan_findings",
-            "FROM fork_orch_members WHERE thread_id > ?1",
+            "WHERE thread_id > COALESCE(",
             "SELECT DISTINCT",
         ] {
             let ran = fork_runs.iter().any(|run| run.sql.contains(part));

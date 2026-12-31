@@ -617,3 +617,64 @@ fn developer_and_user_messages_reach_opening_instructions() {
     loaded.assert_logged("umcode_managed_skipped", 2);
     loaded.assert_logged("umcode_ownership_unknown", 2);
 }
+
+#[test]
+fn explicit_native_children_follow_parent_even_with_originator_or_envelope() {
+    let home = Home::new("codex-child-precedence");
+    home.write("real", 1, &rollout("real", json!("cli"), "Real root"));
+
+    let mut child_orig = meta("child_orig", spawned("real"));
+    child_orig["payload"]["originator"] = json!("T3 Code");
+    home.write(
+        "child_orig",
+        2,
+        &lines(&[
+            child_orig,
+            message("user", "Child with originator"),
+            message("assistant", "Done"),
+        ]),
+    );
+
+    home.write(
+        "child_env",
+        3,
+        &rollout("child_env", spawned("real"), MANAGED),
+    );
+
+    let mut managed = meta("managed", json!("cli"));
+    managed["payload"]["originator"] = json!("T3 Code");
+    home.write(
+        "managed",
+        4,
+        &lines(&[
+            managed,
+            message("user", "Managed root"),
+            message("assistant", "Done"),
+        ]),
+    );
+    let mut managed_child = meta("managed_child", spawned("managed"));
+    managed_child["payload"]["originator"] = json!("T3 Code");
+    home.write(
+        "managed_child",
+        5,
+        &lines(&[
+            managed_child,
+            message("user", "Managed child"),
+            message("assistant", "Done"),
+        ]),
+    );
+
+    let loaded = home.load();
+    assert_eq!(loaded.ids(), ["real"]);
+    let mut places = loaded.places("real");
+    places.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(
+        places,
+        [
+            ("child_env", AgentSlot::Root),
+            ("child_orig", AgentSlot::Root),
+        ]
+    );
+    loaded.assert_logged("umcode_managed_skipped", 2);
+    assert!(!loaded.log.contains("orphan"), "{}", loaded.log);
+}

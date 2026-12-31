@@ -116,6 +116,7 @@ pub(super) fn scan(
             markers: Vec::new(),
             folders,
             owned_sessions: owned_sessions(cx),
+            managed_paths: Vec::new(),
         };
         if !cx.family.is_complete() {
             plan.markers.push(family_marker());

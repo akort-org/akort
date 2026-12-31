@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Pure stripping and ownership-signal classification for injected prompt envelopes.
 
+mod markdown;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::ops::Range;
+
+use markdown::{
+    Boundary, LineMap, leading_indent, skip_after_leading_block, skip_leading_blank_lines,
+};
 
 use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 
@@ -77,10 +82,16 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
     text.ok().flatten()
 }
 
+fn trim_non_code_start(s: &str) -> &str {
+    let s = skip_leading_blank_lines(s);
+    let (indent, rest) = leading_indent(s);
+    if indent < 4 { rest } else { s }
+}
+
 /// `Err` names why the user's text cannot be told from injected text.
 fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
     const AMBIGUOUS: &str = "title_ambiguous";
-    let mut s = raw.trim();
+    let mut s = trim_non_code_start(raw).trim_end();
     let mut removed = Removed::None;
     // The names of the blocks removed at the start. The real close of one may still follow.
     let mut started: Vec<&str> = Vec::new();
@@ -91,11 +102,11 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
         if scanned > MAX_SCANNED_BYTES {
             break;
         }
-        if s.is_empty() {
+        if s.trim().is_empty() {
             return Ok(None);
         }
         if let Some(rest) = strip_leading_line(s) {
-            s = rest.trim();
+            s = trim_non_code_start(rest).trim_end();
             continue;
         }
         let known = parse_open_tag(s, 0).and_then(|open| Some((known_tag(open.name)?, open)));
@@ -119,7 +130,7 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
         let Some((kind, open)) = known else {
             let own = undisputed(s, removed).ok_or(AMBIGUOUS)?;
             if own.len() == s.len() {
-                return Ok(Some(s));
+                return Ok(Some(s.trim()));
             }
             s = own;
             continue;
@@ -127,7 +138,7 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
         let Some(span) = find_close(s, &open) else {
             return Ok(None);
         };
-        let after = s[span.end..].trim();
+        let after = trim_non_code_start(&s[span.end..]).trim_end();
         match kind {
             TagKind::Drop => {
                 s = after;
@@ -149,7 +160,7 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
                 }
                 removed = Removed::None;
                 started.clear();
-                let inner = s[span.body_start..span.body_end].trim();
+                let inner = trim_non_code_start(&s[span.body_start..span.body_end]).trim_end();
                 s = if !inner.is_empty() || after.is_empty() {
                     inner
                 } else {
@@ -176,7 +187,7 @@ pub(in crate::import) fn thread_title_bounded(raw: &str, max_bytes: usize) -> Op
 
 /// Classifies Umcode ownership from leading and trailing injected block chains; `cut` means read limit hit.
 pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
-    let mut s = raw.trim_start();
+    let mut s = skip_leading_blank_lines(raw);
     let mut best = Signal::None;
     let mut unwraps = 0usize;
     let mut blocks = 0usize;
@@ -194,7 +205,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             break;
         }
         if let Some(rest) = strip_leading_line(s) {
-            s = rest.trim_start();
+            s = skip_leading_blank_lines(rest);
             continue;
         }
         let Some(open) = parse_open_tag(s, 0) else {
@@ -214,7 +225,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
                 Some(span) => &s[span.body_start..span.body_end],
                 None => open.end.map_or("", |start| &s[start..]),
             };
-            if is_strong_block(&open, body) {
+            if is_strong_block(&open, body, span.is_some()) {
                 return Signal::Strong;
             }
             if is_weak_block(open.name) {
@@ -228,14 +239,14 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
                 && unwraps < MAX_UNWRAP_DEPTH
             {
                 unwraps += 1;
-                s = s[body_start..].trim_start();
+                s = skip_after_leading_block(&s[body_start..]);
                 continue;
             }
             break;
         };
         match kind {
             TagKind::Drop => {
-                s = s[span.end..].trim_start();
+                s = skip_after_leading_block(&s[span.end..]);
             }
             TagKind::Unwrap => {
                 unwraps += 1;
@@ -243,8 +254,8 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
                     hit_limit = true;
                     break;
                 }
-                let inner = s[span.body_start..span.body_end].trim_start();
-                let after = s[span.end..].trim_start();
+                let inner = skip_after_leading_block(&s[span.body_start..span.body_end]);
+                let after = skip_after_leading_block(&s[span.end..]);
                 s = if !inner.is_empty() || after.is_empty() {
                     inner
                 } else {
@@ -298,13 +309,13 @@ fn trailing_runtime_signal(raw: &str, blocks: &mut usize, scanned: &mut usize) -
         let Some(block) = parse_trailing_block(tail) else {
             return TrailingSignal::Found(best);
         };
-        if !block.balanced || !is_trailing_block_boundary(tail, block.open_start) {
+        if !block.balanced || !block.boundary.allows_ownership_signal() {
             return TrailingSignal::Found(best);
         }
         if block.name == "runtime_info" {
             let body = &tail[block.body_start..block.body_end];
             if !body.trim().is_empty() {
-                if has_umcode_runtime_marker(body) {
+                if is_emitted_runtime_info(body, true) {
                     return TrailingSignal::Found(Signal::Strong);
                 }
                 best = Signal::Weak;
@@ -312,20 +323,6 @@ fn trailing_runtime_signal(raw: &str, blocks: &mut usize, scanned: &mut usize) -
         }
         tail = tail[..block.open_start].trim_end();
     }
-}
-
-fn is_trailing_block_boundary(s: &str, open_start: usize) -> bool {
-    let before = &s[..open_start];
-    let trimmed = before.trim_end_matches([' ', '\t']);
-    trimmed.is_empty()
-        || trimmed.ends_with('\n')
-        || trimmed.ends_with('\r')
-        || (trimmed.ends_with('>') && !is_blockquote_marker(trimmed))
-}
-
-fn is_blockquote_marker(trimmed: &str) -> bool {
-    let line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
-    !line.is_empty() && line.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t'))
 }
 
 fn known_tag(name: &str) -> Option<TagKind> {
@@ -388,7 +385,7 @@ fn is_tag_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn is_strong_block(open: &OpenTag<'_>, body: &str) -> bool {
+fn is_strong_block(open: &OpenTag<'_>, body: &str, closed: bool) -> bool {
     match open.name {
         "external_umcode_orchestration"
         | "external_umcode_orchestration_roles"
@@ -401,22 +398,40 @@ fn is_strong_block(open: &OpenTag<'_>, body: &str) -> bool {
             open.end.is_some() && attr(open.attrs, "role").is_some_and(is_role)
         }
         "t3_context" => open.end.is_some() && attr(open.attrs, "version").is_some_and(is_number),
-        "runtime_info" => has_umcode_runtime_marker(body),
+        "runtime_info" => is_emitted_runtime_info(body, closed),
         _ => false,
     }
 }
 
-fn has_umcode_runtime_marker(body: &str) -> bool {
-    contains_ascii_ignore_case(body, "running in t3 code")
-        || contains_ascii_ignore_case(body, "running in umcode")
-        || contains_ascii_ignore_case(body, "t3 code's files viewer")
-}
+const RUNTIME_INFO_PREFIX: &str = "In case you're asked: you are running in T3 Code through the ";
+const RUNTIME_INFO_MID: &str = ". No need to mention this otherwise.";
+const RUNTIME_INFO_TAILS: &[&str] = &[
+    "You can embed images and videos in your response using Markdown with absolute file paths.",
+    "You can embed images, video, and audio in your response using Markdown image syntax with absolute file paths. Link any other file you produce using its absolute path so the user can open it in T3 Code's files viewer.",
+    "You can embed images, video, and audio in your response using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.",
+    "You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.",
+];
 
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+fn is_emitted_runtime_info(body: &str, closed: bool) -> bool {
+    if body.contains(['\n', '\r']) {
+        return false;
+    }
+    let Some(rest) = body.strip_prefix(RUNTIME_INFO_PREFIX) else {
+        return false;
+    };
+    if !closed {
+        return !rest.trim().is_empty();
+    }
+    let Some((head, tail)) = rest.split_once(RUNTIME_INFO_MID) else {
+        return false;
+    };
+    if !head.find(" harness").is_some_and(|at| at > 0) {
+        return false;
+    }
+    tail.is_empty()
+        || tail
+            .strip_prefix(' ')
+            .is_some_and(|tail| RUNTIME_INFO_TAILS.contains(&tail))
 }
 
 fn is_weak_block(name: &str) -> bool {
@@ -508,15 +523,16 @@ fn strip_leading_line(s: &str) -> Option<&str> {
 }
 
 fn strip_trailing_line(s: &str) -> Option<&str> {
-    let (head, last_line) = match s.rfind('\n') {
-        Some(nl) => (&s[..nl], &s[nl + 1..]),
-        None => ("", s),
+    let (head, line_start, last_line) = match s.rfind('\n') {
+        Some(nl) => (&s[..nl], nl + 1, &s[nl + 1..]),
+        None => ("", 0, s),
     };
     if matches!(
         last_line.trim(),
         "Use `t3_feedback` only when the user asks you to send T3 feedback."
             | "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools."
-    ) {
+    ) && !LineMap::new(s).in_block_code(line_start)
+    {
         return Some(head.trim_end());
     }
     None
@@ -732,7 +748,7 @@ fn undisputed(s: &str, removed: Removed) -> Option<&str> {
     let mut openings = tags.iter().filter(|tag| tag.is_open).map(|tag| tag.start);
     let mut closes = tags.iter().filter(|tag| !tag.is_open).map(|tag| tag.end);
     let (from, to) = match removed {
-        Removed::None => (0, s.len()),
+        Removed::None => return Some(s),
         Removed::Start => {
             let from = closes.next_back().unwrap_or(0);
             let to = openings.find(|at| *at >= from);
@@ -803,11 +819,16 @@ struct TrailingBlock<'a> {
     open_start: usize,
     body_start: usize,
     body_end: usize,
+    boundary: Boundary,
     balanced: bool,
 }
 
 fn strip_trailing_block(s: &str) -> Option<&str> {
-    parse_trailing_block(s).map(|block| s[..block.open_start].trim_end())
+    let block = parse_trailing_block(s)?;
+    block
+        .boundary
+        .allows_title_strip()
+        .then(|| s[..block.open_start].trim_end())
 }
 
 fn parse_trailing_block(s: &str) -> Option<TrailingBlock<'_>> {
@@ -847,13 +868,17 @@ fn parse_trailing_block(s: &str) -> Option<TrailingBlock<'_>> {
         return None;
     }
     let close_start = name_start - 2;
+    let map = LineMap::new(s);
+    if map.in_block_code(close_start) {
+        return None;
+    }
     let mut depth: usize = 1;
     let mut quotes = Quotes::default();
     let mut earliest = None;
     let mut pos = close_start;
     while pos > 0 {
         pos -= 1;
-        if bytes[pos] != b'<' {
+        if bytes[pos] != b'<' || map.in_block_code(pos) {
             continue;
         }
         if let Some((close_name, close_end)) = parse_close_tag(s, pos)
@@ -873,22 +898,28 @@ fn parse_trailing_block(s: &str) -> Option<TrailingBlock<'_>> {
             earliest = Some((pos, end));
             depth -= 1;
             if depth == 0 {
+                let boundary = map.boundary_at(pos, end);
                 return Some(TrailingBlock {
                     name,
                     open_start: pos,
                     body_start: end,
                     body_end: close_start,
+                    boundary,
                     balanced: true,
                 });
             }
         }
     }
     // Its text holds more closes than openings, so all from the first opening on may be its own.
-    earliest.map(|(open_start, body_start)| TrailingBlock {
-        name,
-        open_start,
-        body_start,
-        body_end: close_start,
-        balanced: false,
+    earliest.map(|(open_start, body_start)| {
+        let boundary = map.boundary_at(open_start, body_start);
+        TrailingBlock {
+            name,
+            open_start,
+            body_start,
+            body_end: close_start,
+            boundary,
+            balanced: false,
+        }
     })
 }

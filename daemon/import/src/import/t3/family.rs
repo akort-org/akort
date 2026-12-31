@@ -3,6 +3,7 @@
 
 mod evidence;
 mod place;
+mod recover;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -61,6 +62,8 @@ pub(super) struct Family {
     settled: HashSet<String>,
     /// Living agents without an owner.
     homeless: usize,
+    /// Links that put a child into another tree than its own.
+    foreign_links: usize,
     /// Some evidence was left unread, so an id that is not `settled` may be a child.
     blind: bool,
     partial: bool,
@@ -81,6 +84,8 @@ impl Family {
         let evidence = Evidence::read(main, schema, fork, caps);
         main.release_ownership_reserve();
         let family = Self::index(evidence);
+        let report = main.report();
+        report.lost("umcode_child_placed_elsewhere", None, family.foreign_links);
         if family.partial {
             tracing::warn!(
                 reason = "umcode_family_incomplete",
@@ -112,6 +117,7 @@ impl Family {
             ambiguous: evidence.ambiguous,
             settled,
             homeless,
+            foreign_links: placed.foreign_links,
             blind: evidence.blind,
             partial: evidence.partial,
         }
@@ -128,6 +134,7 @@ impl Family {
     }
 
     /// The top-level thread whose tree holds `child`.
+    #[cfg(test)]
     pub(super) fn owner_of(&self, child: &str) -> Option<&str> {
         self.owners.get(child)?.as_deref()
     }

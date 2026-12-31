@@ -10,6 +10,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use self::bounds::{MAX_COUNTED_ROWS, count_rows, shown};
+pub(super) use self::list::ranked_ids_sql;
 use self::list::{Listed, Listing, list_v1, list_v2, merge};
 use self::sql::{V2_THREADS, warn_capped};
 use super::assemble::Source;
@@ -26,9 +27,9 @@ use crate::import::worktree_collapse::{
 };
 
 const V1_THREADS: &str = "projection_threads";
-const MAX_CANDIDATES: usize = MAX_IMPORT_THREADS * 4;
+pub(super) const MAX_CANDIDATES: usize = MAX_IMPORT_THREADS * 4;
 /// Threads one list passes in one table, hidden ones included; the family index reads no more.
-const MAX_WALKED: usize = 100_000;
+pub(super) const MAX_WALKED: usize = 100_000;
 const UNTITLED: &str = "Untitled thread";
 /// What `count_thread_messages` returns when a thread has more messages than it counts.
 const UNCOUNTED: u32 = MAX_COUNTED_ROWS as u32 + 1;
@@ -223,6 +224,16 @@ fn read_message_only_threads(cx: &Source<'_>) -> Result<Candidates, Rejection> {
     Ok(Candidates { threads: out, left })
 }
 
+/// The first readable thread id after `?1` in a message table.
+pub(super) fn next_message_thread_sql(table: &str) -> String {
+    format!(
+        "SELECT {} FROM \"{table}\" WHERE thread_id > ?1 AND typeof(thread_id) = 'text' AND NOT {}
+         ORDER BY thread_id LIMIT 1",
+        id_sql("thread_id"),
+        id_too_long_sql(&["thread_id".to_owned()])
+    )
+}
+
 /// Seeks from one readable thread id to the next, past hidden ones, and says whether a limit left more.
 fn message_thread_ids(
     cx: &Source<'_>,
@@ -231,12 +242,7 @@ fn message_thread_ids(
     max_walked: usize,
 ) -> Result<(Vec<String>, bool), Rejection> {
     let reader = cx.main;
-    let long = id_too_long_sql(&["thread_id".to_owned()]);
-    let next_sql = format!(
-        "SELECT {} FROM \"{table}\" WHERE thread_id > ?1 AND typeof(thread_id) = 'text' AND NOT {long}
-         ORDER BY thread_id LIMIT 1",
-        id_sql("thread_id")
-    );
+    let next_sql = next_message_thread_sql(table);
     // No readable id lies between two steps, so each group here is one skipped id.
     let skipped_sql = format!(
         "SELECT 1 FROM \"{table}\" WHERE thread_id > ?1 AND (?2 IS NULL OR thread_id < ?2)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod partial;
+mod recovery;
 
 use std::collections::HashSet;
 
@@ -89,6 +90,11 @@ fn tree<'f>(family: &'f Family, top: &str) -> Vec<(&'f str, &'f str)> {
     let kin = family.children_of(top).iter();
     kin.map(|kin| (kin.id.as_str(), kin.parent.as_str()))
         .collect()
+}
+
+/// The log of `count` parents that lost a child to another tree.
+fn elsewhere(count: usize) -> String {
+    format!("reason=\"umcode_child_placed_elsewhere\" count={count}\n")
 }
 
 fn unplaced(family: &Family, imported: &[&str]) -> String {
@@ -239,9 +245,12 @@ fn of_competing_subagent_rows_the_latest_start_then_the_greatest_id_wins() {
     sub(&main, "z", "old", "c", None);
     sub(&main, "y", "old", "c", Some("1"));
     sub(&main, "a", "new", "c", Some("2"));
-    assert_eq!(read(&main, None).owner_of("c"), Some("new"));
+    let (family, log) = read_within(&main, None, Caps::DEFAULT);
+    assert_eq!(family.owner_of("c"), Some("new"));
+    assert!(log.contains(&elsewhere(1)), "{log}");
     sub(&main, "b", "tie", "c", Some("2"));
-    let family = read(&main, None);
+    let (family, log) = read_within(&main, None, Caps::DEFAULT);
+    assert!(log.contains(&elsewhere(2)), "{log}");
     assert_eq!(family.owner_of("c"), Some("tie"));
     assert!(tree(&family, "new").is_empty());
 }
@@ -263,10 +272,32 @@ fn conflicting_parents_across_two_tops_give_one_place_by_strength() {
     sub(&main, "s1", "b", "by-lineage", Some("1"));
     sub(&main, "s2", "b", "by-member", Some("1"));
     sub(&main, "s3", "a", "by-row", Some("1"));
-    let family = read(&main, Some(&fork));
+    let (family, log) = read_within(&main, Some(&fork), Caps::DEFAULT);
+    assert!(log.contains(&elsewhere(2)), "{log}");
     let ids = ["by-lineage", "by-member", "by-root", "by-row"];
     assert_eq!(tree(&family, "a"), ids.map(|id| (id, "a")));
     assert!(tree(&family, "b").is_empty());
+}
+
+#[test]
+fn a_child_that_an_archived_root_also_names_is_a_logged_conflict() {
+    let main = umcode_db(&[
+        ("r", "1", BARE),
+        ("dead", "1", BARE),
+        ("f", "1", &lineage("r", Some("r"), "fork", "")),
+        ("c", "1", &lineage("r", Some("r"), "subagent", "")),
+        ("of-fork", "1", &lineage("r", Some("f"), "subagent", "")),
+    ]);
+    read(&main, None);
+    main.execute_batch(
+        "UPDATE orchestration_v2_projection_threads SET archived_at = '1' WHERE thread_id = 'dead';",
+    )
+    .unwrap();
+    sub(&main, "s1", "dead", "c", Some("1"));
+    sub(&main, "s2", "dead", "c", Some("2"));
+    let (family, log) = read_within(&main, None, Caps::DEFAULT);
+    assert_eq!(family.owner_of("c"), Some("r"));
+    assert!(log.contains(&elsewhere(1)), "{log}");
 }
 
 #[test]

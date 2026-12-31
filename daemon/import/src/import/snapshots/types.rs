@@ -97,6 +97,8 @@ pub struct MigrationPlan {
     pub folders: Vec<String>,
     /// The provider sessions an Umcode source started: one entry per id, sorted, and not part of the digest.
     pub owned_sessions: Vec<OwnedSession>,
+    /// The source paths of the sessions a Claude Code or Codex scan left out as Umcode's; not part of the digest.
+    pub managed_paths: Vec<String>,
 }
 
 /// Which provider's CLI wrote a session.

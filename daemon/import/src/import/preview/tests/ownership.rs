@@ -173,6 +173,149 @@ fn a_custom_provider_owns_the_session_of_either_tool_and_verifies_none() {
 }
 
 #[test]
+fn an_agent_of_an_unknown_provider_verifies_nothing_even_when_the_index_knows_the_id() {
+    for (kind, provider) in NATIVE {
+        let tmp = TempDir::new("own-custom-known");
+        let state = tmp.state_dir();
+        let custom = t3_source_with_provider(&tmp, "t3-custom", "my-login", "native-a", "unused");
+        let known = t3_source_with_provider(&tmp, "t3-known", provider, "native-a", "unused");
+        let path = session_source(&tmp, kind, "native-a", "unrelated");
+        detached(|tx| {
+            import(tx, T3, &custom, &state, &[A])?;
+            preview(tx, T3, &known, &state)?;
+            let owner = indexed(tx, "native-a").expect("indexed");
+            assert!(owner.is_unknown && owner.families.len() == 1 && owner.owns(kind));
+            let out = import(tx, kind, &path, &state, &[A])?;
+            assert_eq!(out[A], (false, None), "{kind:?}");
+            Ok(())
+        });
+    }
+}
+
+/// An Umcode source whose only thread is archived and ran in the Codex session `native`, if any.
+fn archived_only(tmp: &TempDir, dir_name: &str, native: Option<&str>) -> String {
+    let dir = tmp.path().join(dir_name);
+    let session = native.map_or(String::new(), |native| {
+        format!("INSERT INTO projection_thread_sessions VALUES ('t-a', 'codex', '{native}');")
+    });
+    let sql = format!(
+        "ALTER TABLE projection_threads ADD COLUMN archived_at TEXT;
+         CREATE TABLE projection_thread_sessions (
+             thread_id TEXT PRIMARY KEY, provider_name TEXT, provider_session_id TEXT
+         );
+         INSERT INTO projection_threads VALUES
+             ('t-a', NULL, '{A}', NULL, '2026-04-01T01:00:00Z', '2026-04-01T01:00:00Z', '2026-04-02');
+         INSERT INTO projection_thread_messages VALUES
+             ('m-a', 't-a', 'user', 'a', '2026-04-01T01:00:00Z');
+         {session}"
+    );
+    write_t3_db(&dir, "title", &sql);
+    pstr(&dir)
+}
+
+#[test]
+fn a_source_with_only_archived_threads_still_stores_what_it_owns() {
+    let tmp = TempDir::new("own-archived");
+    let state = tmp.state_dir();
+    let neither = archived_only(&tmp, "t3-neither", None);
+    assert!(crate::import::source::scan(T3, &neither, &state).is_err());
+
+    let t3 = archived_only(&tmp, "t3", Some("native-a"));
+    let path = session_source(&tmp, SourceKind::Codex, "native-a", "unrelated");
+    detached(|tx| {
+        let manifest = preview(tx, T3, &t3, &state)?;
+        let codex = owned_by("native-a", &[ProviderFamily::Codex]);
+        assert_eq!(indexed(tx, "native-a"), codex);
+        let assert_notice = |tx: &Tx| {
+            let items = list_manifest_items(tx, &manifest.id);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].item_kind.as_deref(), Some("notice"));
+            assert_eq!(
+                (items[0].disposition, items[0].selected),
+                (SKIPPED, Some(false))
+            );
+        };
+        assert_notice(tx);
+        let staged = stage(tx, T3, &t3, &state, manifest.clone())?;
+        assert_notice(tx);
+        assert!(commit(tx, T3, &t3, &state, &staged)?.is_empty());
+        assert_notice(tx);
+        assert!(tx.rows::<v1::Mission>().is_empty() && tx.rows::<v1::Project>().is_empty());
+
+        let out = import(tx, SourceKind::Codex, &path, &state, &[A, B])?;
+        assert_eq!((out[A], out[B]), ((false, None), (true, None)));
+        Ok(())
+    });
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum Retarget {
+    BeforeStage,
+    BeforeCommit,
+}
+
+/// Session `a` runs in a linked folder, which then leads into a worktree of Umcode; `b` runs elsewhere.
+#[cfg(unix)]
+fn assert_only_the_retargeted_session_is_skipped(at: Retarget) {
+    use std::os::unix::fs::symlink;
+
+    for (kind, _) in NATIVE {
+        let tmp = TempDir::new("own-retarget");
+        let state = tmp.state_dir();
+        let path = session_source(&tmp, kind, "native-a", "native-b");
+        let (plain, link) = (tmp.path().join("plain"), tmp.path().join("link"));
+        let worktree = tmp.path().join(".t3/worktrees/app/one");
+        for folder in [&plain, &worktree] {
+            std::fs::create_dir_all(folder).expect("folder");
+        }
+        symlink(&plain, &link).expect("link");
+        move_first(kind, &path, &link);
+        let retarget = || {
+            std::fs::remove_file(&link).expect("unlink");
+            symlink(&worktree, &link).expect("link");
+        };
+        detached(|tx| {
+            let manifest = preview(tx, kind, &path, &state)?;
+            let shown = thread_dispositions(tx, &manifest.id);
+            assert_eq!((shown[A].0, shown[B].0), (NEW, NEW), "{kind:?}");
+            let items = list_manifest_items(tx, &manifest.id);
+            assert_eq!(items_of_kind(&items, "project").len(), 2, "{kind:?}");
+            if at == Retarget::BeforeStage {
+                retarget();
+            }
+            let staged = stage(tx, kind, &path, &state, manifest)?;
+            if at == Retarget::BeforeCommit {
+                retarget();
+            }
+            let (done, log) = logged(|| commit(tx, kind, &path, &state, &staged));
+            let done = done?;
+            assert_eq!(done[A], (SKIPPED, None), "{kind:?}");
+            assert_eq!(done[B], (IMPORTED, None), "{kind:?}");
+            let mut lines = log.lines().filter(|line| line.contains(OWNED));
+            let is_counted = lines.next().is_some_and(|line| line.contains("count=1"));
+            assert!(is_counted, "{kind:?}: {log}");
+            assert_eq!(tx.rows::<v1::Mission>().len(), 1, "{kind:?}");
+            let projects = tx.rows::<v1::Project>().len();
+            assert_eq!(projects, 1, "{kind:?}: no project for the skipped session");
+            Ok(())
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_that_moves_into_umcode_before_the_stage_does_not_stop_the_others() {
+    assert_only_the_retargeted_session_is_skipped(Retarget::BeforeStage);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_that_moves_into_umcode_before_the_commit_does_not_stop_the_others() {
+    assert_only_the_retargeted_session_is_skipped(Retarget::BeforeCommit);
+}
+
+#[test]
 fn a_session_of_another_known_provider_is_not_owned() {
     for (kind, provider) in [
         (SourceKind::ClaudeCode, "codex"),

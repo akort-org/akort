@@ -117,7 +117,7 @@ pub(super) fn commit_snapshot(
     let copied = store::copied_item_paths(tx.sql(), row.kind)?;
     let same_source_copied = store::copied_item_paths_for_source(tx.sql(), row.kind, &row.path)?;
     let committed_threads = committed_thread_identities(tx, row.kind)?;
-    let owned = record_and_find_owned(tx, plan, &committed_threads)?;
+    let owned = record_and_find_owned(tx, plan, &committed_threads, &row.record.items)?;
     let item_index_by_path: HashMap<String, usize> = row
         .record
         .items

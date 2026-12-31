@@ -36,7 +36,7 @@ use crate::import_scope::{ImportOrigin, encode_import_origin, import_origin_key}
 use crate::storage::{Accepted, Decision, Tx};
 use commit::{commit_snapshot, source_display_name};
 use preview::{
-    committed_thread_identities, duplicates, find_owned_threads, preview_snapshot,
+    committed_thread_identities, duplicates, find_owned_items, preview_snapshot,
     snapshot_item_disposition,
 };
 #[doc(hidden)]
@@ -362,7 +362,7 @@ pub fn stage_import(tx: &mut Tx, request: &v1::StageImportRequest, admitted: Adm
         let copied = store::copied_item_paths(tx.sql(), row.kind)?;
         let committed_threads = committed_thread_identities(tx, row.kind)?;
         let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-        let owned = find_owned_threads(tx, plan, &committed_threads)?;
+        let owned = find_owned_items(tx, plan, &committed_threads, &row.record.items)?;
         let scanned_by_path: HashMap<&str, &ScannedItem> = scan
             .items
             .iter()

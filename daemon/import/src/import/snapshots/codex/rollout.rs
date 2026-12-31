@@ -277,7 +277,11 @@ impl Head {
     /// A nameless file stays open, since a replay of another session may still follow.
     fn is_settled(&self) -> bool {
         let is_nameless = self.meta.as_ref().is_some_and(|meta| meta.id.is_none());
-        (self.opening.settled() || self.is_managed()) && !is_nameless
+        let is_child = self
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.id.is_some() && meta.subagent.is_some());
+        (self.opening.settled() || (!is_child && self.is_managed())) && !is_nameless
     }
 
     /// `None` when the record is the metadata of the file and cannot be read.
@@ -333,9 +337,6 @@ impl Head {
 
     /// `None` for a session without a message; a subagent stays, for it may have children.
     fn into_kind(mut self, file: &SessionFile, found: &Found, index: &Index) -> Option<NodeKind> {
-        if self.is_managed() {
-            return Some(NodeKind::Managed);
-        }
         let subagent = self.meta.as_mut().and_then(|meta| meta.subagent.take());
         let id = self.meta.as_ref().and_then(|meta| meta.id.clone());
         if let (Some(id), Some(subagent)) = (id, subagent) {
@@ -354,6 +355,9 @@ impl Head {
                 native_session_id: Some(id),
                 created_at: self.created_at,
             })));
+        }
+        if self.is_managed() {
+            return Some(NodeKind::Managed);
         }
         if is_managed_cwd(self.cwd.as_ref()) {
             self.message_count(file.len())?;

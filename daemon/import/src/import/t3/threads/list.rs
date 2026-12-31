@@ -4,6 +4,7 @@
 use rusqlite::Row;
 
 use super::super::assemble::Source;
+use super::super::family::RowSource;
 use super::super::provider::name;
 use super::super::reader::{Query, ReadError};
 use super::super::schema::Schema;
@@ -137,6 +138,90 @@ fn list(
     })
 }
 
+/// The name and the unlimited statement of a list, with the flag and the id only, or None without its table.
+pub(in super::super) fn ranked_ids_sql(
+    schema: &Schema,
+    source: RowSource,
+) -> Option<(&'static str, String)> {
+    let (table, name) = match source {
+        RowSource::V2 => (V2_THREADS, "family_list_v2"),
+        RowSource::V1 => (V1_THREADS, "family_list_v1"),
+        RowSource::Messages => return None,
+    };
+    if !schema.has(table, "thread_id") {
+        return None;
+    }
+    let (id, too_long, rows) = if source == RowSource::V2 {
+        let ([id, ..], too_long) = v2_ids(schema);
+        (id, too_long, v2_rows(schema))
+    } else {
+        let ([id, ..], too_long) = v1_ids(schema);
+        (id, too_long, v1_rows(schema))
+    };
+    Some((name, format!("SELECT {too_long}, {id} {rows}")))
+}
+
+/// The thread, project, provider thread and provider instance, and the check for an over-long one.
+fn v2_ids(schema: &Schema) -> ([String; 4], String) {
+    const T: &str = V2_THREADS;
+    let instance = if schema.has(T, "payload_json") {
+        payload_text("$.modelSelection.instanceId")
+    } else {
+        "NULL".to_owned()
+    };
+    id_columns([
+        column(schema, T, "thread_id"),
+        column(schema, T, "project_id"),
+        column(schema, T, "active_provider_thread_id"),
+        instance,
+    ])
+}
+
+/// The thread and project, and the check for an over-long one.
+fn v1_ids(schema: &Schema) -> ([String; 2], String) {
+    const T: &str = V1_THREADS;
+    id_columns([
+        column(schema, T, "thread_id"),
+        column(schema, T, "project_id"),
+    ])
+}
+
+fn v2_step(schema: &Schema) -> &'static str {
+    if schema.has(V2_THREADS, "payload_json") {
+        "COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.workflowStep') END, 0)"
+    } else {
+        "0"
+    }
+}
+
+/// The rows of the V2 list in its order.
+fn v2_rows(schema: &Schema) -> String {
+    const T: &str = V2_THREADS;
+    format!(
+        "FROM \"{T}\" WHERE {} ORDER BY {} <> 0, {}",
+        live_filters(schema, T).join(" AND "),
+        v2_step(schema),
+        newest_first(schema, T)
+    )
+}
+
+/// The rows of the V1 list in its order.
+fn v1_rows(schema: &Schema) -> String {
+    const T: &str = V1_THREADS;
+    let mut filters = live_filters(schema, T);
+    // The V2 row decides about its thread, so one archived or deleted there stays away.
+    if schema.has(V2_THREADS, "thread_id") {
+        filters.push(format!(
+            "NOT EXISTS (SELECT 1 FROM {V2_THREADS} v WHERE v.thread_id = {V1_THREADS}.thread_id)"
+        ));
+    }
+    format!(
+        "FROM \"{T}\" WHERE {} ORDER BY {}",
+        filters.join(" AND "),
+        newest_first(schema, T)
+    )
+}
+
 pub(super) fn list_v2(cx: &Source<'_>) -> Result<Listing, Rejection> {
     const T: &str = V2_THREADS;
     let schema = cx.schema;
@@ -148,20 +233,12 @@ pub(super) fn list_v2(cx: &Source<'_>) -> Result<Listing, Rejection> {
             "NULL".to_owned()
         }
     };
-    let (relation, step) = if has_payload {
-        (
-            relation_sql(),
-            "COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.workflowStep') END, 0)",
-        )
+    let relation = if has_payload {
+        relation_sql()
     } else {
-        ("NULL".to_owned(), "0")
+        "NULL".to_owned()
     };
-    let ([id, project, provider_thread, instance], too_long) = id_columns([
-        column(schema, T, "thread_id"),
-        column(schema, T, "project_id"),
-        column(schema, T, "active_provider_thread_id"),
-        payload("$.modelSelection.instanceId"),
-    ]);
+    let ([id, project, provider_thread, instance], too_long) = v2_ids(schema);
     let ([default_provider, provider, model, old_model], long_names) = id_columns([
         column(schema, T, "default_provider"),
         payload("$.modelSelection.provider"),
@@ -171,12 +248,12 @@ pub(super) fn list_v2(cx: &Source<'_>) -> Result<Listing, Rejection> {
     let sql = format!(
         "SELECT {too_long}, {id}, {project}, {title}, {default_provider}, {provider_thread}, {created}, {updated},
                 {instance}, {provider}, {model}, {old_model}, {relation}, {step} <> 0, {long_names}
-         FROM \"{T}\" WHERE {live} ORDER BY {step} <> 0, {order}",
+         {rows}",
+        step = v2_step(schema),
         title = window_sql(&column(schema, T, "title"), TITLE_BYTES),
         created = whole_sql(&column(schema, T, "created_at"), TIME_BYTES),
         updated = whole_sql(&column(schema, T, "updated_at"), TIME_BYTES),
-        live = live_filters(schema, T).join(" AND "),
-        order = newest_first(schema, T),
+        rows = v2_rows(schema),
     );
     let query = Query {
         name: "threads_v2",
@@ -206,22 +283,12 @@ pub(super) fn list_v2(cx: &Source<'_>) -> Result<Listing, Rejection> {
 pub(super) fn list_v1(cx: &Source<'_>) -> Result<Listing, Rejection> {
     const T: &str = V1_THREADS;
     let schema = cx.schema;
-    let mut filters = live_filters(schema, T);
-    // The V2 row decides about its thread, so one archived or deleted there stays away.
-    if schema.has(V2_THREADS, "thread_id") {
-        filters.push(format!(
-            "NOT EXISTS (SELECT 1 FROM {V2_THREADS} v WHERE v.thread_id = {V1_THREADS}.thread_id)"
-        ));
-    }
     let selection = if schema.has(T, "model_selection_json") {
         schema.text(T, "model_selection_json")
     } else {
         schema.text(T, "model")
     };
-    let ([id, project], too_long) = id_columns([
-        column(schema, T, "thread_id"),
-        column(schema, T, "project_id"),
-    ]);
+    let ([id, project], too_long) = v1_ids(schema);
     // A selection that is no JSON object is the bare model name of an old version.
     let ([instance, provider, model, bare], long_names) = id_columns([
         json_text(&selection, "$.instanceId"),
@@ -243,12 +310,11 @@ pub(super) fn list_v1(cx: &Source<'_>) -> Result<Listing, Rejection> {
     let sql = format!(
         "SELECT {too_long}, {id}, {project}, {title}, {created}, {updated},
                 {instance}, {provider}, {model}, {bare}, {long_names}, {inline_link}
-             FROM \"{T}\" WHERE {where_clause} ORDER BY {order}",
+         {rows}",
         title = window_sql(&column(schema, T, "title"), TITLE_BYTES),
         created = whole_sql(&column(schema, T, "created_at"), TIME_BYTES),
         updated = whole_sql(&column(schema, T, "updated_at"), TIME_BYTES),
-        where_clause = filters.join(" AND "),
-        order = newest_first(schema, T),
+        rows = v1_rows(schema),
     );
     let query = Query {
         name: "threads_v1",

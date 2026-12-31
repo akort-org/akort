@@ -1,30 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads every row that says who the parent of a thread is.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use super::rows::{
-    MEMBERS, Pages, SUBAGENTS, V1_THREADS, key_sql, member_columns, member_row, pages, sub_columns,
-    sub_row, thread_row, thread_sql,
+    MEMBERS, Pages, SUBAGENTS, V1_THREADS, member_columns, member_row, pages, pages_sql,
+    sub_columns, sub_row, thread_row, thread_sql,
 };
 use super::{Kin, RowSource, TopState};
 use crate::import::t3::assemble::Fork;
 use crate::import::t3::raw::Relation;
-use crate::import::t3::reader::{Query, ReadError, Reader, id_sql, id_too_long_sql};
+use crate::import::t3::reader::{Query, Reader, id_sql, id_too_long_sql};
 use crate::import::t3::schema::Schema;
-use crate::import::t3::threads::sql::{V2_THREADS, column, warn_capped};
+use crate::import::t3::threads::MAX_CANDIDATES;
+use crate::import::t3::threads::sql::{V2_THREADS, warn_capped};
 
-const MESSAGES: [&str; 2] = [
+pub(super) const MESSAGES: [&str; 2] = [
     "orchestration_v2_projection_messages",
     "projection_thread_messages",
 ];
 const DELEGATED: &str = "thread:delegated-task:";
 /// The first text after every id that starts with `DELEGATED`.
 const AFTER_DELEGATED: &str = "thread:delegated-task;";
-/// The newest rows one lookup reads; Umcode writes one for each run of a child.
-const MAX_CHILD_ROWS: usize = 16;
 /// The strength of root evidence; that of a parent is lower and wins.
-const ROOTS: u8 = 3;
+pub(super) const ROOTS: u8 = 3;
 
 /// Umcode gives every delegated task a thread id of this form.
 pub(super) fn has_delegated_id(id: &str) -> bool {
@@ -39,6 +38,8 @@ pub(super) struct Caps {
     /// Subagent rows that name a child thread.
     pub subs: usize,
     pub page: usize,
+    /// Top-level threads per table that a partial read must prove, one less than a list reads.
+    pub candidates: usize,
 }
 
 impl Caps {
@@ -48,6 +49,7 @@ impl Caps {
         members: 100_000,
         subs: 200_000,
         page: 1_000,
+        candidates: MAX_CANDIDATES,
     };
 }
 
@@ -80,16 +82,16 @@ pub(super) struct SubLink {
 pub(super) struct Evidence {
     pub threads: HashMap<String, Thread>,
     /// The ids of `threads`, the newest rows of each table first.
-    order: Vec<String>,
-    members: HashMap<String, Member>,
-    /// Latest first.
-    subs: HashMap<String, Vec<SubLink>>,
+    pub order: Vec<String>,
+    pub members: HashMap<String, Member>,
+    /// Latest first once `sort_subs` has run.
+    pub subs: HashMap<String, Vec<SubLink>>,
     /// Ids that rows name but that are nowhere in the source.
     pub absent: HashSet<String>,
     pub ambiguous: HashSet<String>,
     pub blind: bool,
     pub partial: bool,
-    message_only: bool,
+    pub message_only: bool,
 }
 
 impl Evidence {
@@ -105,11 +107,13 @@ impl Evidence {
             fork: member_reader(fork),
             caps,
             unread: Unread::default(),
+            asked: HashSet::new(),
+            confirmed: HashSet::new(),
             found: Self::default(),
         };
         collector.scan();
+        collector.found.sort_subs();
         collector.recover();
-        collector.settle();
         collector.found
     }
 
@@ -174,7 +178,14 @@ impl Evidence {
         tops.next().map(|(_, top)| top)
     }
 
-    fn named(&self, id: &str) -> Vec<(u8, &str)> {
+    /// True when an existing thread is the lineage parent of `id`, which no other evidence can replace.
+    pub(super) fn has_lineage_parent(&self, id: &str) -> bool {
+        self.parents(id)
+            .first()
+            .is_some_and(|(strength, _)| *strength == 0)
+    }
+
+    pub(super) fn named(&self, id: &str) -> Vec<(u8, &str)> {
         let thread = self.threads.get(id);
         let member = self.members.get(id);
         let subs = self.subs.get(id).into_iter().flatten();
@@ -195,7 +206,7 @@ impl Evidence {
             .collect()
     }
 
-    fn add_thread(&mut self, id: String, thread: Thread) {
+    pub(super) fn add_thread(&mut self, id: String, thread: Thread) {
         if !self.threads.contains_key(&id) {
             self.order.push(id.clone());
             self.threads.insert(id, thread);
@@ -203,25 +214,32 @@ impl Evidence {
     }
 
     pub(super) fn add_sub(&mut self, child: String, link: SubLink) {
-        let links = self.subs.entry(child).or_default();
-        if let Err(at) = links.binary_search_by(|known| link.cmp(known)) {
-            links.insert(at, link);
-        }
+        self.subs.entry(child).or_default().push(link);
+    }
+
+    pub(super) fn sort_subs(&mut self) {
+        self.subs.values_mut().for_each(latest_first);
     }
 
     /// True for a thread that is listed now but would not be with more evidence.
-    fn could_be_listed(&self, id: &str) -> bool {
+    pub(super) fn could_be_listed(&self, id: &str) -> bool {
         self.threads.get(id).is_some_and(|thread| {
             !thread.deleted && !thread.archived && thread.lineage != Some(Relation::Fork)
         }) && !self.is_child(id)
     }
 }
 
+/// Sorts and removes doubles in one pass, because one child may have every row of the table.
+pub(super) fn latest_first<T: Ord>(links: &mut Vec<T>) {
+    links.sort_unstable_by(|a, b| b.cmp(a));
+    links.dedup();
+}
+
 /// The member rows, unless this fork database has no links in them.
 fn member_reader<'f>(fork: Option<&Fork<'f>>) -> Option<&'f Reader<'f>> {
     let fork = fork?;
     if !fork.shape.member_links {
-        tracing::warn!(reason = "umcode_member_links_missing", query = MEMBERS);
+        fork.reader.unusable("umcode_member_links_missing", MEMBERS);
         return None;
     }
     Some(fork.reader)
@@ -229,27 +247,31 @@ fn member_reader<'f>(fork: Option<&Fork<'f>>) -> Option<&'f Reader<'f>> {
 
 /// The tables of which some rows were not read.
 #[derive(Default)]
-struct Unread {
-    v2: bool,
-    v1: bool,
-    members: bool,
-    subs: bool,
+pub(super) struct Unread {
+    pub v2: bool,
+    pub v1: bool,
+    pub members: bool,
+    pub subs: bool,
 }
 
-struct Collector<'r> {
-    main: &'r Reader<'r>,
-    schema: &'r Schema,
-    fork: Option<&'r Reader<'r>>,
-    caps: Caps,
-    unread: Unread,
-    found: Evidence,
+pub(super) struct Collector<'r> {
+    pub main: &'r Reader<'r>,
+    pub schema: &'r Schema,
+    pub fork: Option<&'r Reader<'r>>,
+    pub caps: Caps,
+    pub unread: Unread,
+    /// Ids whose member and subagent rows were looked up, with or without success.
+    pub asked: HashSet<String>,
+    /// Ids whose row in `threads` is the one that decides, whatever else was not read.
+    pub confirmed: HashSet<String>,
+    pub found: Evidence,
 }
 
 impl Collector<'_> {
     fn scan(&mut self) {
         self.unread.v2 = !self.list(RowSource::V2);
         self.unread.v1 = !self.list(RowSource::V1);
-        // A member table that cannot be read at all counts as absent; its reader marks the fork unread.
+        // When the first page fails, the main database decides for all but the rows read before; the reader marks the fork unread.
         self.unread.members = self.read_members() == Pages::Partial;
         self.unread.subs = self.read_subs() != Pages::Complete;
         let has_threads = self.schema.has_table(V2_THREADS) || self.schema.has_table(V1_THREADS);
@@ -296,19 +318,16 @@ impl Collector<'_> {
         let Some(fork) = self.fork else {
             return Pages::Complete;
         };
-        let sql = format!(
-            "SELECT {}, {} FROM {MEMBERS} WHERE thread_id > ?1 ORDER BY thread_id LIMIT ?2 OFFSET ?3",
-            key_sql("thread_id"),
-            member_columns()
-        );
+        let columns = format!("{}, {}", id_sql("thread_id"), member_columns());
+        let sql = pages_sql(MEMBERS, "thread_id", &columns, "");
         let query = Query {
             name: "family_members",
             sql: &sql,
         };
         let found = &mut self.found;
         pages(fork, &query, self.caps.members, self.caps.page, |row| {
-            let id: Option<String> = row.get(0)?;
-            let (member, long) = member_row(row, 1)?;
+            let id: Option<String> = row.get(1)?;
+            let (member, long) = member_row(row, 2)?;
             if let Some(id) = id {
                 found.members.insert(id, member);
             }
@@ -333,12 +352,11 @@ impl Collector<'_> {
             return Pages::Complete;
         }
         // The plus keeps SQLite from trading the key order for the index on the child.
-        let sql = format!(
-            "SELECT {}, {} FROM {SUBAGENTS}
-             WHERE subagent_id > ?1 AND +child_thread_id IS NOT NULL
-             ORDER BY subagent_id LIMIT ?2 OFFSET ?3",
-            key_sql("subagent_id"),
-            sub_columns(self.schema)
+        let sql = pages_sql(
+            SUBAGENTS,
+            "subagent_id",
+            &sub_columns(self.schema),
+            "AND +child_thread_id IS NOT NULL",
         );
         let query = Query {
             name: "family_subagents",
@@ -346,7 +364,7 @@ impl Collector<'_> {
         };
         let found = &mut self.found;
         pages(self.main, &query, self.caps.subs, self.caps.page, |row| {
-            sub_row(row, 1, found)
+            sub_row(row, found)
         })
     }
 
@@ -390,186 +408,10 @@ impl Collector<'_> {
         }
         true
     }
-
-    /// Looks up by id what a partial read left out, first for the threads that would be listed.
-    fn recover(&mut self) {
-        if !self.found.blind {
-            return;
-        }
-        let order = self.found.order.clone();
-        if self.unread.v2 {
-            for id in &order {
-                self.prefer_v2(id);
-            }
-        }
-        let (listed, rest): (Vec<_>, Vec<_>) = order
-            .into_iter()
-            .partition(|id| self.found.could_be_listed(id));
-        for id in &listed {
-            self.recover_links(id);
-        }
-        for id in &rest {
-            let thread = &self.found.threads[id];
-            if thread.lineage != Some(Relation::Fork) && thread.parent.is_none() {
-                self.recover_links(id);
-            }
-        }
-    }
-
-    /// Replaces a V1 row by the V2 row of the same thread, which decides about it.
-    fn prefer_v2(&mut self, id: &str) {
-        if self.found.threads[id].row != RowSource::V1 {
-            return;
-        }
-        match self.find_row(id, RowSource::V2) {
-            Ok(Some(thread)) => {
-                self.found.threads.insert(id.to_owned(), thread);
-            }
-            Ok(None) => {}
-            Err(_) => {
-                self.found.ambiguous.insert(id.to_owned());
-            }
-        }
-    }
-
-    /// Reads the member and subagent rows of `id`; a thread that may still be a child is ambiguous.
-    fn recover_links(&mut self, id: &str) {
-        let read_all = self.find_member(id).is_ok() & self.find_subs(id).is_ok();
-        if !read_all && self.found.could_be_listed(id) {
-            self.found.ambiguous.insert(id.to_owned());
-        }
-    }
-
-    fn find_member(&mut self, id: &str) -> Result<(), ReadError> {
-        let Some(fork) = self.fork.filter(|_| self.unread.members) else {
-            return Ok(());
-        };
-        if self.found.members.contains_key(id) {
-            return Ok(());
-        }
-        let name = "family_member";
-        let sql = format!(
-            "SELECT {} FROM {MEMBERS} WHERE thread_id = ?1",
-            member_columns()
-        );
-        let rows = fork.family_rows(Query { name, sql: &sql }, &[&id], |row| member_row(row, 0))?;
-        for (member, long) in rows {
-            fork.ids_too_long(name, usize::from(long));
-            self.found.members.insert(id.to_owned(), member);
-        }
-        Ok(())
-    }
-
-    fn find_subs(&mut self, id: &str) -> Result<(), ReadError> {
-        if !self.unread.subs {
-            return Ok(());
-        }
-        let name = "family_child_subagents";
-        let indexes = self.schema.indexes(SUBAGENTS);
-        let indexed = indexes
-            .iter()
-            .any(|columns| columns.first().is_some_and(|c| c.is("child_thread_id")));
-        if !indexed {
-            return Err(ReadError::NoIndex(name));
-        }
-        let sql = format!(
-            "SELECT {} FROM {SUBAGENTS} WHERE child_thread_id = ?1
-             ORDER BY {} DESC, subagent_id DESC LIMIT {MAX_CHILD_ROWS}",
-            sub_columns(self.schema),
-            column(self.schema, SUBAGENTS, "started_at")
-        );
-        let found = &mut self.found;
-        let query = Query { name, sql: &sql };
-        let long = self
-            .main
-            .family_rows(query, &[&id], |row| sub_row(row, 0, found))?;
-        let long = long.into_iter().filter(|long| *long).count();
-        self.main.ids_too_long(name, long);
-        Ok(())
-    }
-
-    /// Finds out which of the named threads exist, and where; a found one may name more.
-    fn settle(&mut self) {
-        let found = &self.found;
-        let ids = found.threads.keys().chain(found.members.keys());
-        let mut named: BTreeSet<String> = found.members.keys().cloned().collect();
-        named.extend(found.subs.keys().cloned());
-        for id in ids.chain(found.subs.keys()) {
-            named.extend(found.named(id).into_iter().map(|(_, id)| id.to_owned()));
-        }
-        let mut queue: VecDeque<String> = named.into_iter().collect();
-        while let Some(id) = queue.pop_front() {
-            let found = &self.found;
-            let is_known = found.threads.contains_key(&id)
-                || found.absent.contains(&id)
-                || found.ambiguous.contains(&id);
-            if is_known {
-                continue;
-            }
-            match self.locate(&id) {
-                Ok(Some(thread)) => {
-                    self.found.add_thread(id.clone(), thread);
-                    self.recover_links(&id);
-                    let more = self.found.named(&id).into_iter();
-                    queue.extend(more.map(|(_, id)| id.to_owned()));
-                }
-                Ok(None) => {
-                    self.found.absent.insert(id);
-                }
-                Err(_) => {
-                    self.found.ambiguous.insert(id);
-                    self.found.partial = true;
-                }
-            }
-        }
-    }
-
-    fn locate(&self, id: &str) -> Result<Option<Thread>, ReadError> {
-        for (unread, source) in [
-            (self.unread.v2, RowSource::V2),
-            (self.unread.v1, RowSource::V1),
-        ] {
-            if unread && let Some(thread) = self.find_row(id, source)? {
-                return Ok(Some(thread));
-            }
-        }
-        for table in MESSAGES {
-            if !self.schema.has(table, "thread_id") {
-                continue;
-            }
-            let sql = format!("SELECT 1 FROM {table} WHERE thread_id = ?1 LIMIT 1");
-            let query = Query {
-                name: "family_messages",
-                sql: &sql,
-            };
-            let rows = self.main.family_rows(query, &[&id], |_| Ok(()))?;
-            if !rows.is_empty() {
-                return Ok(Some(Thread::from_messages()));
-            }
-        }
-        Ok(None)
-    }
-
-    fn find_row(&self, id: &str, source: RowSource) -> Result<Option<Thread>, ReadError> {
-        let Some(select) = thread_sql(self.schema, source) else {
-            return Ok(None);
-        };
-        let sql = format!("{} WHERE thread_id = ?1", select.sql);
-        let query = Query {
-            name: select.lookup,
-            sql: &sql,
-        };
-        let rows = self
-            .main
-            .family_rows(query, &[&id], |row| thread_row(row, source))?;
-        let long = rows.iter().filter(|(_, _, long)| *long).count();
-        self.main.ids_too_long(select.lookup, long);
-        Ok(rows.into_iter().next().map(|(_, thread, _)| thread))
-    }
 }
 
 impl Thread {
-    fn from_messages() -> Self {
+    pub(super) fn from_messages() -> Self {
         Self {
             row: RowSource::Messages,
             lineage: None,

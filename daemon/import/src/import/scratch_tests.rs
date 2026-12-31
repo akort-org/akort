@@ -476,3 +476,92 @@ fn snapshots_drop_process_temp_claude_scratchpad_symlink_to_real_repo_through_co
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn claude_and_codex_drop_both_symlink_directions_to_provider_scratch_through_commit() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("provider-scratch-symlink");
+    let state_dir = tmp.state_dir();
+    let real_repo = tmp.path().join("home/projects/real-repo");
+    fs::create_dir_all(real_repo.join(".git")).expect("real repo");
+
+    let claude_tmp = TempClaudeDir::new();
+    let pad_root = claude_tmp.0.join("project/session-a/scratchpad");
+    let pad_repo = pad_root.join("git-repo");
+    fs::create_dir_all(pad_repo.join(".git")).expect("pad repo");
+
+    // (a) Non-scratch symlink ancestor pointing into provider scratch outside .t3.
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).expect("work dir");
+    let alias_to_pad = work_dir.join("alias");
+    symlink(&pad_root, &alias_to_pad).expect("alias->pad symlink");
+    let aliased_pad_repo = alias_to_pad.join("git-repo");
+
+    // (b) Provider scratch symlink outside .t3 pointing to a real non-scratch repo.
+    let link_parent = claude_tmp.0.join("project/session-b");
+    fs::create_dir_all(&link_parent).expect("link parent");
+    let pad_link_to_real = link_parent.join("scratchpad");
+    symlink(&real_repo, &pad_link_to_real).expect("pad->real symlink");
+
+    let claude_dir = tmp.path().join("claude-prov-sym");
+    write_claude_session(
+        &claude_dir.join("projects/pa/s1.jsonl"),
+        "sa",
+        &pstr(&aliased_pad_repo),
+        "Alias pad claude",
+    );
+    write_claude_session(
+        &claude_dir.join("projects/pb/s2.jsonl"),
+        "sb",
+        &pstr(&pad_link_to_real),
+        "Pad link claude",
+    );
+
+    let codex_dir = tmp.path().join("codex-prov-sym");
+    write_codex_rollout(
+        &codex_dir.join("sessions/2026/04/01/r1.jsonl"),
+        "ca",
+        &pstr(&aliased_pad_repo),
+        "Alias pad codex",
+    );
+    write_codex_rollout(
+        &codex_dir.join("sessions/2026/04/01/r2.jsonl"),
+        "cb",
+        &pstr(&pad_link_to_real),
+        "Pad link codex",
+    );
+
+    for (kind, dir) in [
+        (SourceKind::ClaudeCode, &claude_dir),
+        (SourceKind::Codex, &codex_dir),
+    ] {
+        let mut state = DaemonState::default();
+        let (preview_items, projects) = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            let (preview_items, _) = run_snapshot_wave(tx, kind, &pstr(dir), &state_dir)?;
+            let projects: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
+            Ok((preview_items, projects))
+        })
+        .expect("run")
+        .expect("accepted");
+
+        assert!(
+            items_of_kind(&preview_items, "project").is_empty(),
+            "{kind:?} emitted project for symlinked provider scratch"
+        );
+        let threads = items_of_kind(&preview_items, "thread");
+        assert_eq!(threads.len(), 2, "{kind:?} expected 2 threads");
+        for thread in threads {
+            assert_eq!(thread.project_key, None);
+            assert_eq!(thread.workspace_root, None);
+        }
+        assert!(
+            projects
+                .iter()
+                .all(|p| p.workspace_ref.as_ref().map(|w| w.kind.as_str())
+                    == Some(IMPORTED_WORKSPACE_KIND)),
+            "{kind:?} created a bound project for symlinked provider scratch: {projects:?}"
+        );
+    }
+}

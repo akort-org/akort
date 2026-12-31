@@ -7,10 +7,14 @@ use std::fs;
 use sha2::{Digest, Sha256};
 
 use super::super::source::ScannedItem;
+use super::super::umcode::SkippedMarker;
 use super::time::{checked_timestamp_ms, parse_timestamp_ms, thread_updated_at_ms};
 use super::title::clip_clean;
 use super::types::{MigrationItemMeta, MigrationPlan};
 use super::{MAX_DETAIL_BYTES, MAX_IMPORT_ITEMS, MAX_ITEM_SOURCE_PATH_BYTES, MAX_TITLE_BYTES};
+
+/// Keeps a source that only owns sessions, so that its preview can store them.
+const OWNED_ONLY_NOTICE: &str = "notice:umcode_sessions_only";
 
 pub(super) fn finalize_plan(
     root: &str,
@@ -151,6 +155,21 @@ pub(super) fn finalize_plan(
         items.push(ScannedItem {
             source_path: bounded(root, &format!("#skipped:over_limit:{over_limit}")),
             skipped: true,
+        });
+    }
+
+    if items.is_empty() && plan.markers.is_empty() && !plan.owned_sessions.is_empty() {
+        tracing::info!(
+            reason = "umcode_sessions_only",
+            count = plan.owned_sessions.len(),
+            "an Umcode source has sessions but nothing to import"
+        );
+        plan.markers.push(SkippedMarker {
+            source_path: OWNED_ONLY_NOTICE.to_owned(),
+            item_kind: "notice",
+            title:
+                "No Umcode thread to import; Claude Code and Codex imports leave out its sessions"
+                    .to_owned(),
         });
     }
 

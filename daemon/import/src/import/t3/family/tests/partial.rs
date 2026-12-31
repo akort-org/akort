@@ -4,11 +4,21 @@
 use std::collections::HashMap;
 
 use super::*;
+use akort_daemon_kernel::test_support::TempDir;
+
+use crate::import::snapshots::{T3_DB, scan};
+use crate::import::source::SourceKind;
 use crate::import::t3::assemble::Source;
 use crate::import::t3::reader::MAX_ID_BYTES;
+use crate::import::t3::tests::add_threads;
 use crate::import::t3::threads::read_candidates;
+use crate::import::test_support::UMCODE_MAIN_SQL;
 
 const NO_CHILD_INDEX: &str = "DROP INDEX orchestration_v2_projection_subagents_child_thread_idx;";
+
+/// Text that is no UTF-8, so the row cannot be decoded.
+const BAD_MEMBER: &str =
+    "UPDATE fork_orch_members SET parent_thread_id = CAST(x'ff' AS TEXT) WHERE thread_id = 'b';";
 
 fn top(id: &str) -> String {
     lineage(id, None, "", "")
@@ -38,6 +48,7 @@ fn a_read_that_ends_exactly_at_a_cap_is_complete_and_one_more_row_is_not() {
         members: 2,
         subs: 2,
         page: 1,
+        ..Caps::DEFAULT
     };
     let (family, log) = read_within(&main, Some(&fork), exact);
     assert!(family.is_complete(), "{log}");
@@ -122,7 +133,7 @@ fn a_member_beyond_the_cap_is_looked_up_with_the_parents_it_names() {
 }
 
 #[test]
-fn an_unread_thread_is_ambiguous_and_an_unread_parent_is_looked_up() {
+fn an_unread_thread_past_the_list_limit_is_ambiguous_and_an_unread_parent_is_looked_up() {
     let main = umcode_db(&[
         ("unseen", "1", &top("unseen")),
         ("r", "1", &top("r")),
@@ -131,6 +142,7 @@ fn an_unread_thread_is_ambiguous_and_an_unread_parent_is_looked_up() {
     v1(&main, "r");
     let caps = Caps {
         threads: 1,
+        candidates: 0,
         ..Caps::DEFAULT
     };
     let (family, _) = read_within(&main, None, caps);
@@ -212,10 +224,7 @@ fn a_member_read_that_breaks_off_after_a_page_is_partial() {
     let fork = fork_db("");
     member(&fork, "a", "r", "r", None);
     member(&fork, "b", "r", "r", None);
-    fork.execute_batch(
-        "UPDATE fork_orch_members SET parent_thread_id = CAST(x'ff' AS TEXT) WHERE thread_id = 'b';",
-    )
-    .unwrap();
+    fork.execute_batch(BAD_MEMBER).unwrap();
     let caps = Caps {
         page: 1,
         ..Caps::DEFAULT
@@ -223,6 +232,69 @@ fn a_member_read_that_breaks_off_after_a_page_is_partial() {
     let (family, log) = read_within(&main, Some(&fork), caps);
     assert!(!family.is_complete(), "{log}");
     assert!(family.is_ambiguous("b") && !family.is_ambiguous("r"));
+}
+
+#[test]
+fn a_first_member_page_that_cannot_be_decoded_keeps_the_rows_before_the_bad_one() {
+    let main = umcode_db(&[("r", "1", BARE), ("a", "1", BARE), ("b", "1", BARE)]);
+    let schema = Schema::load(&main).unwrap();
+    let conn = fork_db("");
+    member(&conn, "a", "r", "r", None);
+    member(&conn, "b", "r", "r", None);
+    conn.execute_batch(BAD_MEMBER).unwrap();
+    let reader = Reader::new(&main);
+    let beside = Reader::beside(&conn, &reader);
+    let shape = ForkShape {
+        member_links: true,
+        ..ForkShape::default()
+    };
+    let fork = Fork {
+        reader: &beside,
+        shape,
+    };
+    let family = Family::read(&reader, &schema, Some(&fork));
+    assert!(family.is_complete() && beside.failed_any());
+    assert_eq!(family.owner_of("a"), Some("r"));
+    for id in ["r", "b"] {
+        assert!(!family.is_child(id) && !family.is_ambiguous(id), "{id}");
+    }
+}
+
+#[test]
+fn a_fork_without_usable_member_rows_is_marked_and_an_absent_one_is_not() {
+    let old_shape = "DROP TABLE fork_orch_members;
+        CREATE TABLE fork_orch_members (thread_id TEXT PRIMARY KEY, role_slug TEXT, reservation_id TEXT);";
+    for (damage, marked) in [
+        (None, false),
+        (Some(""), false),
+        (Some(old_shape), true),
+        (Some(BAD_MEMBER), true),
+    ] {
+        let (state, source) = (TempDir::new("family-state"), TempDir::new("family-src"));
+        let root = std::fs::canonicalize(&source.0).unwrap();
+        let main = Connection::open(root.join(T3_DB)).unwrap();
+        main.execute_batch(UMCODE_MAIN_SQL).unwrap();
+        add_threads(&main, &[("r", "1", &top("r"))]);
+        message(&main, "r");
+        drop(main);
+        if let Some(damage) = damage {
+            std::fs::create_dir(root.join("fork")).unwrap();
+            let fork = Connection::open(root.join("fork/orchestration.sqlite")).unwrap();
+            fork.execute_batch(UMCODE_FORK_SQL).unwrap();
+            member(&fork, "b", "r", "r", None);
+            fork.execute_batch(damage).unwrap();
+        }
+        let scanned = scan(SourceKind::T3Code, root.to_str().unwrap(), &state.0).unwrap();
+        let plan = scanned.migration.unwrap();
+        assert_eq!(plan.threads.len(), 1, "{damage:?}");
+        let markers: Vec<_> = plan
+            .markers
+            .iter()
+            .map(|m| m.source_path.as_str())
+            .collect();
+        let expected: &[&str] = if marked { &["notice:umcode_fork"] } else { &[] };
+        assert_eq!(markers, expected, "{damage:?}");
+    }
 }
 
 #[test]
@@ -240,7 +312,7 @@ fn without_a_readable_member_table_the_main_database_decides_alone() {
             shape: ForkShape::default(),
         };
         let family = Family::read(&reader, &schema, Some(&fork));
-        assert!(!beside.failed_any());
+        assert!(beside.failed_any(), "this sets the fork marker");
         family
     });
     assert!(family.is_complete() && !family.is_ambiguous("r"));

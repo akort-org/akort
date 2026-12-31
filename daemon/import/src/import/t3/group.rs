@@ -67,12 +67,10 @@ impl<'c> Groups<'c> {
 enum Named {
     /// An agent of this tree, or a thread that is nowhere in the source.
     Kept,
-    /// An agent over the thread limit or a child without a place; both are reported as such.
+    /// An agent over the thread limit, or a child of another tree or of none; each is reported as such.
     Reported,
     /// A fork, a side chat or the top-level thread itself.
     NotSubagent,
-    /// A child in the tree of another top-level thread.
-    Elsewhere,
     /// A lookup of the thread was refused, so nobody knows whether it exists.
     Unresolved,
 }
@@ -86,7 +84,6 @@ struct Walk<'g> {
     cut_subs: usize,
     long_subs: usize,
     not_subagent: usize,
-    elsewhere: usize,
     unresolved: usize,
     losses: Losses,
 }
@@ -112,7 +109,6 @@ impl<'g> Walk<'g> {
             cut_subs: 0,
             long_subs: 0,
             not_subagent: 0,
-            elsewhere: 0,
             unresolved: 0,
             losses: Losses::default(),
         }
@@ -202,7 +198,6 @@ impl<'g> Walk<'g> {
                 None | Some(Named::Kept) => self.group.subs.push(sub),
                 Some(Named::Reported) => {}
                 Some(Named::NotSubagent) => self.not_subagent += 1,
-                Some(Named::Elsewhere) => self.elsewhere += 1,
                 Some(Named::Unresolved) => self.unresolved += 1,
             }
         }
@@ -216,8 +211,6 @@ impl<'g> Walk<'g> {
         let family = self.groups.cx.family;
         let found = if family.is_ambiguous(child) {
             Named::Unresolved
-        } else if family.owner_of(child).is_some() {
-            Named::Elsewhere
         } else if family.is_child(child) {
             Named::Reported
         } else {
@@ -269,7 +262,6 @@ impl<'g> Walk<'g> {
             }
         }
         report.lost("umcode_child_not_subagent", None, self.not_subagent);
-        report.lost("umcode_child_placed_elsewhere", None, self.elsewhere);
         report.lost("umcode_child_unresolved", None, self.unresolved);
         main.ids_too_long("thread_subagents", self.long_subs);
         self.losses.report(main, "group_threads");

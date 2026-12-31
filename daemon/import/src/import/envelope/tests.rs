@@ -597,7 +597,7 @@ fn harness_wrappers_before_umcode_blocks_and_wrapper_only_negatives() {
         "pull_request_linking",
         "workspace_folders",
     ];
-    let runtime = "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness.</runtime_info>";
+    let runtime = "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness. No need to mention this otherwise. You can embed images and videos in your response using Markdown with absolute file paths.</runtime_info>";
     for wrapper in wrappers {
         let with_t3 = format!(
             "<{wrapper}>harness text</{wrapper}>\n<t3_code_instructions>rules</t3_code_instructions>\nReal task"
@@ -678,52 +678,105 @@ fn harness_wrappers_before_umcode_blocks_and_wrapper_only_negatives() {
 
 #[test]
 fn runtime_info_leading_trailing_and_negatives() {
-    let t3_runtime = "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. Link every other file you cite or produce by its absolute path, so the user can open it in T3 Code's files viewer.</runtime_info>";
-    let umcode_runtime =
-        "<runtime_info>You are running in Umcode through the Codex harness.</runtime_info>";
-    let viewer_runtime = "<runtime_info>Open files in T3 Code's files viewer.</runtime_info>";
-    let plain_runtime = "<runtime_info>os=linux arch=x86_64</runtime_info>";
-    let feedback = "Use `t3_feedback` only when the user asks you to send T3 feedback.";
-
-    let cases = [
-        ("leading t3 runtime_info", format!("{t3_runtime}\nFix it"), false, Signal::Strong),
-        ("leading umcode runtime_info", format!("{umcode_runtime}\nFix it"), false, Signal::Strong),
-        ("leading viewer runtime_info", format!("{viewer_runtime}\nFix it"), false, Signal::Strong),
-        ("leading plain runtime_info is weak", format!("{plain_runtime}\nFix it"), false, Signal::Weak),
+    let emitted_wordings = [
         (
-            "cut leading runtime_info with marker is strong",
-            "<runtime_info>In case you're asked: you are running in T3 Code".to_string(),
-            true,
-            Signal::Strong,
+            "original images/videos wording",
+            "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness. No need to mention this otherwise. You can embed images and videos in your response using Markdown with absolute file paths.</runtime_info>",
         ),
         (
-            "cut leading runtime_info before marker is weak",
-            "<runtime_info>In case you're asked: you are".to_string(),
-            true,
+            "audio + files viewer wording",
+            "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness, as claude-opus-4-6 with high reasoning effort. No need to mention this otherwise. You can embed images, video, and audio in your response using Markdown image syntax with absolute file paths. Link any other file you produce using its absolute path so the user can open it in T3 Code's files viewer.</runtime_info>",
+        ),
+        (
+            "cite or produce in your response wording",
+            "<runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio in your response using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>",
+        ),
+        (
+            "current concise wording",
+            "<runtime_info>In case you're asked: you are running in T3 Code through the Muse Code harness, as muse-spark-1.3-contributor with high reasoning effort. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>",
+        ),
+    ];
+    let t3_runtime = emitted_wordings[3].1;
+    let plain_runtime = "<runtime_info>os=linux arch=x86_64</runtime_info>";
+    let negated_runtime = "<runtime_info>We are not running in T3 Code</runtime_info>";
+    let feedback = "Use `t3_feedback` only when the user asks you to send T3 feedback.";
+
+    for (label, wording) in emitted_wordings {
+        let leading = format!("{wording}\nFix it");
+        assert_eq!(
+            managed_signal(&leading, false),
+            Signal::Strong,
+            "leading {label}"
+        );
+        assert_eq!(
+            title_text(&leading),
+            Some("Fix it"),
+            "leading title {label}"
+        );
+
+        let after_plain = format!("Fix the bug\n\n{wording}");
+        assert_eq!(
+            managed_signal(&after_plain, false),
+            Signal::Strong,
+            "trailing plain {label}"
+        );
+        assert_eq!(
+            title_text(&after_plain),
+            Some("Fix the bug"),
+            "trailing plain title {label}"
+        );
+
+        let after_req = format!("<user_request>Fix the bug</user_request>{wording}");
+        assert_eq!(
+            managed_signal(&after_req, false),
+            Signal::Strong,
+            "trailing req {label}"
+        );
+        assert_eq!(
+            title_text(&after_req),
+            Some("Fix the bug"),
+            "trailing req title {label}"
+        );
+
+        let with_docs = format!(
+            "Fix the bug\n\n{wording}\n\n\
+             <pull_request_linking>Link each PR</pull_request_linking>\n\
+             {feedback}\n\n\
+             <workspace_folders>This project spans several folders.</workspace_folders>"
+        );
+        assert_eq!(
+            managed_signal(&with_docs, false),
+            Signal::Strong,
+            "trailing docs {label}"
+        );
+        assert_eq!(
+            title_text(&with_docs),
+            Some("Fix the bug"),
+            "trailing docs title {label}"
+        );
+    }
+
+    let cases = [
+        ("leading plain runtime_info is weak", format!("{plain_runtime}\nFix it"), false, Signal::Weak),
+        ("leading negated runtime_info is weak", format!("{negated_runtime}\nFix it"), false, Signal::Weak),
+        ("trailing negated runtime_info at col 0 is weak", format!("Fix the bug\n{negated_runtime}"), false, Signal::Weak),
+        (
+            "loose substring without emitted prefix is weak",
+            "<runtime_info>Open files in T3 Code's files viewer.</runtime_info>\nFix it".to_string(),
+            false,
             Signal::Weak,
         ),
         (
-            "trailing runtime_info after plain user text",
-            format!("Fix the bug\n\n{t3_runtime}"),
-            false,
+            "cut leading runtime_info with emitted prefix is strong",
+            "<runtime_info>In case you're asked: you are running in T3 Code through the Codex".to_string(),
+            true,
             Signal::Strong,
         ),
         (
-            "trailing runtime_info after user_request",
-            format!("<user_request>Fix the bug</user_request>{t3_runtime}"),
-            false,
-            Signal::Strong,
-        ),
-        (
-            "trailing runtime_info followed by pull_request_linking and workspace_folders",
-            format!(
-                "Fix the bug\n\n{t3_runtime}\n\n\
-                 <pull_request_linking>Link each PR</pull_request_linking>\n\
-                 {feedback}\n\n\
-                 <workspace_folders>This project spans several folders.</workspace_folders>"
-            ),
-            false,
-            Signal::Strong,
+            "cut leading runtime_info before emitted prefix is weak",
+            "<runtime_info>In case you're asked: you are running in T3 Code".to_string(),
+            true,
+            Signal::Weak,
         ),
         (
             "trailing runtime_info followed by additional metadata",
@@ -731,6 +784,12 @@ fn runtime_info_leading_trailing_and_negatives() {
                 "<user_request>Fix the bug</user_request>{t3_runtime}\n\
                  <ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>"
             ),
+            false,
+            Signal::Strong,
+        ),
+        (
+            "trailing runtime_info after closed fence is strong",
+            format!("Look:\n```xml\nexample\n```\n{t3_runtime}"),
             false,
             Signal::Strong,
         ),
@@ -754,7 +813,55 @@ fn runtime_info_leading_trailing_and_negatives() {
         ),
         (
             "trailing unclosed runtime_info is none",
-            "Fix the bug\n<runtime_info>you are running in T3 Code".to_string(),
+            "Fix the bug\n<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness.".to_string(),
+            false,
+            Signal::None,
+        ),
+        (
+            "indented 4-space trailing negated example is none",
+            format!("Explain this:\n\n    {negated_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "indented 4-space trailing verbatim runtime_info is none",
+            format!("Explain this:\n\n    {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "tab-indented trailing verbatim runtime_info is none",
+            format!("Explain this:\n\t{t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "indented 2-space trailing verbatim runtime_info is none",
+            format!("Explain this:\n  {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "leading 4-space indented verbatim runtime_info is none",
+            format!("    {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "leading 2-space indented verbatim runtime_info is none",
+            format!("  {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "unclosed backtick fence before trailing runtime_info is none",
+            format!("Look at this:\n```xml\n{t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "unclosed tilde fence before trailing runtime_info is none",
+            format!("Look at this:\n~~~\n{t3_runtime}"),
             false,
             Signal::None,
         ),
@@ -765,8 +872,14 @@ fn runtime_info_leading_trailing_and_negatives() {
             Signal::None,
         ),
         (
-            "blockquote runtime_info is none",
+            "blockquote runtime_info alone is none",
             format!("> {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "blockquote runtime_info after prose is none",
+            format!("Look at this:\n> {t3_runtime}"),
             false,
             Signal::None,
         ),
@@ -805,13 +918,32 @@ fn runtime_info_leading_trailing_and_negatives() {
         assert_eq!(managed_signal(&input, cut), expected, "{label}");
     }
 
-    let full_trailing = format!(
-        "Fix the bug\n\n{t3_runtime}\n\n\
-         <pull_request_linking>Link each PR</pull_request_linking>\n\
-         {feedback}\n\n\
-         <workspace_folders>This project spans several folders.</workspace_folders>"
+    let indented_title = format!("Explain this:\n\n    {negated_runtime}");
+    assert_eq!(title_text(&indented_title), Some(indented_title.as_str()));
+
+    let unclosed_fence_title = format!("Look at this:\n```xml\n{t3_runtime}");
+    assert_eq!(
+        title_text(&unclosed_fence_title),
+        Some(unclosed_fence_title.as_str())
     );
-    assert_eq!(title_text(&full_trailing), Some("Fix the bug"));
+
+    let unclosed_tilde_title = format!("Look at this:\n~~~\n{t3_runtime}");
+    assert_eq!(
+        title_text(&unclosed_tilde_title),
+        Some(unclosed_tilde_title.as_str())
+    );
+
+    let blockquote_title = "Look at this:\n> <system-reminder>quoted</system-reminder>";
+    assert_eq!(title_text(blockquote_title), Some(blockquote_title));
+
+    let leading_indented = format!("    {negated_runtime}");
+    assert_eq!(title_text(&leading_indented), Some(negated_runtime));
+
+    let closed_fence_then_runtime = format!("Look:\n```xml\nexample\n```\n{t3_runtime}");
+    assert_eq!(
+        title_text(&closed_fence_then_runtime),
+        Some("Look:\n```xml\nexample\n```")
+    );
 
     let prose = "Why do <permissions instructions> and <runtime_info>running in T3 Code</runtime_info> show up?";
     assert_eq!(title_text(prose), Some(prose));

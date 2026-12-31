@@ -412,6 +412,13 @@ impl Reader<'_> {
         ReadError::Sql
     }
 
+    /// Reports a table that lacks what a read needs, which counts as a failed read.
+    pub(super) fn unusable(&self, reason: &'static str, query: &'static str) {
+        if self.first_report(reason, query) {
+            tracing::warn!(reason, query);
+        }
+    }
+
     /// The error for a query that no index can answer.
     pub(super) fn refused(&self, query: &'static str) -> ReadError {
         if self.first_report("umcode_query_refused", query) {

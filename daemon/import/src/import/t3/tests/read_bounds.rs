@@ -22,7 +22,7 @@ use crate::import::umcode::AgentSlot;
 const CHEAP_STEPS: i32 = 5_000;
 const V2: &str = "orchestration_v2_projection_messages";
 
-pub(super) struct Run {
+pub(in crate::import::t3) struct Run {
     pub sql: String,
     pub steps: i32,
 }
@@ -34,7 +34,7 @@ impl Run {
     }
 }
 
-pub(super) fn traced<T>(
+pub(in crate::import::t3) fn traced<T>(
     conn: &mut Connection,
     run: impl FnOnce(&Connection) -> T,
 ) -> (T, Vec<Run>) {

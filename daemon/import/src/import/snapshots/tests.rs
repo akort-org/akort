@@ -288,6 +288,7 @@ fn source_paths_past_the_row_budget_become_bounded_skipped_markers() {
         markers: Vec::new(),
         folders: Vec::new(),
         owned_sessions: Vec::new(),
+        managed_paths: Vec::new(),
     };
     let (_, items, _) = finalize_plan("/root", plan, "v");
     assert_eq!(items.len(), 1);
@@ -320,6 +321,7 @@ fn markers_become_titled_skipped_items_after_the_item_limit() {
         }],
         folders: Vec::new(),
         owned_sessions: Vec::new(),
+        managed_paths: Vec::new(),
     };
     let (plan, items, _) = finalize_plan("/root", plan, "v");
     assert_eq!(items.len(), MAX_IMPORT_ITEMS + 2);
@@ -331,6 +333,44 @@ fn markers_become_titled_skipped_items_after_the_item_limit() {
     let meta = &plan.item_meta["notice:fork"];
     assert_eq!(meta.item_kind, "notice");
     assert_eq!(meta.title, "Plan could not be read");
+}
+
+#[test]
+fn owned_sessions_alone_keep_a_plan_and_managed_paths_stay_out_of_the_digest() {
+    let plan = |owned_sessions: Vec<OwnedSession>, managed_paths: Vec<String>| MigrationPlan {
+        flavor: SourceKind::T3Code,
+        projects: Vec::new(),
+        threads: Vec::new(),
+        mcp_servers: Vec::new(),
+        preferences: None,
+        item_meta: BTreeMap::new(),
+        markers: Vec::new(),
+        folders: Vec::new(),
+        owned_sessions,
+        managed_paths,
+    };
+    let (_, items, digest) = finalize_plan("/root", plan(Vec::new(), Vec::new()), "v");
+    assert!(items.is_empty());
+    let managed = plan(Vec::new(), vec!["thread:m.jsonl".into()]);
+    let (managed, items, same) = finalize_plan("/root", managed, "v");
+    assert!(items.is_empty() && managed.managed_paths.len() == 1);
+    assert_eq!(same, digest);
+
+    let owned = OwnedSession {
+        native_id: "n".into(),
+        families: [ProviderFamily::Codex].into(),
+        is_unknown: false,
+    };
+    let (owned, items, _) = finalize_plan("/root", plan(vec![owned], Vec::new()), "v");
+    assert_eq!(items.len(), 1);
+    assert!(items[0].skipped);
+    let meta = &owned.item_meta[&items[0].source_path];
+    assert_eq!(meta.item_kind, "notice");
+    assert!(
+        meta.title.ends_with("sessions"),
+        "not clipped: {}",
+        meta.title
+    );
 }
 
 #[cfg(unix)]

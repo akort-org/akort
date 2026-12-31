@@ -5,12 +5,14 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 
 use super::Kin;
-use super::evidence::Evidence;
+use super::evidence::{Evidence, ROOTS};
 
 pub(super) struct Placed {
     pub owners: HashMap<String, Option<String>>,
     /// The descendants of each top that has any, parents first.
     pub kin: HashMap<String, Vec<Kin>>,
+    /// Parents that rows name for a child in the tree of another top, each once per child.
+    pub foreign_links: usize,
 }
 
 /// A way out of a cycle, best first: strength, member, its place among equals, new parent.
@@ -199,12 +201,31 @@ impl<'e> Placer<'e> {
         None
     }
 
+    /// A root is no such link: that of a fork's agent is the root of the fork.
+    fn foreign_links(&self) -> usize {
+        let foreign = self.children.iter().map(|&child| {
+            let Some(&owner) = self.owners.get(child) else {
+                return 0;
+            };
+            let named = self.evidence.parents(child).into_iter();
+            let named = named.filter(|(strength, _)| *strength < ROOTS);
+            let elsewhere = named.filter(|(_, parent)| match self.owners.get(parent) {
+                Some(&other) => other != owner,
+                None => !self.evidence.is_child(parent) && *parent != owner,
+            });
+            let parents: HashSet<&str> = elsewhere.map(|(_, parent)| parent).collect();
+            parents.len()
+        });
+        foreign.sum()
+    }
+
     fn finish(self) -> Placed {
         let kids = self.kids();
         let evidence = self.evidence;
         let mut placed = Placed {
             owners: HashMap::with_capacity(self.children.len()),
             kin: HashMap::new(),
+            foreign_links: self.foreign_links(),
         };
         for &child in &self.children {
             let owner = self.owners.get(child).map(|&owner| owner.to_owned());

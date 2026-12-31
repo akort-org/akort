@@ -56,6 +56,11 @@ fn root_sessions_in_umcode_folders_are_managed_while_children_follow_their_paren
         .map(|rec| with(rec, "cwd", json!("/synthetic/.t3/worktrees/p/w")))
         .collect();
     source.write("projects/p/agent-child.jsonl", &real_child);
+    let env_child = vec![
+        of_agent("env-child", user("real", MANAGED)),
+        of_agent("env-child", answer("real")),
+    ];
+    source.write("projects/p/agent-env-child.jsonl", &env_child);
 
     let bare_wt = with(
         user("bare-wt", "Bare wt"),
@@ -108,7 +113,7 @@ fn root_sessions_in_umcode_folders_are_managed_while_children_follow_their_paren
     );
     assert_eq!(
         found.parents("projects/p/real.jsonl"),
-        [("child", None)].into()
+        [("child", None), ("env-child", None)].into()
     );
     assert!(found.counted("umcode_managed_skipped", 4), "{}", found.log);
 }

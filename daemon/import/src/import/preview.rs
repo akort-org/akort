@@ -36,7 +36,7 @@ pub(super) fn preview_snapshot(
     let copied = store::copied_item_paths(tx.sql(), kind)?;
     let committed_threads = committed_thread_identities(tx, kind)?;
     let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-    let owned = record_and_find_owned(tx, plan, &committed_threads)?;
+    let owned = record_and_find_owned(tx, plan, &committed_threads, &[])?;
     let mut items = Vec::with_capacity(scan.items.len());
     for (index, item) in scan.items.iter().enumerate() {
         let disp = snapshot_item_disposition(tx, item, plan, &copied, &owned)?;
@@ -270,12 +270,8 @@ impl CommittedThreadIdentities {
         owner: &OwnedSession,
     ) -> Result<bool, Rejection> {
         for agent in self.t3_agents.get(&owner.native_id).into_iter().flatten() {
-            // One id can name a session of each provider, so an agent of an unknown one needs an undisputed id.
-            let is_same_session = if agent.owner.families.is_empty() {
-                owner.families.len() == 1 && owner.owns(kind)
-            } else {
-                agent.owner.owns(kind)
-            };
+            // One id can name a session of each provider, so only the agent's own known provider counts.
+            let is_same_session = !agent.owner.families.is_empty() && agent.owner.owns(kind);
             if is_same_session && agent.has_real_turn(tx)? {
                 return Ok(true);
             }
@@ -284,21 +280,47 @@ impl CommittedThreadIdentities {
     }
 }
 
-/// The threads of one Claude Code or Codex scan that Umcode owns, by source path.
+/// The items of one Claude Code or Codex import that belong to Umcode, by source path.
 #[derive(Debug, Default)]
-pub(super) struct OwnedThreads(HashMap<String, OwnedSession>);
+pub(super) struct OwnedThreads {
+    /// Scanned threads whose native session Umcode ran.
+    sessions: HashMap<String, OwnedSession>,
+    /// Threads the scan itself left out as Umcode's, and projects that went with them.
+    left_out: HashSet<String>,
+}
 
 impl OwnedThreads {
     pub(super) fn contains(&self, source_path: &str) -> bool {
-        self.0.contains_key(source_path)
+        self.sessions.contains_key(source_path) || self.left_out.contains(source_path)
+    }
+
+    /// Adds the projects in `items` that are gone from the scan because every thread they had is owned.
+    fn add_gone_projects(&mut self, plan: &MigrationPlan, items: &[v1::ImportItem]) {
+        let is = |item: &v1::ImportItem, kind| item.item_kind.as_deref() == Some(kind);
+        let gone = items.iter().filter(|project| {
+            if !is(project, "project") || plan.item_meta.contains_key(&project.source_path) {
+                return false;
+            }
+            let key = project.project_key.as_deref();
+            let mut threads = items
+                .iter()
+                .filter(|item| is(item, "thread") && item.project_key.as_deref() == key)
+                .peekable();
+            key.is_some()
+                && threads.peek().is_some()
+                && threads.all(|thread| self.contains(&thread.source_path))
+        });
+        let gone: Vec<String> = gone.map(|project| project.source_path.clone()).collect();
+        self.left_out.extend(gone);
     }
 }
 
-/// Decides for preview, stage and commit alike which scanned threads belong to Umcode.
-pub(super) fn find_owned_threads(
+/// Decides for preview, stage and commit alike what belongs to Umcode; `previewed` are the items of an earlier preview.
+pub(super) fn find_owned_items(
     tx: &Tx,
     plan: &MigrationPlan,
     committed: &CommittedThreadIdentities,
+    previewed: &[v1::ImportItem],
 ) -> Result<OwnedThreads, Rejection> {
     let mut owned = OwnedThreads::default();
     if !matches!(plan.flavor, SourceKind::ClaudeCode | SourceKind::Codex) {
@@ -312,13 +334,20 @@ pub(super) fn find_owned_threads(
         if let Some(owner) = committed.owner_of(tx, native_id)?
             && owner.owns(plan.flavor)
         {
-            owned.0.insert(thread.source_path.clone(), owner);
+            owned.sessions.insert(thread.source_path.clone(), owner);
         }
     }
-    if !owned.0.is_empty() {
+    owned.left_out.extend(plan.managed_paths.iter().cloned());
+    // The scan has already logged the managed sessions, so only those a preview showed count here.
+    let shown = previewed
+        .iter()
+        .filter(|item| owned.left_out.contains(&item.source_path));
+    let count = owned.sessions.len() + shown.count();
+    owned.add_gone_projects(plan, previewed);
+    if count > 0 {
         tracing::info!(
             reason = "import_umcode_owned_skipped",
-            count = owned.0.len(),
+            count,
             source = plan.flavor.as_str(),
             "sessions that Umcode ran are not imported on their own"
         );
@@ -331,12 +360,13 @@ pub(super) fn record_and_find_owned(
     tx: &Tx,
     plan: &MigrationPlan,
     committed: &CommittedThreadIdentities,
+    previewed: &[v1::ImportItem],
 ) -> Result<OwnedThreads, Rejection> {
     if plan.flavor == SourceKind::T3Code {
         store::record_owned_sessions(tx.sql(), &plan.owned_sessions)?;
         report_imported_natively(tx, committed)?;
     }
-    find_owned_threads(tx, plan, committed)
+    find_owned_items(tx, plan, committed, previewed)
 }
 
 /// Sessions imported on their own before anything showed that Umcode ran them; their missions stay as they are.
@@ -435,7 +465,7 @@ pub(super) fn verify_snapshot_existing_copy(
         .or(item.item_kind.as_deref());
     match kind {
         Some("thread") => {
-            if let Some(owner) = owned.0.get(&item.source_path)
+            if let Some(owner) = owned.sessions.get(&item.source_path)
                 && committed_threads.has_t3_copy(tx, plan.flavor, owner)?
             {
                 return Ok(true);

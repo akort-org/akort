@@ -274,6 +274,7 @@ fn commit_in_bulk(tx: &mut Tx) {
             markers: Vec::new(),
             folders: Vec::new(),
             owned_sessions: Vec::new(),
+            managed_paths: Vec::new(),
         }),
     };
     let kinds = BTreeMap::new();

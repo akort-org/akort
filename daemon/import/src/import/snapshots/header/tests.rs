@@ -173,6 +173,11 @@ fn umcode_folders_require_a_child_inside_worktrees_or_scratch() {
         "/home/u/.t3/scratch/2026-12-28-plain",
         "C:\\u\\.t3\\scratch\\2026-12-28-plain",
         "C:\\u/.t3\\scratch/foo",
+        "/repo/.t3/worktrees/temp/../other",
+        "/repo/.t3/other/../worktrees/p",
+        "C:\\repo\\.t3\\worktrees\\temp\\..\\other",
+        "C:\\..\\..\\.t3\\worktrees\\p",
+        "/../../.t3/scratch/item",
     ] {
         assert!(is_umcode_folder(managed), "{managed}");
     }
@@ -181,6 +186,10 @@ fn umcode_folders_require_a_child_inside_worktrees_or_scratch() {
         "/home/u/.t3/worktrees/",
         "/home/u/.t3/worktrees/.",
         "/home/u/.t3/worktrees/..",
+        "/repo/.t3/worktrees/temp/..",
+        "/repo/.t3/worktrees/temp/../../main",
+        "/repo/.t3/worktrees/temp/../../../main",
+        "C:\\repo\\.t3\\worktrees\\temp\\..\\..\\main",
         "/home/u/.t3/scratch",
         "/home/u/.t3/scratch/",
         "C:\\u\\.t3\\worktrees\\",

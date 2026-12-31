@@ -258,12 +258,29 @@ fn is_umcode_folder(folder: &str) -> bool {
     let mut parts = folder
         .split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".");
-    let mut prev = None;
-    while let Some(part) = parts.next() {
-        if prev == Some(".t3") && matches!(part, "worktrees" | "scratch") {
-            return parts.next().is_some_and(|next| next != "..");
+    let mut stack: Vec<&str> = Vec::new();
+    let mut root_len = 0;
+    if let Some(first) = parts.next() {
+        let is_drive = first.len() == 2
+            && first.as_bytes()[0].is_ascii_alphabetic()
+            && first.as_bytes()[1] == b':';
+        if is_drive {
+            stack.push(first);
+            root_len = 1;
+        } else if first != ".." {
+            stack.push(first);
         }
-        prev = Some(part);
     }
-    false
+    for part in parts {
+        if part == ".." {
+            if stack.len() > root_len {
+                stack.pop();
+            }
+        } else {
+            stack.push(part);
+        }
+    }
+    stack
+        .windows(3)
+        .any(|w| w[0] == ".t3" && matches!(w[1], "worktrees" | "scratch"))
 }

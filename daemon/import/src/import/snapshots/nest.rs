@@ -221,7 +221,10 @@ impl Nest {
                     thread,
                     ownership_unknown,
                 )),
-                NodeKind::Managed => managed.push(key),
+                NodeKind::Managed => {
+                    plan.managed_paths.push(format!("thread:{}", node.rel_path));
+                    managed.push(key);
+                }
                 NodeKind::Child(head) => match head.parent.clone() {
                     Some(parent) => links.entry(parent).or_default().push((
                         key,

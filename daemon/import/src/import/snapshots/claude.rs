@@ -47,6 +47,7 @@ pub(super) fn scan(
         markers: Vec::new(),
         folders: Vec::new(),
         owned_sessions: Vec::new(),
+        managed_paths: Vec::new(),
     };
 
     if !is_dir {

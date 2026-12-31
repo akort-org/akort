@@ -89,12 +89,12 @@ impl Limits {
         // At most about 300 steps for each listed V2 thread: 330,000 threads, over three times the 100,000 a list passes.
         list_steps: 100_000_000,
         family: Share {
-            // The caps in family/evidence.rs add up to 500,000; the rest is for its lookups by id.
-            rows: 700_000,
+            // The caps in family/evidence.rs add up to 500,000 and the lists to 200,000; the rest is for lookups by id.
+            rows: 1_000_000,
             // With `ownership`, 64 MiB: about 160,000 rows of three ids.
             bytes: 48 * 1024 * 1024,
-            // Two lists of 100,000 threads at 150 steps, 300,000 links at 60 and 200,000 lookups at 60.
-            steps: 60_000_000,
+            // Two scans of 100,000 threads at 150 steps, two sorted lists at 150, 300,000 links and 200,000 lookups at 60.
+            steps: 90_000_000,
         },
         ownership: Share {
             // Five tables of 200,000 rows.

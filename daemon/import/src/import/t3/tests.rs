@@ -2,7 +2,7 @@
 
 mod commit_reads;
 pub(in crate::import) mod logs;
-mod read_bounds;
+pub(super) mod read_bounds;
 mod settings;
 mod sqlite;
 
