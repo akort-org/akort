@@ -68,7 +68,7 @@ pub(super) fn waive(
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             let reason = input.read(cx).text().trim().to_owned();
             if reason.is_empty() {
-                set_error(s, "Type a reason to waive this check.", cx);
+                s.report_failure(Failure::input("Type a reason to waive this check."), cx);
                 return;
             }
             cx.default_global::<WaiveUi>().0 = None;

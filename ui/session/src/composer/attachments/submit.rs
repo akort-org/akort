@@ -44,11 +44,8 @@ impl StagedComposerAttachment {
         let outbound = draft_quotes::outbound_text(draft);
         let command = delivery::parse_slash_command(&outbound);
         if command.is_some() && mode == v1::SendDeliveryMode::Steer {
-            session.push_error_toast(
-                "Cannot combine /clear with Steer — switch to Queue or Restart",
-                None,
-                cx,
-            );
+            let refusal = "Cannot combine /clear with Steer — switch to Queue or Restart";
+            session.report_failure(Failure::input(refusal).with_toast(), cx);
             return;
         }
         let (body, fresh_context) = match command {

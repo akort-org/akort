@@ -171,7 +171,7 @@ pub(super) fn add_file(
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             let path = input.read(cx).text().trim().to_owned();
             if path.is_empty() {
-                set_error(s, "Type a path to grant.", cx);
+                s.report_failure(Failure::input("Type a path to grant."), cx);
                 return;
             }
             cx.default_global::<OwnershipUi>().adding_to = None;
