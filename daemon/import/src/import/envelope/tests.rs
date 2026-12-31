@@ -428,6 +428,13 @@ fn a_block_that_seems_to_end_too_early_hides_the_rest_too() {
     let wrapped = "<t3_code_instructions>x</t3_code_instructions><user_request>Why <ide_selection>?\
                    </user_request><system-reminder>y</system-reminder>";
     assert_eq!(title_text(wrapped), Some("Why <ide_selection>?"));
+    let alone = format!("<ide_selection>\n{copied}\n</ide_selection>");
+    assert_eq!(title_text(&alone), None);
+    let alone = format!("<ide_selection>\n{copied}\n</ide_selection>\n</ide_selection>");
+    assert_eq!(title_text(&alone), None);
+    let in_wrapper = "<wake>\n<ide_selection>\n</ide_selection>\nPrivate draft.\n</wake>\n\
+                      </ide_selection>\nFix the build\n</wake>";
+    assert_eq!(title_text(in_wrapper), None);
     let on_both_sides = format!(
         "<ide_selection>\n{copied}\n</ide_selection>\nFix\n<system-reminder>x</system-reminder>"
     );
@@ -444,19 +451,32 @@ fn no_selected_source_reaches_a_title() {
         for selected in lines.windows(size) {
             let selected = selected.join("\n");
             for name in ["ide_selection", "system-reminder"] {
-                let start = format!("<{name}>\n{selected}\n</{name}>\nZz own words");
-                let title = title_text(&start);
-                assert!(
-                    title.is_none_or(|title| title == "Zz own words"),
-                    "{title:?} of {start}"
-                );
-                let end = format!("Zz own words\n<{name}>\n{selected}\n</{name}>");
-                let title = title_text(&end);
-                assert!(
-                    title.is_none_or(|title| title == "Zz own words"),
-                    "{title:?} of {end}"
-                );
+                let block = format!("<{name}>\n{selected}\n</{name}>");
+                assert_eq!(title_text(&block), None, "{block}");
+                let context = "<runtime_info>x</runtime_info>";
+                for message in [
+                    format!("{block}\nZz own words"),
+                    format!("Zz own words\n{block}"),
+                    format!("{context}\n{block}\nZz own words"),
+                    format!("{block}\nZz own words\n{context}"),
+                    format!("{context}\nZz own words\n{block}"),
+                    format!("{block}\n<user_request>Zz own words</user_request>"),
+                ] {
+                    let title = title_text(&message);
+                    assert!(
+                        title.is_none_or(|title| title == "Zz own words"),
+                        "{title:?} of {message}"
+                    );
+                }
             }
         }
     }
+}
+
+#[test]
+fn many_blocks_before_a_long_line_stay_cheap() {
+    let blocks = "<system-reminder label=\"x\">x</system-reminder>".repeat(240);
+    let text = format!("{blocks}{}", "\"".repeat(512 * 1024 - blocks.len()));
+    // The limit on scanned text ends this; without it the marks would be the title.
+    assert_eq!(title_text(&text), None);
 }

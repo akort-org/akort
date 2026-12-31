@@ -12,6 +12,8 @@ use super::snapshots::{MAX_TITLE_BYTES, clip_clean, scrub_title};
 const MAX_UNWRAP_DEPTH: usize = 64;
 /// Blocks looked at in one text; each may cost one pass over it.
 const MAX_BLOCKS: usize = 256;
+/// Text looked at for all blocks of one message together.
+const MAX_SCANNED_BYTES: usize = 8 * 1024 * 1024;
 
 /// Ownership signal from the leading injected envelope chain of a session message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,61 +69,81 @@ struct BlockSpan {
 
 /// Returns the user's own text without leading/trailing injected envelopes, or `None`.
 pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
+    let text = own_text(raw);
+    if let Err(reason) = text {
+        tracing::info!(reason, "no title was taken from a message");
+    }
+    text.ok().flatten()
+}
+
+/// `Err` names why the user's text cannot be told from injected text.
+fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
+    const AMBIGUOUS: &str = "title_ambiguous";
     let mut s = raw.trim();
     let mut removed = Removed::None;
+    // The names of the blocks removed at the start. The real close of one may still follow.
+    let mut started: Vec<&str> = Vec::new();
     let mut unwraps = 0usize;
+    let mut scanned = 0usize;
     for _ in 0..MAX_BLOCKS {
+        scanned += s.len();
+        if scanned > MAX_SCANNED_BYTES {
+            break;
+        }
         if s.is_empty() {
-            return None;
+            return Ok(None);
         }
         if let Some(rest) = strip_leading_line(s) {
             s = rest.trim();
             continue;
         }
         let known = parse_open_tag(s, 0).and_then(|open| Some((known_tag(open.name)?, open)));
-        let Some((kind, open)) = known else {
-            if let Some(rest) = strip_trailing_block(s) {
-                s = rest;
-                removed = removed.at_end();
-                continue;
+        if !matches!(known, Some((TagKind::Drop, _)))
+            && let Some(rest) = strip_trailing_block(s)
+        {
+            let block = known_tags(&s[rest.len()..]);
+            let mut closes = block.iter().filter(|tag| !tag.is_open);
+            if closes.any(|tag| started.contains(&tag.name)) {
+                return Err(AMBIGUOUS);
             }
-            let Some(own) = undisputed(s, removed) else {
-                tracing::info!(
-                    reason = "title_ambiguous",
-                    "a title was left out beside injected text"
-                );
-                return None;
-            };
+            s = rest;
+            removed = removed.at_end();
+            continue;
+        }
+        let Some((kind, open)) = known else {
+            let own = undisputed(s, removed).ok_or(AMBIGUOUS)?;
             if own.len() == s.len() {
-                return Some(s);
+                return Ok(Some(s));
             }
             s = own;
             continue;
         };
-        let span = find_close(s, &open)?;
+        let Some(span) = find_close(s, &open) else {
+            return Ok(None);
+        };
+        let after = s[span.end..].trim();
         match kind {
             TagKind::Drop => {
-                s = s[span.end..].trim();
+                s = after;
                 removed = removed.at_start();
+                started.push(open.name);
             }
             TagKind::Unwrap => {
                 unwraps += 1;
                 if unwraps > MAX_UNWRAP_DEPTH {
-                    return None;
+                    return Ok(None);
                 }
-                if let Some(rest) = strip_trailing_block(s) {
-                    s = rest;
-                    removed = removed.at_end();
-                    continue;
-                }
-                let inner = s[span.body_start..span.body_end].trim();
-                let after = s[span.end..].trim();
-                // The wrapper itself may be a part of a block that was cut too early.
-                if !matches!(removed, Removed::None) && has_known_tag(after) {
+                // The wrapper may be a part of a block that was cut too early, or hold one that was.
+                if !known_tags(after).is_empty() {
+                    if matches!(removed, Removed::None) {
+                        return Err(AMBIGUOUS);
+                    }
                     s = after;
                     continue;
                 }
                 removed = Removed::None;
+                started.clear();
+                let inner = s[span.body_start..span.body_end].trim();
                 s = if !inner.is_empty() || after.is_empty() {
                     inner
                 } else {
@@ -130,7 +152,7 @@ pub(in crate::import) fn title_text(raw: &str) -> Option<&str> {
             }
         }
     }
-    None
+    Err("title_scan_limit")
 }
 
 /// Strips envelopes, scrubs secrets, and clips to `MAX_TITLE_BYTES`; `None` when empty.
@@ -152,7 +174,12 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
     let mut best = Signal::None;
     let mut saw_t3_instructions = false;
     let mut unwraps = 0usize;
+    let mut scanned = 0usize;
     for _ in 0..MAX_BLOCKS {
+        scanned += s.len();
+        if scanned > MAX_SCANNED_BYTES {
+            break;
+        }
         if let Some(rest) = strip_leading_line(s) {
             s = rest.trim_start();
             continue;
@@ -518,8 +545,37 @@ fn quotations(bytes: &[u8], line: Range<usize>) -> Vec<(usize, usize)> {
     spans
 }
 
-fn has_known_tag(s: &str) -> bool {
-    undisputed(s, Removed::Both).is_none()
+struct Tag<'a> {
+    name: &'a str,
+    start: usize,
+    end: usize,
+    is_open: bool,
+}
+
+/// The tags of injected blocks in `s`, in order, without those that a quotation only mentions.
+fn known_tags(s: &str) -> Vec<Tag<'_>> {
+    let bytes = s.as_bytes();
+    let mut quotes = Quotes::default();
+    let mut tags = Vec::new();
+    for start in (0..bytes.len()).filter(|at| bytes[*at] == b'<') {
+        let (name, end, is_open) = match (parse_close_tag(s, start), parse_open_tag(s, start)) {
+            (Some((name, end)), _) => (name, end, false),
+            (None, Some(open)) => match open.end {
+                Some(end) => (open.name, end, true),
+                None => continue,
+            },
+            (None, None) => continue,
+        };
+        if matches!(known_tag(name), Some(TagKind::Drop)) && !quotes.hold(bytes, start, end) {
+            tags.push(Tag {
+                name,
+                start,
+                end,
+                is_open,
+            });
+        }
+    }
+    tags
 }
 
 /// The part of `s` that is surely outside the blocks removed before it (`Removed::Start`) or after it.
@@ -528,41 +584,22 @@ fn has_known_tag(s: &str) -> bool {
 /// its own tags too. So only what lies beyond the last close, or before the first opening, is the user's.
 /// With blocks removed on both sides nothing tells which it is.
 fn undisputed(s: &str, removed: Removed) -> Option<&str> {
-    let bytes = s.as_bytes();
-    let mut quotes = Quotes::default();
-    let mut openings = Vec::new();
-    let mut closes = Vec::new();
-    for at in (0..bytes.len()).filter(|at| bytes[*at] == b'<') {
-        let (name, end, is_open) = match (parse_close_tag(s, at), parse_open_tag(s, at)) {
-            (Some((name, end)), _) => (name, end, false),
-            (None, Some(open)) => match open.end {
-                Some(end) => (open.name, end, true),
-                None => continue,
-            },
-            (None, None) => continue,
-        };
-        if !matches!(known_tag(name), Some(TagKind::Drop)) || quotes.hold(bytes, at, end) {
-            continue;
-        }
-        if is_open {
-            openings.push(at);
-        } else {
-            closes.push(end);
-        }
-    }
-    if openings.is_empty() && closes.is_empty() {
+    let tags = known_tags(s);
+    if tags.is_empty() {
         return Some(s);
     }
+    let mut openings = tags.iter().filter(|tag| tag.is_open).map(|tag| tag.start);
+    let mut closes = tags.iter().filter(|tag| !tag.is_open).map(|tag| tag.end);
     let (from, to) = match removed {
         Removed::None => (0, s.len()),
         Removed::Start => {
-            let from = closes.last().copied().unwrap_or(0);
-            let to = openings.into_iter().find(|at| *at >= from);
+            let from = closes.next_back().unwrap_or(0);
+            let to = openings.find(|at| *at >= from);
             (from, to.unwrap_or(s.len()))
         }
         Removed::End => {
-            let to = openings.first().copied().unwrap_or(s.len());
-            let from = closes.into_iter().rfind(|end| *end <= to);
+            let to = openings.next().unwrap_or(s.len());
+            let from = closes.rfind(|end| *end <= to);
             (from.unwrap_or(0), to)
         }
         Removed::Both => return None,
