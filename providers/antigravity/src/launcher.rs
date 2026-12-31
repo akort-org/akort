@@ -51,7 +51,7 @@ impl AcpLauncher {
             observations: Mutex::new(HashMap::new()),
             observer: self.observer.clone(),
             closed: Mutex::new(None),
-            bindings_lock: Mutex::new(()),
+            bindings_lock: FOLDER_LOCKS.of(dir),
         });
         let task = tokio::spawn(read_loop(conn.clone(), reader));
         Ok((conn, task))
@@ -83,6 +83,9 @@ impl AcpLauncher {
         let stdout = read_write(STDOUT_FIFO).map_err(|error| io("open stdout", error))?;
         let stderr = std::fs::File::create(dir.join(STDERR_FILE))
             .map_err(|error| io("create stderr", error))?;
+        // Before the process exists, so no crash leaves a running host without its set.
+        write_durably(&dir.join(BINDINGS_FILE), b"[]")
+            .map_err(|error| io("write bindings", error))?;
         let spec = self.specs.lock().get(slot).cloned();
         let cwd = spec
             .as_ref()
@@ -142,8 +145,6 @@ impl AcpLauncher {
             };
             let bytes = serde_json::to_vec(&record)
                 .map_err(|error| PoolError::Launch(format!("acp: encode host record: {error}")))?;
-            write_durably(&dir.join(BINDINGS_FILE), b"[]")
-                .map_err(|error| PoolError::Launch(format!("acp: write bindings: {error}")))?;
             write_durably(&dir.join(HOST_FILE), &bytes)
                 .map_err(|error| PoolError::Launch(format!("acp: write host record: {error}")))?;
             Ok(record)

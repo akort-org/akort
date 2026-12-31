@@ -123,8 +123,14 @@ async fn a_host_record_missing_any_required_field_is_refused() {
 #[test]
 fn a_binding_record_missing_any_key_is_refused() {
     let dir = akort_daemon_kernel::test_support::TempDir::new("codex-binding");
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let path = dir.0.join("tok.json");
+    let records = dir.0.join("host").join(BINDINGS_DIR);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&records)
+        .unwrap();
+    let path = records.join("tok.json");
+    let read = || read_record(&dir.0.join("host"), "tok");
     let whole = serde_json::to_value(BindingRecord {
         resume_attempt_id: "resume".into(),
         session_gen: 1,
@@ -135,12 +141,12 @@ fn a_binding_record_missing_any_key_is_refused() {
     })
     .unwrap();
     std::fs::write(&path, whole.to_string()).unwrap();
-    assert!(read_record(&path).unwrap().is_some());
+    assert!(read().unwrap().is_some());
     for field in whole.as_object().unwrap().keys() {
         let mut partial = whole.clone();
         partial.as_object_mut().unwrap().remove(field).unwrap();
         std::fs::write(&path, partial.to_string()).unwrap();
-        let refused = read_record(&path);
+        let refused = read();
         assert!(
             matches!(&refused, Err(PoolError::Launch(reason)) if reason.contains(field)),
             "{field}: {refused:?}"
@@ -539,7 +545,25 @@ async fn open_bindings_are_read_from_the_records_and_a_lost_or_bad_one_is_an_err
     std::fs::remove_file(&copy).unwrap();
     assert_eq!(launcher.open_bindings(&host).await, Ok(vec![open.clone()]));
 
+    let outside = dir.0.join("outside");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&outside)
+        .unwrap();
+    std::fs::rename(&path, outside.join("record")).unwrap();
+    std::os::unix::fs::symlink(outside.join("record"), &path).unwrap();
+    assert!(
+        launcher.open_bindings(&host).await.is_err(),
+        "a linked record"
+    );
+    std::fs::remove_file(outside.join("record")).unwrap();
     std::fs::remove_dir_all(&records).unwrap();
+    std::os::unix::fs::symlink(&outside, &records).unwrap();
+    let linked = launcher.open_bindings(&host).await;
+    assert!(linked.is_err(), "a link to an empty folder: {linked:?}");
+    assert!(launcher.write_binding(&host, &open).await.is_err());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    std::fs::remove_file(&records).unwrap();
     assert!(launcher.open_bindings(&host).await.is_err());
     assert!(launcher.write_binding(&host, &open).await.is_err());
     assert!(!records.exists(), "a lost folder is not recreated");
@@ -588,8 +612,7 @@ async fn a_detached_terminate_unbinds_the_exact_binding_on_an_unverified_host() 
     });
 
     let stored = || {
-        let file = binding_file(&binding.session_bind_token);
-        read_record(&dirs.meta.join(BINDINGS_DIR).join(file))
+        read_record(&dirs.meta, &binding.session_bind_token)
             .unwrap()
             .expect("binding record")
     };

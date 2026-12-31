@@ -122,7 +122,10 @@ impl HostLauncher for FakeLauncher {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
-            handle.bindings.lock().push(HostBinding {
+            let mut bindings = handle.bindings.lock();
+            // Like the real hosts, which keep one record per token.
+            bindings.retain(|held| held.binding.session_bind_token != binding.session_bind_token);
+            bindings.push(HostBinding {
                 binding: binding.clone(),
                 external_session_id: None,
             });

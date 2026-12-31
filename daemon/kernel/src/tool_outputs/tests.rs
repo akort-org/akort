@@ -208,23 +208,30 @@ fn a_refused_write_rolls_back_its_savepoint_or_the_whole_tx() {
 }
 
 #[test]
-fn an_open_call_without_its_own_transcript_row_aborts_the_tx() {
+fn a_corrupt_transcript_row_is_left_alone_and_every_call_still_ends() {
+    let (a, b) = (
+        item_id(INTENT, GENERATION, "a"),
+        item_id(INTENT, GENERATION, "b"),
+    );
     let other = call_identity(INTENT, GENERATION, "other");
     let damages = [
-        ("DELETE FROM transcript_items".to_owned(), "missing"),
-        (
-            format!("UPDATE tool_outputs SET artifact_id = '{other}'"),
-            "names another call",
-        ),
+        format!("DELETE FROM transcript_items WHERE id = '{a}'"),
+        format!("UPDATE tool_outputs SET artifact_id = '{other}' WHERE item_id = '{a}'"),
     ];
-    for (damage, reason) in damages {
-        let error = in_tx(|tx| {
+    for damage in damages {
+        in_tx(|tx| {
             add_call(tx.sql, INTENT, GENERATION, "a", "open");
+            add_call(tx.sql, INTENT, GENERATION, "b", "open");
             tx.sql.execute_batch(&damage).expect("damage");
+            let stored = |tx: &Tx, id: &str| Transcripts::new(tx.sql).get(id).expect("readable");
+            let (corrupt, sound) = (stored(tx, &a), stored(tx, &b));
             finalize_attempt(tx, &attempt());
-        });
-        let error = error.expect_err(reason).to_string();
-        assert!(error.contains(reason), "{error}");
+            let ended = [&a, &b].map(|id| (id.clone(), "ambiguous".to_owned(), true));
+            assert_eq!(calls(tx.sql), ended, "{damage}");
+            assert_eq!(stored(tx, &a), corrupt, "{damage}");
+            assert_ne!(stored(tx, &b), sound, "the sound row is rewritten");
+        })
+        .expect("the attempt can be cleared");
     }
 }
 

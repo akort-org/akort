@@ -45,10 +45,11 @@ impl TurnObserver for RecordingObserver {
         attempt: &'a TurnAttempt,
         result: ToolResultEvent,
     ) -> Io<'a, ()> {
-        self.seen
-            .lock()
-            .push((self.tag, agent_id.to_owned(), attempt.clone(), result));
-        Box::pin(async {})
+        Box::pin(async move {
+            self.seen
+                .lock()
+                .push((self.tag, agent_id.to_owned(), attempt.clone(), result));
+        })
     }
 }
 

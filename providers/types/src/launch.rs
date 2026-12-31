@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -129,14 +130,18 @@ impl LaunchTicket {
 
     /// Turns the reservation on `uri` into `binding`. Repeating it succeeds, another binding is refused, and without a hold nothing is recorded.
     pub fn bind(&self, uri: &str, binding: &SessionBinding) -> Result<(), PoolError> {
-        match self.holds.lock().get_mut(uri) {
+        let mut holds = self.holds.lock();
+        match holds.get_mut(uri) {
             None => Ok(()),
             Some(Hold::Bound(bound)) if bound == binding => Ok(()),
             Some(Hold::Bound(_)) => Err(PoolError::BindingMismatch(
                 "this launch already bound another session on its host".into(),
             )),
             Some(hold) => {
-                *hold = Hold::Bound(binding.clone());
+                let reserved = std::mem::replace(hold, Hold::Bound(binding.clone()));
+                // What `release` captured may use this ticket when it is dropped.
+                drop(holds);
+                drop(reserved);
                 Ok(())
             }
         }
@@ -145,9 +150,13 @@ impl LaunchTicket {
 
 impl Drop for LaunchTicket {
     fn drop(&mut self) {
-        for hold in std::mem::take(self.holds.get_mut()).into_values() {
-            if let Hold::Reserved(release) = hold {
-                release();
+        for (uri, hold) in std::mem::take(self.holds.get_mut()) {
+            let Hold::Reserved(release) = hold else {
+                continue;
+            };
+            // One failed release must not keep the other hosts reserved.
+            if std::panic::catch_unwind(AssertUnwindSafe(release)).is_err() {
+                tracing::error!(%uri, "releasing a launch reservation panicked; its host may stay reserved");
             }
         }
     }
@@ -302,6 +311,34 @@ mod tests {
         drop(spec);
         assert_eq!(releases.load(Ordering::SeqCst), 0);
         drop(clone);
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn binding_drops_the_release_outside_the_lock() {
+        struct Reenters(std::sync::Weak<LaunchTicket>, Arc<AtomicU32>);
+        impl Drop for Reenters {
+            fn drop(&mut self) {
+                let ticket = self.0.upgrade().unwrap();
+                assert!(ticket.holds.try_lock().is_some(), "the ticket is locked");
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicU32::new(0));
+        let ticket = Arc::new(LaunchTicket::default());
+        let capture = Reenters(Arc::downgrade(&ticket), Arc::clone(&dropped));
+        assert!(ticket.reserve(URI, move || drop(capture)));
+        ticket.bind(URI, &binding(1)).unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicking_release_does_not_skip_the_others() {
+        let releases = Arc::new(AtomicU32::new(0));
+        let ticket = LaunchTicket::default();
+        assert!(ticket.reserve("uds:///a", || panic!("release failed")));
+        assert!(ticket.reserve("uds:///b", counted(&releases)));
+        drop(ticket);
         assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 

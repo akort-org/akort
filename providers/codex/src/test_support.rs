@@ -75,7 +75,9 @@ pub async fn accept_ws(
 /// A host record for `acct`.
 pub(super) fn write_host_record(dirs: &HostDirs, pid: u32, codex_home: &Path, agent_id: &str) {
     let instance = &dirs.meta;
-    std::fs::create_dir_all(instance.join(BINDINGS_DIR)).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700)
+        .create(instance.join(BINDINGS_DIR))
+        .unwrap();
     let record = HostRecord {
         socket: dirs.address.socket.clone(),
         pid,

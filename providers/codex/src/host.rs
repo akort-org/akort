@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use std::os::fd::AsFd;
 
 /// The host process identity, kept in the daemon-private instance dir so any daemon can stop it verifiably.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,55 +92,42 @@ impl CodexHost {
         }
     }
 
-    fn bindings_dir(&self) -> PathBuf {
-        self.dirs.meta.join(BINDINGS_DIR)
-    }
-
     pub(super) fn read_record(
         &self,
         session_bind_token: &str,
     ) -> Result<Option<BindingRecord>, PoolError> {
-        read_record(&self.bindings_dir().join(binding_file(session_bind_token)))
+        read_record(&self.dirs.meta, session_bind_token)
     }
 
     pub(super) fn write_record(&self, record: &BindingRecord) -> Result<(), PoolError> {
-        let dir = self.bindings_dir();
-        // The write would recreate a lost folder without the other bindings.
-        if !dir.is_dir() {
-            return Err(PoolError::Unverified(format!(
-                "codex: binding records missing at {}",
-                dir.display()
-            )));
-        }
         let bytes = serde_json::to_vec(record)
             .map_err(|error| PoolError::Launch(format!("codex: binding record: {error}")))?;
-        write_durably(&dir, &binding_file(&record.session_bind_token), &bytes)
+        // Never recreates a lost folder, which would lack the other bindings.
+        RecordDir::bindings(&self.dirs.meta)?
+            .write(&binding_file(&record.session_bind_token), &bytes)
     }
 
     /// Every binding record. `start` makes the folder before the host runs, so a missing one is lost, not empty.
     fn records(&self) -> Result<Vec<BindingRecord>, PoolError> {
-        let dir = self.bindings_dir();
-        let failed = |error: std::io::Error| {
-            PoolError::Launch(format!("codex: bindings in {}: {error}", dir.display()))
-        };
+        let dir = RecordDir::bindings(&self.dirs.meta)?;
         let mut records = Vec::new();
-        for entry in std::fs::read_dir(&dir).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            let name = entry.file_name();
+        for name in dir.names()? {
             // A staged write that was never published bound nothing.
             if name.as_encoded_bytes().starts_with(b".") {
                 continue;
             }
-            let path = entry.path();
-            let record = read_record(&path)?
-                .filter(|record| name == *binding_file(&record.session_bind_token))
-                .ok_or_else(|| {
-                    PoolError::Unverified(format!(
-                        "codex: {} is not the record of its binding",
-                        path.display()
-                    ))
-                })?;
-            records.push(record);
+            let record = match name.to_str() {
+                Some(name) => dir
+                    .binding(name)?
+                    .filter(|record| name == binding_file(&record.session_bind_token)),
+                None => None,
+            };
+            records.push(record.ok_or_else(|| {
+                PoolError::Unverified(format!(
+                    "codex: {name:?} in {} is not the record of its binding",
+                    self.dirs.meta.display()
+                ))
+            })?);
         }
         Ok(records)
     }
@@ -263,16 +252,108 @@ pub(super) async fn unbind_over_teardown_conn(
     outcome
 }
 
-pub(super) fn read_record(path: &Path) -> Result<Option<BindingRecord>, PoolError> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| PoolError::Launch(format!("codex: {}: {error}", path.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(PoolError::Launch(format!(
-            "codex: {}: {error}",
-            path.display()
-        ))),
+/// The record of one binding of the host at `meta`; a missing folder proves nothing about it.
+pub(super) fn read_record(
+    meta: &Path,
+    session_bind_token: &str,
+) -> Result<Option<BindingRecord>, PoolError> {
+    let Some(dir) = RecordDir::open(meta, &[BINDINGS_DIR])? else {
+        tracing::warn!(
+            code = "codex_binding_records_missing",
+            dir = %meta.display(),
+            "a codex host has no binding records; its bindings are unknown"
+        );
+        return Ok(None);
+    };
+    dir.binding(&binding_file(session_bind_token))
+}
+
+/// Bounds what a swapped-in file can make akortd hold; a record is under 1 KiB.
+#[cfg(unix)]
+const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+
+/// A folder of daemon-private records, held open so nothing in it is reached through a link.
+pub(super) struct RecordDir {
+    path: PathBuf,
+    #[cfg(unix)]
+    fd: std::os::fd::OwnedFd,
+}
+
+impl RecordDir {
+    fn bindings(meta: &Path) -> Result<Self, PoolError> {
+        Self::open(meta, &[BINDINGS_DIR])?.ok_or_else(|| {
+            PoolError::Unverified(format!(
+                "codex: binding records missing in {}",
+                meta.display()
+            ))
+        })
+    }
+
+    fn binding(&self, name: &str) -> Result<Option<BindingRecord>, PoolError> {
+        self.read(name)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(|error| self.failed(name, &error)))
+            .transpose()
+    }
+
+    fn failed(&self, name: &str, error: &dyn std::fmt::Display) -> PoolError {
+        PoolError::Launch(format!("codex: {name} in {}: {error}", self.path.display()))
+    }
+}
+
+#[cfg(unix)]
+impl RecordDir {
+    /// `None` when a folder on the way is missing.
+    pub(super) fn open(meta: &Path, below: &[&str]) -> Result<Option<Self>, PoolError> {
+        let opened = akort_providers::private_dir::open_pinned_private_dir(meta, below, false)
+            .map_err(|error| {
+                PoolError::Launch(format!("codex: records in {}: {error}", meta.display()))
+            })?;
+        Ok(opened.map(|fd| Self {
+            path: below
+                .iter()
+                .fold(meta.to_path_buf(), |path, part| path.join(part)),
+            fd,
+        }))
+    }
+
+    pub(super) fn read(&self, name: &str) -> Result<Option<Vec<u8>>, PoolError> {
+        akort_providers::private_dir::read_private_file_at(self.fd.as_fd(), name, MAX_RECORD_BYTES)
+            .map_err(|error| self.failed(name, &error))
+    }
+
+    fn names(&self) -> Result<Vec<std::ffi::OsString>, PoolError> {
+        akort_providers::private_dir::list_names_at(self.fd.as_fd())
+            .map_err(|error| self.failed("records", &error))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), PoolError> {
+        akort_providers::private_dir::write_private_file_at(self.fd.as_fd(), name, bytes)
+            .map_err(|error| self.failed(name, &error))
+    }
+}
+
+#[cfg(not(unix))]
+const NO_RECORDS: PoolError = PoolError::Unsupported("codex hosts need unix sockets");
+
+#[cfg(not(unix))]
+impl RecordDir {
+    pub(super) fn open(meta: &Path, _below: &[&str]) -> Result<Option<Self>, PoolError> {
+        transport::supported()?;
+        Ok(Some(Self {
+            path: meta.to_path_buf(),
+        }))
+    }
+
+    pub(super) fn read(&self, _name: &str) -> Result<Option<Vec<u8>>, PoolError> {
+        Err(NO_RECORDS)
+    }
+
+    fn names(&self) -> Result<Vec<std::ffi::OsString>, PoolError> {
+        Err(NO_RECORDS)
+    }
+
+    fn write(&self, _name: &str, _bytes: &[u8]) -> Result<(), PoolError> {
+        Err(NO_RECORDS)
     }
 }
 

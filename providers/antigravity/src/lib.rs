@@ -64,7 +64,9 @@ pub use binary::BinaryLookup;
 use conn::handle_message;
 use conn::{read_loop, request_id, session_slot, shared_slot};
 pub use covers::Desktop;
-use host_files::{BINDINGS_FILE, HOST_FILE, HostFolder, HostRoot, uri_of, write_durably};
+use host_files::{
+    BINDINGS_FILE, FOLDER_LOCKS, HOST_FILE, HostFolder, HostRoot, uri_of, write_durably,
+};
 pub use isolation::KeyringIsolation;
 pub use launcher::AcpLauncher;
 pub use runtime::{AcpRuntime, AntigravityAcp};
@@ -257,7 +259,8 @@ struct Conn {
     observations: Mutex<HashMap<String, PromptObservation>>,
     observer: Option<Arc<dyn TurnObserver>>,
     closed: Mutex<Option<String>>,
-    bindings_lock: Mutex<()>,
+    /// Shared by every connection to `dir`, see [`FOLDER_LOCKS`].
+    bindings_lock: Arc<Mutex<()>>,
 }
 
 struct Queued {

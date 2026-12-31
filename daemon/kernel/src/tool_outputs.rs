@@ -32,7 +32,7 @@ pub fn call_identity(intent_key: &str, turn_generation: u64, call_id: &str) -> S
     format!("{IDENTITY_PREFIX}{}", &digest[..IDENTITY_HEX])
 }
 
-/// Ends every call of a cleared `attempt`, open ones as ambiguous; a failure rolls back the open savepoint, or else the tx.
+/// Ends every call of a cleared `attempt`, open ones as ambiguous; a storage failure rolls back the open savepoint, or else the tx. A corrupt transcript row is logged and left as it is, or its attempt could never be cleared.
 pub fn finalize_attempt<'a>(tx: &mut Tx<'_>, attempt: impl Into<Option<&'a ActiveAttempt>>) {
     let Some(attempt) = attempt.into() else {
         return;
@@ -54,14 +54,21 @@ fn end_calls(tx: &mut Tx<'_>, attempt: &ActiveAttempt) -> Result<(), DaemonError
         .query_map(key, |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (item_id, identity) in open {
-        let item = tx.transcripts().get(&item_id)?;
-        tx.put(ambiguous(item, &item_id, &identity)?);
+        let item = tx.transcripts().get(&item_id);
+        match item.and_then(|item| ambiguous(item, &item_id, &identity)) {
+            Ok(item) => tx.put(item),
+            Err(error @ DaemonError::Corrupt(_)) => tracing::error!(
+                intent_key = %attempt.intent_key, generation, %item_id, %identity, %error,
+                "an ended tool call keeps its transcript row, which is corrupt"
+            ),
+            Err(error) => return Err(error),
+        }
     }
     tx.sql.prepare_cached(END_CALLS)?.execute(key)?;
     Ok(())
 }
 
-/// The next revision of an open call's transcript row, refused unless the row carries the call's identity.
+/// The next revision of an open call's transcript row, `Corrupt` unless the row carries the call's identity.
 fn ambiguous(
     item: Option<v1::TranscriptItem>,
     item_id: &str,

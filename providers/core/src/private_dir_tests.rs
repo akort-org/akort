@@ -91,12 +91,29 @@ fn files_are_staged_published_read_and_removed_in_place() {
     let dir = dir.as_fd();
     let staged = stage_private_file_at(dir, "f", b"one").unwrap();
     assert_eq!(read_private_file_at(dir, "f", 10).unwrap(), None);
-    publish_staged_file_at(dir, &staged, "f").unwrap();
+    assert_eq!(list_names_at(dir).unwrap(), names(&root.0));
+    staged.publish().unwrap();
     assert_eq!(
         read_private_file_at(dir, "f", 3).unwrap().as_deref(),
         Some(&b"one"[..])
     );
     assert_eq!(mode(&root.0.join("f")), 0o600);
+    assert_eq!(
+        read_private_file_at(dir, "f", u64::MAX).unwrap().as_deref(),
+        Some(&b"one"[..]),
+        "the largest bound does not overflow"
+    );
+
+    drop(stage_private_file_at(dir, "f", b"dropped").unwrap());
+    assert_eq!(
+        list_names_at(dir).unwrap(),
+        ["f"],
+        "a dropped stage is gone"
+    );
+    assert_eq!(
+        read_private_file_at(dir, "f", 3).unwrap().as_deref(),
+        Some(&b"one"[..])
+    );
 
     write_private_file_at(dir, "f", b"two!").unwrap();
     assert!(refused(read_private_file_at(dir, "f", 3)), "over the bound");
@@ -136,4 +153,18 @@ fn a_link_or_a_file_others_can_write_is_not_read() {
     assert!(read_private_file_at(dir, "f", 10).unwrap().is_some());
     chmod(&root.0.join("f"), 0o602);
     assert!(refused(read_private_file_at(dir, "f", 10)));
+}
+
+#[test]
+fn a_staged_file_stays_in_its_folder_when_the_path_is_swapped() {
+    let root = private_root("private-dir-swap");
+    let dir = open_pinned_private_dir(&root.0, &["a"], true)
+        .unwrap()
+        .unwrap();
+    let staged = stage_private_file_at(dir.as_fd(), "f", b"x").unwrap();
+    std::fs::rename(root.0.join("a"), root.0.join("moved")).unwrap();
+    std::fs::create_dir(root.0.join("a")).unwrap();
+    staged.publish().unwrap();
+    assert_eq!(names(&root.0.join("moved")), ["f"]);
+    assert!(names(&root.0.join("a")).is_empty());
 }

@@ -179,7 +179,7 @@ impl Conn {
             })
     }
 
-    /// Read-modify-fsync-rename of `bindings.json` under one lock per connection.
+    /// Read-modify-fsync-rename of `bindings.json` under the lock all connections to the folder share.
     pub(super) fn update_bindings(
         &self,
         change: impl FnOnce(&mut Vec<BindingRecord>),

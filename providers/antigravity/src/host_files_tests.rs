@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use super::*;
 use crate::lifecycle::AbandonedHosts;
 use crate::test_support::{ACCOUNT, World, dir_of, key};
-use crate::{AcpConfig, AcpLauncher, STDIN_FIFO, STDOUT_FIFO, shared_slot};
+use crate::{AcpConfig, AcpLauncher, BindingRecord, STDIN_FIFO, STDOUT_FIFO, shared_slot};
 
 #[test]
 fn only_the_exact_path_of_a_host_is_parsed() {
@@ -53,9 +53,21 @@ fn files_are_never_opened_through_a_link() {
     assert_eq!(read(&file).unwrap(), b"x");
     assert!(read(&link).is_err());
 
-    symlink(&file, world.root.join("out.tmp")).unwrap();
-    assert!(write_durably(&world.root.join("out.json"), b"y").is_err());
+    let out = world.root.join("out.json");
+    for planted in [world.root.join("out.tmp"), out.clone()] {
+        symlink(&file, planted).unwrap();
+    }
+    write_durably(&out, b"y").unwrap();
+    assert_eq!(read(&out).unwrap(), b"y", "the link itself is replaced");
     assert_eq!(read(&file).unwrap(), b"x");
+
+    let (folder, linked) = (world.root.join("folder"), world.root.join("linked"));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("f"), "[]").unwrap();
+    symlink(&folder, &linked).unwrap();
+    assert!(read(&linked.join("f")).is_err(), "a linked folder");
+    assert!(write_durably(&linked.join("f"), b"z").is_err());
+    assert_eq!(read(&folder.join("f")).unwrap(), b"[]");
 
     let pipe = world.root.join("pipe");
     crate::fifo::create(&pipe).unwrap();
@@ -165,19 +177,23 @@ async fn a_host_uri_with_anything_extra_is_neither_adopted_nor_retired() {
     assert!(same.reattach(&key("a"), &exact).await.is_ok());
 }
 
-#[tokio::test]
-async fn open_bindings_are_read_from_the_file_and_a_lost_one_is_an_error() {
-    let world = World::new();
-    let supervisor = SharedHostSupervisor::new(AcpLauncher {
+fn supervisor(world: &World, binary: PathBuf) -> SharedHostSupervisor<AcpLauncher> {
+    SharedHostSupervisor::new(AcpLauncher {
         config: AcpConfig {
-            binary: world.agent(true),
+            binary,
             ..world.config()
         },
         process_host: Arc::new(ProcfsHost),
         observer: None,
         specs: Mutex::default(),
         managed: None,
-    });
+    })
+}
+
+#[tokio::test]
+async fn open_bindings_are_read_from_the_file_and_a_lost_one_is_an_error() {
+    let world = World::new();
+    let supervisor = supervisor(&world, world.agent(true));
     let instance = supervisor.ensure("slot").await.unwrap();
     let (launcher, host) = (supervisor.launcher(), &instance.handle);
     assert_eq!(
@@ -217,4 +233,70 @@ async fn open_bindings_are_read_from_the_file_and_a_lost_one_is_an_error() {
     assert!(!path.exists(), "a lost file is not recreated");
     std::fs::write(&path, good).unwrap();
     assert_eq!(launcher.open_bindings(host).await, Ok(vec![second]));
+}
+
+#[tokio::test]
+async fn the_empty_set_is_there_before_the_agent_runs_and_goes_with_a_failed_spawn() {
+    let world = World::new();
+    // Without a launch spec the agent starts in its host folder.
+    let agent = world.agent_that(true, "cp bindings.json \"$0.seen\"");
+    supervisor(&world, agent).ensure("slot").await.unwrap();
+    assert_eq!(
+        std::fs::read(world.bin().join("fake-agent.seen")).unwrap(),
+        b"[]"
+    );
+
+    let failed = supervisor(&world, "/nonexistent/fake".into())
+        .ensure("failed")
+        .await;
+    assert!(failed.is_err());
+    let slot = HostRoot::open(&world.state_dir(), "antigravity")
+        .path()
+        .join("failed");
+    assert_eq!(std::fs::read_dir(slot).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn two_connections_to_one_host_never_publish_over_each_other() {
+    let world = World::new();
+    let supervisor = supervisor(&world, world.agent(true));
+    let instance = supervisor.ensure("slot").await.unwrap();
+    let uri = &instance.control_channel_uri;
+    let (old, new) = (
+        &instance.handle,
+        supervisor.launcher().connect(uri).await.unwrap(),
+    );
+    let binding = || {
+        SessionBinding::fresh(Prepared {
+            control_channel_uri: Some(uri.clone()),
+        })
+    };
+    let (first, second) = (binding(), binding());
+    std::thread::scope(|scope| {
+        old.conn
+            .update_bindings(|records| {
+                // `old` has read its snapshot, so nobody else may write before it publishes.
+                assert!(new.conn.bindings_lock.try_lock().is_none());
+                scope.spawn(|| {
+                    new.conn
+                        .update_bindings(|records| records.push(BindingRecord::of(&second)))
+                        .unwrap();
+                });
+                records.push(BindingRecord::of(&first));
+            })
+            .unwrap();
+    });
+    let open = supervisor.launcher().open_bindings(old).await;
+    assert_eq!(open, Ok(vec![first.clone(), second.clone()]));
+}
+
+#[test]
+fn folder_locks_are_shared_while_held_and_then_forgotten() {
+    let locks = FolderLocks::default();
+    let (a, b) = (locks.of(Path::new("/a")), locks.of(Path::new("/b")));
+    assert!(Arc::ptr_eq(&a, &locks.of(Path::new("/a"))));
+    assert!(!Arc::ptr_eq(&a, &b));
+    drop((a, b));
+    let _c = locks.of(Path::new("/c"));
+    assert_eq!(locks.0.lock().len(), 1);
 }

@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::LOGIN_FILE;
+use crate::host::read_own_file;
 use crate::{HostPid, ServeBackend, create_private_dir, digest_hex, write_durably};
 
 const OAUTH_OWNERS_SUBDIR: &str = "oauth-owners";
@@ -74,8 +75,8 @@ impl OAuthLeaseTable {
     }
 
     fn read_record(&self, key: &str) -> Result<Option<OAuthOwnerRecord>, PoolError> {
-        match std::fs::read(self.dir.join(Self::file_name(key))) {
-            Ok(bytes) => serde_json::from_slice::<OAuthOwnerRecord>(&bytes)
+        match read_own_file(&self.dir, &Self::file_name(key))? {
+            Some(bytes) => serde_json::from_slice::<OAuthOwnerRecord>(&bytes)
                 .map_err(|e| e.to_string())
                 .and_then(|record| {
                     match (
@@ -88,10 +89,7 @@ impl OAuthLeaseTable {
                     }
                 })
                 .map_err(|e| PoolError::Launch(format!("opencode: corrupt OAuth lease: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(PoolError::Launch(format!(
-                "opencode: reading OAuth lease: {e}"
-            ))),
+            None => Ok(None),
         }
     }
 
@@ -403,23 +401,10 @@ fn sync_rotated_oauth_to_account_home(
             read_account_auth_at, read_db_credentials_at,
         };
         use akort_providers::private_dir::{
-            open_pinned_private_dir, publish_staged_file_at, read_private_file_at,
-            stage_private_file_at,
+            open_pinned_private_dir, read_private_file_at, stage_private_file_at,
         };
-        use rustix::fs::{AtFlags, Mode, fchmod, unlinkat};
-        use std::os::fd::{AsFd, BorrowedFd};
-
-        struct StagedGuard<'a> {
-            dir_fd: BorrowedFd<'a>,
-            temp: Option<String>,
-        }
-        impl Drop for StagedGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(temp) = self.temp.take() {
-                    let _ = unlinkat(self.dir_fd, &temp, AtFlags::empty());
-                }
-            }
-        }
+        use rustix::fs::{Mode, fchmod};
+        use std::os::fd::AsFd;
 
         let Some(acct_fd) = open_account_opencode_dir(account_home)? else {
             return Ok(WriteBackOutcome::SkippedChangedOrUnchanged);
@@ -481,11 +466,7 @@ fn sync_rotated_oauth_to_account_home(
         }
         let bytes = serde_json::to_vec(&Value::Object(acct_map))
             .map_err(|e| PoolError::Launch(format!("opencode: encoding synced auth: {e}")))?;
-        let temp_name = stage_private_file_at(acct_fd.as_fd(), LOGIN_FILE, &bytes)?;
-        let mut staged = StagedGuard {
-            dir_fd: acct_fd.as_fd(),
-            temp: Some(temp_name),
-        };
+        let staged = stage_private_file_at(acct_fd.as_fd(), LOGIN_FILE, &bytes)?;
         let canon_acct = std::fs::canonicalize(account_home).ok();
 
         // Publish critical section: serialized against relogin start/end in `local_logins()`.
@@ -516,12 +497,7 @@ fn sync_rotated_oauth_to_account_home(
         fchmod(acct_fd.as_fd(), Mode::RWXU).map_err(|e| {
             PoolError::Launch(format!("opencode: chmod account opencode dir 0700: {e}"))
         })?;
-        publish_staged_file_at(
-            acct_fd.as_fd(),
-            staged.temp.as_deref().unwrap_or(""),
-            LOGIN_FILE,
-        )?;
-        staged.temp = None;
+        staged.publish()?;
         drop(logins);
         Ok(WriteBackOutcome::Applied)
     }

@@ -1,4 +1,4 @@
-use super::host::recorded_bindings_in_dir;
+use super::host::{read_own_file, recorded_bindings_in_dir};
 use super::*;
 
 /// A free loopback port; never the egress forwarder's, which a sandbox's private netns already binds.
@@ -475,8 +475,8 @@ pub(super) fn write_record(dir: &Path, record: &HostRecord) -> Result<(), PoolEr
 
 /// Reads a host's record, refusing one that is incomplete or of another isolation version.
 pub(super) fn read_record(dir: &Path) -> Result<HostRecord, PoolError> {
-    let bytes = std::fs::read(dir.join(HOST_FILE))
-        .map_err(|err| PoolError::Launch(format!("no host record in {}: {err}", dir.display())))?;
+    let bytes = read_own_file(dir, HOST_FILE)?
+        .ok_or_else(|| PoolError::Launch(format!("no host record in {}", dir.display())))?;
     serde_json::from_slice::<HostRecord>(&bytes)
         .map_err(|err| err.to_string())
         .and_then(|record| match record.isolation_version {
@@ -584,9 +584,13 @@ impl HostLauncher for OpenCodeLauncher {
                     "host instance {instance_id} answers at another endpoint"
                 )));
             }
-            let password = std::fs::read_to_string(dir.join(PASSWORD_FILE)).map_err(|err| {
-                PoolError::Launch(format!("no host instance {instance_id}: {err}"))
-            })?;
+            let password = read_own_file(&dir, PASSWORD_FILE)?
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| {
+                    PoolError::Launch(format!(
+                        "host instance {instance_id} has no usable password"
+                    ))
+                })?;
             let mut host = self.host(endpoint, dir.clone(), password.trim())?;
             host.worktree = record.worktree;
             if record.agent_id.is_none() && !record.runtime_home.starts_with(&dir) {

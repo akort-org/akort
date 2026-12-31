@@ -1,10 +1,12 @@
 //! Where hosts keep their files, and the only way to them: an exact path below the state dir, never through a link.
 
-use std::io::Write as _;
+use std::collections::BTreeMap;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use akort_daemon_routing::routing::login_store::{FolderRule, open_dir_below};
 use akort_providers::pool::PoolError;
+use parking_lot::Mutex;
 
 const URI_SCHEME: &str = "acp-fifo://";
 pub(crate) const HOSTS_DIR: &str = "acp-hosts";
@@ -117,45 +119,74 @@ pub(crate) fn current_uid() -> u32 {
     0
 }
 
+/// Bounds what a swapped-in file can make akortd hold; at about 400 bytes a binding no host gets near it.
+#[cfg(unix)]
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The host folder holding `path`, pinned so it cannot be a link, and the name in it.
+#[cfg(unix)]
+fn pinned_parent(path: &Path) -> std::io::Result<(std::os::fd::OwnedFd, &str)> {
+    use rustix::fs::{Mode, OFlags};
+
+    let name = path.file_name().and_then(|name| name.to_str());
+    let (Some(dir), Some(name)) = (path.parent(), name) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok((rustix::fs::open(dir, flags, Mode::empty())?, name))
+}
+
 /// Reads one of a host's own files; a link or anything but a regular file is an error.
+#[cfg(unix)]
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read as _;
+    use std::os::fd::AsFd;
 
-    let mut options = std::fs::OpenOptions::new();
-    let mut file = no_follow(options.read(true)).open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    let (dir, name) = pinned_parent(path)?;
+    akort_providers::private_dir::read_private_file_at(dir.as_fd(), name, MAX_FILE_BYTES)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
+/// Replaces `path` through an exclusive temp file of its own, then syncs the folder.
+#[cfg(unix)]
 pub(crate) fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    let mut file = no_follow(options.write(true).create(true).truncate(true)).open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)?;
-    // Windows cannot open a directory as a file; NTFS rename durability needs no directory sync.
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    use std::os::fd::AsFd;
+
+    let (dir, name) = pinned_parent(path)?;
+    akort_providers::private_dir::write_private_file_at(dir.as_fd(), name, bytes)
+        .map_err(std::io::Error::other)
 }
 
-/// Also never waits for the other end of a FIFO.
-fn no_follow(options: &mut std::fs::OpenOptions) -> &std::fs::OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
+/// Hosts need FIFOs, so there is none to read here.
+#[cfg(not(unix))]
+pub(crate) fn read(_path: &Path) -> std::io::Result<Vec<u8>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        options.custom_flags(flags.bits().cast_signed());
+#[cfg(not(unix))]
+pub(crate) fn write_durably(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// One lock per host folder with a live connection.
+#[derive(Default)]
+pub(crate) struct FolderLocks(Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>);
+
+/// Every connection of this process takes its folder's lock from here.
+pub(crate) static FOLDER_LOCKS: FolderLocks = FolderLocks(Mutex::new(BTreeMap::new()));
+
+impl FolderLocks {
+    /// The lock all holders for `dir` share; entries nobody holds any more are dropped here.
+    pub(crate) fn of(&self, dir: &Path) -> Arc<Mutex<()>> {
+        let mut locks = self.0.lock();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(dir).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::default();
+        locks.insert(dir.to_path_buf(), Arc::downgrade(&lock));
+        lock
     }
-    options
 }
 
 #[cfg(all(test, unix))]

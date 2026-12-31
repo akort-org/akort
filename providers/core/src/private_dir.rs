@@ -1,9 +1,11 @@
 //! Private files reached only through open folder descriptors, so no path is followed through a link or swapped midway.
 #![cfg(unix)]
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -27,9 +29,9 @@ fn validate_single_name(name: &str) -> Result<(), PoolError> {
 /// What the last folder of a pinned path must refuse to others.
 #[derive(Clone, Copy)]
 pub enum LeafPerm {
-    /// No access at all (0700).
+    /// Any mode without group and other bits, so 0700 but also 0500; the owner bits are not checked.
     StrictPrivate,
-    /// Readable by others, never writable.
+    /// Any mode without the group and other write bits, such as 0755.
     ClosedToOthers,
 }
 
@@ -56,7 +58,7 @@ fn check_dir_fd(
     }
 }
 
-/// Walks `components` below `base` without following a link; every folder must be ours and 0700, the last as `leaf_perm` says.
+/// Walks `components` below `base` without following a link; every folder must be ours and [`LeafPerm::StrictPrivate`], the last as `leaf_perm` says.
 pub fn open_pinned_dir_with_leaf(
     base: &Path,
     components: &[&str],
@@ -134,13 +136,59 @@ pub fn open_pinned_private_dir(
     open_pinned_dir_with_leaf(base, components, create, LeafPerm::StrictPrivate)
 }
 
-/// Writes and syncs a 0600 temp file beside `name` and returns its name; the caller publishes or removes it.
-pub fn stage_private_file_at(
-    dir_fd: BorrowedFd<'_>,
+/// The names in the folder, without `.` and `..`, in no particular order.
+pub fn list_names_at(dir_fd: BorrowedFd<'_>) -> Result<Vec<OsString>, PoolError> {
+    let failed = |e: rustix::io::Errno| launch_err(format!("listing a private dir: {e}"));
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir_fd).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if name != "." && name != ".." {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// A synced 0600 temp file in the folder it was staged in; dropping it unpublished removes it.
+pub struct StagedFile<'fd> {
+    dir_fd: BorrowedFd<'fd>,
+    name: String,
+    temp: Option<String>,
+}
+
+impl StagedFile<'_> {
+    /// Renames the file to the name it was staged for, in the same folder, and syncs the folder.
+    pub fn publish(mut self) -> Result<(), PoolError> {
+        use rustix::fs::{fsync, renameat};
+        let name = &self.name;
+        if let Some(temp) = &self.temp {
+            renameat(self.dir_fd, temp, self.dir_fd, name)
+                .map_err(|e| launch_err(format!("publishing {name}: {e}")))?;
+        }
+        self.temp = None;
+        fsync(self.dir_fd).map_err(|e| launch_err(format!("syncing dir for {}: {e}", self.name)))
+    }
+}
+
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if let Some(temp) = self.temp.take()
+            && let Err(error) =
+                rustix::fs::unlinkat(self.dir_fd, &temp, rustix::fs::AtFlags::empty())
+        {
+            tracing::warn!(code = "private_staged_file_left", %temp, %error, "could not remove an unpublished file");
+        }
+    }
+}
+
+/// Writes and syncs a temp file that [`StagedFile::publish`] turns into `name`.
+pub fn stage_private_file_at<'fd>(
+    dir_fd: BorrowedFd<'fd>,
     name: &str,
     bytes: &[u8],
-) -> Result<String, PoolError> {
-    use rustix::fs::{AtFlags, Mode, OFlags, fchmod, openat, unlinkat};
+) -> Result<StagedFile<'fd>, PoolError> {
+    use rustix::fs::{Mode, OFlags, fchmod, openat};
     validate_single_name(name)?;
     let temp = format!(".{name}.tmp.{}", uuid::Uuid::now_v7());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -149,32 +197,16 @@ pub fn stage_private_file_at(
         openat(dir_fd, &temp, flags, mode)
             .map_err(|e| launch_err(format!("staging {name}: {e}")))?,
     );
-    let res = fchmod(&file, mode)
-        .map_err(|e| launch_err(format!("chmod {name}: {e}")))
-        .and_then(|()| {
-            file.write_all(bytes)
-                .and_then(|()| file.sync_all())
-                .map_err(|e| launch_err(format!("writing {name}: {e}")))
-        });
-    drop(file);
-    if let Err(err) = res {
-        let _ = unlinkat(dir_fd, &temp, AtFlags::empty());
-        return Err(err);
-    }
-    Ok(temp)
-}
-
-/// Renames a staged file to `name` in the same folder and syncs the folder.
-pub fn publish_staged_file_at(
-    dir_fd: BorrowedFd<'_>,
-    temp: &str,
-    name: &str,
-) -> Result<(), PoolError> {
-    use rustix::fs::{fsync, renameat};
-    validate_single_name(name)?;
-    renameat(dir_fd, temp, dir_fd, name)
-        .map_err(|e| launch_err(format!("publishing {name}: {e}")))?;
-    fsync(dir_fd).map_err(|e| launch_err(format!("syncing dir for {name}: {e}")))
+    let staged = StagedFile {
+        dir_fd,
+        name: name.to_owned(),
+        temp: Some(temp),
+    };
+    fchmod(&file, mode).map_err(|e| launch_err(format!("chmod {name}: {e}")))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| launch_err(format!("writing {name}: {e}")))?;
+    Ok(staged)
 }
 
 /// Stages and publishes `name`, leaving no temp file behind on failure.
@@ -183,13 +215,7 @@ pub fn write_private_file_at(
     name: &str,
     bytes: &[u8],
 ) -> Result<(), PoolError> {
-    use rustix::fs::{AtFlags, unlinkat};
-    let temp = stage_private_file_at(dir_fd, name, bytes)?;
-    if let Err(err) = publish_staged_file_at(dir_fd, &temp, name) {
-        let _ = unlinkat(dir_fd, &temp, AtFlags::empty());
-        return Err(err);
-    }
-    Ok(())
+    stage_private_file_at(dir_fd, name, bytes)?.publish()
 }
 
 /// Removes `name` if it exists; a folder is refused.
@@ -261,7 +287,7 @@ pub fn read_private_file_at(
         return Ok(None);
     };
     let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| launch_err(format!("reading {name}: {e}")))?;
     (bytes.len() as u64 <= max_bytes)

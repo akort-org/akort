@@ -117,6 +117,25 @@ fn a_confirmation_is_refused_once_the_generation_or_the_epoch_moved() {
 }
 
 #[test]
+fn a_number_too_large_to_store_matches_not_even_the_largest_stored_one() {
+    let conn = db();
+    let largest = i64::MAX;
+    conn.execute(
+        "UPDATE account_sources SET generation = ?1, credential_epoch = ?1, rejected_epoch = ?1
+         WHERE account_id = 'acct'",
+        params![largest],
+    )
+    .expect("raise to the largest");
+    let (stored, beyond) = (largest as u64, largest as u64 + 1);
+    assert!(!reject(&conn, Some(beyond)));
+    for (generation, epoch) in [(beyond, stored), (stored, beyond)] {
+        assert!(!confirm(&conn, generation, epoch));
+    }
+    assert_eq!(epochs(&conn, "acct"), (largest, largest, Some(largest)));
+    assert!(confirm(&conn, stored, stored));
+}
+
+#[test]
 fn an_unknown_account_is_an_error() {
     let conn = db();
     for result in [

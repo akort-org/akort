@@ -18,7 +18,7 @@ fn bare_conn() -> (Arc<Conn>, fifo::Receiver, PathBuf) {
         observations: Mutex::new(HashMap::new()),
         observer: None,
         closed: Mutex::new(None),
-        bindings_lock: Mutex::new(()),
+        bindings_lock: FOLDER_LOCKS.of(&dir),
     });
     (conn, drain, dir)
 }

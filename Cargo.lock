@@ -1226,6 +1226,7 @@ dependencies = [
  "akort-proto",
  "parking_lot",
  "serde_json",
+ "tracing",
  "zeroize",
 ]
 

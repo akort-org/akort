@@ -392,10 +392,14 @@ impl CodexLauncher {
     }
 
     pub(super) fn record_of(dir: &Path) -> Result<HostRecord, PoolError> {
-        let bytes = std::fs::read(dir.join(HOST_FILE))
-            .map_err(|error| PoolError::Unverified(format!("codex host record: {error}")))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| PoolError::Unverified(format!("codex host record: {error}")))
+        let unusable = |error: &dyn std::fmt::Display| {
+            PoolError::Unverified(format!("codex host record: {error}"))
+        };
+        let bytes = super::host::RecordDir::open(dir, &[])
+            .and_then(|dir| dir.map_or(Ok(None), |dir| dir.read(HOST_FILE)))
+            .map_err(|error| unusable(&error))?
+            .ok_or_else(|| unusable(&format!("none in {}", dir.display())))?;
+        serde_json::from_slice(&bytes).map_err(|error| unusable(&error))
     }
 
     /// The record of the host at `dirs` that verifies for `expected`'s account and agent, or for its own record's when `None`.
@@ -478,11 +482,8 @@ impl CodexLauncher {
         if record.account_key != account_key {
             return false;
         }
-        let path = dir
-            .join(BINDINGS_DIR)
-            .join(binding_file(&binding.session_bind_token));
         self.host_exited(&record)
-            || read_record(&path)
+            || read_record(dir, &binding.session_bind_token)
                 .ok()
                 .flatten()
                 .is_some_and(|stored| stored.unbound && stored.binding() == *binding)
@@ -507,21 +508,16 @@ impl CodexLauncher {
         if self.host_exited(&record) {
             return Ok(TerminateOutcome::NotRunning);
         }
-        let stored = read_record(
-            &dirs
-                .meta
-                .join(BINDINGS_DIR)
-                .join(binding_file(session_bind_token)),
-        )?
-        .filter(|stored| {
-            stored.session_bind_token == session_bind_token
-                && stored.control_channel_uri.as_deref() == Some(uri)
-        })
-        .ok_or_else(|| {
-            PoolError::Unverified(format!(
-                "codex: no binding record for {session_bind_token} on {uri}"
-            ))
-        })?;
+        let stored = read_record(&dirs.meta, session_bind_token)?
+            .filter(|stored| {
+                stored.session_bind_token == session_bind_token
+                    && stored.control_channel_uri.as_deref() == Some(uri)
+            })
+            .ok_or_else(|| {
+                PoolError::Unverified(format!(
+                    "codex: no binding record for {session_bind_token} on {uri}"
+                ))
+            })?;
         if stored
             .thread_id
             .as_deref()

@@ -609,19 +609,60 @@ impl OpenCodeHost {
     }
 }
 
-fn read_sidecar(dir: &Path) -> Result<Option<Vec<StoredBinding>>, PoolError> {
-    match std::fs::read(dir.join(BINDINGS_FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|err| PoolError::Launch(format!("corrupt binding sidecar: {err}"))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(PoolError::Launch(format!("reading binding sidecar: {err}"))),
+/// Bounds what a swapped-in file can make akortd hold; a sidecar at about 400 bytes a binding never gets near it.
+#[cfg(unix)]
+const MAX_OWN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A daemon-private file in the pinned `dir`, never through a link nor waiting on a FIFO; `None` when it is missing.
+#[cfg(unix)]
+pub(super) fn read_own_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, PoolError> {
+    use akort_providers::private_dir::{open_pinned_private_dir, read_private_file_at};
+    use std::os::fd::AsFd;
+
+    let failed = |err: &dyn std::fmt::Display| {
+        PoolError::Launch(format!("reading {name} in {}: {err}", dir.display()))
+    };
+    let base = std::path::absolute(dir).map_err(|err| failed(&err))?;
+    let pinned = open_pinned_private_dir(&base, &[], false).map_err(|err| failed(&err))?;
+    match pinned {
+        Some(pinned) => read_private_file_at(pinned.as_fd(), name, MAX_OWN_FILE_BYTES)
+            .map_err(|err| failed(&err)),
+        None => Ok(None),
     }
+}
+
+/// No host starts without Unix private folders, so no link or FIFO of a sandbox can be here.
+#[cfg(not(unix))]
+pub(super) fn read_own_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, PoolError> {
+    match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PoolError::Launch(format!(
+            "reading {name} in {}: {err}",
+            dir.display()
+        ))),
+    }
+}
+
+fn read_sidecar(dir: &Path) -> Result<Option<Vec<StoredBinding>>, PoolError> {
+    read_own_file(dir, BINDINGS_FILE)?
+        .map(|bytes| {
+            serde_json::from_slice(&bytes)
+                .map_err(|err| PoolError::Launch(format!("corrupt binding sidecar: {err}")))
+        })
+        .transpose()
 }
 
 /// For lookups of one token, where a missing sidecar just proves nothing about it.
 pub(super) fn read_bindings_in_dir(dir: &Path) -> Result<Vec<StoredBinding>, PoolError> {
-    Ok(read_sidecar(dir)?.unwrap_or_default())
+    Ok(read_sidecar(dir)?.unwrap_or_else(|| {
+        tracing::warn!(
+            code = "opencode_binding_sidecar_missing",
+            dir = %dir.display(),
+            "an opencode host has no binding sidecar; its bindings are unknown"
+        );
+        Vec::new()
+    }))
 }
 
 /// The whole set; every host gets its sidecar before it starts, so a missing one is lost, not empty.
