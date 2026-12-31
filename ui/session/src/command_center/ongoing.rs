@@ -15,14 +15,19 @@ mod tests;
 
 /// Active background jobs followed by working and queued threads; with `project`, only its threads.
 pub fn items(session: &DesktopSession, project: Option<&str>) -> Vec<OngoingItem> {
-    let mut out = Vec::new();
-    if project.is_none() {
-        push_import_items(session, &mut out);
-        if let Some(update) = update_item(session) {
-            out.push(update);
-        }
-    }
+    let mut out = match project {
+        None => jobs(session),
+        Some(_) => Vec::new(),
+    };
     push_thread_items(session, project, &mut out);
+    out
+}
+
+/// Active background jobs alone: imports, then the update.
+pub fn jobs(session: &DesktopSession) -> Vec<OngoingItem> {
+    let mut out = Vec::new();
+    push_import_items(session, &mut out);
+    out.extend(update_item(session));
     out
 }
 
