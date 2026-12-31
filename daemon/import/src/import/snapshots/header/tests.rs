@@ -217,7 +217,7 @@ fn umcode_folders_require_a_child_inside_worktrees_or_scratch() {
 }
 
 #[test]
-fn a_runtime_note_in_a_block_of_its_own_marks_the_session() {
+fn a_runtime_note_marks_the_session_only_as_the_last_block() {
     let note = "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness. No need to mention this otherwise.</runtime_info>";
     let quote = "> what I read:";
     let opened = |content: serde_json::Value, is_answered: bool| {
@@ -231,6 +231,23 @@ fn a_runtime_note_in_a_block_of_its_own_marks_the_session() {
     let text = |text: &str| serde_json::json!({"type": "text", "text": text});
     assert!(opened(serde_json::json!([text(quote), text(note)]), false));
     assert!(!opened(serde_json::json!([text(quote), text(note)]), true));
+    let linking =
+        format!("{note}\n\n<pull_request_linking>\nLink each PR\n</pull_request_linking>");
+    assert!(opened(
+        serde_json::json!([text("Fix it"), text(&linking)]),
+        false
+    ));
+    for fence in ["```", "~~~"] {
+        let open = format!("Review this captured prompt:\n{fence}xml");
+        let captured = serde_json::json!([text(&open), text(note), text(fence)]);
+        assert!(!opened(captured, false), "{fence}");
+        let unclosed = serde_json::json!([text(&open), text(note)]);
+        assert!(!opened(unclosed, false), "{fence}");
+    }
+    assert!(!opened(
+        serde_json::json!([text("Explain:"), text(note), text("Why?")]),
+        false
+    ));
     let joined = format!("{quote}\n{note}");
     assert!(!opened(
         serde_json::json!([text(&joined), text("more")]),

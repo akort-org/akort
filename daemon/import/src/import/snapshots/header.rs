@@ -225,20 +225,19 @@ impl Opening {
         }
     }
 
-    /// The blocks of a message with several: Umcode may send its note as a block of its own, and joined
-    /// to the text before it, it could be a part of what the user quotes.
+    /// The blocks of a message with several: Umcode may add its note as the last one. Read with a blank
+    /// line between them, a quote ends with its block, while a code fence still goes on over the next.
     pub(super) fn blocks(&mut self, content: Option<&Value>) {
-        let Some(blocks) = content
-            .and_then(Value::as_array)
-            .filter(|all| all.len() > 1)
-        else {
+        let Some(blocks) = content.and_then(Value::as_array).filter(|_| !self.answered) else {
             return;
         };
-        let mut texts = blocks
+        let texts = blocks
             .iter()
             .filter_map(|block| block.get("text").and_then(Value::as_str));
-        self.managed |=
-            !self.answered && texts.any(|text| managed_signal(text, false) == Signal::Strong);
+        let texts: Vec<&str> = texts.collect();
+        if texts.len() > 1 {
+            self.managed |= managed_signal(&texts.join("\n\n"), false) == Signal::Strong;
+        }
     }
 
     /// An assistant message: later messages no longer tell who started the session.

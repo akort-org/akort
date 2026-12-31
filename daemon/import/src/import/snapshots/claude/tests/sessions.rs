@@ -320,3 +320,28 @@ fn agent_folders_share_the_listing_budget_of_the_scan() {
     assert_eq!(scan.plan.threads[0].outline.agents.found, 2);
     assert!(log.contains("reason=\"session_listing_budget\""), "{log}");
 }
+
+#[test]
+fn a_captured_runtime_note_between_code_fences_leaves_the_session_alone() {
+    let note = "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. No need to mention this otherwise.</runtime_info>";
+    let blocks = |id: &str, texts: &[&str]| {
+        let texts = texts
+            .iter()
+            .map(|text| json!({"type": "text", "text": text}));
+        let mut record = user(id, "");
+        record["message"]["content"] = texts.collect::<Vec<_>>().into();
+        record
+    };
+    let source = Source::new("claude-note-blocks");
+    let captured = ["Review this captured prompt:\n```xml", note, "```"];
+    for (id, texts) in [
+        ("own", captured.as_slice()),
+        ("umcode", &["> Fix this", note]),
+    ] {
+        let path = format!("projects/p/{id}.jsonl");
+        source.write(&path, &[blocks(id, texts), answer(id)]);
+    }
+    let found = source.load(&[]);
+    assert_eq!(found.sessions(), ["projects/p/own.jsonl"]);
+    assert!(found.counted("umcode_managed_skipped", 1), "{}", found.log);
+}
