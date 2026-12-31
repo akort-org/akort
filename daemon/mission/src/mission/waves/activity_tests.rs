@@ -76,6 +76,7 @@ fn seed_mission_with_lead(tx: &mut Tx, project_id: &str, mission_id: &str, lead_
     });
     tx.put(v1::Pin {
         r#ref: Some(tx.make_ref("pins", lead_id, 1)),
+        agent_id: lead_id.to_owned(),
         generation: 1,
         route: Some(v1::RouteTarget {
             harness_key: "codex".to_owned(),
@@ -220,11 +221,11 @@ async fn wave_finished_records_success_when_satisfied_and_warning_otherwise() {
 }
 
 #[tokio::test]
-async fn lead_settling_after_its_wave_gives_one_thread_finished() {
-    let dir = TempDir::new("wave-lead-finished");
+async fn evaluating_a_finished_wave_twice_records_one_row() {
+    let dir = TempDir::new("wave-activity-idempotent");
     let store = open_store(&dir);
 
-    store
+    let wave_id = store
         .run(|writer| {
             writer.internal(|tx| {
                 seed_mission_with_lead(tx, "proj-1", "m-1", "lead-1");
@@ -239,7 +240,7 @@ async fn lead_settling_after_its_wave_gives_one_thread_finished() {
                     },
                 )?;
                 spawn_wave_child(tx, "m-1", "lead-1", &wave_id, "child-1");
-                Ok(())
+                Ok(wave_id)
             })
         })
         .await
@@ -259,52 +260,38 @@ async fn lead_settling_after_its_wave_gives_one_thread_finished() {
         .expect("storage")
         .expect("child done");
 
-    let rows = activity_rows(&store);
-    assert_eq!(
-        rows.iter()
-            .filter(|r| r.kind == Some(v1::ActivityKind::WaveFinished as i32))
-            .count(),
-        1
-    );
-    assert_eq!(
-        rows.iter()
-            .filter(|r| r.kind == Some(v1::ActivityKind::ThreadFinished as i32))
-            .count(),
-        0
-    );
-
+    let wid = wave_id.clone();
     store
-        .run(|writer| {
-            writer.internal(|tx| {
-                if let Some(meta) = tx.internal().agents.get_mut("lead-1") {
-                    meta.turn_id = "turn-after-wave".to_owned();
-                    meta.turn_generation = 2;
-                    meta.turn_settled = false;
-                    meta.system_inbox.clear();
-                }
-                crate::mission::set_agent_state(tx, "lead-1", AgentState::Running)?;
-                crate::mission::settle_turn(tx, "lead-1", "turn-after-wave", 2, 1)?;
-                tx.note_turn_completed("lead-1", "turn-after-wave");
+        .run(move |writer| {
+            writer.internal(move |tx| {
+                evaluate_barrier(tx, &wid)?;
+                on_parent_resumed(tx, "lead-1")?;
                 Ok(())
             })
         })
         .await
         .expect("run")
         .expect("storage")
-        .expect("lead settle");
+        .expect("re-evaluate");
 
     let rows = activity_rows(&store);
-    let finished: Vec<_> = rows
+    let wave_rows: Vec<_> = rows
         .iter()
-        .filter(|r| r.kind == Some(v1::ActivityKind::ThreadFinished as i32))
+        .filter(|r| r.kind == Some(v1::ActivityKind::WaveFinished as i32))
         .collect();
-    assert_eq!(finished.len(), 1);
+    assert_eq!(wave_rows.len(), 1);
     assert_eq!(
-        finished[0].severity,
+        wave_rows[0].severity,
         Some(v1::ActivitySeverity::Success as i32)
     );
-    assert_eq!(finished[0].mission_id.as_deref(), Some("m-1"));
-    assert_eq!(finished[0].agent_id.as_deref(), Some("lead-1"));
+    assert_eq!(wave_rows[0].detail, "satisfied");
+    assert_eq!(
+        wave_rows[0]
+            .subject
+            .as_ref()
+            .map(|r| (r.kind.as_str(), r.id.as_str())),
+        Some(("waves", wave_id.as_str()))
+    );
 
     store.shutdown();
 }

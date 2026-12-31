@@ -617,13 +617,9 @@ pub fn fire_task_at_ms(
         ),
     };
     let mut draft = akort_daemon_kernel::activity::ActivityDraft::new(kind, severity);
-    draft.mission_id = dispatched_mission_id.clone();
-    draft.project_id = Some(task.project_id.clone());
-    draft.subject = Some(tx.make_ref(
-        "schedule_run",
-        &format!("{}#{}", task.id, task.run_count),
-        0,
-    ));
+    draft.project_id = Some(task.project_id.clone()).filter(|id| !id.is_empty());
+    // Revision only rises, even when a one-shot is re-armed, so two dispatches never share a subject.
+    draft.subject = Some(tx.make_ref("schedule_run", &format!("{}#{}", task.id, next_revision), 0));
     draft.subject_title = task.title.clone();
     draft.detail = detail;
 
