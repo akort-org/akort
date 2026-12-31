@@ -95,9 +95,9 @@ impl Folder {
     pub fn new() -> Self {
         let id = uuid::Uuid::now_v7().simple().to_string();
         let path = PathBuf::from(format!("/tmp/akrs-{}", &id[id.len() - 10..]));
-        for dir in ["state", "work"] {
-            std::fs::create_dir_all(path.join(dir)).expect("create a test folder");
-        }
+        std::fs::create_dir_all(path.join("work")).expect("create a test folder");
+        // akortd refuses one that others may write to, whatever the umask.
+        akort_daemon_kernel::ipc::ensure_private_dir(&path.join("state")).expect("state folder");
         Self(std::fs::canonicalize(&path).expect("canonical test folder"))
     }
 

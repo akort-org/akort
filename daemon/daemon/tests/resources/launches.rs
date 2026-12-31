@@ -163,6 +163,16 @@ async fn antigravity_session(rig: &Rig, runtime: &AntigravityAcp, agent: &str) -
     launch
 }
 
+/// The pid of the mock that opened each session, in order; the launches of a multiplexed runtime name none.
+fn session_hosts(rig: &Rig) -> Vec<u32> {
+    let log = std::fs::read_to_string(rig.folder.path().join("mock.log")).expect("mock log");
+    log.lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a JSON line"))
+        .filter(|entry| entry["recv"]["method"] == "session/new")
+        .filter_map(|entry| u32::try_from(entry["pid"].as_u64()?).ok())
+        .collect()
+}
+
 /// T17: one account, two projects, and an agent that could serve both from one process.
 #[tokio::test(flavor = "multi_thread")]
 async fn t17_two_antigravity_agents_run_in_the_slices_of_their_projects() {
@@ -172,10 +182,13 @@ async fn t17_two_antigravity_agents_run_in_the_slices_of_their_projects() {
     let runtime = antigravity(&rig);
     let first = antigravity_session(&rig, &runtime, "p-1").await;
     let second = antigravity_session(&rig, &runtime, "q-1").await;
-    let place = |launch: &SessionLaunch| placed_in(launch.pid.expect("a host process")).0;
-    assert_ne!(first.pid, second.pid);
-    assert_eq!(place(&first), rig.child("p"));
-    assert_eq!(place(&second), rig.child("q"));
+    let hosts = session_hosts(&rig);
+    let [of_first, of_second] = hosts[..] else {
+        panic!("one session each: {hosts:?}");
+    };
+    assert_ne!(of_first, of_second);
+    assert_eq!(placed_in(of_first).0, rig.child("p"));
+    assert_eq!(placed_in(of_second).0, rig.child("q"));
     for launch in [&first, &second] {
         runtime.terminate(launch).await.expect("terminate");
     }

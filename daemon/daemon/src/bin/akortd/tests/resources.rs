@@ -55,7 +55,7 @@ fn names() -> Names {
 }
 
 fn scope() -> String {
-    names().session("agent", uuid::Uuid::new_v4())
+    names().session("agent", uuid::Uuid::now_v7())
 }
 
 fn over(folders: &Arc<Folders>) -> Arc<Resources> {
