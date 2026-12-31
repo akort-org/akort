@@ -468,12 +468,13 @@ fn wave4_model_governance_and_account_sources() {
         ("refresh_owner", 10, Type::Enum),
         ("home_path", 11, Type::String),
         ("generation", 12, Type::Uint64),
+        ("client_key_ref", 13, Type::String),
     ] {
         assert_field(&source, name, number, kind, None);
     }
     assert_eq!(
         source.field.len(),
-        12,
+        13,
         "AccountSource carries secret refs only, never raw keys"
     );
     assert_enum(
@@ -583,6 +584,7 @@ fn account_sources_carry_provider_descriptors_and_local_logins() {
                     Some(".akort.v1.Capability"),
                 ),
                 ("login_blocker", 10, Type::String, NONE),
+                ("keyless_label", 11, Type::String, NONE),
             ],
         ),
         (
