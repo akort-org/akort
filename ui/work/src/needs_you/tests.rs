@@ -430,7 +430,7 @@ fn visible_cards_matches_requests_in_for_page_project_filter_and_thread_tab(
     let assert_matches_scope = |s: &DesktopSession, expected_ids: &[&str]| {
         let scope = s.needs_scope();
         let expected: Vec<String> = s.requests_in(&scope).into_iter().map(request_id).collect();
-        let cards = visible_cards(s);
+        let cards = visible_cards(s, s.center.inbox_filter);
         let actual: Vec<String> = cards.requests.iter().map(|r| request_id(r)).collect();
         let order_ids: Vec<String> = cards
             .order
@@ -522,7 +522,7 @@ fn reveal_clears_hiding_filter_once_and_waits_while_request_loads(cx: &mut TestA
         assert_eq!(s.take_reveal_request().as_deref(), Some("r-late"));
         s.set_inbox_filter(InboxFilter::All, cx);
         assert_eq!(s.center.inbox_filter, InboxFilter::All);
-        let cards = visible_cards(s);
+        let cards = visible_cards(s, s.center.inbox_filter);
         ui.selection.resolve(&cards.order);
         assert_eq!(
             ui.selection.mark(&InboxCard::Request("r-late".to_owned())),
@@ -549,7 +549,7 @@ fn scope_change_restarts_selection_while_preserving_revealed_card(cx: &mut TestA
         s.open_command_center(CommandCenterView::NeedsYou, cx);
         let scope = s.needs_scope();
         sync_scope(&mut ui, &scope);
-        let cards = visible_cards(s);
+        let cards = visible_cards(s, s.center.inbox_filter);
         ui.selection.resolve(&cards.order);
         ui.selection.step(1, &cards.order);
         assert_eq!(
@@ -561,7 +561,7 @@ fn scope_change_restarts_selection_while_preserving_revealed_card(cx: &mut TestA
         s.center.project = None;
         let scope = s.needs_scope();
         sync_scope(&mut ui, &scope);
-        let cards = visible_cards(s);
+        let cards = visible_cards(s, s.center.inbox_filter);
         ui.selection.resolve(&cards.order);
         assert_eq!(
             ui.selection.mark(&InboxCard::Request("r-a".to_owned())),
@@ -580,7 +580,7 @@ fn scope_change_restarts_selection_while_preserving_revealed_card(cx: &mut TestA
         let target = pending_reveal_target(s, &scope).expect("revealed card is in scope");
         let _ = apply_reveal(target, s.center.inbox_filter, &mut ui);
         let _ = s.take_reveal_request();
-        let cards = visible_cards(s);
+        let cards = visible_cards(s, s.center.inbox_filter);
         ui.selection.resolve(&cards.order);
         assert_eq!(
             ui.selection
@@ -622,7 +622,7 @@ fn toolbar_summary_counts_shown_cards_under_each_filter(cx: &mut TestAppContext)
             (InboxFilter::Ci, 0, "No open requests"),
         ] {
             s.set_inbox_filter(filter, cx);
-            let cards = visible_cards(s);
+            let cards = visible_cards(s, s.center.inbox_filter);
             assert_eq!(cards.requests.len(), expected_count, "{filter:?}");
             assert_eq!(
                 toolbar_summary(&cards.requests),
@@ -631,4 +631,17 @@ fn toolbar_summary_counts_shown_cards_under_each_filter(cx: &mut TestAppContext)
             );
         }
     });
+}
+
+#[test]
+fn only_the_inbox_that_opened_last_releases_the_choice() {
+    let card = || InboxCard::Request("one".to_owned());
+    let mut selection = selection::InboxSelection::default();
+    let older = selection.open_visit();
+    let newer = selection.open_visit();
+    selection.reveal_card(card());
+    selection.close_visit(older);
+    assert_eq!(selection.mark(&card()), CardMark::Chosen);
+    selection.close_visit(newer);
+    assert_eq!(selection.mark(&card()), CardMark::Highlighted);
 }

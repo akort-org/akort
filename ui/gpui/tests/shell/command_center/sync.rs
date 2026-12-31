@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use akort_client::shadow::atlas::{MISSION_LIVE, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{StoreSnapshot, v1};
-use akort_gpui::session::{CommandCenterView, ManagementView, PanelTab};
+use akort_gpui::session::{CommandCenterView, DesktopSession, ManagementView, PanelTab};
 use akort_gpui::views::needs_you::focused_request_id;
 use akort_ui_session::command_center::{
-    page_needs_count, sidebar_needs_count, tab_needs_count, trigger_needs_count,
+    InboxFilter, page_needs_count, sidebar_needs_count, tab_needs_count, trigger_needs_count,
 };
-use gpui::TestAppContext;
+use gpui::{Context, TestAppContext, point, px};
 
 use super::{Center, question, row_ref};
 
@@ -237,6 +237,20 @@ fn a_reveal_happens_once_over_two_frames(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_reveal_survives_a_filter_that_is_cleared_late(cx: &mut TestAppContext) {
+    let mut app = Center::open_active(cx);
+    app.edit(|next| put_request(next, question("alone")));
+    app.act(|s, cx| {
+        s.open_request("alone", cx);
+        s.set_inbox_filter(InboxFilter::Ci, cx);
+    });
+    app.vcx.run_until_parked();
+    assert_eq!(app.read(|s| s.center.inbox_filter), InboxFilter::All);
+    assert!(app.shows("inbox-card-alone"));
+    assert_eq!(app.selected().as_deref(), Some("alone"));
+}
+
+#[gpui::test]
 fn a_jump_from_the_page_to_the_tab_keeps_its_selection(cx: &mut TestAppContext) {
     let mut app = Center::open_active(cx);
     app.edit(put_two_projects);
@@ -247,6 +261,118 @@ fn a_jump_from_the_page_to_the_tab_keeps_its_selection(cx: &mut TestAppContext) 
     assert_eq!(app.selected().as_deref(), Some("a2"));
     app.act(|_, cx| cx.notify());
     assert_eq!(app.selected().as_deref(), Some("a2"));
+}
+
+#[gpui::test]
+fn a_reveal_is_dropped_by_navigating_away_first(cx: &mut TestAppContext) {
+    let mut app = Center::open_active(cx);
+    app.edit(put_two_projects);
+    // Both in one frame, so the page never draws the reveal.
+    app.act(|s, cx| {
+        s.open_request("b1", cx);
+        s.open_management(Some(ManagementView::Docs), cx);
+    });
+    app.open_inbox_page();
+    assert_eq!(app.painted_cards().len(), 4);
+    assert_eq!(app.selected(), None, "an old jump chose a card");
+    assert_eq!(app.read(|s| s.center.reveal_request.clone()), None);
+}
+
+#[gpui::test]
+fn a_reveal_in_a_tab_is_dropped_when_the_tab_goes_before_it_is_drawn(cx: &mut TestAppContext) {
+    let mut app = Center::open_active(cx);
+    app.edit(put_two_projects);
+    type Step = fn(&mut DesktopSession, &mut Context<DesktopSession>);
+    // How the tab goes, and how the same tab is shown again.
+    let ways: [(&str, Step, Step); 3] = [
+        (
+            "back to the tree",
+            |s, cx| s.back_to_tree(cx),
+            |s, cx| s.set_tab(PanelTab::NeedsYou, cx),
+        ),
+        (
+            "panel closed",
+            |s, cx| s.set_panel_collapsed(true, cx),
+            |s, cx| s.set_panel_collapsed(false, cx),
+        ),
+        (
+            "another thread",
+            |s, cx| s.select_mission("beacon-thread".to_owned(), cx),
+            |s, cx| s.select_mission(MISSION_LIVE.to_owned(), cx),
+        ),
+    ];
+    for (how, leave, show) in ways {
+        app.act(|s, cx| {
+            s.open_request("a2", cx);
+            leave(s, cx);
+        });
+        app.act(show);
+        app.read(|s| assert_eq!(s.active_tab, PanelTab::NeedsYou, "{how}"));
+        assert_eq!(app.painted_cards(), ["a1", "a2"], "{how}");
+        assert_eq!(app.selected(), None, "{how}");
+    }
+}
+
+#[gpui::test]
+fn a_jump_between_two_open_inboxes_keeps_its_selection(cx: &mut TestAppContext) {
+    let mut app = Center::open_active(cx);
+    app.edit(|next| {
+        put_two_projects(next);
+        put_request(next, question("alone"));
+    });
+    app.open_tab();
+    app.act(|s, cx| s.open_request("alone", cx));
+    assert!(app.read(|s| s.visible_management().is_some()));
+    assert_eq!(app.selected().as_deref(), Some("alone"), "from tab to page");
+    app.act(|s, cx| s.open_request("a2", cx));
+    assert!(app.read(|s| s.visible_management().is_none()));
+    assert_eq!(app.selected().as_deref(), Some("a2"), "from page to tab");
+    app.act(|s, cx| s.open_request("b1", cx));
+    assert_eq!(app.read(|s| s.active_mission_id.clone()), "beacon-thread");
+    assert_eq!(app.selected().as_deref(), Some("b1"), "from tab to tab");
+}
+
+#[gpui::test]
+fn closing_the_only_inbox_releases_its_choice(cx: &mut TestAppContext) {
+    let mut app = Center::open_active(cx);
+    app.edit(put_two_projects);
+    for on_page in [true, false] {
+        let open = |app: &mut Center| {
+            if on_page {
+                app.open_inbox_page();
+            } else {
+                app.open_tab();
+            }
+        };
+        open(&mut app);
+        app.click_near_left("inbox-card-a2");
+        assert_eq!(app.selected().as_deref(), Some("a2"));
+        app.act(|s, cx| s.open_management(Some(ManagementView::Docs), cx));
+        open(&mut app);
+        // An empty part of the toolbar gives the inbox the keyboard and chooses nothing.
+        let filter = app.bounds("inbox-filter-All");
+        app.click_at(filter.origin - point(px(20.0), px(-4.0)));
+        assert_eq!(app.selected(), None, "page: {on_page}");
+        app.press("ctrl-enter");
+        assert!(!app.read(|s| s.is_answering("a2")), "page: {on_page}");
+    }
+}
+
+#[gpui::test]
+fn of_two_jumps_in_one_frame_the_last_one_wins(cx: &mut TestAppContext) {
+    let mut app = Center::open_active(cx);
+    app.edit(|next| {
+        put_two_projects(next);
+        put_request(next, question("alone"));
+    });
+    for (first, last) in [("alone", "a2"), ("a2", "alone"), ("a2", "b1"), ("b1", "a1")] {
+        app.act(|s, cx| {
+            s.open_request(first, cx);
+            s.open_request(last, cx);
+        });
+        assert_eq!(app.selected().as_deref(), Some(last), "after {first}");
+        assert_eq!(app.read(|s| s.center.reveal_request.clone()), None);
+    }
 }
 
 #[gpui::test]

@@ -56,6 +56,9 @@ impl DesktopSession {
     pub fn set_panel_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
         if self.panel_collapsed != collapsed {
             self.panel_collapsed = collapsed;
+            if collapsed {
+                self.center.reveal_request = None;
+            }
             cx.notify();
         }
     }

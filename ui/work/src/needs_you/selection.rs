@@ -45,6 +45,8 @@ pub(super) struct InboxSelection {
     revealed: bool,
     pending_reveal: bool,
     pending_focus: bool,
+    /// Number of the inbox that opened last.
+    visit: u64,
     scroll: ScrollHandle,
 }
 
@@ -109,6 +111,18 @@ impl InboxSelection {
             current
         };
         self.choose_and_reveal(cards[next].clone());
+    }
+
+    pub(super) fn open_visit(&mut self) -> u64 {
+        self.visit += 1;
+        self.visit
+    }
+
+    /// A jump opens the new inbox before the old one closes, and the choice belongs to the new one.
+    pub(super) fn close_visit(&mut self, visit: u64) {
+        if self.visit == visit {
+            self.release();
+        }
     }
 
     pub(super) fn restart(&mut self) {
@@ -221,18 +235,20 @@ fn reveal_shift(view: Bounds<Pixels>, card: Bounds<Pixels>) -> Option<Pixels> {
 }
 
 /// Alive while the inbox is on screen; leaving the inbox releases the choice.
-struct InboxVisit;
+struct InboxVisit(u64);
 
 /// Hands the inbox the keyboard once, after the shell has settled focus for the frame.
 pub(super) fn focus_when_revealed(handle: FocusHandle) -> impl IntoElement {
     canvas(
         move |_, window, cx| {
             window.use_keyed_state("needs-you-visit", cx, |_, cx| {
-                cx.on_release(|_: &mut InboxVisit, cx| {
-                    cx.default_global::<NeedsYouUiState>().selection.release();
+                cx.on_release(|visit: &mut InboxVisit, cx| {
+                    let ui = cx.default_global::<NeedsYouUiState>();
+                    ui.selection.close_visit(visit.0);
                 })
                 .detach();
-                InboxVisit
+                let ui = cx.default_global::<NeedsYouUiState>();
+                InboxVisit(ui.selection.open_visit())
             });
             let selection = &mut cx.default_global::<NeedsYouUiState>().selection;
             if std::mem::take(&mut selection.pending_focus) {

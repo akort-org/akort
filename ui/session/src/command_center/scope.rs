@@ -263,7 +263,6 @@ impl DesktopSession {
         let clear_inbox_filter = !self.center.inbox_filter.matches(request);
         let place = self.request_place(request_id);
         self.center.drawer_open = false;
-        self.center.reveal_request = Some(request_id.to_owned());
         if clear_inbox_filter {
             self.center.inbox_filter = InboxFilter::All;
         }
@@ -281,6 +280,8 @@ impl DesktopSession {
                 self.set_tab(PanelTab::NeedsYou, cx);
             }
         }
+        // Set last, because every navigation drops the reveal before it.
+        self.center.reveal_request = Some(request_id.to_owned());
     }
 
     pub fn take_reveal_request(&mut self) -> Option<String> {

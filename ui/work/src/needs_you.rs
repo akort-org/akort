@@ -158,7 +158,7 @@ fn confirm_or_choose(
     let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
     sync_scope(ui, &scope);
-    let cards = visible_cards(session);
+    let cards = visible_cards(session, session.center.inbox_filter);
     let Some(index) = cards.order.iter().position(|listed| listed == card) else {
         return;
     };
@@ -292,15 +292,15 @@ struct VisibleCards<'a> {
     order: Vec<InboxCard>,
 }
 
-/// Cards on screen: matching requests, then agents that can leave a fallback route.
-fn visible_cards(session: &DesktopSession) -> VisibleCards<'_> {
+/// Cards on screen under `filter`: matching requests, then agents that can leave a fallback route.
+fn visible_cards(session: &DesktopSession, filter: InboxFilter) -> VisibleCards<'_> {
     let scope = session.needs_scope();
     let requests: Vec<_> = session
-        .inbox_requests()
+        .requests_in(&scope)
         .into_iter()
-        .filter(|r| r.body.is_some())
+        .filter(|r| r.body.is_some() && filter.matches(r))
         .collect();
-    let failbacks = if session.center.inbox_filter == InboxFilter::All {
+    let failbacks = if filter == InboxFilter::All {
         session.failback_agents_in(&scope)
     } else {
         Vec::new()
@@ -354,7 +354,7 @@ fn handle_key(
     let scope = session.needs_scope();
     let ui = cx.default_global::<NeedsYouUiState>();
     sync_scope(ui, &scope);
-    let cards = visible_cards(session);
+    let cards = visible_cards(session, session.center.inbox_filter);
     let Some(index) = ui.selection.resolve(&cards.order) else {
         return;
     };
@@ -583,7 +583,7 @@ pub fn render_needs_you_tracked(
         requests,
         failbacks,
         order,
-    } = visible_cards(session);
+    } = visible_cards(session, filter);
     ui.selection.resolve(&order);
 
     let outcomes = render_answer_outcomes(session, bump, cx);
