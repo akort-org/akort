@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use akort_client::shadow::atlas::AGENT_CLIENT;
 use akort_client::{StoreSnapshot, v1};
 use akort_gpui::session::{
     CommandCenterView, DesktopSession, ManagementView, OnboardingStep, SettingsPage, WindowKey,
@@ -32,11 +33,19 @@ type State = (
 );
 
 /// What the trigger can show in a header of at least 1200 px.
-const STATES: [State; 6] = [
+const STATES: [State; 7] = [
     ("idle", |_| {}, &["idle"]),
     ("working", |s| put_running_threads(s, 3), &["working"]),
     ("needs you", |s| put_questions(s, 2), &["needs"]),
     ("failed", |s| put_failures(s, 1), &["failures"]),
+    (
+        "needs you and working",
+        |s| {
+            put_questions(s, 2);
+            put_running_threads(s, 3);
+        },
+        &["needs", "working"],
+    ),
     (
         "all three",
         |s| {
@@ -139,16 +148,33 @@ type Open = fn(&mut DesktopSession, &mut Context<DesktopSession>);
 fn threads_settings_docs_and_schedules_all_have_the_trigger_in_one_place(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
     let place = app.bounds("cc-trigger");
-    let pages: [(&str, Open); 3] = [
-        ("Settings", |s, cx| s.open_settings(SettingsPage::App, cx)),
-        ("Docs", |s, cx| {
-            s.open_management(Some(ManagementView::Docs), cx);
-        }),
-        ("Schedules", |s, cx| s.open_schedules(cx)),
+    let surface = |app: &Center| app.read(|s| (s.settings_open, s.visible_management()));
+    assert_eq!(surface(&app), (false, None), "the thread");
+    let pages: [(&str, Open, _); 4] = [
+        (
+            "Settings",
+            |s, cx| s.open_settings(SettingsPage::App, cx),
+            (true, None),
+        ),
+        (
+            "Docs",
+            |s, cx| s.open_management(Some(ManagementView::Docs), cx),
+            (false, Some(ManagementView::Docs)),
+        ),
+        (
+            "Schedules",
+            |s, cx| s.open_schedules(cx),
+            (false, Some(ManagementView::Schedules)),
+        ),
+        (
+            "the thread",
+            |s, cx| s.open_management(None, cx),
+            (false, None),
+        ),
     ];
-    for (name, open) in pages {
+    for (name, open, expected) in pages {
         app.act(open);
-        assert!(app.read(DesktopSession::full_page_open), "{name} is open");
+        assert_eq!(surface(&app), expected, "{name} is open");
         assert_eq!(app.bounds("cc-trigger").right(), place.right(), "{name}");
         app.click("cc-trigger");
         assert!(app.drawer_open(), "{name}");
@@ -179,6 +205,15 @@ fn a_pop_out_has_no_trigger_and_ignores_the_shortcut(cx: &mut TestAppContext) {
     let mut popout = VisualTestContext::from_window(window.into(), cx);
     popout.run_until_parked();
     assert_eq!(popout.debug_bounds("cc-trigger"), None);
+    let window_id = popout.update(|window, _| window.window_handle().window_id());
+    app.session.update(&mut popout, |s, cx| {
+        let agent = AGENT_CLIENT.to_owned();
+        s.open_context_menu_in_window(agent, (100.0, 100.0), Some(window_id), cx);
+    });
+    popout.run_until_parked();
+    assert!(app.read(|s| s.context_menu.is_some()));
+    popout.simulate_keystrokes("escape");
+    assert!(app.read(|s| s.context_menu.is_none()), "keys arrive there");
     popout.simulate_keystrokes("ctrl-shift-a");
     popout.run_until_parked();
     assert!(!app.drawer_open());
@@ -212,6 +247,7 @@ fn the_shortcut_leaves_the_page_for_the_thread(cx: &mut TestAppContext) {
 fn on_the_page_a_click_selects_overview_and_opens_no_drawer(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
     app.act(|s, cx| s.open_command_center(CommandCenterView::Recent, cx));
+    assert_eq!(app.read(|s| s.center.view), CommandCenterView::Recent);
     app.click("cc-trigger");
     assert_eq!(app.read(|s| s.center.view), CommandCenterView::Overview);
     assert!(!app.drawer_open());
@@ -245,6 +281,7 @@ fn at_320_px_every_selected_segment_is_inside_a_strip_beside_the_trigger(cx: &mu
         (CommandCenterView::Overview, "cc-seg-overview"),
     ] {
         app.act(|s, cx| s.open_command_center(view, cx));
+        assert_eq!(app.read(|s| s.center.view), view);
         let strip = app.bounds("chrome-page-segments");
         let (trigger, segment) = (app.bounds("cc-trigger"), app.bounds(segment));
         assert!(strip.left() >= px(0.0) && strip.right() <= trigger.left());

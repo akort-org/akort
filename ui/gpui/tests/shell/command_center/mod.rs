@@ -85,12 +85,19 @@ impl Center {
         rt.block_on(injected).expect("the scenario is valid");
     }
 
+    /// Work handed to the host that has not ended; the host works only in `wait` and `inject`.
+    fn pending(&self) -> usize {
+        self.read(|s| s.rt.metrics().num_alive_tasks())
+    }
+
     /// Adds an open prompt of the open thread, whose only button answers it.
     fn seed_prompt(&mut self, id: &str, surface: v1::PromptSurface) {
-        self.inject(ScenarioInput::SeedActionPrompt(Box::new(prompt(
-            id, surface,
-        ))));
-        let id = id.to_owned();
+        self.seed_request(prompt(id, surface));
+    }
+
+    fn seed_request(&mut self, request: v1::OwnerRequest) {
+        let id = request.r#ref.as_ref().expect("an id").id.clone();
+        self.inject(ScenarioInput::SeedActionPrompt(Box::new(request)));
         self.wait(move |s| s.snapshot.requests.contains_key(&id));
     }
 

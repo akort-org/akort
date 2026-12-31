@@ -1,6 +1,7 @@
 //! The drawer over a thread: what it shows, where it lies, and what closing it gives back.
 
 use akort_client::shadow::atlas::MISSION_SEARCH;
+use akort_gpui::session::Failure;
 use gpui::{ScrollDelta, ScrollEvent, TestAppContext, point, px};
 
 use super::*;
@@ -99,7 +100,13 @@ fn a_click_on_the_chat_closes_the_drawer_and_does_not_reach_the_chat(cx: &mut Te
 #[gpui::test]
 fn a_busy_host_stays_within_the_limits_scrolls_and_fits_every_window(cx: &mut TestAppContext) {
     let mut app = Center::open(cx);
-    let events = app.record((0..1_200).map(|n| failure(&format!("Failure {n}"))));
+    // As many as the host's journal and the log of this device can hold.
+    let events = app.record((0..1_000).map(|n| failure(&format!("Failure {n}"))));
+    app.act(|s, cx| {
+        for n in 0..200 {
+            s.report_failure(Failure::read(format!("Action {n}")), cx);
+        }
+    });
     app.edit(|snapshot| {
         let journal = snapshot.activity.clone();
         quiet(snapshot);
@@ -107,6 +114,9 @@ fn a_busy_host_stays_within_the_limits_scrolls_and_fits_every_window(cx: &mut Te
         put_questions(snapshot, 40);
         put_running_threads(snapshot, 30);
     });
+    let counts = app.read(|s| (s.snapshot.activity.rows.len(), s.center.log.len()));
+    assert_eq!(counts, (1_000, 200));
+    let logged = app.read(|s| s.center.log.iter().map(|e| e.id).collect::<Vec<_>>());
     let requests: Vec<_> = (0..40).map(|n| format!("cc-req-question-{n:02}")).collect();
     let threads: Vec<_> = (0..30)
         .map(|n| format!("cc-thread-running-{n:02}"))
@@ -114,6 +124,7 @@ fn a_busy_host_stays_within_the_limits_scrolls_and_fits_every_window(cx: &mut Te
     let events: Vec<_> = events
         .iter()
         .map(|id| format!("cc-event-host-{id}"))
+        .chain(logged.iter().map(|id| format!("cc-event-device-{id}")))
         .collect();
     for (width, height) in [(1512.0, 960.0), (900.0, 1200.0), (480.0, 800.0)] {
         app.resize(width, height);
