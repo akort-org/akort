@@ -3,7 +3,9 @@
 use gpui::{TestAppContext, WindowId};
 
 use super::*;
+use crate::window_tests::scale::once;
 use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
+use akort_ui_kit::scale_counters::Region;
 use akort_ui_session::session::{Failure, ManagementView, PanelTab, SettingsPage};
 use akort_ui_session::test_support::scale::{coordinator_id, put_row, thread_id};
 
@@ -118,7 +120,8 @@ fn shell_ui_repaints_its_two_readers(cx: &mut TestAppContext) {
             cx.notify();
         });
         app.vcx.run_until_parked();
-        assert_eq!(app.take_counts().renders, [1, 0, 0, 0, 0, 1]);
+        let readers = once(&[Region::Rail, Region::Overlays]);
+        assert_eq!(app.take_counts().renders, readers);
     });
 
     assert_eq!(app.vcx.debug_bounds("thread-menu"), None);
@@ -131,7 +134,11 @@ fn shell_ui_repaints_its_two_readers(cx: &mut TestAppContext) {
     assert!(app.vcx.debug_bounds("thread-menu").is_some());
     app.take_counts();
     app.publish(|snapshot| add_request(snapshot, "request-1"));
-    assert_eq!(app.take_counts().renders[5], 1, "the menu shows the store");
+    assert_eq!(
+        app.take_counts().renders[Region::Overlays as usize],
+        1,
+        "the menu shows the store"
+    );
 }
 
 #[gpui::test]
@@ -196,7 +203,16 @@ fn every_region_follows_a_resize(cx: &mut TestAppContext) {
         resize(&mut app, width, height);
         let renders = app.take_counts().renders;
         // The rail gives way to a drawer in portrait.
-        assert!(renders[1..].iter().all(|count| *count > 0), "{renders:?}");
+        for region in [
+            Region::Header,
+            Region::Chat,
+            Region::Panel,
+            Region::Status,
+            Region::Overlays,
+        ] {
+            assert!(renders[region as usize] > 0, "{region:?}: {renders:?}");
+        }
+        assert_eq!(renders[Region::Center as usize], 0, "a closed drawer");
         assert_fresh(&mut app, "resize");
         app.publish(|snapshot| add_request(snapshot, &format!("request-{}", ix + 2)));
         assert_fresh(&mut app, "store change after a resize");

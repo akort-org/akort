@@ -3,6 +3,7 @@
 use gpui::{Context, TestAppContext};
 
 use super::super::tests::{assert_fresh, open};
+use akort_ui_kit::scale_counters::{REGIONS, Region};
 use akort_ui_session::session::{DesktopSession, DetailsSubView, PanelTab};
 use akort_ui_session::test_support::scale::{coordinator_id, put_row};
 
@@ -43,7 +44,10 @@ fn a_row_repaints_only_the_regions_that_show_its_thread(cx: &mut TestAppContext)
                     let chat = usize::from(thread == 0);
                     // The mission's own agents stay in the Tree's key under a focused subtree.
                     let panel = usize::from(thread == shown || name == "tree" && thread == 0);
-                    assert_eq!(renders, [0, 0, chat, panel, 0, 0], "{name}, {thread}");
+                    let mut expected = [0; REGIONS];
+                    expected[Region::Chat as usize] = chat;
+                    expected[Region::Panel as usize] = panel;
+                    assert_eq!(renders, expected, "{name}, {thread}");
                     assert_fresh(&mut app, name);
                     app.take_counts();
                 }

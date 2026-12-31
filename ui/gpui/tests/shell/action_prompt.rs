@@ -45,6 +45,16 @@ impl Prompts {
         self.session.read_with(&self.vcx, |s, _| read(s))
     }
 
+    /// The page draws the request's own row, so a banner shows only over a thread.
+    fn leave_the_page_for_a_thread(&mut self) {
+        assert!(self.shows(leak(format!("home-review-{ID}"))));
+        assert!(!self.shows("action-prompt-banner"), "its row is drawn");
+        self.session
+            .update(&mut self.vcx, |s, cx| s.open_management(None, cx));
+        self.vcx.run_until_parked();
+        assert!(self.shows("action-prompt-banner"));
+    }
+
     fn reveal_in_needs_you(&mut self) {
         self.session.update(&mut self.vcx, |s, cx| {
             s.set_tab(PanelTab::NeedsYou, cx);
@@ -156,6 +166,7 @@ fn a_needs_you_prompt_opens_its_page_and_is_answered_only_by_retry(cx: &mut Test
 fn a_doc_link_opens_only_on_an_allowed_site(cx: &mut TestAppContext) {
     let mut app = Prompts::open(cx, v1::PromptSurface::Banner);
     let docs = format!("action-prompt-banner-btn-{ID}-docs");
+    app.leave_the_page_for_a_thread();
     assert_eq!(cx.opened_url(), None);
     app.click(&docs);
     assert_eq!(cx.opened_url().as_deref(), Some(DOC_URL));
@@ -192,7 +203,7 @@ fn a_doc_link_opens_only_on_an_allowed_site(cx: &mut TestAppContext) {
 fn dismissing_the_banner_keeps_the_request_in_needs_you(cx: &mut TestAppContext) {
     let mut app = Prompts::open(cx, v1::PromptSurface::Banner);
     assert!(app.read(|s| s.active_action_prompt_banner().is_some()));
-    assert!(app.shows("action-prompt-banner"));
+    app.leave_the_page_for_a_thread();
     assert!(!app.shows("action-prompt-modal"));
 
     app.click("action-prompt-banner-dismiss");

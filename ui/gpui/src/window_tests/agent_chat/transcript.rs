@@ -11,7 +11,7 @@ use crate::v1;
 use akort_ui_chat::agent_chat::citations;
 use akort_ui_chat::agent_chat::test_support::{GROUP_GAP, TURN_GAP, row_gap};
 use akort_ui_chat::chat_view::test_support::{self as conversations, Surface, views_of};
-use akort_ui_kit::scale_counters::Surface as Counted;
+use akort_ui_kit::scale_counters::{REGIONS, Surface as Counted};
 use akort_ui_session::test_support::scale::{coordinator_id, put_row, row_id, thread_id};
 
 /// Most one-line rows that fit in the panel and the list's overdraw.
@@ -206,7 +206,7 @@ fn a_chat_stays_open_while_its_panel_is_replayed_from_the_cache(cx: &mut TestApp
     }
     assert_eq!(
         chat.app.take_counts().renders,
-        [0; 6],
+        [0; REGIONS],
         "every region came from its cache"
     );
     visit_others(&mut chat);

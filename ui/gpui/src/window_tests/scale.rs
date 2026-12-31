@@ -4,10 +4,19 @@ use akort_client::StoreSnapshot;
 use gpui::{Context, Entity, TestAppContext, VisualTestContext, px, size};
 
 use crate::RootView;
-use akort_ui_kit::scale_counters::{self, Counts};
+use akort_ui_kit::scale_counters::{self, Counts, REGIONS, Region};
 use akort_ui_kit::shortcuts::register_keybindings;
 use akort_ui_session::session::DesktopSession;
 use akort_ui_session::test_support::scale::{Scale, ScaleSession};
+
+/// The render counts of a step that drew each of `regions` once and no other.
+pub(crate) fn once(regions: &[Region]) -> [usize; REGIONS] {
+    let mut renders = [0; REGIONS];
+    for region in regions {
+        renders[*region as usize] += 1;
+    }
+    renders
+}
 
 /// A real `RootView` window on a generated snapshot, with thread 0 open.
 pub(crate) struct ScaleApp {

@@ -8,6 +8,7 @@ use gpui::{TestAppContext, VisualTestContext, px, size};
 use crate::v1;
 use crate::views::popout::PopoutView;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_kit::scale_counters::REGIONS;
 use akort_ui_session::session::WindowKey;
 use akort_ui_session::test_support::scale::{Scale, coordinator_id, mission_id, put_row};
 use akort_ui_work::tree::hover;
@@ -46,7 +47,7 @@ fn run_to_idle(app: &mut ScaleApp) {
         if asked == 0 {
             app.take_counts();
             app.vcx.run_until_parked();
-            assert_eq!(app.take_counts().renders, [0; 6]);
+            assert_eq!(app.take_counts().renders, [0; REGIONS]);
             return;
         }
     }

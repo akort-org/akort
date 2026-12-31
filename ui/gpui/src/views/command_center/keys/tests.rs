@@ -1,12 +1,17 @@
-use gpui::{Keystroke, TestAppContext, size};
+use gpui::{Keystroke, OperatingSystem, TestAppContext, size};
 
 use super::*;
 use akort_ui_session::command_center::{EventClass, EventKey, Severity};
 use akort_ui_session::test_support::test_session;
 
 fn press(keys: &str) -> Option<Command> {
+    let os = if cfg!(target_os = "macos") {
+        OperatingSystem::Mac
+    } else {
+        OperatingSystem::Linux
+    };
     command_of(&KeyDownEvent {
-        keystroke: Keystroke::parse(keys).expect("a valid keystroke"),
+        keystroke: Keystroke::parse_with_os(keys, os).expect("a valid keystroke"),
         is_held: false,
         prefer_character_input: false,
     })
@@ -52,24 +57,16 @@ fn open(cx: &mut TestAppContext) -> (Entity<DesktopSession>, Entity<CenterUi>) {
 
 #[test]
 fn keys_map_to_commands_only_with_the_right_modifiers() {
-    let primary = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
     assert_eq!(press("j"), Some(Command::Step(1)));
     assert_eq!(press("down"), Some(Command::Step(1)));
     assert_eq!(press("k"), Some(Command::Step(-1)));
     assert_eq!(press("up"), Some(Command::Step(-1)));
     assert_eq!(press("enter"), Some(Command::Open));
     assert_eq!(press("delete"), Some(Command::Dismiss));
-    assert_eq!(
-        press(&format!("{primary}-enter")),
-        Some(Command::RunPrimary)
-    );
-    assert_eq!(press(&format!("{primary}-shift-enter")), None);
+    assert_eq!(press("secondary-enter"), Some(Command::RunPrimary));
+    assert_eq!(press("secondary-shift-enter"), None);
     assert_eq!(press("shift-enter"), None);
-    assert_eq!(press(&format!("{primary}-j")), None);
+    assert_eq!(press("secondary-j"), None);
     assert_eq!(press("x"), None);
 }
 

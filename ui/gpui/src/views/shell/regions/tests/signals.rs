@@ -5,14 +5,15 @@ use gpui::{TestAppContext, VisualTestContext};
 use super::*;
 use crate::views::popout::PopoutView;
 use crate::views::shell::root::AGE_TICK;
+use crate::window_tests::scale::once;
 use akort_ui_chat::agent_chat::overlays::open_lightbox_for_window;
+use akort_ui_kit::scale_counters::{REGIONS, Region};
 use akort_ui_session::session::{DesktopSession, StagedHandoff, WindowKey};
 use akort_ui_session::test_support::scale::{coordinator_id, mission_id, put_row};
 use akort_ui_work::tree::hover::TreeWindowRegistry;
 
 /// Regions that draw on any notify; the rail, header and status compare what they show.
-const UNCOMPARED: [usize; 6] = [0, 0, 1, 1, 0, 1];
-const PANEL_ONLY: [usize; 6] = [0, 0, 0, 1, 0, 0];
+const UNCOMPARED: [Region; 3] = [Region::Chat, Region::Panel, Region::Overlays];
 
 #[gpui::test]
 fn a_store_change_that_drops_a_staged_switch_counts_as_a_notify(cx: &mut TestAppContext) {
@@ -38,7 +39,7 @@ fn a_store_change_that_drops_a_staged_switch_counts_as_a_notify(cx: &mut TestApp
         };
         Arc::make_mut(&mut snapshot.pins).insert(agent.clone(), pin);
     });
-    assert_eq!(app.take_counts().renders, UNCOMPARED);
+    assert_eq!(app.take_counts().renders, once(&UNCOMPARED));
     app.session.read_with(&app.vcx, |session, _| {
         assert!(session.staged_handoffs.is_empty());
     });
@@ -60,7 +61,8 @@ fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAp
     });
     assert!(app.vcx.debug_bounds("home-composer-field").is_some());
     assert_eq!(notified.get(), 1);
-    assert_eq!(app.take_counts().renders, [1, 1, 0, 0, 0, 1]);
+    let page = once(&[Region::Rail, Region::Header, Region::Overlays]);
+    assert_eq!(app.take_counts().renders, page);
     assert_fresh(&mut app, "landed on Home");
 }
 
@@ -68,7 +70,8 @@ fn a_store_change_that_opens_another_page_moves_the_whole_window(cx: &mut TestAp
 fn closed_overlays_ignore_the_store(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.publish(|snapshot| add_request(snapshot, "request-1"));
-    assert_eq!(app.take_counts().renders, [1, 1, 1, 1, 0, 0]);
+    let readers = once(&[Region::Rail, Region::Header, Region::Chat, Region::Panel]);
+    assert_eq!(app.take_counts().renders, readers);
 }
 
 #[gpui::test]
@@ -98,7 +101,15 @@ fn every_open_overlay_follows_the_store(cx: &mut TestAppContext) {
         });
         app.take_counts();
         app.publish(|snapshot| put_row(snapshot, 1, 90, "A background row".to_owned()));
-        assert_eq!(app.take_counts().renders[5], 1, "{name}");
+        // Only the palette orders threads by their newest row.
+        let for_a_row = usize::from(name == "palette");
+        let renders = app.take_counts().renders;
+        assert_eq!(renders[Region::Overlays as usize], for_a_row, "{name}, row");
+        assert_fresh(&mut app, name);
+        app.take_counts();
+        app.publish(|snapshot| add_request(snapshot, "request-1"));
+        let renders = app.take_counts().renders;
+        assert_eq!(renders[Region::Overlays as usize], 1, "{name}, request");
         assert_fresh(&mut app, name);
     }
 }
@@ -108,10 +119,10 @@ fn ages_are_drawn_again_on_every_tick(cx: &mut TestAppContext) {
     let mut app = open(cx);
     for _ in 0..2 {
         app.vcx.executor().advance_clock(AGE_TICK);
-        assert_eq!(app.take_counts().renders, PANEL_ONLY);
+        assert_eq!(app.take_counts().renders, once(&[Region::Panel]));
     }
     app.vcx.executor().advance_clock(AGE_TICK / 2);
-    assert_eq!(app.take_counts().renders, [0; 6]);
+    assert_eq!(app.take_counts().renders, [0; REGIONS]);
 }
 
 /// The lightbox learns a new window size only while it is drawn, so it needs a second frame.
