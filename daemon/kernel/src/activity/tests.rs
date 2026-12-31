@@ -239,6 +239,45 @@ async fn each_net_rule_records_its_change_once() {
 }
 
 #[tokio::test]
+async fn a_rollover_names_the_harness_it_moved_to() {
+    let host = Host::open();
+    host.write(|tx| {
+        seed_quiet(tx);
+        let harness = v1::Harness {
+            r#ref: Some(tx.make_ref(v1::Harness::KIND, "codex", 1)),
+            harness_key: "codex".into(),
+            label: "Codex".into(),
+            ..Default::default()
+        };
+        tx.put(harness);
+    })
+    .await;
+    for (id, from) in [("moved", "claude"), ("stayed", "codex")] {
+        host.write(move |tx| {
+            let route = |harness: &str| v1::RouteTarget {
+                harness_key: harness.into(),
+                ..Default::default()
+            };
+            tx.put(v1::RouteEvent {
+                r#ref: Some(tx.make_ref("route_events", id, 1)),
+                agent_id: "root".into(),
+                kind: Some(RouteEventKind::Rollover as i32),
+                from_route: Some(route(from)),
+                to_route: Some(route("codex")),
+                ..Default::default()
+            });
+        })
+        .await;
+    }
+    let titles: Vec<_> = host
+        .rows()
+        .iter()
+        .map(|r| r.subject_title.clone())
+        .collect();
+    assert_eq!(titles, ["Codex", ""], "only another harness is a move");
+}
+
+#[tokio::test]
 async fn rows_that_are_new_or_gone_at_the_end_record_nothing() {
     let host = Host::open();
     host.write(|tx| {

@@ -328,6 +328,20 @@ impl Tx<'_> {
         }
     }
 
+    /// The name of the harness a rollover moved to; empty if only the account or model changed.
+    fn new_harness(&self, event: &v1::RouteEvent) -> String {
+        let key = |route: &Option<v1::RouteTarget>| {
+            let route = route.as_ref();
+            route.map_or_else(String::new, |route| route.harness_key.clone())
+        };
+        let to = key(&event.to_route);
+        if to == key(&event.from_route) {
+            return String::new();
+        }
+        let label = self.get::<v1::Harness>(&to).map(|h| h.label.clone());
+        label.filter(|label| !label.is_empty()).unwrap_or(to)
+    }
+
     /// The draft of a change this transaction made to the row `id`; `None` when its thread cannot be told.
     fn net_draft(&self, kind: ActivityKind, id: String) -> Option<ActivityDraft> {
         let mut draft = ActivityDraft::new(kind, net_severity(kind));
@@ -335,9 +349,11 @@ impl Tx<'_> {
             ActivityKind::RouteRollover
             | ActivityKind::RouteStopped
             | ActivityKind::RouteFailback => {
-                draft.agent_id = self
-                    .get::<v1::RouteEvent>(&id)
-                    .map(|event| event.agent_id.clone());
+                let event = self.get::<v1::RouteEvent>(&id);
+                draft.agent_id = event.map(|event| event.agent_id.clone());
+                if kind == ActivityKind::RouteRollover {
+                    draft.subject_title = event.map_or_else(String::new, |e| self.new_harness(e));
+                }
             }
             ActivityKind::PrMerged | ActivityKind::PrMergeFailed => {
                 if let Some(pr) = self.get::<v1::PullRequest>(&id) {
