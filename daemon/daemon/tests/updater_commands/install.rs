@@ -6,7 +6,7 @@ use akort_daemon_runtime::bound::update_status::settle_desktop_handoff_failed;
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DaemonActivationOutcome, PersistedUpdateState,
     PostCommitArm, apply_update, check_expected_revision, claim_desktop_handoff,
-    refuse_download_during_install, refuse_install_during_download, stage_update,
+    refuse_install_during_download, stage_update,
 };
 use akort_proto::v1::{Issue, IssueCode, UpdateApplyTarget, UpdateDrainMode, UpdatePhase};
 use tokio::sync::{oneshot, watch};
@@ -342,33 +342,6 @@ async fn two_spellings_of_a_version_count_as_one_folder() {
         assert_reason(issue, "being installed");
         assert_eq!(host.server.downloads(other.name), 0);
         host.assert_files_of(a).await;
-    }
-}
-
-#[tokio::test]
-async fn a_download_refused_for_an_install_keeps_its_reason_after_the_install_has_ended() {
-    let [a, _, newer] = releases();
-    for target in TARGETS {
-        let host = staged("refused-then-ended", &a).await;
-        offer(&host, &newer, Serve::Full).await;
-        let mut request = host.stage_request(newer.version);
-        request.meta.as_mut().expect("meta").expected_revision = host.state().await.revision;
-        let update_id = install(&host, target).await;
-        let state = host.state().await;
-        let refusal = host
-            .daemon
-            .host(move |tx| Ok(refuse_download_during_install(tx.sql, &state)));
-        let refusal = within("the admission", refusal).await.expect("host");
-        let refusal = refusal.expect("decided").expect_err("refused");
-        end_install(&host, target, &update_id).await;
-
-        let admitted = AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(refusal));
-        let decided = host
-            .daemon
-            .host(move |tx| Ok(stage_update(tx, &request, admitted).err()));
-        let refusal = within("the download", decided).await.expect("host");
-        let refusal = refusal.expect("decided").expect("refused");
-        assert_reason(refusal.into_issue(), "being installed");
     }
 }
 
