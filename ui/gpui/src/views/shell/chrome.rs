@@ -6,17 +6,18 @@ use gpui::{
 };
 
 use akort_ui_kit::brand;
-use akort_ui_kit::components;
+use akort_ui_kit::components::{self, Tone};
 use akort_ui_kit::layout::{LayoutMode, LayoutRects, Rect};
 use akort_ui_kit::shortcuts::chord;
 use akort_ui_kit::theme;
-use akort_ui_session::session::DesktopSession;
+use akort_ui_session::session::{CommandCenterView, DesktopSession};
 
 use super::ShellUiState;
-use super::models::header::{HeaderContent, HeaderModel};
+use super::models::header::{HeaderContent, HeaderModel, PageSegments};
 use super::page_header::PageExit;
 use super::settings_header::{render_crumbs, render_scope};
 use super::thread_header::{render_thread_controls, render_thread_title};
+use crate::views::command_center::trigger::{TRIGGER_GAP, render_trigger, trigger_width};
 
 /// The panel toggle acts only where a landscape thread shows a Control Panel.
 pub(super) fn panel_toggle_available(session: &DesktopSession, layout: &LayoutRects) -> bool {
@@ -77,16 +78,27 @@ pub(super) fn render_chrome(
         );
     }
 
+    let trigger_space = if model.show_trigger {
+        trigger_width(&model.pulse, chrome_rect.w, bump) + TRIGGER_GAP
+    } else {
+        0.0
+    };
     let (left, right) = match &model.content {
         HeaderContent::Page(page) => {
-            let title = components::text(theme::size::HEADING + bump, theme::INK, page.title)
+            let title_text = if model.page_segments.is_some() {
+                "Command Center"
+            } else {
+                page.title
+            };
+            let title = components::text(theme::size::HEADING + bump, theme::INK, title_text)
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate();
+            let mut left = left.child(title);
+            if let Some(segments) = model.page_segments {
+                left = left.child(render_page_segments(segments, bump, cx));
+            }
             let exit = page.exit.as_ref();
-            (
-                left.child(title),
-                exit.map(|exit| render_page_exit(exit, cx)),
-            )
+            (left, exit.map(|exit| render_page_exit(exit, cx)))
         }
         HeaderContent::Settings(header) => (
             left.child(render_crumbs(header, layout, cx)),
@@ -98,11 +110,23 @@ pub(super) fn render_chrome(
                 thread,
                 layout,
                 chrome_rect.w,
+                trigger_space,
                 shell_ui,
                 cx,
             )),
         ),
     };
+    let trigger = model.show_trigger.then(|| {
+        render_trigger(
+            &model.pulse,
+            chrome_rect.w,
+            bump,
+            model.center_drawer_open,
+            model.reduce_motion,
+            shell_ui,
+            cx,
+        )
+    });
     div()
         .flex()
         .flex_row()
@@ -116,6 +140,73 @@ pub(super) fn render_chrome(
         .border_color(theme::HAIRLINE)
         .child(left)
         .children(right)
+        .children(trigger)
+        .into_any_element()
+}
+
+fn render_page_segments(
+    segments: PageSegments,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let defs: [(
+        CommandCenterView,
+        &'static str,
+        &'static str,
+        Option<(usize, Tone)>,
+    ); 4] = [
+        (
+            CommandCenterView::Overview,
+            "cc-seg-overview",
+            "Overview",
+            None,
+        ),
+        (
+            CommandCenterView::NeedsYou,
+            "cc-seg-needs-you",
+            "Needs you",
+            (segments.needs > 0).then_some((segments.needs, Tone::Warn)),
+        ),
+        (
+            CommandCenterView::Ongoing,
+            "cc-seg-ongoing",
+            "Ongoing",
+            (segments.ongoing > 0).then_some((segments.ongoing, Tone::Neutral)),
+        ),
+        (
+            CommandCenterView::Recent,
+            "cc-seg-recent",
+            "Recent",
+            (segments.recent_unread > 0).then_some((segments.recent_unread, Tone::Danger)),
+        ),
+    ];
+    let items: Vec<_> = defs
+        .into_iter()
+        .map(|(view, id, label, badge)| {
+            let active = segments.view == view;
+            let mut seg = components::segment(id, label, active)
+                .debug_selector(move || id.to_owned())
+                .text_size(theme::type_px(theme::size::CHROME, bump))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    if s.center.view != view {
+                        s.center.view = view;
+                        cx.notify();
+                    }
+                }));
+            if let Some((count, tone)) = badge {
+                seg = seg.child(components::count_pill(count, tone).h(px(16.0)));
+            }
+            seg
+        })
+        .collect();
+    div()
+        .id("chrome-page-segments")
+        .debug_selector(|| "chrome-page-segments".to_owned())
+        .min_w_0()
+        .flex_shrink(1.0)
+        .overflow_x_scroll()
+        .ml(px(4.0))
+        .child(components::segmented(items))
         .into_any_element()
 }
 

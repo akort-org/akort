@@ -15,6 +15,7 @@ use akort_ui_session::session::{DesktopSession, DetailsSubView, PanelTab};
 use super::ShellUiState;
 use super::chrome::panel_toggle_shown;
 use super::models::header::{MenuModel, ThreadHeader, ThreadPill};
+use crate::views::command_center::trigger::{TRIGGER_GAP, trigger_width};
 
 const PAD: f32 = 12.0;
 const GAP: f32 = 6.0;
@@ -24,11 +25,23 @@ const ROOMY_W: f32 = 900.0;
 /// Header width kept for the title before the tabs start to scroll.
 const TITLE_MIN_W: f32 = 200.0;
 
+fn header_width(layout: &LayoutRects) -> f32 {
+    match layout.rail {
+        Some(rail) => (layout.chrome.w - rail.right()).max(0.0),
+        None => layout.chrome.w,
+    }
+}
+
 /// Distance from the window's right edge to the Pause button's right edge.
 pub(super) fn pause_right_inset(menu: &MenuModel, layout: &LayoutRects) -> f32 {
     let icons = usize::from(menu.popout_available)
         + usize::from(panel_toggle_shown(menu.full_page_open, layout));
-    PAD + icons as f32 * (ICON_BTN + GAP)
+    let trigger = if menu.show_trigger {
+        trigger_width(&menu.pulse, header_width(layout), layout.type_bump) + TRIGGER_GAP
+    } else {
+        0.0
+    };
+    PAD + trigger + icons as f32 * (ICON_BTN + GAP)
 }
 
 fn thread_state_pill(pill: ThreadPill) -> gpui::Div {
@@ -157,9 +170,11 @@ pub(super) fn render_thread_controls(
     thread: &ThreadHeader,
     layout: &LayoutRects,
     width: f32,
+    trigger_space: f32,
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let available = (width - trigger_space).max(0.0);
     let mut right = div()
         .debug_selector(|| "chrome-right".to_owned())
         .flex()
@@ -167,7 +182,7 @@ pub(super) fn render_thread_controls(
         .flex_none()
         .items_center()
         .gap(px(GAP))
-        .max_w(px((width - TITLE_MIN_W).max(width * 0.6)))
+        .max_w(px((available - TITLE_MIN_W).max(available * 0.6)))
         .child(
             div()
                 .id("chrome-tabs")

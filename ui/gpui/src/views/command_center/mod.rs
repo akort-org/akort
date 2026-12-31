@@ -3,3 +3,4 @@
 
 pub(crate) mod exposure;
 pub(crate) mod rows;
+pub(crate) mod trigger;
