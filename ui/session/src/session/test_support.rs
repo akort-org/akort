@@ -86,4 +86,10 @@ impl DesktopSession {
     ) -> u64 {
         self.push_toast(kind, title, detail, action_label, undo, cx)
     }
+
+    #[doc(hidden)]
+    pub fn clear_toasts_for_test(&mut self) {
+        self.toasts.clear_for_test();
+        self.toast_timers.clear_for_test();
+    }
 }

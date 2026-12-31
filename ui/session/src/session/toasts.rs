@@ -1,6 +1,7 @@
 //! Toasts: showing, auto-dismissing, and their undo actions.
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString};
@@ -9,6 +10,29 @@ use super::{DesktopSession, Failure, ToastItem, ToastKind, ToastUndoAction};
 
 #[cfg(test)]
 mod tests;
+
+/// Readable everywhere as a slice, writable only inside this module.
+#[derive(Debug, Default)]
+pub struct Toasts(Vec<ToastItem>);
+
+impl Toasts {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn clear_for_test(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Deref for Toasts {
+    type Target = [ToastItem];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 const TOAST_INFO_MS: u64 = 3_500;
 const TOAST_UNDO_MS: u64 = 5_000;
@@ -32,6 +56,14 @@ pub(super) struct ToastTimers {
     stack_hovered: bool,
 }
 
+impl ToastTimers {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn clear_for_test(&mut self) {
+        self.by_toast.clear();
+        self.stack_hovered = false;
+    }
+}
+
 const fn full_time(kind: ToastKind) -> Duration {
     Duration::from_millis(match kind {
         ToastKind::Info => TOAST_INFO_MS,
@@ -52,7 +84,7 @@ impl DesktopSession {
     ) -> u64 {
         self.next_toast_id += 1;
         let id = self.next_toast_id;
-        self.toasts.push(ToastItem {
+        self.toasts.0.push(ToastItem {
             id,
             kind,
             title: title.into(),
@@ -131,7 +163,7 @@ impl DesktopSession {
         };
         while self.toasts.len() > limit {
             let oldest = self.toasts.iter().position(|t| !t.hovered);
-            let removed = self.toasts.remove(oldest.unwrap_or(0));
+            let removed = self.toasts.0.remove(oldest.unwrap_or(0));
             self.toast_timers.by_toast.remove(&removed.id);
         }
     }
@@ -192,7 +224,7 @@ impl DesktopSession {
         let at = self.toasts.iter().position(|t| t.id == id)?;
         let removed = self.change_toasts(cx, |s| {
             s.toast_timers.by_toast.remove(&id);
-            s.toasts.remove(at)
+            s.toasts.0.remove(at)
         });
         cx.notify();
         Some(removed)
@@ -210,7 +242,7 @@ impl DesktopSession {
         if self.toasts[at].hovered == hovered {
             return;
         }
-        self.change_toasts(cx, |s| s.toasts[at].hovered = hovered);
+        self.change_toasts(cx, |s| s.toasts.0[at].hovered = hovered);
         if hovered
             && self.toasts[at].kind != ToastKind::Error
             && let Some(timer) = self.toast_timers.by_toast.get_mut(&id)
@@ -232,7 +264,7 @@ impl DesktopSession {
         if self.toasts_held() {
             self.change_toasts(cx, |s| {
                 s.toast_timers.stack_hovered = false;
-                for toast in &mut s.toasts {
+                for toast in &mut s.toasts.0 {
                     toast.hovered = false;
                 }
             });

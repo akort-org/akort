@@ -275,7 +275,7 @@ fn run_now_reports_the_recorded_outcome(cx: &mut TestAppContext) {
     let id = session.read_with(&vcx, |s, _| s.selected_schedule_id.clone().unwrap());
     let run = |vcx: &mut VisualTestContext| {
         session.update(vcx, |s, cx| {
-            s.toasts.clear();
+            s.clear_toasts_for_test();
             s.run_scheduled_task_now(id.clone(), cx);
         });
         pump_until("run", &rt, &session, vcx, |s| {

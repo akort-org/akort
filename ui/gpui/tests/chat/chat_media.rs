@@ -1089,7 +1089,7 @@ fn composer_drop_reads_bounded_files_and_rejects_unsafe_or_oversized(cx: &mut Te
     let mut stage = |items: Vec<IncomingAttachment>| {
         cx.update(|cx| agent_chat::clear_staged_attachments("thread-drop", cx));
         session.update(cx, |s, cx| {
-            s.toasts.clear();
+            s.clear_toasts_for_test();
             stage_in_background(&target, items, "Rejected", cx);
         });
         cx.run_until_parked();
