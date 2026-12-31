@@ -12,32 +12,50 @@ const LIST_WIDTH: f32 = 200.0;
 /// Two and a half rows, so that the third is just half visible.
 const LIST_HEIGHT: f32 = 100.0;
 
+type Step = Box<dyn FnOnce(&mut Window, &mut App)>;
+
 /// The cached region that draws the rows.
 struct List {
     tracker: ExposureTracker,
     scroll: ScrollHandle,
     rows: u64,
     renders: usize,
+    /// Runs once, while this row is laid out, or an untracked element above all rows.
+    during_layout: Option<(Option<u64>, Step)>,
 }
 
 impl Render for List {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         let frame = self.tracker.begin_frame(self.scroll.clone(), ROW_HEIGHT);
+        let (place, step) = self.during_layout.take().unzip();
+        let mut step = step;
+        let mut content = |at: Option<u64>| {
+            let step = step.take_if(|_| place == Some(at));
+            canvas(
+                move |_, window, cx| {
+                    if let Some(step) = step {
+                        step(window, cx);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .w_full()
+        };
+        let heading = content(None).h(px(0.0));
         div()
             .id("list")
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .child(frame.viewport_probe())
+            .child(heading)
             .children((0..self.rows).map(|row| {
-                let content = div().w_full().h(px(ROW_HEIGHT)).into_any_element();
+                let content = content(Some(row)).h(px(ROW_HEIGHT)).into_any_element();
                 frame.track_event(row as usize, &[EventKey::Device(row)], content)
             }))
-            .child(frame.viewport_probe())
     }
 }
-
-type AfterPaint = Box<dyn FnOnce()>;
 
 /// The uncached root: it places the list, and the reporter beside it.
 struct Host {
@@ -46,13 +64,13 @@ struct Host {
     open: bool,
     covered: bool,
     clip_width: f32,
-    /// Runs once, after the reporter painted and before its report is delivered.
-    after_paint: Option<AfterPaint>,
+    /// Runs once, after the whole frame painted and before its report is delivered.
+    before_delivery: Option<Step>,
     reports: Rc<RefCell<Vec<ExposureReport>>>,
 }
 
 impl Render for Host {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let root = div().size_full();
         if !self.open {
             return root;
@@ -60,26 +78,28 @@ impl Render for Host {
         let list = AnyView::from(self.list.clone())
             .cached(StyleRefinement::default().size_full())
             .into_any_element();
-        let area = div().w(px(LIST_WIDTH)).h(px(LIST_HEIGHT)).child(list);
+        let height = px(LIST_HEIGHT).min(window.viewport_size().height);
+        let area = div().w(px(LIST_WIDTH)).h(height).child(list);
         let clip = div()
             .w(px(self.clip_width))
-            .h(px(LIST_HEIGHT))
+            .h(height)
             .overflow_hidden()
             .child(area.flex_none());
         let reports = Rc::clone(&self.reports);
         let reporter = self.tracker.reporter(self.covered, move |report, _, _| {
             reports.borrow_mut().push(report);
         });
-        let after_paint = self.after_paint.take();
+        let before_delivery = self.before_delivery.take();
+        // Deferred calls run in order, so this one comes before that of the reporter.
         let hook = canvas(
             |_, _, _| {},
-            move |_, _, _, _| {
-                if let Some(run) = after_paint {
-                    run();
+            move |_, _, window, cx| {
+                if let Some(step) = before_delivery {
+                    window.defer(cx, step);
                 }
             },
         );
-        root.child(clip).child(reporter).child(hook)
+        root.child(clip).child(hook).child(reporter)
     }
 }
 
@@ -104,12 +124,13 @@ impl<'a> Fixture<'a> {
                 scroll: scroll.clone(),
                 rows: 10,
                 renders: 0,
+                during_layout: None,
             }),
             tracker: tracker.clone(),
             open: true,
             covered: true,
             clip_width: LIST_WIDTH,
-            after_paint: None,
+            before_delivery: None,
             reports: reports.clone(),
         });
         vcx.update(|window, _| window.activate_window());
@@ -156,6 +177,14 @@ impl<'a> Fixture<'a> {
 
 fn events(rows: std::ops::Range<u64>) -> BTreeSet<EventKey> {
     rows.map(EventKey::Device).collect()
+}
+
+/// Rows 0 and 1 were never reported, and the frame after the scroll was.
+fn assert_scrolled_by_two_rows(reports: &[ExposureReport]) {
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].exposed.events, events(2..5));
+    let first = reports[0].first_event.expect("event rows were painted");
+    assert_eq!(first.top, -2.0 * ROW_HEIGHT);
 }
 
 fn rect(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
@@ -207,21 +236,57 @@ fn a_scroll_between_paint_and_delivery_drops_the_old_rows(cx: &mut TestAppContex
     let scroll = fixture.scroll.clone();
     fixture.change(|host| {
         host.covered = false;
-        host.after_paint = Some(Box::new(move || {
+        host.before_delivery = Some(Box::new(move |_, _| {
             scroll.set_offset(point(px(0.0), px(-2.0 * ROW_HEIGHT)));
         }));
     });
-    assert_eq!(fixture.take_reports(), []);
+    assert_scrolled_by_two_rows(&fixture.take_reports());
+}
 
-    fixture.change(|_| {});
-    assert_eq!(fixture.take_reports(), [], "the replayed rows do not fit");
+#[gpui::test]
+fn a_scroll_during_layout_drops_the_frame_and_repaints(cx: &mut TestAppContext) {
+    let mut fixture = Fixture::covered(cx);
+    for place in [None, Some(0), Some(1), Some(9)] {
+        let renders = fixture.renders();
+        let (host, list) = (fixture.host.clone(), fixture.list.clone());
+        let scroll = fixture.scroll.clone();
+        let reveal: Step = Box::new(move |_, _| {
+            scroll.set_offset(point(px(0.0), px(-2.0 * ROW_HEIGHT)));
+        });
+        // One update, so that the uncovered frame is the one that scrolls.
+        fixture.vcx.update(|_, cx| {
+            host.update(cx, |host, cx| {
+                host.covered = false;
+                cx.notify();
+            });
+            list.update(cx, |list, cx| {
+                list.during_layout = Some((place, reveal));
+                cx.notify();
+            });
+        });
+        fixture.vcx.run_until_parked();
+        assert_scrolled_by_two_rows(&fixture.take_reports());
+        assert_eq!(fixture.renders(), renders + 2, "one repaint: {place:?}");
 
-    fixture.repaint_list();
+        fixture.scroll.set_offset(point(px(0.0), px(0.0)));
+        fixture.change(|host| host.covered = true);
+        fixture.take_reports();
+    }
+}
+
+#[gpui::test]
+fn a_resize_between_paint_and_delivery_drops_the_old_rows(cx: &mut TestAppContext) {
+    let mut fixture = Fixture::covered(cx);
+    fixture.change(|host| {
+        host.covered = false;
+        host.before_delivery = Some(Box::new(|window, cx| {
+            window.resize(size(px(LIST_WIDTH), px(ROW_HEIGHT)));
+            window.bounds_changed(cx);
+        }));
+    });
     let reports = fixture.take_reports();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].exposed.events, events(2..5));
-    let first = reports[0].first_event.expect("event rows were painted");
-    assert_eq!(first.top, -2.0 * ROW_HEIGHT);
+    assert_eq!(reports[0].exposed.events, events(0..1));
 }
 
 #[gpui::test]
@@ -233,7 +298,7 @@ fn invalidating_or_closing_beats_a_queued_report(cx: &mut TestAppContext) {
         let tracker = fixture.tracker.clone();
         fixture.change(|host| {
             host.covered = false;
-            host.after_paint = Some(Box::new(move || supersede(&tracker)));
+            host.before_delivery = Some(Box::new(move |_, _| supersede(&tracker)));
         });
         assert_eq!(fixture.take_reports(), []);
 

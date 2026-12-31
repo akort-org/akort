@@ -7,8 +7,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, IntoElement, ParentElement, Pixels, Point, ScrollHandle, Styled,
-    Window, canvas, div, px,
+    AnyElement, App, Bounds, EntityId, IntoElement, ParentElement, Pixels, Point, ScrollHandle,
+    Size, Styled, Window, canvas, div, px,
 };
 
 use akort_ui_session::command_center::EventKey;
@@ -38,33 +38,39 @@ pub(crate) struct ExposureReport {
     pub covered: bool,
 }
 
-/// The scroll area as it was when rows were laid out in it.
+/// The scroll area and window as they were while a row was laid out.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct ScrollLayout {
+struct ListLayout {
     offset: Point<Pixels>,
     bounds: Bounds<Pixels>,
+    viewport: Size<Pixels>,
 }
 
-impl ScrollLayout {
-    fn of(scroll: &ScrollHandle) -> Self {
+impl ListLayout {
+    fn of(scroll: &ScrollHandle, window: &Window) -> Self {
         Self {
             offset: scroll.offset(),
             bounds: scroll.bounds(),
+            viewport: window.viewport_size(),
         }
     }
 }
 
 struct PaintedList {
+    /// The cached view that draws the list.
+    view: EntityId,
     scroll: ScrollHandle,
-    layout: ScrollLayout,
+    layout: ListLayout,
+    /// The layout changed between two probes, so positions and offset do not belong together.
+    is_torn: bool,
     visible_range: Option<VisibleRange>,
     first_event: Option<(usize, FirstEvent)>,
     rows: ExposedRows,
 }
 
 impl PaintedList {
-    fn still_fits(&self) -> bool {
-        ScrollLayout::of(&self.scroll) == self.layout
+    fn still_fits(&self, window: &Window) -> bool {
+        !self.is_torn && ListLayout::of(&self.scroll, window) == self.layout
     }
 }
 
@@ -118,6 +124,7 @@ impl ExposureTracker {
     }
 
     /// Place after the list and outside every cached view, so that it paints in each frame that shows the list.
+    /// It repaints a list whose scroll or size no longer fits; after `invalidate_geometry` the owner must notify.
     pub(crate) fn reporter(
         &self,
         covered: bool,
@@ -127,13 +134,13 @@ impl ExposureTracker {
         canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
-                let Some(seen) = tracker.observe(window.is_window_active(), covered) else {
-                    return;
-                };
-                // A notify during a draw schedules no frame, so the owner hears of it after the draw.
+                let seen = tracker.observe(covered, window);
+                // A notify during a draw schedules no frame, so everything follows after the draw.
                 window.defer(cx, move |window, cx| {
-                    if let Some(report) = tracker.deliver(seen) {
+                    if let Some(report) = seen.and_then(|seen| tracker.deliver(seen, window)) {
                         on_report(report, window, cx);
+                    } else if let Some(view) = tracker.outdated_view(window) {
+                        cx.notify(view);
                     }
                 });
             },
@@ -143,9 +150,23 @@ impl ExposureTracker {
         .into_any_element()
     }
 
-    fn observe(&self, window_active: bool, covered: bool) -> Option<Observation> {
+    /// The view to repaint because its rows moved after they were laid out.
+    fn outdated_view(&self, window: &Window) -> Option<EntityId> {
         let state = self.state.borrow();
-        let painted = state.painted.as_ref().filter(|list| list.still_fits())?;
+        let outdated = state
+            .painted
+            .as_ref()
+            .filter(|list| !list.still_fits(window));
+        outdated.map(|list| list.view)
+    }
+
+    fn observe(&self, covered: bool, window: &Window) -> Option<Observation> {
+        let state = self.state.borrow();
+        let painted = state
+            .painted
+            .as_ref()
+            .filter(|list| list.still_fits(window))?;
+        let window_active = window.is_window_active();
         let exposed = if window_active && !covered {
             painted.rows.clone()
         } else {
@@ -164,10 +185,13 @@ impl ExposureTracker {
     }
 
     /// Returns the report unless the list has changed since that frame or the owner has it already.
-    fn deliver(&self, seen: Observation) -> Option<ExposureReport> {
+    fn deliver(&self, seen: Observation, window: &Window) -> Option<ExposureReport> {
         let mut state = self.state.borrow_mut();
         let is_current = seen.revision == state.revision
-            && state.painted.as_ref().is_some_and(PaintedList::still_fits);
+            && state
+                .painted
+                .as_ref()
+                .is_some_and(|list| list.still_fits(window));
         if !is_current || state.last_delivered.as_ref() == Some(&seen.report) {
             return None;
         }
@@ -210,16 +234,15 @@ impl ExposureFrame {
         })
     }
 
-    /// Reports the scroll area of a list that draws no row.
+    /// Reports the scroll area, also of a list without rows. Place it first in the scroll area, or beside and after a `uniform_list`.
     pub(crate) fn viewport_probe(&self) -> AnyElement {
-        let frame = self.clone();
+        let (frame, painted) = (self.clone(), self.clone());
         canvas(
-            |_, _, _| {},
+            move |_, window, _| frame.stamp(window),
             move |_, _, window, _| {
                 let mask = window.content_mask().bounds;
-                frame.record(|painted| {
-                    painted
-                        .get_or_insert_with(|| frame.list(ScrollLayout::of(&frame.scroll), mask));
+                painted.record(|list| {
+                    list.visible_range = visible_range(list.layout.bounds.intersect(&mask));
                 });
             },
         )
@@ -233,56 +256,54 @@ impl ExposureFrame {
         content: AnyElement,
         note: impl FnOnce(&mut PaintedList, PaintedRow, bool) + 'static,
     ) -> AnyElement {
-        let frame = self.clone();
-        let scroll = self.scroll.clone();
+        let (frame, painted) = (self.clone(), self.clone());
         let probe = canvas(
-            move |_, _, _| ScrollLayout::of(&scroll),
-            move |bounds, layout, window, _| {
+            move |_, window, _| frame.stamp(window),
+            move |bounds, _, window, _| {
                 let mask = window.content_mask().bounds;
-                frame.record_row(layout, mask, bounds, note);
+                painted.record(|list| {
+                    let clip = list.layout.bounds.intersect(&mask);
+                    list.visible_range = visible_range(clip);
+                    let is_visible = is_half_visible(clip, bounds);
+                    note(list, PaintedRow { bounds, clip }, is_visible);
+                });
             },
         );
+        // The probe comes first, because laying out the content may scroll the list.
         div()
             .relative()
             .w_full()
-            .child(content)
             .child(probe.absolute().inset_0())
+            .child(content)
             .into_any_element()
     }
 
-    fn record_row(
-        &self,
-        layout: ScrollLayout,
-        mask: Bounds<Pixels>,
-        bounds: Bounds<Pixels>,
-        note: impl FnOnce(&mut PaintedList, PaintedRow, bool),
-    ) {
-        self.record(|painted| {
-            let list = painted.get_or_insert_with(|| self.list(layout, mask));
-            // What a row was laid out with wins over what the viewport probe read.
-            list.layout = layout;
-            let clip = layout.bounds.intersect(&mask);
-            list.visible_range = visible_range(clip);
-            let is_visible = is_half_visible(clip, bounds);
-            note(list, PaintedRow { bounds, clip }, is_visible);
+    /// Ties the frame to the layout its first probe sees; a later probe that sees another one spoils the frame.
+    fn stamp(&self, window: &Window) {
+        let mut state = self.tracker.state.borrow_mut();
+        if state.revision != self.revision {
+            return;
+        }
+        let layout = ListLayout::of(&self.scroll, window);
+        let list = state.painted.get_or_insert_with(|| PaintedList {
+            view: window.current_view(),
+            scroll: self.scroll.clone(),
+            layout,
+            is_torn: false,
+            visible_range: None,
+            first_event: None,
+            rows: ExposedRows::default(),
         });
+        list.is_torn |= list.layout != layout;
     }
 
     /// Runs `write` unless a later change has superseded this frame.
-    fn record(&self, write: impl FnOnce(&mut Option<PaintedList>)) {
+    fn record(&self, write: impl FnOnce(&mut PaintedList)) {
         let mut state = self.tracker.state.borrow_mut();
-        if state.revision == self.revision {
-            write(&mut state.painted);
-        }
-    }
-
-    fn list(&self, layout: ScrollLayout, mask: Bounds<Pixels>) -> PaintedList {
-        PaintedList {
-            scroll: self.scroll.clone(),
-            layout,
-            visible_range: visible_range(layout.bounds.intersect(&mask)),
-            first_event: None,
-            rows: ExposedRows::default(),
+        if state.revision == self.revision
+            && let Some(list) = state.painted.as_mut()
+        {
+            write(list);
         }
     }
 }
