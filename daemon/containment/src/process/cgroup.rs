@@ -422,6 +422,9 @@ pub(crate) fn grant_scope(tx: &mut Tx, lease_id: &str, holder_id: &str) {
             parent: None,
             reservations: Default::default(),
             members: Default::default(),
+            granted_agents: Default::default(),
+            moved: false,
+            sandboxes: Default::default(),
         },
     );
     tx.enqueue(

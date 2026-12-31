@@ -154,6 +154,13 @@ fn populated() -> InternalState {
             parent: Some(ScopeParent { dev: 1, ino: 2 }),
             reservations: BTreeSet::from(["r".to_owned()]),
             members: BTreeSet::from(["1:2".to_owned()]),
+            granted_agents: vec!["a1".to_owned()],
+            moved: true,
+            sandboxes: HeldSandboxes::Known(vec![SandboxInit {
+                session: "1:2".into(),
+                pid: 42,
+                start_identity: "s1".into(),
+            }]),
         }),
         route_endpoints: one(endpoint),
         queued_send_meta: one(QueuedSendMeta {

@@ -123,6 +123,76 @@ pub struct AgentMeta {
     pub awaiting_repin: bool,
     pub pending_fresh_context: bool,
     pub fresh_context_watermark: Option<u64>,
+    pub checkout: Option<AgentCheckout>,
+    /// Id of the agent owning the shared folder.
+    pub checkout_from: Option<String>,
+    pub spawn_route: Option<SpawnRoute>,
+    pub last_turn_end: Option<TurnEnd>,
+    pub terminal_seq: u64,
+    pub open_results: Vec<TerminalResult>,
+}
+
+/// One recorded terminal ending of a non-root agent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalResult {
+    pub seq: u64,
+    /// `v1::AgentState` as i32 (`Done`, `Failed` or `Stopped`).
+    pub state: i32,
+    pub turn_id: String,
+    pub turn_generation: u64,
+    pub reason: Option<String>,
+    pub artifact_id: String,
+}
+
+/// Outcome of the agent's most recently settled turn.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    pub turn_id: String,
+    pub completed: bool,
+    pub reason: Option<String>,
+}
+
+/// Deferred spawn routing decision stored while an agent waits for capacity.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnRoute {
+    pub pool_hint: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckoutState {
+    #[default]
+    Provisioning,
+    Ready,
+    Removing,
+    Removed,
+    Failed,
+}
+
+/// Whose HEAD a worktree starts from.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckoutOrigin {
+    #[default]
+    ProjectHead,
+    Agent(String),
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCheckout {
+    pub state: CheckoutState,
+    pub origin: CheckoutOrigin,
+    pub generation: u64,
+    pub path: String,
+    pub cwd: String,
+    pub bound_root: String,
+    pub branch: String,
+    pub base_sha: Option<String>,
+    pub tip_sha: Option<String>,
+    pub adopted: bool,
+    pub was_ready: bool,
+    /// `(session_process_id, session_gen)` pairs that must be relaunched before use.
+    pub stale_sessions: Vec<(String, i64)>,
+    pub kept: Option<String>,
+    pub error: Option<String>,
 }
 
 /// The daemon instance that reserved one attempt.
@@ -316,6 +386,12 @@ impl Default for AgentMeta {
             awaiting_repin: false,
             pending_fresh_context: false,
             fresh_context_watermark: None,
+            checkout: None,
+            checkout_from: None,
+            spawn_route: None,
+            last_turn_end: None,
+            terminal_seq: 0,
+            open_results: Vec::new(),
         }
     }
 }
@@ -473,6 +549,23 @@ pub struct ScopeParent {
     pub ino: u64,
 }
 
+/// PID-namespace init processes recorded for a lease's holder sessions at grant time.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeldSandboxes {
+    #[default]
+    Pending,
+    Known(Vec<SandboxInit>),
+    Incomplete,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxInit {
+    /// Admitted session identity (`cgroup::member_key`).
+    pub session: String,
+    pub pid: u32,
+    pub start_identity: String,
+}
+
 /// One lease's cgroup scope `<delegated>/leases/<lease_id>-<seq>`; `seq` is never reused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseScope {
@@ -491,6 +584,11 @@ pub struct LeaseScope {
     pub reservations: BTreeSet<String>,
     /// Exact admitted identities `<pid>:<start_identity>` (see `cgroup::member_key`); a ref alone is reusable.
     pub members: BTreeSet<String>,
+    /// Agents behind the holder when the lease was granted.
+    pub granted_agents: Vec<String>,
+    /// True once ownership moved to another agent after the grant.
+    pub moved: bool,
+    pub sandboxes: HeldSandboxes,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -517,6 +615,10 @@ pub struct MissionMeta {
     pub title_revision: u64,
     pub target_folders: Vec<String>,
     pub plan_revision: u64,
+    /// Mission-scope worktree isolation policy (`v1::WorktreePolicy` as i32); `None` means shared.
+    pub worktree_policy: Option<i32>,
+    /// Mission revision at which a person last started work.
+    pub work_revision: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +734,8 @@ pub struct WaveMeta {
     pub retired: bool,
     /// A fired barrier whose parent could not be woken yet; delivered once on resume.
     pub wake_pending: Option<WakeRecord>,
+    /// `(agent_id, terminal_seq)` pairs consumed when this wave's barrier fired.
+    pub consumed_results: Vec<(String, u64)>,
 }
 
 /// One fired wave barrier awaiting delivery to its parent.
