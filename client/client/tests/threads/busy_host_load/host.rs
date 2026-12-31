@@ -178,7 +178,7 @@ impl World {
             interest_id: INTEREST.into(),
             generation,
             snapshot_cursor: start,
-            stream_epoch: "epoch-1".into(),
+            stream_epoch: EPOCH.into(),
         }));
         if start < self.log_floor {
             self.send(Frame::Gap(v1::GapFrame {

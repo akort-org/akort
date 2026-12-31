@@ -51,12 +51,12 @@ fn newest_page(last: u64, stream_epoch: &str) -> v1::ListTranscriptResponse {
     }
 }
 
-fn ready(interest_id: &str, generation: u64) -> Frame {
+fn ready(interest_id: &str, generation: u64, stream_epoch: &str) -> Frame {
     Frame::Ready(v1::SubscribeReady {
         interest_id: interest_id.into(),
         generation,
         snapshot_cursor: CUT,
-        stream_epoch: "epoch-1".into(),
+        stream_epoch: stream_epoch.into(),
     })
 }
 
@@ -115,7 +115,7 @@ async fn a_reconnect_without_a_cursor_leaves_no_hole_and_shows_at_once_that_mess
     store.open_environment_interest();
     store.start();
     subscribed(&client, ENVIRONMENT, 2).await;
-    client.deliver([ready(ENVIRONMENT, 2)]);
+    client.deliver([ready(ENVIRONMENT, 2, STREAM_EPOCH)]);
     until(&store, |s| interest_live(s, ENVIRONMENT)).await;
 
     // A new stream epoch voids the environment's cursor and leaves it live; the last one is the host's own.
@@ -131,7 +131,7 @@ async fn a_reconnect_without_a_cursor_leaves_no_hole_and_shows_at_once_that_mess
             page_size: 50,
         });
         subscribed(&client, CHAT, generation).await;
-        client.deliver([ready(CHAT, generation)]);
+        client.deliver([ready(CHAT, generation, epoch)]);
         let reply = within(asks.recv()).await.expect("the chat's page");
         reply.send(newest_page(100, epoch)).unwrap();
         until(&store, |s| interest_live(s, CHAT)).await;
@@ -159,7 +159,7 @@ async fn a_reconnect_without_a_cursor_leaves_no_hole_and_shows_at_once_that_mess
     );
 
     // 101 to 103 were written meanwhile, and 104 is the first one delivered.
-    client.deliver([ready(ENVIRONMENT, 3), live_message(3, 1, 104)]);
+    client.deliver([ready(ENVIRONMENT, 3, STREAM_EPOCH), live_message(3, 1, 104)]);
     let refresh = within(asks.recv()).await.expect("the refresh");
     let reduced = until(&store, |s| {
         tail(s);
