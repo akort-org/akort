@@ -12,6 +12,10 @@ use super::*;
 use crate::launch::launch_args;
 use crate::{ClaudeCli, ClaudeConfig, McpBridge};
 
+#[cfg(target_os = "linux")]
+#[path = "upstream_launch_tests.rs"]
+mod whole_launch;
+
 const CLIENT_KEY: &str = "client-key-never-shown";
 const PROXIED: &str = "proxied";
 
@@ -27,7 +31,7 @@ fn grant(generation: u64) -> UpstreamGrant {
 
 /// A state folder whose database has one enabled CLIProxy account of generation 1.
 fn proxied_state() -> (TempDir, PathBuf, Connection) {
-    let dir = TempDir::new("claude-upstream");
+    let dir = TempDir::new("cu");
     let state = dir.0.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let mut sql = Connection::open(state.join(DATABASE_FILE)).unwrap();
@@ -199,11 +203,8 @@ async fn a_refused_proxy_launch_starts_nothing_and_makes_no_home() {
     };
     let key = ts::key("a1", "claude", PROXIED);
     let binding = SessionBinding::fresh(Prepared::default());
-    let refused = cli.spawn(&key, &spec, &binding).await;
-    assert!(
-        matches!(refused, Err(PoolError::LaunchRefused(_))),
-        "{refused:?}"
-    );
+    let refused = refusal(cli.spawn(&key, &spec, &binding).await.map(drop));
+    assert!(refused.contains("no client key"), "{refused}");
     assert!(!state.join("agent-home").exists());
     assert!(!state.join("accounts").exists());
 }

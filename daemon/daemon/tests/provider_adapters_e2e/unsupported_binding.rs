@@ -1,4 +1,4 @@
-//! Claude, Codex and OpenCode refuse an account behind CLIProxy or a custom endpoint, and make no home for it.
+//! Codex and OpenCode refuse CLIProxy or custom-endpoint accounts, and Claude refuses custom-endpoint accounts, making no home for them.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,15 +42,17 @@ async fn a_cli_refuses_a_proxied_or_custom_account_and_makes_no_home() {
                 let custom = SourceBinding::Endpoint("https://gateway.example/v1");
                 register_source(tx, provider, &format!("{provider}-custom"), "", 1, custom)
                     .expect("custom source");
-                let proxied = format!("{provider}-proxied");
-                let secret_ref = account_secret_ref(SecretScheme::Keychain, provider, &proxied);
-                let inserted = tx.sql.execute(
-                    "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-                       priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
-                     VALUES (?1, ?2, ?1, 'cliproxy', 0, 1, 'cliproxy', 'https://proxy.example', ?3, 1, 1)",
-                    [proxied.as_str(), provider, secret_ref.as_str()],
-                );
-                assert_eq!(inserted.expect("proxied source"), 1);
+                if provider != "claude" {
+                    let proxied = format!("{provider}-proxied");
+                    let secret_ref = account_secret_ref(SecretScheme::Keychain, provider, &proxied);
+                    let inserted = tx.sql.execute(
+                        "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                           priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+                         VALUES (?1, ?2, ?1, 'cliproxy', 0, 1, 'cliproxy', 'https://proxy.example', ?3, 1, 1)",
+                        [proxied.as_str(), provider, secret_ref.as_str()],
+                    );
+                    assert_eq!(inserted.expect("proxied source"), 1);
+                }
             }
             Ok(())
         })
@@ -97,7 +99,11 @@ async fn a_cli_refuses_a_proxied_or_custom_account_and_makes_no_home() {
                 },
             )),
         };
-        for (account, kind) in [("proxied", "CLIProxy"), ("custom", "a custom endpoint")] {
+        let cases: &[(&str, &str)] = match provider {
+            "claude" => &[("custom", "a custom endpoint")],
+            _ => &[("proxied", "CLIProxy"), ("custom", "a custom endpoint")],
+        };
+        for &(account, kind) in cases {
             let key = SessionKey {
                 agent_id: "agent-1".into(),
                 harness_key: provider.into(),

@@ -352,10 +352,10 @@ async fn p1_a_registered_account_refuses_an_explicit_or_cached_home_outside_its_
 
     let proxy = proxied("p", "org-p");
     insert(&conn, &proxy, &proxy.binding, None, true, 1).unwrap();
-    for explicit in [None, Some(cached.as_path()), Some(home_a.as_path())] {
-        let refused = resolve(explicit, "p").unwrap_err();
-        assert!(refused.contains("through CLIProxy"), "{refused}");
-    }
+    assert_eq!(resolve(None, "p"), Ok(None));
+    assert_eq!(resolve(Some(&cached), "p"), Ok(Some(cached.clone())));
+    let refused = resolve(Some(&home_a), "p").unwrap_err();
+    assert!(refused.contains("has no Local binding"), "{refused}");
 }
 
 #[cfg(unix)]

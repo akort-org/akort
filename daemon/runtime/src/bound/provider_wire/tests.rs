@@ -188,6 +188,22 @@ fn every_fact_of_an_entry_reaches_its_descriptor() {
 }
 
 #[test]
+fn a_provider_that_only_runs_through_a_cliproxy_offers_no_custom_endpoint() {
+    let endpoint_on_the_wire = |custom, cliproxy| {
+        let mut row = entry("a");
+        row.capabilities = ProviderCapabilities::from_hooks(true, true, true, true, true);
+        row.endpoint = Some(EndpointRules {
+            accepts_stored_key: false,
+            custom,
+            cliproxy,
+        });
+        list(vec![row], None)[0].hooks.as_ref().unwrap().endpoint
+    };
+    assert!(!endpoint_on_the_wire(false, true));
+    assert!(endpoint_on_the_wire(true, false));
+}
+
+#[test]
 fn opens_printed_url_sets_browser_login_without_paste_code() {
     let rows = list(vec![entry("printed")], None);
     let hooks = rows[0].hooks.as_ref().unwrap();

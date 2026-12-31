@@ -218,19 +218,48 @@ fn a_reviewers_wait_outlives_a_green_report_while_only_an_account_without_a_sour
     .expect("accepted");
 }
 
+/// Adds the healthy account `e-proxied` of `provider`, first in the sign-in order, behind a CLIProxy.
+fn add_proxied(tx: &mut Tx, provider: &str) {
+    add_account(tx, "e-proxied", None);
+    let mut account = tx.get::<v1::Account>("e-proxied").cloned().unwrap();
+    account.harness_key = provider.into();
+    tx.put(account);
+    tx.sql
+        .execute(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, base_url, secret_ref, generation, created_at_ms,
+               updated_at_ms)
+             VALUES ('e-proxied', ?1, 'up', 'cliproxy', 0, 1, 'cliproxy',
+               'https://proxy.example', 'vault:' || ?1 || '/e-proxied', 1, 0, 0)",
+            params![provider],
+        )
+        .expect("insert the source");
+}
+
+#[test]
+fn a_claude_account_behind_a_proxy_is_picked_and_taken_by_name() {
+    with_pool(|tx| {
+        add_proxied(tx, "claude");
+        let route = v1::RouteTarget {
+            harness_key: "claude".into(),
+            ..codex_route()
+        };
+        let in_flight = InFlight::read(tx, "").unwrap();
+        let picked = admitting_accounts(tx, &in_flight, &route, None, None).unwrap();
+        assert_eq!(picked, ["e-proxied"]);
+        let remote = sourced_ranked_accounts(tx, &in_flight, POOL).unwrap();
+        assert!(remote.iter().any(|key| key == "e-proxied"), "{remote:?}");
+        for named in [None, Some("e-proxied")] {
+            let taken = resolve_route_account(tx, "agent", &route, named);
+            assert_eq!(taken.unwrap(), "e-proxied");
+        }
+    });
+}
+
 #[test]
 fn an_account_behind_a_proxy_is_skipped_and_refused_by_name_for_good() {
     with_pool(|tx| {
-        add_account(tx, "e-proxied", None);
-        tx.sql
-            .execute_batch(
-                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
-                   priority, enabled, refresh_owner, base_url, secret_ref, generation, created_at_ms,
-                   updated_at_ms)
-                 VALUES ('e-proxied', 'codex', 'up', 'cliproxy', 0, 1, 'cliproxy',
-                   'https://proxy.example', 'vault:codex/e-proxied', 1, 0, 0)",
-            )
-            .expect("insert the source");
+        add_proxied(tx, "codex");
         let in_flight = InFlight::read(tx, "").unwrap();
         let picked = admitting_accounts(tx, &in_flight, &codex_route(), None, None).unwrap();
         assert_eq!(picked, ["d-first", "c-last"]);

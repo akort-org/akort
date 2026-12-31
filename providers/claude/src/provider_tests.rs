@@ -81,10 +81,24 @@ fn the_registry_derives_the_account_hooks() {
     assert!(entry.capabilities.identity());
     assert!(entry.capabilities.browser_login());
     assert!(entry.capabilities.isolated_home());
-    assert!(!entry.capabilities.endpoint());
+    assert!(entry.capabilities.endpoint());
+    let rules = EndpointRules {
+        accepts_stored_key: false,
+        custom: false,
+        cliproxy: true,
+    };
+    assert_eq!(entry.endpoint, Some(rules));
     assert_eq!(entry.home, HomeContract::Env("CLAUDE_CONFIG_DIR"));
     let provider = registry.by_harness("claude").unwrap();
     assert!(provider.lifecycle().is_none());
+}
+
+#[test]
+fn the_declared_proxy_rule_agrees_with_routing() {
+    let provider = ClaudeProvider::new(&ProviderSettings::default());
+    let rules = provider.endpoint().map(EndpointProvider::rules).unwrap();
+    let routed = akort_accounts::runs_through_cliproxy(META.account_key);
+    assert_eq!(rules.cliproxy, routed);
 }
 
 #[test]

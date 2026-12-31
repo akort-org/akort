@@ -218,6 +218,9 @@ mod tests {
                 };
                 let row = as_source(&new, binding);
                 let daemon = daemon_unsupported_binding(&row);
+                if *kind == v1::AccountSourceKind::Cliproxy {
+                    assert_eq!(daemon.is_none(), provider == "claude", "{provider}");
+                }
                 for harness_key in [provider, harness_for_provider(provider)] {
                     let wire = v1::AccountSource {
                         kind: Some(*kind as i32),

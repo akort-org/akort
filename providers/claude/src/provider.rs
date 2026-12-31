@@ -8,7 +8,7 @@ use akort_daemon_kernel::login_files::{
 };
 use akort_daemon_kernel::login_shape::{LoginShape, NestedShape};
 use akort_daemon_kernel::provider_catalog::{
-    AdapterFamily, HomeContract, ProviderBadge, ProviderMeta,
+    AdapterFamily, EndpointRules, HomeContract, ProviderBadge, ProviderMeta,
 };
 use akort_proto::v1::CapabilitySupport::{Supported as S, Unavailable as U};
 use akort_providers::Observed;
@@ -118,6 +118,19 @@ impl IdentityExtractor for LoginAccount {
     }
 }
 
+/// Accounts may run through a CLIProxy, but name no endpoint of their own.
+struct ProxyEndpoint;
+
+impl EndpointProvider for ProxyEndpoint {
+    fn rules(&self) -> EndpointRules {
+        EndpointRules {
+            accepts_stored_key: false,
+            custom: false,
+            cliproxy: true,
+        }
+    }
+}
+
 pub struct ClaudeProvider {
     config: ClaudeConfig,
     login: CliLogin,
@@ -190,7 +203,7 @@ impl Provider for ClaudeProvider {
     }
 
     fn endpoint(&self) -> Option<&dyn EndpointProvider> {
-        None
+        Some(&ProxyEndpoint)
     }
 
     fn lifecycle(&self) -> Option<&dyn Lifecycle> {

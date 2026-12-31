@@ -29,6 +29,17 @@ fn provider_keys_agree_with_the_stored_account_keys() {
 }
 
 #[test]
+fn every_provider_declares_a_cliproxy_exactly_when_its_agents_can_run_on_one() {
+    let registry = production(&ProviderSettings::default()).unwrap();
+    for entry in registry.catalog().entries() {
+        let account = entry.meta.account_key;
+        let declared = entry.endpoint.as_ref().is_some_and(|rules| rules.cliproxy);
+        let runs = akort_accounts::runs_through_cliproxy(account);
+        assert_eq!(declared, runs, "{account}");
+    }
+}
+
+#[test]
 fn an_adapter_binary_nobody_runs_fails_startup() {
     for key in ["local-v1", "nobody"] {
         let settings = ProviderSettings {

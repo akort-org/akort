@@ -23,6 +23,9 @@ fn every_gate_refuses_a_binding_the_cli_cannot_use_gated_or_not() {
             ("cliproxy", "cliproxy", "CLIProxy"),
             ("custom", "none", "a custom endpoint"),
         ] {
+            if (provider, source_kind) == ("claude", "cliproxy") {
+                continue;
+            }
             let conn = db();
             bind(&conn, provider, source_kind, refresh_owner);
             let harness = accounts::harness_for_provider(provider);
@@ -61,9 +64,14 @@ fn every_gate_refuses_a_binding_the_cli_cannot_use_gated_or_not() {
 }
 
 #[test]
-fn a_local_v1_endpoint_passes_the_binding_check() {
-    let conn = db();
-    bind(&conn, "local_v1", "custom", "none");
-    let live = live_account(&conn, &healthy, "acct").expect("live account");
-    assert_eq!(live, Ok(healthy("acct")));
+fn a_local_v1_endpoint_and_a_proxied_claude_account_pass_the_binding_check() {
+    for (provider, source_kind, refresh_owner) in [
+        ("local_v1", "custom", "none"),
+        ("claude", "cliproxy", "cliproxy"),
+    ] {
+        let conn = db();
+        bind(&conn, provider, source_kind, refresh_owner);
+        let live = live_account(&conn, &healthy, "acct").expect("live account");
+        assert_eq!(live, Ok(healthy("acct")), "{provider}");
+    }
 }

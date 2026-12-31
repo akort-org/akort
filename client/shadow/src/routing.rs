@@ -1534,14 +1534,13 @@ mod tests {
     use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 
     use super::Status;
-    use crate::ShadowBackend;
     use crate::atlas::{
         ACCOUNT_CLAUDE_MAX, ACCOUNT_CODEX_STUDIO, ACCOUNT_CODEX_TEAM, AGENT_COORDINATOR,
         AGENT_EVENTS, AGENT_QUALITY, ENV_LOCAL, HARNESS_CLAUDE, MISSION_LIVE, MODEL_CLAUDE_OPUS,
         POLICY_CODEX_POOL, claude_route, codex_route,
     };
     use crate::world::FallbackState;
-    use crate::{AkortClient, v1};
+    use crate::{AkortClient, ShadowBackend, v1};
 
     async fn set_max(backend: &ShadowBackend, status: Status) -> v1::Receipt {
         let request = v1::SetAccountStatusRequest {
@@ -1630,13 +1629,13 @@ mod tests {
     #[test]
     fn a_source_the_cli_cannot_use_is_skipped_and_refused_by_name() {
         let (backend, controls) = ShadowBackend::atlas();
-        let source = |id: &str, kind: v1::AccountSourceKind| v1::AccountSource {
+        let source = |id: &str, harness: &str, kind: v1::AccountSourceKind| v1::AccountSource {
             r#ref: Some(v1::Ref {
                 id: id.to_owned(),
                 ..Default::default()
             }),
             kind: Some(kind as i32),
-            harness_key: HARNESS_CLAUDE.to_owned(),
+            harness_key: harness.to_owned(),
             label: "Office".to_owned(),
             enabled: true,
             base_url: Some("https://proxy.example".to_owned()),
@@ -1644,22 +1643,23 @@ mod tests {
             upstream_identity: id.to_owned(),
             ..Default::default()
         };
-        for (id, kind, named) in [
-            ("proxied", v1::AccountSourceKind::Cliproxy, "CLIProxy"),
-            ("custom", v1::AccountSourceKind::Custom, "a custom endpoint"),
+        use v1::AccountSourceKind::{Cliproxy, Custom};
+        for (id, route, kind, named) in [
+            ("custom", codex_route(), Custom, "a custom endpoint"),
+            ("proxied", codex_route(), Cliproxy, "CLIProxy"),
+            ("usable", claude_route(), Cliproxy, ""),
         ] {
-            assert!(controls.put_account_source(source(id, kind)));
+            assert!(controls.put_account_source(source(id, &route.harness_key, kind)));
             let world = backend.shared.world.lock();
-            let route = claude_route();
-            let picked = world.resolve_route_account(&route, None);
-            assert_eq!(picked.expect("Max is behind it"), ACCOUNT_CLAUDE_MAX);
-            let refused = world.resolve_route_account(&route, Some(id));
-            let refused = refused.expect_err("refused");
+            let picked = world.resolve_route_account(&route, None).expect("one");
+            assert_eq!(picked == id, id == "usable", "{picked}");
+            let answer = world.resolve_route_account(&route, Some(id));
             let text = format!(
-                "account Office is reached through {named}, which Claude agents cannot use yet. Choose another account for this agent."
+                "account Office is reached through {named}, which Codex agents cannot use yet. Choose another account for this agent."
             );
-            let expected = (v1::IssueCode::GateBlocked, text.as_str());
-            assert_eq!(refusal(&refused), expected);
+            let refused = Err((v1::IssueCode::GateBlocked, text.as_str()));
+            let expected = if id == "usable" { Ok(id) } else { refused };
+            assert_eq!(answer.as_deref().map_err(|issue| refusal(issue)), expected);
         }
     }
 

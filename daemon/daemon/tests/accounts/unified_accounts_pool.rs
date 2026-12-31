@@ -3658,10 +3658,12 @@ fn wire_cliproxy_with_secret(
     upstream: &str,
     base_url: &str,
     secret_ref: &str,
+    client_key_ref: &str,
     enabled: bool,
 ) -> v1::AccountSource {
     v1::AccountSource {
         secret_ref: Some(secret_ref.into()),
+        client_key_ref: Some(client_key_ref.into()),
         ..wire_cliproxy(id, upstream, base_url, enabled)
     }
 }
@@ -4103,8 +4105,18 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
     )
     .await
     .unwrap();
+    let p1_client_ref =
+        accounts::client_secret_ref(SecretScheme::Vault, "claude", "p1", accounts::ClientSlot::A);
+    vault
+        .put(
+            accounts::secret_key(&p1_client_ref).unwrap(),
+            b"sk-client-real",
+        )
+        .await
+        .unwrap();
     let daemon = open_pool_daemon(&env, &vault);
-    let good_p1 = wire_cliproxy_with_secret("p1", "org-1", &good_url, &p1_ref, true);
+    let good_p1 =
+        wire_cliproxy_with_secret("p1", "org-1", &good_url, &p1_ref, &p1_client_ref, true);
     let accepted = daemon
         .submit(
             &common::owner(),
@@ -4120,7 +4132,8 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
     common::assert_accepted(&accepted);
     assert_eq!(good_hits.load(Ordering::SeqCst), 1);
 
-    let evil_p1 = wire_cliproxy_with_secret("p1", "org-2", &evil_url, &p1_ref, true);
+    let evil_p1 =
+        wire_cliproxy_with_secret("p1", "org-2", &evil_url, &p1_ref, &p1_client_ref, true);
     let rejected = daemon
         .submit(
             &common::owner(),
@@ -4149,8 +4162,19 @@ async fn p1_duplicate_and_racing_rpc_adds_never_probe_conflicting_base_via_vault
     )
     .await
     .unwrap();
-    let good_p2 = wire_cliproxy_with_secret("p2", "org-a", &good_url, &p2_ref, true);
-    let evil_p2 = wire_cliproxy_with_secret("p2", "org-b", &evil_url, &p2_ref, true);
+    let p2_client_ref =
+        accounts::client_secret_ref(SecretScheme::Vault, "claude", "p2", accounts::ClientSlot::A);
+    vault
+        .put(
+            accounts::secret_key(&p2_client_ref).unwrap(),
+            b"sk-client-real-2",
+        )
+        .await
+        .unwrap();
+    let good_p2 =
+        wire_cliproxy_with_secret("p2", "org-a", &good_url, &p2_ref, &p2_client_ref, true);
+    let evil_p2 =
+        wire_cliproxy_with_secret("p2", "org-b", &evil_url, &p2_ref, &p2_client_ref, true);
     let owner = common::owner();
     let good_before = good_hits.load(Ordering::SeqCst);
     let evil_before = evil_hits.load(Ordering::SeqCst);

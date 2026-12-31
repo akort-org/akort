@@ -4,6 +4,7 @@ mod common;
 mod account_identity;
 mod account_pool_routing;
 mod account_without_source;
+mod codex_cliproxy_skip;
 mod disconnected_account;
 mod named_account_login;
 mod onboarding_accounts_import;

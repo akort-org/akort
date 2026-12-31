@@ -1,4 +1,4 @@
-//! A CLI cannot run on a CLIProxy or a custom endpoint, so every launch check refuses such a row and makes no home.
+//! No CLI runs on a custom endpoint and only Claude runs on a CLIProxy; every launch check refuses any other such row and makes no home.
 
 use super::test_support::{Dir, PROXY, Shown, insert};
 use super::*;
@@ -48,10 +48,9 @@ fn every_launch_check_refuses_a_binding_the_cli_cannot_use() {
     crate::storage::migrate_schema(&mut sql).unwrap();
     let pool = AccountPool::open(&state, Some(&user), Arc::new(Shown::default()), false).unwrap();
     for provider in ["claude", "codex", "opencode", "antigravity"] {
-        for (account, kind) in [
-            (proxied(provider), "CLIProxy"),
-            (custom(provider), "a custom endpoint"),
-        ] {
+        let proxy = (provider != "claude").then(|| (proxied(provider), "CLIProxy"));
+        let endpoint = (custom(provider), "a custom endpoint");
+        for (account, kind) in proxy.into_iter().chain([endpoint]) {
             let row = stored(&sql, &account);
             let id = &row.account_id;
             assert_eq!(unsupported_binding(&row), Some(kind));
@@ -79,6 +78,34 @@ fn every_launch_check_refuses_a_binding_the_cli_cannot_use() {
             }
         }
     }
+    assert!(!state.join("accounts").exists(), "no home was made");
+}
+
+#[test]
+fn a_claude_account_behind_a_cliproxy_passes_every_launch_check_without_a_home() {
+    let dir = Dir::new();
+    let state = dir.0.join("state");
+    let user = dir.0.join("home");
+    let mut sql = Connection::open(state.join(crate::storage::DATABASE_FILE)).unwrap();
+    crate::storage::migrate_schema(&mut sql).unwrap();
+    let pool = AccountPool::open(&state, Some(&user), Arc::new(Shown::default()), false).unwrap();
+    let row = stored(&sql, &proxied("claude"));
+    assert_eq!(unsupported_binding(&row), None);
+    assert_eq!(verify_fresh_launch(&sql, &state, &row).unwrap(), None);
+    let decision = PoolDecision::FreshSession {
+        from_account_id: "previous".into(),
+        account: row.clone(),
+        handoff_artifact_id: None,
+    };
+    let failover = pool
+        .prepare_failover_launch(&sql, "agent", "claude", "claude", decision)
+        .unwrap();
+    assert_eq!(failover.session_key.account_key, row.account_id);
+    assert_eq!(failover.home, None);
+    assert_eq!(
+        resolve_and_verify_launch_home(&state, "claude", &row.account_id, None, &[&user]),
+        Ok(None)
+    );
     assert!(!state.join("accounts").exists(), "no home was made");
 }
 

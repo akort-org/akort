@@ -50,15 +50,19 @@ async fn stored_binding(host: &Host, id: &str) -> (Binding, u64) {
 
 #[tokio::test]
 async fn a_refused_start_and_a_reconnect_leave_local_and_proxied_rows_alone() {
-    for is_local in [true, false] {
+    // The proxied row is Codex's: a Claude one would need both its keys stored first.
+    for (is_local, provider, harness) in [
+        (true, "claude", ids::HARNESS_CLAUDE),
+        (false, "codex", ids::HARNESS_CODEX),
+    ] {
         let host = Host::new("route-owner-row");
-        let id = "claude-own";
+        let id = "own-account";
         let root = std::fs::canonicalize(host.dir.path()).expect("state dir");
-        let home = root.join("accounts/claude").join(id);
+        let home = root.join("accounts").join(provider).join(id);
         let home = is_local.then(|| home.to_string_lossy().into_owned());
         let request = v1::AddAccountSourceRequest {
             meta: common::meta(common::local(), 0),
-            source: Some(own_row("claude", id, home)),
+            source: Some(own_row(provider, id, home)),
             ..Default::default()
         };
         assert_accepted(&host.daemon.submit(&owner(), request).await.expect("add"));
@@ -70,7 +74,7 @@ async fn a_refused_start_and_a_reconnect_leave_local_and_proxied_rows_alone() {
         };
         let flags = BTreeMap::from([(id.to_owned(), endpoint)]);
         let refused = reconcile_route_endpoints(&host.daemon, &flags).await;
-        let refused = refused.expect_err("a flag cannot route a Claude account");
+        let refused = refused.expect_err("a flag routes only a Local /v1 account");
         assert!(!refused.contains(FLAG_KEY), "{refused}");
         assert!(!refused.contains("flag.example"), "{refused}");
         let recorded = |state: &akort_daemon_kernel::state::DaemonState| {
@@ -88,10 +92,10 @@ async fn a_refused_start_and_a_reconnect_leave_local_and_proxied_rows_alone() {
         });
         disconnected.await.expect("host").expect("disconnected");
         if is_local {
-            super::super::account_reconnect::sign_in(&host.daemon, "claude", id);
+            super::super::account_reconnect::sign_in(&host.daemon, provider, id);
         }
         let reconnected = host
-            .set_status(ids::HARNESS_CLAUDE, id, Status::AccountStatusActive)
+            .set_status(harness, id, Status::AccountStatusActive)
             .await;
         // The proxied row was added turned off, so its reconnect is refused.
         match is_local {

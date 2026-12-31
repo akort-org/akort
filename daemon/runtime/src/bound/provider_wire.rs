@@ -115,7 +115,8 @@ fn descriptor(
             auth_import: capabilities.auth_import(),
             identity: capabilities.identity(),
             browser_login: capabilities.browser_login(),
-            endpoint: capabilities.endpoint(),
+            // Clients offer a custom endpoint for it, which a provider that only runs through a CLIProxy does not take.
+            endpoint: endpoint.is_some_and(|rules| rules.custom),
             isolated_home: capabilities.isolated_home(),
             endpoint_accepts_stored_key: endpoint.is_some_and(|rules| rules.accepts_stored_key),
             login_paste_code: false,

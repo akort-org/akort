@@ -10,7 +10,8 @@ use akort_daemon_kernel::Io;
 use akort_daemon_kernel::mesh::SecretVault;
 use akort_daemon_mesh::credentials::CredentialConfig;
 use akort_daemon_routing::routing::accounts::{
-    self, AccountSource, SecretScheme, account_secret_ref,
+    self, AccountSource, ClientSlot, SecretScheme, account_secret_ref, client_secret_ref,
+    secret_key,
 };
 use akort_daemon_routing::routing::cliproxy::{
     AuthFile, CliProxyClient, CliProxyError, CliProxyLimits, ProxyReader, parse_auth_files,
@@ -75,6 +76,7 @@ fn wire_cliproxy(
     upstream: &str,
     base_url: &str,
     secret_ref: &str,
+    client_key_ref: &str,
     priority: u32,
     label: &str,
 ) -> v1::AccountSource {
@@ -87,6 +89,7 @@ fn wire_cliproxy(
         enabled: true,
         base_url: Some(base_url.into()),
         secret_ref: Some(secret_ref.into()),
+        client_key_ref: Some(client_key_ref.into()),
         upstream_identity: upstream.into(),
         refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
         home_path: None,
@@ -1077,9 +1080,8 @@ impl ProxyReader for StubReader {
 }
 
 #[tokio::test]
-async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_account_behind_it() {
-    #[cfg(unix)]
-    let log = crate::pasted_code_login::silence::log();
+async fn p1_5_cliproxy_telemetry_is_recorded_and_a_cooldown_moves_work_to_the_local_account_until_it_ends()
+ {
     let dir = TestDir::new("r5-p1-5-cliproxy");
     let state = dir.path().to_path_buf();
     let clock = clock();
@@ -1130,6 +1132,19 @@ async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_acco
         secret_ref,
         account_secret_ref(SecretScheme::Vault, "claude", "src-cliproxy-1")
     );
+    let client_ref = client_secret_ref(
+        SecretScheme::Vault,
+        "claude",
+        "src-cliproxy-1",
+        ClientSlot::A,
+    );
+    vault
+        .put(
+            secret_key(&client_ref).expect("client key entry"),
+            b"client-key-r5-do-not-leak",
+        )
+        .await
+        .expect("store client secret");
 
     let proxied = add_source(
         &daemon,
@@ -1138,6 +1153,7 @@ async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_acco
             "org-proxy",
             &base,
             &secret_ref,
+            &client_ref,
             1,
             "Proxy Claude",
         ),
@@ -1253,20 +1269,9 @@ async fn p1_5_cliproxy_telemetry_is_recorded_but_a_cli_agent_gets_the_local_acco
     let recovered_agent = spawn_probe(&daemon).await;
     assert_eq!(
         pin(&daemon, &recovered_agent).account_key,
-        "src-local-fallback",
-        "no CLI can use CLIProxy yet, so the healthy Local account behind it gets the work"
+        "src-cliproxy-1",
+        "once cooldown expires, the higher-priority Claude CLIProxy account takes new work"
     );
-    #[cfg(unix)]
-    {
-        let log = String::from_utf8_lossy(&log.0.lock()).into_owned();
-        let skipped = |line: &&str| {
-            line.contains("WARN")
-                && line.contains("account_id=src-cliproxy-1")
-                && line.contains("account_binding_unsupported")
-                && line.contains("CLIProxy")
-        };
-        assert!(log.lines().any(|line| skipped(&line)), "the skip is logged");
-    }
     daemon.shutdown();
 }
 
