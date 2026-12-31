@@ -476,3 +476,144 @@ fn a_long_metadata_record_is_loaded_however_many_agents_are_selected() {
         assert_eq!(loaded.agents(&format!("r{root}")).len(), 200, "r{root}");
     }
 }
+
+#[test]
+fn originator_and_umcode_folders_mark_roots_managed_while_children_follow_parent() {
+    let home = Home::new("codex-originator-folder");
+    let with_meta = |id: &str, source: Value, key: &str, val: &str| {
+        let mut rec = meta(id, source);
+        rec["payload"][key] = json!(val);
+        lines(&[rec, message("user", "Hello"), message("assistant", "Done")])
+    };
+
+    home.write(
+        "orig_exact",
+        1,
+        &with_meta("orig_exact", json!("cli"), "originator", "T3 Code"),
+    );
+    home.write(
+        "orig_child",
+        2,
+        &rollout("orig_child", spawned("orig_exact"), "Sub"),
+    );
+    home.write(
+        "orig_case",
+        3,
+        &with_meta("orig_case", json!("cli"), "originator", "t3 code"),
+    );
+    home.write(
+        "orig_other",
+        4,
+        &with_meta("orig_other", json!("cli"), "originator", "T3 Code CLI"),
+    );
+
+    home.write(
+        "wt_root",
+        5,
+        &with_meta(
+            "wt_root",
+            json!("cli"),
+            "cwd",
+            "/synthetic/.t3/worktrees/p/w",
+        ),
+    );
+    home.write(
+        "wt_child",
+        6,
+        &with_meta(
+            "wt_child",
+            spawned("wt_root"),
+            "cwd",
+            "/synthetic/.t3/worktrees/p/w",
+        ),
+    );
+    home.write(
+        "sc_root",
+        7,
+        &with_meta(
+            "sc_root",
+            json!("cli"),
+            "cwd",
+            "C:\\u\\.t3\\scratch\\2026-12-28-plain",
+        ),
+    );
+
+    home.write(
+        "bare_wt",
+        8,
+        &with_meta("bare_wt", json!("cli"), "cwd", "/synthetic/.t3/worktrees"),
+    );
+    home.write(
+        "bare_sc",
+        9,
+        &with_meta("bare_sc", json!("cli"), "cwd", "/synthetic/.t3/scratch/"),
+    );
+
+    home.write(
+        "real",
+        10,
+        &with_meta("real", json!("cli"), "cwd", "/synthetic/demo"),
+    );
+    home.write(
+        "real_child",
+        11,
+        &with_meta(
+            "real_child",
+            spawned("real"),
+            "cwd",
+            "/synthetic/.t3/worktrees/p/w",
+        ),
+    );
+
+    let loaded = home.load();
+    assert_eq!(loaded.ids(), ["bare_sc", "bare_wt", "orig_other", "real"]);
+    assert_eq!(loaded.places("real"), [("real_child", AgentSlot::Root)]);
+    loaded.assert_logged("umcode_managed_skipped", 6);
+    assert!(!loaded.log.contains("orphan"), "{}", loaded.log);
+}
+
+#[test]
+fn developer_and_user_messages_reach_opening_instructions() {
+    let home = Home::new("codex-opening-instructions");
+    let weak = "<runtime_info>plain</runtime_info>";
+    home.write(
+        "dev_managed",
+        1,
+        &lines(&[
+            meta("dev_managed", json!("cli")),
+            message("developer", MANAGED),
+            message("user", "Do it"),
+        ]),
+    );
+    home.write(
+        "user_managed",
+        2,
+        &lines(&[
+            meta("user_managed", json!("cli")),
+            message("developer", "Be careful"),
+            message("user", MANAGED),
+        ]),
+    );
+    home.write(
+        "dev_weak",
+        3,
+        &lines(&[
+            meta("dev_weak", json!("cli")),
+            message("developer", weak),
+            message("user", "Do it"),
+        ]),
+    );
+    home.write(
+        "user_weak",
+        4,
+        &lines(&[
+            meta("user_weak", json!("cli")),
+            message("user", &format!("{weak} Hi")),
+        ]),
+    );
+
+    let loaded = home.load();
+    assert_eq!(loaded.ids(), ["dev_weak", "user_weak"]);
+    loaded.assert_logged("umcode_managed_skipped", 2);
+    loaded.assert_logged("umcode_ownership_unknown", 2);
+}

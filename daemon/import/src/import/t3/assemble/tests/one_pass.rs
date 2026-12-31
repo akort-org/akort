@@ -81,10 +81,26 @@ fn an_unread_fork_marks_the_scan_and_every_loaded_thread() {
 #[test]
 fn a_role_lookup_that_fails_in_the_load_leaves_the_digest_alone() {
     let source = full("one-pass-roles");
-    unindex(&source, "fork_orch_members");
+    // Only the role lookup reads this table; the family index reads the members before the lists.
+    unindex(&source, "fork_orch_reservations");
     let (scan, loaded) = read_like_a_preview(&source, &["r"]);
     assert!(scan.migration.unwrap().markers.is_empty());
     assert_eq!(loaded["thread:r"].notices.len(), 1);
+}
+
+#[test]
+fn a_member_table_without_its_index_leaves_the_marker_and_the_trees_of_the_main_database() {
+    let source = full("one-pass-members");
+    unindex(&source, "fork_orch_members");
+    let ((scan, loaded), log) = logged(|| read_like_a_preview(&source, &["r", "f"]));
+    let plan = scan.migration.unwrap();
+    assert_eq!(plan.threads.len(), 2);
+    let markers: Vec<&str> = plan.markers.iter().map(|m| &*m.source_path).collect();
+    assert_eq!(markers, ["notice:umcode_fork"]);
+    assert_eq!(tree(&loaded["thread:r"]), ["a<-", "b<a", "subagent:leaf<-"]);
+    assert_eq!(tree(&loaded["thread:f"]), ["c<-"]);
+    assert!(log.contains("umcode_query_refused"), "{log}");
+    assert!(!log.contains("umcode_family_incomplete"), "{log}");
 }
 
 #[test]

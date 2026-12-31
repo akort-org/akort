@@ -285,8 +285,9 @@ fn pre_upgrade_t3_worktree_copy_does_not_suppress_canonical_parent_project_creat
             .find(|i| i.source_path == "project:p-wt")
             .expect("p-wt");
         let identities = preview::CommittedThreadIdentities::default();
+        let owned = preview::OwnedThreads::default();
         assert_eq!(
-            snapshot_item_disposition(tx, scanned_proj, plan, &copied, &identities)?,
+            snapshot_item_disposition(tx, scanned_proj, plan, &copied, &owned)?,
             v1::ImportItemDisposition::New
         );
         let probe = v1::ImportItem {
@@ -300,6 +301,7 @@ fn pre_upgrade_t3_worktree_copy_does_not_suppress_canonical_parent_project_creat
             plan,
             &copied,
             &identities,
+            &owned,
         )?);
 
         let (preview_items, _) =

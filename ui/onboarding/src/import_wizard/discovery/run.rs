@@ -17,6 +17,8 @@ pub(super) const SOURCES: [(ImportSourceKind, &str); 3] = [
     (ImportSourceKind::ClaudeCode, "Claude Code"),
     (ImportSourceKind::Codex, "Codex"),
 ];
+/// Its preview tells the host which sessions of the other sources it owns, so those wait for it.
+pub(super) const T3_CODE: usize = 0;
 /// The local scan, the saved imports and every source, whether present or not.
 const TOTAL_STEPS: usize = 2 + SOURCES.len();
 
@@ -96,6 +98,8 @@ impl DiscoveryProgress {
 pub(super) enum SourcePlan {
     Finished(DiscoveryStatus),
     Preview(Box<Command>),
+    /// Not decided now, so the source keeps its status and sends nothing.
+    Deferred,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,7 +305,13 @@ impl DiscoveryRun {
     pub(super) fn can_plan_sources(&self) -> bool {
         self.local.is_finished()
             && self.saved.is_finished()
-            && self.sources.contains(&DiscoveryStatus::Pending)
+            && (0..SOURCES.len()).any(|index| self.can_plan(index))
+    }
+
+    /// Whether a source is still open and does not wait for the preview of T3 Code.
+    pub(super) fn can_plan(&self, index: usize) -> bool {
+        let is_held = index != T3_CODE && self.sources[T3_CODE] == DiscoveryStatus::Scanning;
+        self.sources[index] == DiscoveryStatus::Pending && !is_held
     }
 
     /// Why no preview may start for a source that no listed manifest covers.
@@ -351,14 +361,18 @@ impl DiscoveryRun {
             .map(|command| Box::new(command.clone()))
     }
 
-    /// Returns the previews to start.
+    /// Returns the previews to start; a source that cannot be planned now stays as it is.
     pub(super) fn plan_sources(
         &mut self,
         plans: [SourcePlan; SOURCES.len()],
     ) -> Vec<(usize, Command)> {
         let mut previews = Vec::new();
         for (index, plan) in plans.into_iter().enumerate() {
+            if !self.can_plan(index) {
+                continue;
+            }
             self.sources[index] = match plan {
+                SourcePlan::Deferred => continue,
                 SourcePlan::Finished(status) => status,
                 SourcePlan::Preview(command) => {
                     previews.push((index, (*command).clone()));
@@ -366,6 +380,13 @@ impl DiscoveryRun {
                     DiscoveryStatus::Scanning
                 }
             };
+        }
+        if self.sources[T3_CODE] == DiscoveryStatus::Failed && !previews.is_empty() {
+            tracing::warn!(
+                reason = "t3_preview_unavailable",
+                count = previews.len(),
+                "previewing the other sources without T3 Code"
+            );
         }
         previews
     }

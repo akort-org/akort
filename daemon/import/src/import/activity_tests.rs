@@ -273,6 +273,7 @@ fn commit_in_bulk(tx: &mut Tx) {
             item_meta: item_meta.collect(),
             markers: Vec::new(),
             folders: Vec::new(),
+            owned_sessions: Vec::new(),
         }),
     };
     let kinds = BTreeMap::new();

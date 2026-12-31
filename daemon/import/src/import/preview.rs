@@ -2,7 +2,7 @@
 //! Snapshot preview and the project, copy and disposition lookups it shares with stage and commit.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use akort_daemon_kernel::session::MigratedThreadMeta;
@@ -17,8 +17,9 @@ use super::{
 };
 use crate::clock::ts;
 use crate::docs::project_bound_to;
-use crate::error::{Rejection, invalid, unsupported};
-use crate::import::snapshots::{MigrationPlan, MigrationProject};
+use crate::error::{DaemonError, Rejection, invalid, unsupported};
+use crate::import::UNSCRUBBED_MIGRATION_REDACTED;
+use crate::import::snapshots::{MigrationPlan, MigrationProject, OwnedSession, ProviderFamily};
 use crate::storage::{Decision, Tx, read_meta};
 
 #[cfg(test)]
@@ -35,9 +36,10 @@ pub(super) fn preview_snapshot(
     let copied = store::copied_item_paths(tx.sql(), kind)?;
     let committed_threads = committed_thread_identities(tx, kind)?;
     let plan = scan.migration.as_ref().ok_or_else(invalid)?;
+    let owned = record_and_find_owned(tx, plan, &committed_threads)?;
     let mut items = Vec::with_capacity(scan.items.len());
     for (index, item) in scan.items.iter().enumerate() {
-        let disp = snapshot_item_disposition(tx, item, plan, &copied, &committed_threads)?;
+        let disp = snapshot_item_disposition(tx, item, plan, &copied, &owned)?;
         let meta = plan.item_meta.get(&item.source_path);
         items.push(v1::ImportItem {
             r#ref: Some(tx.make_ref(ITEMS, &format!("{id}:{index:06}"), 1)),
@@ -190,38 +192,171 @@ pub(super) fn project_display_name(proj: &MigrationProject) -> String {
         .unwrap_or_else(|| snapshots::UNTITLED_PROJECT_TITLE.to_owned())
 }
 
-fn t3_provider_family(raw: Option<&str>) -> Option<SourceKind> {
-    let lower = raw?.trim().to_ascii_lowercase();
-    if lower == "anthropic" || lower.starts_with("claude") {
-        return Some(SourceKind::ClaudeCode);
+/// An agent that an Umcode import wrote for a native session.
+#[derive(Debug)]
+struct T3Agent {
+    owner: OwnedSession,
+    thread_id: String,
+    imported_through: u64,
+}
+
+impl T3Agent {
+    /// True when the import itself wrote a turn of the source; notes, redacted turns and later turns are no copy.
+    fn has_real_turn(&self, tx: &Tx) -> Result<bool, Rejection> {
+        let transcripts = tx.transcripts();
+        let unreadable = |error: DaemonError| {
+            tracing::error!(
+                reason = "import_copy_unreadable",
+                %error,
+                "a transcript cannot be read to confirm a copy; the import is refused"
+            );
+            unsupported()
+        };
+        let last = transcripts
+            .max_ordinal(&self.thread_id)
+            .map_err(unreadable)?
+            .min(self.imported_through);
+        for ordinal in 1..=last {
+            let turns = transcripts
+                .thread_range(&self.thread_id, ordinal..=ordinal)
+                .map_err(unreadable)?;
+            if turns.iter().any(is_real_turn) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
-    if lower == "openai" || lower.starts_with("codex") {
-        return Some(SourceKind::Codex);
-    }
-    None
+}
+
+fn is_real_turn(item: &v1::TranscriptItem) -> bool {
+    use v1::TranscriptSpeakerRole::{TranscriptSpeakerAgent, TranscriptSpeakerOwner};
+    let Some(v1::transcript_item::Body::Text(text)) = &item.body else {
+        return false;
+    };
+    let is_spoken = [TranscriptSpeakerAgent, TranscriptSpeakerOwner]
+        .iter()
+        .any(|role| text.author_role == Some(*role as i32));
+    is_spoken && !text.text.trim().is_empty() && text.text != UNSCRUBBED_MIGRATION_REDACTED
 }
 
 #[derive(Debug, Default)]
 pub(super) struct CommittedThreadIdentities {
     pub(super) thread_ids: HashSet<String>,
     pub(super) native_ids: HashSet<String>,
-    pub(super) t3_native_ids: HashSet<String>,
+    /// By native session id.
+    t3_agents: HashMap<String, Vec<T3Agent>>,
+    /// The native session of every Claude Code and Codex thread that was imported on its own.
+    native_roots: Vec<(SourceKind, String)>,
 }
 
 impl CommittedThreadIdentities {
-    pub(super) fn matches_t3_agent(&self, plan: &MigrationPlan, source_path: &str) -> bool {
-        if !matches!(plan.flavor, SourceKind::ClaudeCode | SourceKind::Codex)
-            || self.t3_native_ids.is_empty()
-        {
-            return false;
+    /// The index and the committed Umcode agents together; the one source of every ownership decision.
+    fn owner_of(&self, tx: &Tx, native_id: &str) -> Result<Option<OwnedSession>, Rejection> {
+        let mut owner = store::owned_session(tx.sql(), native_id)?;
+        for agent in self.t3_agents.get(native_id).into_iter().flatten() {
+            match &mut owner {
+                Some(owner) => owner.merge(agent.owner.clone()),
+                None => owner = Some(agent.owner.clone()),
+            }
         }
-        plan.threads
-            .iter()
-            .find(|t| t.source_path == source_path)
-            .and_then(|t| t.native_session_id.as_deref())
-            .filter(|id| !id.is_empty())
-            .is_some_and(|id| self.t3_native_ids.contains(id))
+        Ok(owner)
     }
+
+    /// True when an Umcode import holds turns of the session; owning it is never enough.
+    fn has_t3_copy(
+        &self,
+        tx: &Tx,
+        kind: SourceKind,
+        owner: &OwnedSession,
+    ) -> Result<bool, Rejection> {
+        for agent in self.t3_agents.get(&owner.native_id).into_iter().flatten() {
+            // One id can name a session of each provider, so an agent of an unknown one needs an undisputed id.
+            let is_same_session = if agent.owner.families.is_empty() {
+                owner.families.len() == 1 && owner.owns(kind)
+            } else {
+                agent.owner.owns(kind)
+            };
+            if is_same_session && agent.has_real_turn(tx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The threads of one Claude Code or Codex scan that Umcode owns, by source path.
+#[derive(Debug, Default)]
+pub(super) struct OwnedThreads(HashMap<String, OwnedSession>);
+
+impl OwnedThreads {
+    pub(super) fn contains(&self, source_path: &str) -> bool {
+        self.0.contains_key(source_path)
+    }
+}
+
+/// Decides for preview, stage and commit alike which scanned threads belong to Umcode.
+pub(super) fn find_owned_threads(
+    tx: &Tx,
+    plan: &MigrationPlan,
+    committed: &CommittedThreadIdentities,
+) -> Result<OwnedThreads, Rejection> {
+    let mut owned = OwnedThreads::default();
+    if !matches!(plan.flavor, SourceKind::ClaudeCode | SourceKind::Codex) {
+        return Ok(owned);
+    }
+    for thread in &plan.threads {
+        let native_id = thread.native_session_id.as_deref();
+        let Some(native_id) = native_id.filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        if let Some(owner) = committed.owner_of(tx, native_id)?
+            && owner.owns(plan.flavor)
+        {
+            owned.0.insert(thread.source_path.clone(), owner);
+        }
+    }
+    if !owned.0.is_empty() {
+        tracing::info!(
+            reason = "import_umcode_owned_skipped",
+            count = owned.0.len(),
+            source = plan.flavor.as_str(),
+            "sessions that Umcode ran are not imported on their own"
+        );
+    }
+    Ok(owned)
+}
+
+/// Preview and commit: stores what an Umcode scan owns, then finds what Umcode owns of any other scan.
+pub(super) fn record_and_find_owned(
+    tx: &Tx,
+    plan: &MigrationPlan,
+    committed: &CommittedThreadIdentities,
+) -> Result<OwnedThreads, Rejection> {
+    if plan.flavor == SourceKind::T3Code {
+        store::record_owned_sessions(tx.sql(), &plan.owned_sessions)?;
+        report_imported_natively(tx, committed)?;
+    }
+    find_owned_threads(tx, plan, committed)
+}
+
+/// Sessions imported on their own before anything showed that Umcode ran them; their missions stay as they are.
+fn report_imported_natively(
+    tx: &Tx,
+    committed: &CommittedThreadIdentities,
+) -> Result<(), Rejection> {
+    let mut count = 0u32;
+    for (kind, native_id) in &committed.native_roots {
+        let owner = committed.owner_of(tx, native_id)?;
+        count += u32::from(owner.is_some_and(|owner| owner.owns(*kind)));
+    }
+    if count > 0 {
+        tracing::warn!(
+            reason = "import_umcode_session_already_imported",
+            count,
+            "threads imported from Claude Code or Codex are sessions of Umcode; they are kept"
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn committed_thread_identities(
@@ -240,7 +375,6 @@ pub(super) fn committed_thread_identities(
         })
         .map_err(|_| unsupported())?;
     let mut identities = CommittedThreadIdentities::default();
-    let check_t3 = matches!(kind, SourceKind::ClaudeCode | SourceKind::Codex);
     for row in rows {
         let (key, raw) = row.map_err(|_| unsupported())?;
         let Some(agent_id) = key.strip_prefix(prefix) else {
@@ -252,20 +386,35 @@ pub(super) fn committed_thread_identities(
         let Ok(meta) = serde_json::from_str::<MigratedThreadMeta>(&raw) else {
             continue;
         };
-        if agent.parent_id.is_none() && meta.source_flavor == kind.as_str() {
+        let native = meta.native_session_id.filter(|id| !id.is_empty());
+        let is_root = agent.parent_id.is_none();
+        if is_root && meta.source_flavor == kind.as_str() {
             if !meta.source_thread_id.is_empty() {
                 identities.thread_ids.insert(meta.source_thread_id);
             }
-            if let Some(native) = meta.native_session_id.as_deref().filter(|s| !s.is_empty()) {
-                identities.native_ids.insert(native.to_owned());
-            }
+            identities.native_ids.extend(native.clone());
         }
-        if check_t3
-            && meta.source_flavor == SourceKind::T3Code.as_str()
-            && t3_provider_family(meta.source_provider.as_deref()) == Some(kind)
-            && let Some(native) = meta.native_session_id.as_deref().filter(|s| !s.is_empty())
-        {
-            identities.t3_native_ids.insert(native.to_owned());
+        let Some(native) = native else {
+            continue;
+        };
+        match SourceKind::parse(&meta.source_flavor) {
+            Some(SourceKind::T3Code) => {
+                let family = ProviderFamily::of(meta.source_provider.as_deref());
+                let agents = identities.t3_agents.entry(native.clone()).or_default();
+                agents.push(T3Agent {
+                    owner: OwnedSession {
+                        native_id: native,
+                        families: family.into_iter().collect(),
+                        is_unknown: family.is_none(),
+                    },
+                    thread_id: agent.thread_id.clone(),
+                    imported_through: meta.imported_through_ordinal,
+                });
+            }
+            Some(source @ (SourceKind::ClaudeCode | SourceKind::Codex)) if is_root => {
+                identities.native_roots.push((source, native));
+            }
+            _ => {}
         }
     }
     Ok(identities)
@@ -277,6 +426,7 @@ pub(super) fn verify_snapshot_existing_copy(
     plan: &MigrationPlan,
     same_source_copied: &HashSet<String>,
     committed_threads: &CommittedThreadIdentities,
+    owned: &OwnedThreads,
 ) -> Result<bool, Rejection> {
     let kind = plan
         .item_meta
@@ -285,7 +435,9 @@ pub(super) fn verify_snapshot_existing_copy(
         .or(item.item_kind.as_deref());
     match kind {
         Some("thread") => {
-            if committed_threads.matches_t3_agent(plan, &item.source_path) {
+            if let Some(owner) = owned.0.get(&item.source_path)
+                && committed_threads.has_t3_copy(tx, plan.flavor, owner)?
+            {
                 return Ok(true);
             }
             let Some(thread) = plan
@@ -348,9 +500,9 @@ pub(super) fn snapshot_item_disposition(
     item: &ScannedItem,
     plan: &MigrationPlan,
     copied: &HashSet<String>,
-    committed_threads: &CommittedThreadIdentities,
+    owned: &OwnedThreads,
 ) -> Result<v1::ImportItemDisposition, Rejection> {
-    if item.skipped {
+    if item.skipped || owned.contains(&item.source_path) {
         return Ok(v1::ImportItemDisposition::Skipped);
     }
     if let Some(meta) = plan.item_meta.get(&item.source_path)
@@ -364,11 +516,6 @@ pub(super) fn snapshot_item_disposition(
     let mut is_dup = copied.contains(&item.source_path);
     if !is_dup && let Some(meta) = plan.item_meta.get(&item.source_path) {
         match meta.item_kind.as_str() {
-            "thread" => {
-                if committed_threads.matches_t3_agent(plan, &item.source_path) {
-                    is_dup = true;
-                }
-            }
             "project" => {
                 if let Some(project) = plan
                     .projects

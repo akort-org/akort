@@ -7,5 +7,6 @@ mod end_to_end;
 mod gaps;
 mod one_pass;
 mod support;
+mod trees;
 
 use crate::import::t3::tests::logs::logged;

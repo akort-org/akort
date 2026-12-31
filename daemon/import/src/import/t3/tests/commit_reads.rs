@@ -10,6 +10,7 @@ use super::read_bounds::{Run, TALK, add_messages, traced};
 use super::{add_sub, add_threads, lineage, umcode_db};
 use crate::import::snapshots::LoadedThreadTurns;
 use crate::import::t3::assemble::{Fork, Selection, Source, list_and_load};
+use crate::import::t3::family::Family;
 use crate::import::t3::fork_db::ForkShape;
 use crate::import::t3::projects::read_projects;
 use crate::import::t3::reader::Reader;
@@ -82,6 +83,7 @@ fn commit(
     ids: &[&str],
 ) -> (Vec<LoadedThreadTurns>, [Vec<Run>; 2]) {
     let shape = ForkShape {
+        member_links: true,
         roles: true,
         todos: true,
         plans: true,
@@ -96,15 +98,17 @@ fn commit(
             read_projects(main, &schema).unwrap();
             let main = Reader::new(main);
             let fork = Reader::beside(fork, &main);
+            let fork_source = Fork {
+                reader: &fork,
+                shape,
+            };
             let cx = Source {
+                family: &Family::read(&main, &schema, Some(&fork_source)),
                 main: &main,
                 schema: &schema,
-                fork: Some(Fork {
-                    reader: &fork,
-                    shape,
-                }),
+                fork: Some(fork_source),
             };
-            let candidates = read_candidates(&main, &schema, &HashMap::new()).unwrap();
+            let candidates = read_candidates(&cx, &HashMap::new()).unwrap();
             let selection = Selection {
                 ids: ids.to_vec(),
                 max_messages: 40,
@@ -220,7 +224,7 @@ fn commit_reads_neither_scan_nor_sort_beyond_the_named_statements() {
             "max(ifnull(updated_at",
             "WHERE subagent_id = ?1",
             "WHERE provider_thread_id = ?1",
-            "'$.lineage.rootThreadId') END = ?1",
+            "WHERE subagent_id > ?1",
             "FROM projection_thread_pull_requests",
             "FROM \"projection_projects\"",
         ] {
@@ -229,7 +233,7 @@ fn commit_reads_neither_scan_nor_sort_beyond_the_named_statements() {
         }
         for part in [
             "fork_orch_plan_findings",
-            "fork_orch_members",
+            "FROM fork_orch_members WHERE thread_id > ?1",
             "SELECT DISTINCT",
         ] {
             let ran = fork_runs.iter().any(|run| run.sql.contains(part));

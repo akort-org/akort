@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Reads what each listed thread holds, before any budget is applied.
 
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashSet;
 
 use super::Source;
 use crate::error::Rejection;
 use crate::import::snapshots::{MAX_IMPORT_THREADS, MigrationThread, MigrationTurn};
+use crate::import::t3::family::Kin;
 use crate::import::t3::graph::{Forest, ForestCounts, build};
 use crate::import::t3::group::Groups;
 use crate::import::t3::plan::{RawPlan, read_plan};
 use crate::import::t3::prs::{V1_PRS, read_prs};
 use crate::import::t3::raw::{AgentSource, KeptAgent, RawGroup, RawThread, Relation};
-use crate::import::t3::threads::sql::warn_capped;
+use crate::import::t3::threads::sql::{V2_THREADS, warn_capped};
 use crate::import::t3::threads::{Candidate, Candidates};
 use crate::import::t3::todos::{read_proposed_plan, read_todos};
 use crate::import::t3::turns::{choose_source, refuses_threads};
@@ -20,14 +20,12 @@ use crate::import::umcode::{AgentSlot, LoadedPr, LoadedTodo};
 
 const PLANS: &str = "orchestration_v2_projection_plans";
 const RUNS: &str = "orchestration_v2_projection_runs";
-/// Side chats of side chats are followed to their conversation up to this many steps.
-const MAX_CHAT_STEPS: usize = 64;
 
 /// One listed thread with everything found for it; the slots here index `forest.agents`.
 pub(super) struct Mission {
     /// Its outline holds what was found; `kept` is filled by the budget.
     pub thread: MigrationThread,
-    pub group: Rc<RawGroup>,
+    pub group: RawGroup,
     pub forest: Forest,
     pub plan: Option<RawPlan>,
     /// The root's first, then those of each agent in tree order.
@@ -47,11 +45,10 @@ pub(super) fn survey(cx: &Source<'_>, candidates: Candidates) -> Result<Survey, 
     let found = candidates.threads.len();
     let mut surveyor = Surveyor {
         cx,
-        groups: Groups::new(cx.main, cx.schema),
+        groups: Groups::new(cx),
         plans: cx.schema.has_table(PLANS) && cx.schema.has_table(RUNS),
         check_agents: refuses_threads(cx.schema),
         counts: ForestCounts::default(),
-        unplaced: HashMap::new(),
     };
     let mut missions = Vec::new();
     let mut rest = candidates.threads.into_iter();
@@ -81,30 +78,24 @@ struct Surveyor<'c> {
     /// The load of an agent may be refused, so the preview must find out.
     check_agents: bool,
     counts: ForestCounts,
-    /// Rows a fork leaves to the tree of its group root, by that root.
-    unplaced: HashMap<String, u32>,
 }
 
 impl Surveyor<'_> {
     fn read(&mut self, candidate: Candidate) -> Result<Mission, Rejection> {
-        let Candidate {
-            mut thread,
-            group_root,
-            v2,
-        } = candidate;
-        let top = thread.thread_id.clone();
-        let group = if v2 {
-            self.groups.read(&group_root, &top)
-        } else {
-            Rc::default()
-        };
+        let mut thread = candidate.thread;
+        let top = thread.thread_id.as_str();
+        let group = self.groups.read(top);
         let mut forest = Forest::default();
         if group.unread {
             thread.outline.agents_unread = true;
-        } else if v2 {
-            forest = build(&top, &group_root, &group);
-            self.count(&forest.counts, &group_root);
-            thread.outline.side_chats = side_chats(&top, &group_root, &group);
+            let kin = self.cx.family.children_of(top).iter();
+            let agents = kin.filter(|kin| kin.relation == Relation::Subagent && !kin.deleted);
+            let report = self.cx.main.report();
+            report.lost("umcode_agents_unread", None, agents.count());
+        } else {
+            forest = build(top, &group);
+            self.count(&forest.counts);
+            thread.outline.side_chats = side_chats(self.cx.family.children_of(top));
         }
         thread.outline.agents.found = forest.found();
         if self.check_agents {
@@ -122,12 +113,10 @@ impl Surveyor<'_> {
             prs: Vec::new(),
             proposed_plan: None,
         };
-        if v2 {
-            self.read_plan(&mut mission);
-            self.read_proposed_plan(&mut mission);
-            self.read_todos(&mut mission);
-        }
-        self.read_prs(&mut mission, v2);
+        self.read_plan(&mut mission);
+        self.read_proposed_plan(&mut mission);
+        self.read_todos(&mut mission);
+        self.read_prs(&mut mission);
         Ok(mission)
     }
 
@@ -191,13 +180,14 @@ impl Surveyor<'_> {
         mission.thread.outline.todos.found = count(mission.todos.len() + unread);
     }
 
-    fn read_prs(&self, mission: &mut Mission, v2: bool) {
+    fn read_prs(&self, mission: &mut Mission) {
         let top = &mission.thread.thread_id;
-        let root_linked = if v2 {
-            let row = mission.group.threads.iter().find(|row| row.id == *top);
-            row.is_none_or(|row| row.has_pr_links)
+        let schema = self.cx.schema;
+        // The PR reader looks for a V2 row first, and only a payload can hold its links.
+        let root_linked = if schema.has_table(V2_THREADS) {
+            schema.has(V2_THREADS, "payload_json")
         } else {
-            self.cx.schema.has_table(V1_PRS)
+            schema.has_table(V1_PRS)
         };
         let agents = agent_threads(&mission.group, &mission.forest.agents);
         let linked: Vec<(String, AgentSlot)> = agents
@@ -218,39 +208,28 @@ impl Surveyor<'_> {
         }
     }
 
-    fn count(&mut self, counts: &ForestCounts, group_root: &str) {
+    fn count(&mut self, counts: &ForestCounts) {
         let sums = &mut self.counts;
         sums.deleted += counts.deleted;
+        sums.from_side_chats += counts.from_side_chats;
         sums.duplicate_subs += counts.duplicate_subs;
-        sums.orphans += counts.orphans;
-        sums.cycles += counts.cycles;
         sums.flattened += counts.flattened;
         sums.missing_children += counts.missing_children;
-        sums.foreign_children += counts.foreign_children;
-        if counts.unplaced > 0 {
-            let most = self.unplaced.entry(group_root.to_owned()).or_default();
-            *most = counts.unplaced.max(*most);
-        }
+        sums.unreached += counts.unreached;
     }
 
     fn report(&self, missions: &[Mission]) {
-        let listed: HashSet<&str> = missions
+        let imported: HashSet<&str> = missions
             .iter()
             .map(|mission| mission.thread.thread_id.as_str())
             .collect();
-        let homeless = self.unplaced.iter();
-        let homeless = homeless.filter(|(root, _)| !listed.contains(root.as_str()));
+        self.cx.family.report_unplaced(&imported);
         let report = self.cx.main.report();
         for (reason, count) in [
-            ("umcode_orphans_attached", self.counts.orphans),
-            ("umcode_tree_cycle", self.counts.cycles),
+            ("umcode_side_chat_agents_moved", self.counts.from_side_chats),
             ("umcode_depth_flattened", self.counts.flattened),
             ("umcode_child_thread_missing", self.counts.missing_children),
-            ("umcode_child_not_subagent", self.counts.foreign_children),
-            (
-                "umcode_agents_unplaced",
-                homeless.map(|(_, count)| *count).sum(),
-            ),
+            ("umcode_agents_unreached", self.counts.unreached),
         ] {
             report.lost(reason, None, count as usize);
         }
@@ -275,35 +254,11 @@ fn agent_threads<'g>(
 }
 
 /// Living side chats of this conversation, those of its agents and of other side chats included.
-fn side_chats(top: &str, group_root: &str, group: &RawGroup) -> u32 {
-    let chats = group
-        .threads
+fn side_chats(kin: &[Kin]) -> u32 {
+    let chats = kin
         .iter()
-        .filter(|thread| thread.relation == Relation::SideChat && !thread.deleted);
-    let mut chats = chats.peekable();
-    if chats.peek().is_none() {
-        return 0;
-    }
-    let rows: HashMap<&str, &RawThread> = group
-        .threads
-        .iter()
-        .map(|thread| (thread.id.as_str(), thread))
-        .collect();
-    let owned = chats.filter(|chat| {
-        let mut parent = chat.parent.as_deref();
-        for _ in 0..MAX_CHAT_STEPS {
-            match parent.and_then(|id| rows.get(id)) {
-                Some(row) if matches!(row.relation, Relation::Subagent | Relation::SideChat) => {
-                    parent = row.parent.as_deref();
-                }
-                Some(row) => return row.id == top,
-                None => break,
-            }
-        }
-        // A broken chain belongs to the group root, like an orphaned agent.
-        top == group_root
-    });
-    count(owned.count())
+        .filter(|kin| kin.relation == Relation::SideChat && !kin.deleted);
+    count(chats.count())
 }
 
 pub(super) fn count(len: usize) -> u32 {

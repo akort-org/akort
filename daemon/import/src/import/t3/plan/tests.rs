@@ -8,6 +8,7 @@ use super::*;
 use crate::import::test_support::UMCODE_FORK_SQL;
 
 const SHAPE: ForkShape = ForkShape {
+    member_links: true,
     roles: true,
     todos: true,
     plans: true,

@@ -742,6 +742,8 @@ fn the_last_step_alone_finishes_discovery(cx: &mut TestAppContext) {
 mod failures;
 #[path = "discovery/manual_tests.rs"]
 mod manual;
+#[path = "discovery/order_tests.rs"]
+mod order;
 #[path = "discovery/preview_tests.rs"]
 mod previews;
 #[path = "discovery/relaunch_tests.rs"]

@@ -124,6 +124,20 @@ pub fn history_failure_messages(history: &HistoryImportState) -> Vec<(String, St
         .collect()
 }
 
+/// T3 Code goes first, because its import tells which sessions of the other sources it owns.
+fn history_rank(session: &DesktopSession, manifest_id: &str) -> usize {
+    const ORDER: [ImportSourceKind; 3] = [
+        ImportSourceKind::T3Code,
+        ImportSourceKind::ClaudeCode,
+        ImportSourceKind::Codex,
+    ];
+    let manifest = session.import_manifest(manifest_id);
+    let source_ref = manifest.and_then(|manifest| manifest.source_ref.as_ref());
+    let kind = source_ref.and_then(|r| ImportSourceKind::from_ref_kind(&r.kind));
+    let known = ORDER.iter().position(|first| Some(*first) == kind);
+    known.unwrap_or(ORDER.len())
+}
+
 pub fn build_workspace_import_plan(
     session: &DesktopSession,
     cx: &mut Context<DesktopSession>,
@@ -195,7 +209,9 @@ pub fn build_workspace_import_plan(
     }
 
     let mut history = Vec::new();
-    for (manifest_id, (manifest_ref, selected_ids)) in &manifest_selected {
+    let mut ordered: Vec<_> = manifest_selected.iter().collect();
+    ordered.sort_by_key(|(manifest_id, _)| history_rank(session, manifest_id));
+    for (manifest_id, (manifest_ref, selected_ids)) in ordered {
         let Some(manifest) = session.import_manifest(manifest_id) else {
             continue;
         };

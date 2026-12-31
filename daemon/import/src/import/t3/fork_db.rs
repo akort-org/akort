@@ -27,6 +27,15 @@ const MEMBER_TABLES: [Required; 2] = [
     ),
     ("fork_orch_reservations", &["id", "role_slug"]),
 ];
+/// What the family index reads of a member row beside its key.
+const MEMBER_LINKS: [&str; 6] = [
+    "root_thread_id",
+    "parent_thread_id",
+    "depth",
+    "kind",
+    "ended_at",
+    "deleted_at",
+];
 const ROLE_TABLES: [Required; 1] = [("fork_orch_roles", &["slug", "inherits_from"])];
 const TODO_TABLES: [Required; 1] = [(
     "fork_orch_todos",
@@ -94,6 +103,8 @@ const PLAN_TABLES: [Required; 5] = [
 /// What an older version may lack; every other table and column an import reads is there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct ForkShape {
+    /// The parent, root and end of each `fork_orch_members` row.
+    pub member_links: bool,
     /// `fork_orch_roles`, since version 2.
     pub roles: bool,
     /// `fork_orch_todos`, since version 3.
@@ -186,8 +197,10 @@ fn probe(conn: &Connection) -> Result<ForkShape, Fault> {
     if !has_tables(conn, &MEMBER_TABLES)? {
         return Err(Fault::MissingTable(MEMBER_TABLES[0].0));
     }
+    let member = columns(conn, MEMBER_TABLES[0].0)?;
     let node = columns(conn, PLAN_NODES)?;
     let shape = ForkShape {
+        member_links: MEMBER_LINKS.iter().all(|name| member.contains(*name)),
         roles: has_tables(conn, &ROLE_TABLES)?,
         todos: has_tables(conn, &TODO_TABLES)?,
         plans: has_tables(conn, &PLAN_TABLES)?,

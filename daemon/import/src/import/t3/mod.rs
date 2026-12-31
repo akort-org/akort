@@ -3,9 +3,11 @@
 
 mod agents;
 mod assemble;
+mod family;
 mod fork_db;
 mod graph;
 mod group;
+mod owned;
 mod plan;
 mod plan_graph;
 mod projects;
@@ -32,8 +34,10 @@ use rusqlite::{Transaction, TransactionBehavior};
 pub(super) use self::agents::MAX_CHILD_TURN_BYTES;
 use self::assemble::{Fork, Selection, Source, list, list_and_load};
 pub(super) use self::assemble::{MAX_AGENTS, turn_share};
+use self::family::Family;
 use self::fork_db::{ForkDb, open_fork};
 pub(super) use self::graph::allocate;
+use self::owned::owned_sessions;
 use self::projects::read_projects;
 use self::reader::Reader;
 pub(super) use self::roles::{FALLBACK as FALLBACK_ROLE, role_key};
@@ -50,13 +54,14 @@ use super::umcode::{OVER_LIMIT, SkippedMarker};
 use super::worktree_collapse::collapse_t3_projects;
 use crate::error::{Rejection, invalid};
 
-const TABLES: [&str; 13] = [
+const TABLES: [&str; 14] = [
     "projection_projects",
     "projection_threads",
     "orchestration_v2_projection_threads",
     "orchestration_v2_projection_subagents",
     "orchestration_v2_projection_provider_threads",
     "orchestration_v2_projection_provider_sessions",
+    "orchestration_v2_projection_provider_session_bindings",
     "orchestration_v2_projection_messages",
     "projection_thread_messages",
     "projection_thread_sessions",
@@ -95,13 +100,13 @@ pub(super) fn scan(
         let named = raw_projects.iter().flat_map(|project| &project.folders);
         let folders = named.cloned().collect();
         let (projects, project_remap) = collapse_t3_projects(raw_projects);
-        let candidates = read_candidates(cx.main, cx.schema, &project_remap)?;
+        let candidates = read_candidates(cx, &project_remap)?;
         let (listing, loaded) = if selection.ids.is_empty() {
             (list(cx, candidates)?, Vec::new())
         } else {
             list_and_load(cx, candidates, &selection)?
         };
-        let plan = MigrationPlan {
+        let mut plan = MigrationPlan {
             flavor: SourceKind::T3Code,
             projects,
             threads: listing.threads,
@@ -110,7 +115,11 @@ pub(super) fn scan(
             item_meta: BTreeMap::new(),
             markers: Vec::new(),
             folders,
+            owned_sessions: owned_sessions(cx),
         };
+        if !cx.family.is_complete() {
+            plan.markers.push(family_marker());
+        }
         let left = (listing.left, listing.fork_failed);
         Ok((plan, project_remap, left, loaded, version))
     })?;
@@ -169,6 +178,15 @@ fn fork_marker() -> SkippedMarker {
     }
 }
 
+fn family_marker() -> SkippedMarker {
+    SkippedMarker {
+        source_path: "notice:umcode_family".to_owned(),
+        item_kind: "notice",
+        title: "Some Umcode subagent links could not be read; threads that may be subagents were left out"
+            .to_owned(),
+    }
+}
+
 struct ReadSource<T> {
     opened: OpenedSqlite,
     out: T,
@@ -203,13 +221,16 @@ fn read_source<T>(
         ForkDb::Ready(fork) => Some((Reader::beside(&fork.sqlite.conn, &main), fork.shape)),
         ForkDb::Absent | ForkDb::Unreadable => None,
     };
+    let fork_view = fork_reader.as_ref().map(|(reader, shape)| Fork {
+        reader,
+        shape: *shape,
+    });
+    let family = Family::read(&main, &schema, fork_view.as_ref());
     let cx = Source {
         main: &main,
         schema: &schema,
-        fork: fork_reader.as_ref().map(|(reader, shape)| Fork {
-            reader,
-            shape: *shape,
-        }),
+        fork: fork_view,
+        family: &family,
     };
     let out = read(&tx, &cx)?;
 

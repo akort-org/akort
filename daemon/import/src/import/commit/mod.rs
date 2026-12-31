@@ -16,8 +16,8 @@ use akort_proto::v1;
 use super::consistency::{check_preview, has_drifted, is_reloaded_otherwise};
 use super::preview::{
     committed_thread_identities, find_existing_project_for_root, project_display_name,
-    project_lookup_workspace_id, rooted_plan_project_root, rootless_workspace_id,
-    verify_snapshot_existing_copy,
+    project_lookup_workspace_id, record_and_find_owned, rooted_plan_project_root,
+    rootless_workspace_id, verify_snapshot_existing_copy,
 };
 use super::source::{Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRow, State};
@@ -117,6 +117,7 @@ pub(super) fn commit_snapshot(
     let copied = store::copied_item_paths(tx.sql(), row.kind)?;
     let same_source_copied = store::copied_item_paths_for_source(tx.sql(), row.kind, &row.path)?;
     let committed_threads = committed_thread_identities(tx, row.kind)?;
+    let owned = record_and_find_owned(tx, plan, &committed_threads)?;
     let item_index_by_path: HashMap<String, usize> = row
         .record
         .items
@@ -140,20 +141,22 @@ pub(super) fn commit_snapshot(
             if scanned.skipped {
                 return Ok(false);
             }
-            verify_snapshot_existing_copy(tx, item, plan, &same_source_copied, &committed_threads)
+            verify_snapshot_existing_copy(
+                tx,
+                item,
+                plan,
+                &same_source_copied,
+                &committed_threads,
+                &owned,
+            )
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
-    let mut t3_excluded = 0u32;
     let eligible_flags: Vec<bool> = row
         .record
         .items
         .iter()
         .map(|item| {
-            if is_left_out(item) {
-                return Ok(false);
-            }
-            if committed_threads.matches_t3_agent(plan, &item.source_path) {
-                t3_excluded += 1;
+            if is_left_out(item) || owned.contains(&item.source_path) {
                 return Ok(false);
             }
             if keep_both {
@@ -165,21 +168,13 @@ pub(super) fn commit_snapshot(
             Ok(!copied.contains(&item.source_path))
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
-    if t3_excluded > 0 {
-        tracing::info!(
-            reason = "import_t3_duplicate_skipped",
-            count = t3_excluded,
-            "threads already imported from Umcode were skipped"
-        );
-    }
     if row.kind == SourceKind::T3Code {
         let selected = |index: usize, _: &v1::ImportItem| eligible_flags[index];
         check_preview(&row.record.items, selected, plan, admitted_turns)?;
     }
-    // What T3 Code owns is not written, so a change in it stops nothing.
-    let is_written = |item: &&v1::ImportItem| {
-        !is_left_out(item) && !committed_threads.matches_t3_agent(plan, &item.source_path)
-    };
+    // What Umcode owns is not written, so a change in it stops nothing.
+    let is_written =
+        |item: &&v1::ImportItem| !is_left_out(item) && !owned.contains(&item.source_path);
     let selected = || row.record.items.iter().filter(is_written);
     let paths = selected().map(|item| item.source_path.as_str()).collect();
     if has_drifted(selected(), plan)

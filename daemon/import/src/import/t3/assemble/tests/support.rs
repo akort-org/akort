@@ -14,6 +14,7 @@ use crate::import::snapshots::{LoadedThreadTurns, T3_DB, scan, scan_and_load_sna
 use crate::import::source::{Scan, SourceKind};
 use crate::import::t3::tests::{add_threads, lineage};
 use crate::import::test_support::{UMCODE_FORK_SQL, UMCODE_MAIN_SQL};
+use crate::import::umcode::AgentSlot;
 use crate::import::worktree_tests::{
     commit_req, items_of_kind, list_manifest_items, preview_req, stage_req,
 };
@@ -85,6 +86,40 @@ impl Umcode {
                    (message_id, thread_id, role, streaming, created_at, updated_at, payload_json)
                  VALUES (?1, ?2, ?3, 0, ?1, ?1, json_object('text', ?4))",
                 [id, thread, role, text],
+            )
+            .unwrap();
+    }
+
+    /// A thread with a V1 row only.
+    pub(super) fn v1_thread(&self, id: &str) {
+        self.main
+            .execute(
+                "INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, model_selection_json)
+                 VALUES (?1, 'p', 'Title ' || ?1, '1', '3', json_object('provider', 'codex', 'model', 'gpt'))",
+                [id],
+            )
+            .unwrap();
+    }
+
+    pub(super) fn v1_message(&self, thread: &str, id: &str, text: &str) {
+        self.main
+            .execute(
+                "INSERT INTO projection_thread_messages
+                   (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+                 VALUES (?1, ?2, 'user', ?3, 0, ?1, ?1)",
+                [id, thread, text],
+            )
+            .unwrap();
+    }
+
+    /// The fork's record of a delegated task that has ended.
+    pub(super) fn member(&self, root: &str, parent: &str, id: &str) {
+        self.fork
+            .execute(
+                "INSERT INTO fork_orch_members
+                   (thread_id, root_thread_id, parent_thread_id, depth, kind, source, created_at, ended_at)
+                 VALUES (?1, ?2, ?3, 1, 'subagent', 'delegate', '1', '2')",
+                [id, root, parent],
             )
             .unwrap();
     }
@@ -213,6 +248,23 @@ impl Umcode {
             committed: list_manifest_items(tx, &manifest.id),
         }
     }
+}
+
+/// `child<parent` for each agent, by source id and sorted; `-` is the root, and no tree is empty.
+pub(super) fn tree(loaded: &LoadedThreadTurns) -> Vec<String> {
+    let Some(tree) = &loaded.tree else {
+        return Vec::new();
+    };
+    let id = |slot: AgentSlot| match slot {
+        AgentSlot::Root => "-",
+        AgentSlot::Child(at) => tree.agents[at].source_id.as_str(),
+    };
+    let agents = tree.agents.iter();
+    let mut agents: Vec<String> = agents
+        .map(|agent| format!("{}<{}", agent.source_id, id(agent.parent)))
+        .collect();
+    agents.sort_unstable();
+    agents
 }
 
 pub(super) struct Imported {

@@ -35,7 +35,7 @@ pub(super) use session::{non_empty_str, scrubbed_turn};
 pub(super) use title::{clip_clean, scrub_title};
 pub use types::{
     LoadedThreadTurns, MigrationMcpServer, MigrationMcpTransport, MigrationPlan, MigrationProject,
-    MigrationThread, MigrationTurn,
+    MigrationThread, MigrationTurn, OwnedSession, ProviderFamily,
 };
 #[cfg(test)]
 pub(super) use types::{MigrationItemMeta, SessionHeader};

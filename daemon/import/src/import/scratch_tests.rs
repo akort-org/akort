@@ -168,10 +168,16 @@ fn claude_and_codex_snapshots_drop_scratch_cwds_and_create_no_projects() {
         &pstr(&git_scratch),
         "Git scratch codex",
     );
+    write_codex_rollout(
+        &codex_dir.join("sessions/2026/04/01/rollout-3.jsonl"),
+        "c3",
+        &pstr(&claude_pad),
+        "Scratchpad codex",
+    );
 
-    for (kind, dir, expected_threads) in [
-        (SourceKind::ClaudeCode, &claude_dir, 3usize),
-        (SourceKind::Codex, &codex_dir, 2usize),
+    for (kind, dir, expected_title) in [
+        (SourceKind::ClaudeCode, &claude_dir, "Scratchpad claude"),
+        (SourceKind::Codex, &codex_dir, "Scratchpad codex"),
     ] {
         let mut state = DaemonState::default();
         let (preview_items, projects) = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
@@ -187,12 +193,29 @@ fn claude_and_codex_snapshots_drop_scratch_cwds_and_create_no_projects() {
             "{kind:?} should emit no scratch projects"
         );
         let threads = items_of_kind(&preview_items, "thread");
-        assert_eq!(threads.len(), expected_threads);
-        for thread in threads {
-            assert_eq!(thread.project_key, None);
-            assert_eq!(thread.workspace_root, None);
-            assert!(thread.detail.as_deref().is_some_and(|d| !d.is_empty()));
-        }
+        assert_eq!(
+            threads.len(),
+            1,
+            "{kind:?} should skip .t3/scratch sessions"
+        );
+        assert_eq!(threads[0].title.as_deref(), Some(expected_title));
+        assert_eq!(threads[0].project_key, None);
+        assert_eq!(threads[0].workspace_root, None);
+        assert!(threads[0].detail.as_deref().is_some_and(|d| !d.is_empty()));
+        let notices = items_of_kind(&preview_items, "notice");
+        assert_eq!(
+            notices.len(),
+            1,
+            "{kind:?} should note skipped .t3/scratch sessions"
+        );
+        assert!(
+            notices[0]
+                .title
+                .as_deref()
+                .is_some_and(|t| t.starts_with("2 sessions ")),
+            "{kind:?} notice: {:?}",
+            notices[0].title
+        );
         assert!(
             projects
                 .iter()
@@ -310,14 +333,11 @@ fn snapshots_drop_both_symlink_directions_to_and_from_scratch_through_commit() {
         "Scratch link codex",
     );
 
-    for (kind, dir) in [
-        (SourceKind::T3Code, &t3_dir),
-        (SourceKind::ClaudeCode, &claude_dir),
-        (SourceKind::Codex, &codex_dir),
-    ] {
+    {
         let mut state = DaemonState::default();
         let (preview_items, projects) = run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-            let (preview_items, _) = run_snapshot_wave(tx, kind, &pstr(dir), &state_dir)?;
+            let (preview_items, _) =
+                run_snapshot_wave(tx, SourceKind::T3Code, &pstr(&t3_dir), &state_dir)?;
             let projects: Vec<v1::Project> = tx.rows::<v1::Project>().values().cloned().collect();
             Ok((preview_items, projects))
         })
@@ -326,10 +346,10 @@ fn snapshots_drop_both_symlink_directions_to_and_from_scratch_through_commit() {
 
         assert!(
             items_of_kind(&preview_items, "project").is_empty(),
-            "{kind:?} emitted scratch project for symlinked scratch"
+            "T3Code emitted scratch project for symlinked scratch"
         );
         let threads = items_of_kind(&preview_items, "thread");
-        assert_eq!(threads.len(), 2, "{kind:?} expected 2 threads");
+        assert_eq!(threads.len(), 2, "T3Code expected 2 threads");
         for thread in threads {
             assert_eq!(thread.project_key, None);
             assert_eq!(thread.workspace_root, None);
@@ -339,7 +359,29 @@ fn snapshots_drop_both_symlink_directions_to_and_from_scratch_through_commit() {
                 .iter()
                 .all(|p| p.workspace_ref.as_ref().map(|w| w.kind.as_str())
                     == Some(IMPORTED_WORKSPACE_KIND)),
-            "{kind:?} created a bound project for symlinked scratch: {projects:?}"
+            "T3Code created a bound project for symlinked scratch: {projects:?}"
+        );
+    }
+
+    for (kind, dir) in [
+        (SourceKind::ClaudeCode, &claude_dir),
+        (SourceKind::Codex, &codex_dir),
+    ] {
+        let scan = source::scan(kind, &pstr(dir), &state_dir).expect("scan");
+        let plan = scan.migration.expect("plan");
+        assert!(
+            plan.projects.is_empty(),
+            "{kind:?} emitted project for symlinked .t3/scratch"
+        );
+        assert!(
+            plan.threads.is_empty(),
+            "{kind:?} should skip both symlinked .t3/scratch directions as managed"
+        );
+        assert_eq!(plan.markers.len(), 1, "{kind:?} expected managed notice");
+        assert!(
+            plan.markers[0].title.starts_with("2 sessions "),
+            "{kind:?} notice: {}",
+            plan.markers[0].title
         );
     }
 

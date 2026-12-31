@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::error::DaemonError;
+use crate::import::store::UMCODE_SESSION_META_PREFIX;
 use crate::state::*;
 use crate::storage::{run_detached, set_meta};
 use cases::{Case, KIND_CASES, STATE_CASES};
@@ -235,6 +236,8 @@ fn an_untouched_import_never_blocks_itself() {
                 format!("docs_rev:{PROJECT}:docs/a.md"),
                 format!("docs_invalid:{PROJECT}:docs/a.md"),
                 "mcp_server_generation:github".to_owned(),
+                format!("{UMCODE_SESSION_META_PREFIX}{AGENT}"),
+                format!("{UMCODE_SESSION_META_PREFIX}x:{MISSION}/{PR}"),
             ] {
                 set_meta(tx.sql(), &key, "1").expect("meta");
             }
@@ -360,6 +363,7 @@ fn composite_meta_keys_block() {
             format!("design.native_root.14:{MISSION}:1:n:1"),
             format!("browser.popup_grant.{hexed}.00.00"),
             format!("migrated_thread:{AGENT}:later"),
+            format!("import.umcode_sessions:{AGENT}"),
         ] {
             let found = count_after(tx, |tx| set_meta(tx.sql(), &key, "1").expect("meta"));
             assert_eq!(found, 1, "{key}");

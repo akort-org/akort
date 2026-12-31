@@ -80,6 +80,7 @@ fn empty_plan() -> MigrationPlan {
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
     }
 }
 

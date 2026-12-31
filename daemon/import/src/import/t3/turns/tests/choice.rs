@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::import::t3::assemble::{Listing, Selection, Source, list, list_and_load};
+use crate::import::t3::family::Family;
 use crate::import::t3::tests::{add_sub, add_threads};
 use crate::import::t3::threads::read_candidates;
 
@@ -48,8 +49,9 @@ fn both(conn: &Connection) -> (Result<Listing, Rejection>, Result<Commit, Reject
         main: &main,
         schema: &schema,
         fork: None,
+        family: &Family::read(&main, &schema, None),
     };
-    let candidates = || read_candidates(&main, &schema, &HashMap::new());
+    let candidates = || read_candidates(&cx, &HashMap::new());
     let selection = Selection {
         ids: vec!["t"],
         max_messages: 40,

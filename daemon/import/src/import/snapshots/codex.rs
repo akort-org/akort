@@ -114,6 +114,7 @@ pub(super) fn scan(
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
     };
 
     if !is_dir {

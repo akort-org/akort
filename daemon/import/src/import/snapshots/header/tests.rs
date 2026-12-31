@@ -160,11 +160,49 @@ fn only_messages_before_the_first_answer_tell_who_started_a_session() {
 
     let mut weak = Opening::default();
     weak.user("<runtime_info>x</runtime_info> Hello", true);
-    assert!(weak.is_ownership_unknown(None) && !weak.is_managed());
+    assert!(weak.is_ownership_unknown() && !weak.is_managed());
     let plain = Opening::default();
-    assert!(plain.is_ownership_unknown(Some("/home/u/.t3/worktrees/p/w")));
-    assert!(plain.is_ownership_unknown(Some("C:\\u\\.t3\\worktrees\\p")));
-    for own in [None, Some("/home/u/worktrees"), Some("/u/.t3/x/worktrees")] {
-        assert!(!plain.is_ownership_unknown(own), "{own:?}");
+    assert!(!plain.is_ownership_unknown());
+}
+
+#[test]
+fn umcode_folders_require_a_child_inside_worktrees_or_scratch() {
+    for managed in [
+        "/home/u/.t3/worktrees/p/w",
+        "C:\\u\\.t3\\worktrees\\p",
+        "/home/u/.t3/scratch/2026-12-28-plain",
+        "C:\\u\\.t3\\scratch\\2026-12-28-plain",
+        "C:\\u/.t3\\scratch/foo",
+    ] {
+        assert!(is_umcode_folder(managed), "{managed}");
     }
+    for own in [
+        "/home/u/.t3/worktrees",
+        "/home/u/.t3/worktrees/",
+        "/home/u/.t3/worktrees/.",
+        "/home/u/.t3/worktrees/..",
+        "/home/u/.t3/scratch",
+        "/home/u/.t3/scratch/",
+        "C:\\u\\.t3\\worktrees\\",
+        "C:\\u\\.t3\\scratch",
+        "/home/u/worktrees/p",
+        "/u/.t3/x/worktrees/p",
+        "/home/u/.t3/worktrees_other/p",
+        "/home/u/.t3/scratch_other/p",
+    ] {
+        assert!(!is_umcode_folder(own), "{own}");
+    }
+    assert!(!is_managed_cwd(None));
+    let named_inside = (
+        "/home/u/.t3/scratch/link".to_owned(),
+        "/home/u/real".to_owned(),
+    );
+    let canonical_inside = (
+        "/home/u/alias/item".to_owned(),
+        "/home/u/.t3/scratch/item".to_owned(),
+    );
+    let both_outside = ("/home/u/a".to_owned(), "/home/u/b".to_owned());
+    assert!(is_managed_cwd(Some(&named_inside)));
+    assert!(is_managed_cwd(Some(&canonical_inside)));
+    assert!(!is_managed_cwd(Some(&both_outside)));
 }

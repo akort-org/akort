@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use self::bounds::{MAX_COUNTED_ROWS, count_rows, shown};
 use self::list::{Listed, Listing, list_v1, list_v2, merge};
 use self::sql::{V2_THREADS, warn_capped};
+use super::assemble::Source;
 use super::provider::resolve_provider_info;
 use super::reader::{Query, Reader, id_sql, id_too_long_sql, messages_unreadable};
 use super::schema::Schema;
@@ -26,6 +27,8 @@ use crate::import::worktree_collapse::{
 
 const V1_THREADS: &str = "projection_threads";
 const MAX_CANDIDATES: usize = MAX_IMPORT_THREADS * 4;
+/// Threads one list passes in one table, hidden ones included; the family index reads no more.
+const MAX_WALKED: usize = 100_000;
 const UNTITLED: &str = "Untitled thread";
 /// What `count_thread_messages` returns when a thread has more messages than it counts.
 const UNCOUNTED: u32 = MAX_COUNTED_ROWS as u32 + 1;
@@ -76,10 +79,6 @@ pub(super) fn count_thread_messages(
 pub(super) struct Candidate {
     /// Of the outline only `fork` and `worktree` are set.
     pub thread: MigrationThread,
-    /// The thread whose group holds the agents of this one.
-    pub group_root: String,
-    /// Read from the V2 thread table, the only one with agents, plans and todos.
-    pub v2: bool,
 }
 
 pub(super) struct Candidates {
@@ -90,32 +89,42 @@ pub(super) struct Candidates {
 
 /// Top-level threads and forks, workflow steps last, whether or not they have messages.
 pub(super) fn read_candidates(
-    reader: &Reader<'_>,
-    schema: &Schema,
+    cx: &Source<'_>,
     project_remap: &HashMap<String, CollapsedT3Project>,
 ) -> Result<Candidates, Rejection> {
+    let schema = cx.schema;
     if !schema.has_table(V2_THREADS) && !schema.has_table(V1_THREADS) {
-        return read_message_only_threads(reader, schema);
+        return read_message_only_threads(cx);
     }
     let v2 = if schema.has(V2_THREADS, "thread_id") {
-        list_v2(reader, schema)?
+        list_v2(cx)?
     } else {
         Listing::default()
     };
     let v1 = if schema.has(V1_THREADS, "thread_id") {
-        list_v1(reader, schema)?
+        list_v1(cx)?
     } else {
         Listing::default()
     };
     let (listed, left) = merge([v2, v1]);
     let threads = listed.into_iter().map(|listed| {
-        let count = count_thread_messages(reader, schema, &listed.thread_id)?;
-        describe(reader, schema, project_remap, listed, count)
+        let count = count_thread_messages(cx.main, schema, &listed.thread_id)?;
+        describe(cx.main, schema, project_remap, listed, count)
     });
     Ok(Candidates {
         threads: threads.collect::<Result<_, _>>()?,
         left,
     })
+}
+
+/// Threads left out because unread evidence could make them children.
+fn report_ambiguous(reader: &Reader<'_>, query: &'static str, count: usize) {
+    let report = reader.report();
+    report.lost("umcode_thread_ambiguous", Some(query), count);
+}
+
+fn warn_walk_capped(query: &'static str, passed: usize) {
+    warn_capped("umcode_thread_walk_capped", query, passed + 1, passed);
 }
 
 fn describe(
@@ -150,7 +159,6 @@ fn describe(
     if let Some(ws) = worktree.as_deref() {
         append_workspace_provenance(&mut detail, ws);
     }
-    let group_root = listed.root.unwrap_or_else(|| thread_id.clone());
     let thread = MigrationThread {
         source_path: format!("thread:{thread_id}"),
         thread_id,
@@ -171,18 +179,11 @@ fn describe(
         },
         folder,
     };
-    Ok(Candidate {
-        thread,
-        group_root,
-        v2: listed.v2,
-    })
+    Ok(Candidate { thread })
 }
 
 /// Message-only schema: neither thread projection table exists.
-fn read_message_only_threads(
-    reader: &Reader<'_>,
-    schema: &Schema,
-) -> Result<Candidates, Rejection> {
+fn read_message_only_threads(cx: &Source<'_>) -> Result<Candidates, Rejection> {
     let mut out = Vec::new();
     let mut left = 0;
     let mut seen = HashSet::new();
@@ -190,17 +191,16 @@ fn read_message_only_threads(
         ("message_threads_v2", "orchestration_v2_projection_messages"),
         ("message_threads_v1", "projection_thread_messages"),
     ] {
-        if !schema.has(table, "thread_id") {
+        if !cx.schema.has(table, "thread_id") {
             continue;
         }
-        let (ids, more) = message_thread_ids(reader, name, table)?;
+        let (ids, more) = message_thread_ids(cx, name, table, MAX_WALKED)?;
         left += usize::from(more);
         for thread_id in ids {
             if !seen.insert(thread_id.clone()) {
                 continue;
             }
-            let message_count = count_thread_messages(reader, schema, &thread_id)?;
-            let group_root = thread_id.clone();
+            let message_count = count_thread_messages(cx.main, cx.schema, &thread_id)?;
             let thread = MigrationThread {
                 source_path: format!("thread:{thread_id}"),
                 title: UNTITLED.to_owned(),
@@ -217,22 +217,20 @@ fn read_message_only_threads(
                 outline: TreeOutline::default(),
                 folder: None,
             };
-            out.push(Candidate {
-                thread,
-                group_root,
-                v2: false,
-            });
+            out.push(Candidate { thread });
         }
     }
     Ok(Candidates { threads: out, left })
 }
 
-/// Steps from one readable thread id to the next, one index seek each, and whether more follow.
+/// Seeks from one readable thread id to the next, past hidden ones, and says whether a limit left more.
 fn message_thread_ids(
-    reader: &Reader<'_>,
+    cx: &Source<'_>,
     name: &'static str,
     table: &str,
+    max_walked: usize,
 ) -> Result<(Vec<String>, bool), Rejection> {
+    let reader = cx.main;
     let long = id_too_long_sql(&["thread_id".to_owned()]);
     let next_sql = format!(
         "SELECT {} FROM \"{table}\" WHERE thread_id > ?1 AND typeof(thread_id) = 'text' AND NOT {long}
@@ -245,10 +243,10 @@ fn message_thread_ids(
          GROUP BY thread_id LIMIT {MAX_IMPORT_THREADS}"
     );
     let mut ids: Vec<String> = Vec::new();
-    let mut skipped = 0;
+    let mut after = String::new();
+    let (mut walked, mut skipped, mut ambiguous) = (0, 0, 0);
     let mut more = false;
     loop {
-        let after = ids.last().map_or("", String::as_str);
         let next: Option<String> = reader
             .content_one(
                 Query {
@@ -270,6 +268,20 @@ fn message_thread_ids(
         let Some(id) = next else {
             break;
         };
+        if walked == max_walked {
+            warn_walk_capped(name, walked);
+            more = true;
+            break;
+        }
+        walked += 1;
+        after.clone_from(&id);
+        if cx.family.is_child(&id) {
+            continue;
+        }
+        if cx.family.is_ambiguous(&id) {
+            ambiguous += 1;
+            continue;
+        }
         if ids.len() == MAX_CANDIDATES {
             warn_capped("umcode_threads_capped", name, ids.len() + 1, ids.len());
             more = true;
@@ -277,6 +289,7 @@ fn message_thread_ids(
         }
         ids.push(id);
     }
+    report_ambiguous(reader, name, ambiguous);
     reader.ids_too_long(name, skipped);
     Ok((ids, more))
 }

@@ -287,6 +287,7 @@ fn source_paths_past_the_row_budget_become_bounded_skipped_markers() {
         item_meta: BTreeMap::new(),
         markers: Vec::new(),
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
     };
     let (_, items, _) = finalize_plan("/root", plan, "v");
     assert_eq!(items.len(), 1);
@@ -318,6 +319,7 @@ fn markers_become_titled_skipped_items_after_the_item_limit() {
             title: "Plan could not be read".into(),
         }],
         folders: Vec::new(),
+        owned_sessions: Vec::new(),
     };
     let (plan, items, _) = finalize_plan("/root", plan, "v");
     assert_eq!(items.len(), MAX_IMPORT_ITEMS + 2);

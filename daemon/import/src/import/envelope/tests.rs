@@ -25,12 +25,29 @@ fn every_known_drop_tag_is_stripped_from_leading_and_trailing_positions() {
         "role_guidelines",
         "t3_context",
         "runtime_info",
+        "pull_request_linking",
+        "workspace_folders",
         "ADDITIONAL_METADATA",
         "environment_context",
         "user_instructions",
         "INSTRUCTIONS",
         "recommended_plugins",
         "in-app-browser-context",
+        "permissions instructions",
+        "collaboration_mode",
+        "skills_instructions",
+        "app-context",
+        "apps_instructions",
+        "plugins_instructions",
+        "memories_instructions",
+        "personality_spec",
+        "turn_aborted",
+        "subagent_notification",
+        "user_shell_command",
+        "fast_mode_info",
+        "available-deferred-tools",
+        "user-prompt-submit-hook",
+        "teammate-message",
         "task-notification",
         "bash-input",
         "bash-stdout",
@@ -240,10 +257,10 @@ fn managed_signal_distinguishes_exact_injected_shapes_weak_and_prose() {
             Signal::None,
         ),
         (
-            "t3_code_instructions without user_request is not strong",
+            "t3_code_instructions with body is strong directly",
             "<t3_code_instructions>rules</t3_code_instructions>plain text",
             false,
-            Signal::None,
+            Signal::Strong,
         ),
         (
             "other external tag is weak",
@@ -482,4 +499,333 @@ fn many_blocks_before_a_long_line_stay_cheap() {
     assert!(log.contains("reason=\"ownership_scan_limit\""), "{log}");
     // The limit on scanned text ends this; without it the marks would be the title.
     assert_eq!(title_text(&text), None);
+}
+
+#[test]
+fn role_guidelines_without_bytes_and_direct_t3_instructions() {
+    let cases = [
+        (
+            "role_guidelines without bytes is strong",
+            "<role_guidelines role=\"implementer\">Standing guidelines</role_guidelines>\nFix it",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "role_guidelines with invalid role is none",
+            "<role_guidelines role=\"bad role\">Standing guidelines</role_guidelines>\nFix it",
+            false,
+            Signal::None,
+        ),
+        (
+            "empty role_guidelines without bytes is none",
+            "<role_guidelines role=\"implementer\">   </role_guidelines>Fix it",
+            false,
+            Signal::None,
+        ),
+        (
+            "self-closing role_guidelines without bytes is none",
+            "<role_guidelines role=\"implementer\" />Fix it",
+            false,
+            Signal::None,
+        ),
+        (
+            "unclosed role_guidelines without bytes when not cut is none",
+            "<role_guidelines role=\"implementer\">unclosed",
+            false,
+            Signal::None,
+        ),
+        (
+            "cut role_guidelines without bytes is strong",
+            "<role_guidelines role=\"implementer\">cut mid-body",
+            true,
+            Signal::Strong,
+        ),
+        (
+            "t3_code_instructions alone with body is strong",
+            "<t3_code_instructions>Default mode</t3_code_instructions>",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "t3_code_orchestration_instructions with body is strong directly",
+            "<t3_code_orchestration_instructions>Orchestration rules</t3_code_orchestration_instructions>plain",
+            false,
+            Signal::Strong,
+        ),
+        (
+            "empty t3_code_instructions is none",
+            "<t3_code_instructions>  \n </t3_code_instructions>plain",
+            false,
+            Signal::None,
+        ),
+        (
+            "empty t3_code_orchestration_instructions is none",
+            "<t3_code_orchestration_instructions></t3_code_orchestration_instructions>plain",
+            false,
+            Signal::None,
+        ),
+        (
+            "unclosed t3_code_instructions when not cut is none",
+            "<t3_code_instructions>unclosed",
+            false,
+            Signal::None,
+        ),
+    ];
+    for (label, input, cut, expected) in cases {
+        assert_eq!(managed_signal(input, cut), expected, "{label}");
+    }
+}
+
+#[test]
+fn harness_wrappers_before_umcode_blocks_and_wrapper_only_negatives() {
+    let wrappers = [
+        "permissions instructions",
+        "collaboration_mode",
+        "skills_instructions",
+        "app-context",
+        "apps_instructions",
+        "plugins_instructions",
+        "memories_instructions",
+        "personality_spec",
+        "turn_aborted",
+        "subagent_notification",
+        "user_shell_command",
+        "fast_mode_info",
+        "available-deferred-tools",
+        "user-prompt-submit-hook",
+        "teammate-message",
+        "pull_request_linking",
+        "workspace_folders",
+    ];
+    let runtime = "<runtime_info>In case you're asked: you are running in T3 Code through the Codex harness.</runtime_info>";
+    for wrapper in wrappers {
+        let with_t3 = format!(
+            "<{wrapper}>harness text</{wrapper}>\n<t3_code_instructions>rules</t3_code_instructions>\nReal task"
+        );
+        assert_eq!(
+            managed_signal(&with_t3, false),
+            Signal::Strong,
+            "{wrapper} + t3"
+        );
+        assert_eq!(
+            title_text(&with_t3),
+            Some("Real task"),
+            "{wrapper} + t3 title"
+        );
+
+        let with_role = format!(
+            "<{wrapper}>harness text</{wrapper}>\n<role_guidelines role=\"implementer\">g</role_guidelines>\nReal task"
+        );
+        assert_eq!(
+            managed_signal(&with_role, false),
+            Signal::Strong,
+            "{wrapper} + role"
+        );
+
+        let with_runtime = format!("<{wrapper}>harness text</{wrapper}>\n{runtime}");
+        assert_eq!(
+            managed_signal(&with_runtime, false),
+            Signal::Strong,
+            "{wrapper} + runtime"
+        );
+
+        let only_wrapper = format!("<{wrapper}>harness text</{wrapper}>");
+        assert_eq!(
+            managed_signal(&only_wrapper, false),
+            Signal::None,
+            "{wrapper} only"
+        );
+        assert_eq!(title_text(&only_wrapper), None, "{wrapper} only title");
+
+        let before_prompt = format!("<{wrapper}>harness text</{wrapper}>\nRefactor parser");
+        assert_eq!(
+            managed_signal(&before_prompt, false),
+            Signal::None,
+            "{wrapper} + prompt"
+        );
+        assert_eq!(
+            title_text(&before_prompt),
+            Some("Refactor parser"),
+            "{wrapper} + prompt title"
+        );
+    }
+
+    let chained_codex = format!(
+        "<permissions instructions>sandbox rules</permissions instructions>\n\
+         <collaboration_mode>Default</collaboration_mode>\n\
+         <skills_instructions>skills</skills_instructions>\n\
+         <app-context>ctx</app-context>\n\
+         {runtime}\n\n\
+         <pull_request_linking>Link PRs</pull_request_linking>"
+    );
+    assert_eq!(managed_signal(&chained_codex, false), Signal::Strong);
+    assert_eq!(title_text(&chained_codex), None);
+
+    let nested_perms = "<permissions instructions>outer `<permissions instructions>` \
+         <permissions instructions>inner</permissions instructions></permissions instructions>\n\
+         <role_guidelines role=\"lead\">g</role_guidelines>\nShip it";
+    assert_eq!(managed_signal(nested_perms, false), Signal::Strong);
+    assert_eq!(title_text(nested_perms), Some("Ship it"));
+
+    let unclosed_perms = "<permissions instructions>unclosed\n\
+         <t3_code_instructions>rules</t3_code_instructions>";
+    assert_eq!(managed_signal(unclosed_perms, false), Signal::None);
+    assert_eq!(title_text(unclosed_perms), None);
+
+    let boundary = "<permissions instructionsx>keep</permissions instructionsx>";
+    assert_eq!(title_text(boundary), Some(boundary));
+}
+
+#[test]
+fn runtime_info_leading_trailing_and_negatives() {
+    let t3_runtime = "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. Link every other file you cite or produce by its absolute path, so the user can open it in T3 Code's files viewer.</runtime_info>";
+    let umcode_runtime =
+        "<runtime_info>You are running in Umcode through the Codex harness.</runtime_info>";
+    let viewer_runtime = "<runtime_info>Open files in T3 Code's files viewer.</runtime_info>";
+    let plain_runtime = "<runtime_info>os=linux arch=x86_64</runtime_info>";
+    let feedback = "Use `t3_feedback` only when the user asks you to send T3 feedback.";
+
+    let cases = [
+        ("leading t3 runtime_info", format!("{t3_runtime}\nFix it"), false, Signal::Strong),
+        ("leading umcode runtime_info", format!("{umcode_runtime}\nFix it"), false, Signal::Strong),
+        ("leading viewer runtime_info", format!("{viewer_runtime}\nFix it"), false, Signal::Strong),
+        ("leading plain runtime_info is weak", format!("{plain_runtime}\nFix it"), false, Signal::Weak),
+        (
+            "cut leading runtime_info with marker is strong",
+            "<runtime_info>In case you're asked: you are running in T3 Code".to_string(),
+            true,
+            Signal::Strong,
+        ),
+        (
+            "cut leading runtime_info before marker is weak",
+            "<runtime_info>In case you're asked: you are".to_string(),
+            true,
+            Signal::Weak,
+        ),
+        (
+            "trailing runtime_info after plain user text",
+            format!("Fix the bug\n\n{t3_runtime}"),
+            false,
+            Signal::Strong,
+        ),
+        (
+            "trailing runtime_info after user_request",
+            format!("<user_request>Fix the bug</user_request>{t3_runtime}"),
+            false,
+            Signal::Strong,
+        ),
+        (
+            "trailing runtime_info followed by pull_request_linking and workspace_folders",
+            format!(
+                "Fix the bug\n\n{t3_runtime}\n\n\
+                 <pull_request_linking>Link each PR</pull_request_linking>\n\
+                 {feedback}\n\n\
+                 <workspace_folders>This project spans several folders.</workspace_folders>"
+            ),
+            false,
+            Signal::Strong,
+        ),
+        (
+            "trailing runtime_info followed by additional metadata",
+            format!(
+                "<user_request>Fix the bug</user_request>{t3_runtime}\n\
+                 <ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>"
+            ),
+            false,
+            Signal::Strong,
+        ),
+        (
+            "trailing runtime_info without marker is weak",
+            format!("Fix the bug\n{plain_runtime}"),
+            false,
+            Signal::Weak,
+        ),
+        (
+            "trailing empty runtime_info is none",
+            "Fix the bug\n<runtime_info>   </runtime_info>".to_string(),
+            false,
+            Signal::None,
+        ),
+        (
+            "trailing self-closing runtime_info is none",
+            "Fix the bug\n<runtime_info />".to_string(),
+            false,
+            Signal::None,
+        ),
+        (
+            "trailing unclosed runtime_info is none",
+            "Fix the bug\n<runtime_info>you are running in T3 Code".to_string(),
+            false,
+            Signal::None,
+        ),
+        (
+            "inline prose ending with runtime_info is none",
+            format!("Explain {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "blockquote runtime_info is none",
+            format!("> {t3_runtime}"),
+            false,
+            Signal::None,
+        ),
+        (
+            "backtick quoted runtime_info is none",
+            format!("`{t3_runtime}`"),
+            false,
+            Signal::None,
+        ),
+        (
+            "double quoted runtime_info is none",
+            format!("\"{t3_runtime}\""),
+            false,
+            Signal::None,
+        ),
+        (
+            "fenced runtime_info is none",
+            format!("```xml\n{t3_runtime}\n```"),
+            false,
+            Signal::None,
+        ),
+        (
+            "fenced t3_code_instructions is none",
+            "```xml\n<t3_code_instructions>rules</t3_code_instructions>\n```".to_string(),
+            false,
+            Signal::None,
+        ),
+        (
+            "prose mentioning tags is none",
+            "Why do <permissions instructions>, <t3_code_instructions>, and <role_guidelines role=\"implementer\"> show up?".to_string(),
+            false,
+            Signal::None,
+        ),
+    ];
+    for (label, input, cut, expected) in cases {
+        assert_eq!(managed_signal(&input, cut), expected, "{label}");
+    }
+
+    let full_trailing = format!(
+        "Fix the bug\n\n{t3_runtime}\n\n\
+         <pull_request_linking>Link each PR</pull_request_linking>\n\
+         {feedback}\n\n\
+         <workspace_folders>This project spans several folders.</workspace_folders>"
+    );
+    assert_eq!(title_text(&full_trailing), Some("Fix the bug"));
+
+    let prose = "Why do <permissions instructions> and <runtime_info>running in T3 Code</runtime_info> show up?";
+    assert_eq!(title_text(prose), Some(prose));
+
+    let multibyte = "ğüşöç🚀日本語</not_a_tag>";
+    assert_eq!(managed_signal(multibyte, false), Signal::None);
+    assert_eq!(title_text(multibyte), Some(multibyte));
+}
+
+#[test]
+fn trailing_many_blocks_hit_ownership_scan_limit() {
+    let blocks = "<system-reminder label=\"x\">x</system-reminder>".repeat(240);
+    let text = format!("{}{blocks}", "a".repeat(512 * 1024 - blocks.len()));
+    let (signal, log) = crate::import::t3::tests::logs::logged(|| managed_signal(&text, false));
+    assert_eq!(signal, Signal::None);
+    assert!(log.contains("reason=\"ownership_scan_limit\""), "{log}");
 }

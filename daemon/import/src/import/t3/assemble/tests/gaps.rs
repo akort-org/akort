@@ -159,6 +159,8 @@ fn an_unreadable_subagent_table_is_shown_and_the_thread_keeps_its_messages() {
             assert_eq!(imported.details("r"), (detail, detail));
             let warned = format!("reason=\"{reason}\" query=\"thread_subagents\"");
             assert!(log.contains(&warned), "{warned}: {log}");
+            let lost = "reason=\"umcode_agents_unread\" count=1";
+            assert!(log.contains(lost), "{lost}: {log}");
             let agents: Vec<_> = tx.rows::<v1::Agent>().values().collect();
             assert_eq!(agents.len(), 1, "no child agent");
             let texts = transcript(tx, agents[0]);

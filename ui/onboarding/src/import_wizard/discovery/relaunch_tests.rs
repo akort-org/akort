@@ -78,7 +78,7 @@ fn an_unresolved_preview_fails_what_no_import_covers(cx: &mut TestAppContext) {
     first.seed(Codex);
     let _straggler = first.hold("codex");
     first.scan_finds(cx, both(), |cx| first.drive(cx));
-    first.wait_for(cx, ITEMS, 1);
+    first.wait_for(cx, "codex", 1);
     let live = first.relaunch(cx);
     live.unhold("codex");
     live.refuse(&[RECEIPT, "withdrawn"]);

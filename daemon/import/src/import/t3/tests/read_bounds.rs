@@ -9,6 +9,7 @@ use rusqlite::{Connection, StatementStatus};
 
 use super::{add_sub, add_threads, lineage, listing, umcode_db};
 use crate::import::t3::assemble::{Selection, Source, list_and_load};
+use crate::import::t3::family::Family;
 use crate::import::t3::raw::TurnShare;
 use crate::import::t3::reader::Reader;
 use crate::import::t3::schema::Schema;
@@ -160,8 +161,9 @@ fn read_bounds_of_listing_and_loading_leave_long_reads_to_an_index() {
             main: &main,
             schema: &schema,
             fork: None,
+            family: &Family::read(&main, &schema, None),
         };
-        let candidates = read_candidates(&main, &schema, &HashMap::new()).unwrap();
+        let candidates = read_candidates(&cx, &HashMap::new()).unwrap();
         let selection = Selection {
             ids: vec!["root", "old"],
             max_messages: 40,

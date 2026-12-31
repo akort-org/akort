@@ -24,16 +24,93 @@ fn sessions_started_by_umcode_are_left_out_with_a_notice() {
     let own = user("own", "My own work");
     let own = with(own, "cwd", json!("/synthetic/.t3/worktrees/p/w"));
     source.write("projects/p/own.jsonl", &[own, answer("own")]);
+    source.write(
+        "projects/p/weak.jsonl",
+        &[
+            user("weak", "<runtime_info>plain</runtime_info> My own work"),
+            answer("weak"),
+        ],
+    );
     let found = source.load(&[]);
     let mut sessions = found.sessions();
     sessions.sort_unstable();
-    assert_eq!(sessions, ["projects/p/own.jsonl", "projects/p/prose.jsonl"]);
+    assert_eq!(
+        sessions,
+        ["projects/p/prose.jsonl", "projects/p/weak.jsonl"]
+    );
     assert!(found.titles().contains(&prose));
+    assert!(found.counted("umcode_managed_skipped", 3), "{}", found.log);
     assert!(
         found.counted("umcode_ownership_unknown", 1),
         "{}",
         found.log
     );
+}
+
+#[test]
+fn root_sessions_in_umcode_folders_are_managed_while_children_follow_their_parent() {
+    let source = Source::new("claude-umcode-folders");
+    source.write("projects/p/real.jsonl", &session("real", &[]));
+    let real_child: Vec<Value> = agent("real", "child", &[])
+        .into_iter()
+        .map(|rec| with(rec, "cwd", json!("/synthetic/.t3/worktrees/p/w")))
+        .collect();
+    source.write("projects/p/agent-child.jsonl", &real_child);
+
+    let bare_wt = with(
+        user("bare-wt", "Bare wt"),
+        "cwd",
+        json!("/synthetic/.t3/worktrees"),
+    );
+    source.write("projects/p/bare-wt.jsonl", &[bare_wt, answer("bare-wt")]);
+    let bare_sc = with(
+        user("bare-sc", "Bare sc"),
+        "cwd",
+        json!("/synthetic/.t3/scratch/"),
+    );
+    source.write("projects/p/bare-sc.jsonl", &[bare_sc, answer("bare-sc")]);
+
+    let wt = with(
+        user("wt", "Wt root"),
+        "cwd",
+        json!("/synthetic/.t3/worktrees/p/w"),
+    );
+    source.write("projects/p/wt.jsonl", &[wt, answer("wt")]);
+    let wt_child: Vec<Value> = agent("wt", "wt-child", &[])
+        .into_iter()
+        .map(|rec| with(rec, "cwd", json!("/synthetic/.t3/worktrees/p/w")))
+        .collect();
+    source.write("projects/p/agent-wt-child.jsonl", &wt_child);
+
+    let sc = with(
+        user("sc", "Scratch root"),
+        "cwd",
+        json!("/synthetic/.t3/scratch/2026-12-28-plain"),
+    );
+    source.write("projects/p/sc.jsonl", &[sc, answer("sc")]);
+    let win = with(
+        user("win", "Win scratch"),
+        "cwd",
+        json!("C:\\u\\.t3\\scratch\\2026-12-28-win"),
+    );
+    source.write("projects/p/win.jsonl", &[win, answer("win")]);
+
+    let found = source.load(&["projects/p/real.jsonl"]);
+    let mut sessions = found.sessions();
+    sessions.sort_unstable();
+    assert_eq!(
+        sessions,
+        [
+            "projects/p/bare-sc.jsonl",
+            "projects/p/bare-wt.jsonl",
+            "projects/p/real.jsonl",
+        ]
+    );
+    assert_eq!(
+        found.parents("projects/p/real.jsonl"),
+        [("child", None)].into()
+    );
+    assert!(found.counted("umcode_managed_skipped", 4), "{}", found.log);
 }
 
 #[test]

@@ -4,7 +4,9 @@
 use serde_json::Value;
 
 use super::super::dir::read_bounded_line;
-use super::super::header::{HeadLine, HeadRecords, MAX_HEAD_BYTES, Opening, ReadBudget};
+use super::super::header::{
+    HeadLine, HeadRecords, MAX_HEAD_BYTES, Opening, ReadBudget, is_managed_cwd,
+};
 use super::super::nest::{Child, ChildFormat, ChildHead, Identity, NodeKey, NodeKind, Recheck};
 use super::super::session::{RawTurns, SessionFile, file_stem_of, named_folder, non_empty_str};
 use super::super::time::{checked_mtime_ns_to_ms, latest_timestamp_rfc3339, parse_timestamp_ms};
@@ -69,6 +71,7 @@ struct Meta {
     id: Option<String>,
     subagent: Option<Subagent>,
     has_history_base: bool,
+    is_umcode_originator: bool,
 }
 
 struct Subagent {
@@ -109,12 +112,15 @@ impl Meta {
         if id.is_none() && subagent.is_some() {
             return None;
         }
+        let is_umcode_originator = non_empty_str(payload.get("originator"))
+            .is_some_and(|originator| originator.eq_ignore_ascii_case("T3 Code"));
         Some(Self {
             id,
             subagent,
             has_history_base: payload
                 .get("history_base")
                 .is_some_and(|base| !base.is_null()),
+            is_umcode_originator,
         })
     }
 }
@@ -260,10 +266,18 @@ impl Head {
         (!records.ran_out()).then_some(head)
     }
 
+    fn is_managed(&self) -> bool {
+        self.opening.is_managed()
+            || self
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.is_umcode_originator)
+    }
+
     /// A nameless file stays open, since a replay of another session may still follow.
     fn is_settled(&self) -> bool {
         let is_nameless = self.meta.as_ref().is_some_and(|meta| meta.id.is_none());
-        self.opening.settled() && !is_nameless
+        (self.opening.settled() || self.is_managed()) && !is_nameless
     }
 
     /// `None` when the record is the metadata of the file and cannot be read.
@@ -319,7 +333,7 @@ impl Head {
 
     /// `None` for a session without a message; a subagent stays, for it may have children.
     fn into_kind(mut self, file: &SessionFile, found: &Found, index: &Index) -> Option<NodeKind> {
-        if self.opening.is_managed() {
+        if self.is_managed() {
             return Some(NodeKind::Managed);
         }
         let subagent = self.meta.as_mut().and_then(|meta| meta.subagent.take());
@@ -341,8 +355,11 @@ impl Head {
                 created_at: self.created_at,
             })));
         }
-        let folder = self.cwd.as_ref().map(|(folder, _)| folder.as_str());
-        let ownership_unknown = self.opening.is_ownership_unknown(folder);
+        if is_managed_cwd(self.cwd.as_ref()) {
+            self.message_count(file.len())?;
+            return Some(NodeKind::Managed);
+        }
+        let ownership_unknown = self.opening.is_ownership_unknown();
         let thread = self.into_thread(file, found, index)?;
         Some(NodeKind::Root {
             thread: Box::new(thread),

@@ -14,7 +14,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{CachedStatement, Connection, ErrorCode, Row, StatementStatus, ToSql};
 
 pub(super) use self::budget::meter;
-use self::budget::{Allowance, Limits};
+use self::budget::{Allowance, FamilyBudget, Limits};
 use super::report::Report;
 use crate::error::{Rejection, invalid, unsupported};
 
@@ -46,6 +46,18 @@ enum Access {
     Metered,
     Content,
     ThreadList,
+    Family,
+    FamilyThreads,
+}
+
+impl Access {
+    fn may_list_threads(self) -> bool {
+        matches!(self, Self::ThreadList | Self::FamilyThreads)
+    }
+
+    fn is_family(self) -> bool {
+        matches!(self, Self::Family | Self::FamilyThreads)
+    }
 }
 
 struct ReadBudget {
@@ -61,14 +73,6 @@ impl ReadBudget {
         let spent = self.steps.get();
         self.limits.outline_steps.saturating_sub(spent)
     }
-
-    fn grant(&self, access: Access) -> u64 {
-        match access {
-            Access::Metered => self.limits.statement_steps.min(self.steps_left()),
-            Access::Content => self.limits.statement_steps,
-            Access::ThreadList => self.limits.list_steps,
-        }
-    }
 }
 
 /// Runs a statement only when its query plan is indexed, and warns about each one it refuses.
@@ -77,6 +81,7 @@ pub(super) struct Reader<'c> {
     shapes: RefCell<HashMap<String, Shape>>,
     reported: RefCell<HashSet<(&'static str, &'static str)>>,
     budget: ReadBudget,
+    family: Rc<FamilyBudget>,
     report: Rc<Report>,
 }
 
@@ -85,9 +90,10 @@ impl<'c> Reader<'c> {
         Self::with_limits(conn, Limits::DEFAULT)
     }
 
-    /// A reader of the second database of a scan; both add to one report.
+    /// A reader of the second database of a scan; both add to one report and one family budget.
     pub(super) fn beside(conn: &'c Connection, first: &Reader<'_>) -> Self {
         Self {
+            family: Rc::clone(&first.family),
             report: Rc::clone(&first.report),
             ..Self::new(conn)
         }
@@ -105,6 +111,7 @@ impl<'c> Reader<'c> {
                 steps: Cell::new(0),
                 exhausted: Cell::new(false),
             },
+            family: Rc::new(FamilyBudget::new(limits.family, limits.ownership)),
             report: Rc::default(),
         }
     }
@@ -177,14 +184,39 @@ impl Reader<'_> {
         self.first(&q, args, Access::Content, map)
     }
 
-    /// The only entry that may scan, and only one of the two thread tables at the top level.
-    pub(super) fn list_threads<T>(
+    /// Feeds rows to `on_row` until it returns false; it may scan one of the two thread tables at the top level.
+    pub(super) fn list_threads_until(
+        &self,
+        q: Query<'_>,
+        args: &[&dyn ToSql],
+        on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
+    ) -> Result<(), ReadError> {
+        self.each(&q, args, Access::ThreadList, on_row)
+    }
+
+    /// Like `list_threads_until`, charged to the budget of `family_rows`.
+    pub(super) fn family_threads_until(
+        &self,
+        q: Query<'_>,
+        args: &[&dyn ToSql],
+        on_row: impl FnMut(&Row<'_>) -> rusqlite::Result<bool>,
+    ) -> Result<(), ReadError> {
+        self.each(&q, args, Access::FamilyThreads, on_row)
+    }
+
+    /// Indexed rows, charged to the budget that family and ownership reads of both databases share.
+    pub(super) fn family_rows<T>(
         &self,
         q: Query<'_>,
         args: &[&dyn ToSql],
         map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, ReadError> {
-        self.collect(&q, args, Access::ThreadList, map)
+        self.collect(&q, args, Access::Family, map)
+    }
+
+    /// Ends the family reads, so `family_rows` may now spend the part kept for ownership.
+    pub(super) fn release_ownership_reserve(&self) {
+        self.family.release();
     }
 
     fn collect<T>(
@@ -229,22 +261,28 @@ impl Reader<'_> {
         if access == Access::Metered && self.budget.exhausted.get() {
             return Err(ReadError::Budget);
         }
+        if access.is_family() && self.family.is_spent() {
+            return Err(self.family_spent());
+        }
         let failed = |err: rusqlite::Error| self.failed(q.name, &err);
         match self.shape(q.sql, args).map_err(failed)? {
             Shape::Indexed => {}
-            Shape::ListsThreads if access == Access::ThreadList => {}
+            Shape::ListsThreads if access.may_list_threads() => {}
             Shape::ListsThreads | Shape::Refused => {
                 return Err(self.refused(q.name));
             }
         }
         let mut stmt = self.conn.prepare_cached(q.sql).map_err(failed)?;
         stmt.reset_status(StatementStatus::VmStep);
-        let granted = self.budget.grant(access);
+        let granted = self.grant(access);
         let allowance = Allowance::grant(granted);
         let read = self.feed(&mut stmt, q.name, args, access, on_row);
         let steps = u64::from(stmt.get_status(StatementStatus::VmStep).unsigned_abs());
         if access == Access::Metered {
             self.budget.steps.set(self.budget.steps.get() + steps);
+        }
+        if access.is_family() {
+            self.family.add_steps(steps);
         }
         if allowance.was_ignored(steps) && self.first_report("umcode_reader_unmetered", q.name) {
             tracing::warn!(reason = "umcode_reader_unmetered", query = q.name, steps);
@@ -253,6 +291,17 @@ impl Reader<'_> {
             return Err(self.out_of_steps(q.name, access, steps, granted));
         }
         read
+    }
+
+    fn grant(&self, access: Access) -> u64 {
+        let limits = &self.budget.limits;
+        match access {
+            Access::Metered => limits.statement_steps.min(self.budget.steps_left()),
+            Access::Content => limits.statement_steps,
+            Access::ThreadList => limits.list_steps,
+            Access::Family => limits.statement_steps.min(self.family.steps_left()),
+            Access::FamilyThreads => limits.list_steps.min(self.family.steps_left()),
+        }
     }
 
     fn feed(
@@ -271,6 +320,9 @@ impl Reader<'_> {
         while let Some(row) = rows.next().map_err(failed)? {
             if access == Access::Metered {
                 self.charge(text_bytes(row).map_err(failed)?)?;
+            }
+            if access.is_family() && !self.family.take_row(text_bytes(row).map_err(failed)?) {
+                return Err(self.family_spent());
             }
             if !on_row(row).map_err(failed)? {
                 break;
@@ -325,6 +377,11 @@ impl Reader<'_> {
         ReadError::Budget
     }
 
+    fn family_spent(&self) -> ReadError {
+        self.family.warn_spent();
+        ReadError::Budget
+    }
+
     fn out_of_steps(
         &self,
         query: &'static str,
@@ -334,6 +391,9 @@ impl Reader<'_> {
     ) -> ReadError {
         if access == Access::Metered && self.budget.steps_left() == 0 {
             return self.outline_spent();
+        }
+        if access.is_family() && self.family.steps_left() == 0 {
+            return self.family_spent();
         }
         if self.first_report("umcode_statement_budget", query) {
             tracing::warn!(reason = "umcode_statement_budget", query, steps, max_steps);

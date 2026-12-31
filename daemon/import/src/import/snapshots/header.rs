@@ -239,9 +239,9 @@ impl Opening {
         self.managed
     }
 
-    /// Hints at Umcode that are no proof: a weak block, or a folder below `.t3/worktrees`.
-    pub(super) fn is_ownership_unknown(&self, folder: Option<&str>) -> bool {
-        !self.managed && (self.weak || folder.is_some_and(is_t3_worktree))
+    /// Hints at Umcode that are no proof: a weak block.
+    pub(super) fn is_ownership_unknown(&self) -> bool {
+        !self.managed && self.weak
     }
 
     pub(super) fn into_title(self) -> Option<String> {
@@ -249,9 +249,21 @@ impl Opening {
     }
 }
 
-fn is_t3_worktree(folder: &str) -> bool {
-    let parts = || folder.split(['/', '\\']);
-    parts()
-        .zip(parts().skip(1))
-        .any(|pair| pair == (".t3", "worktrees"))
+/// True when either the named or canonical folder lies inside `.t3/worktrees/` or `.t3/scratch/`.
+pub(super) fn is_managed_cwd(cwd: Option<&(String, String)>) -> bool {
+    cwd.is_some_and(|(named, canonical)| is_umcode_folder(named) || is_umcode_folder(canonical))
+}
+
+fn is_umcode_folder(folder: &str) -> bool {
+    let mut parts = folder
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".");
+    let mut prev = None;
+    while let Some(part) = parts.next() {
+        if prev == Some(".t3") && matches!(part, "worktrees" | "scratch") {
+            return parts.next().is_some_and(|next| next != "..");
+        }
+        prev = Some(part);
+    }
+    false
 }

@@ -14,6 +14,7 @@ const MAX_UNWRAP_DEPTH: usize = 64;
 const MAX_BLOCKS: usize = 256;
 /// Text looked at for all blocks of one message together.
 const MAX_SCANNED_BYTES: usize = 8 * 1024 * 1024;
+const SPACED_TAG_NAMES: &[&str] = &["permissions instructions"];
 
 /// Ownership signal from the leading injected envelope chain of a session message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,17 +99,22 @@ fn own_text(raw: &str) -> Result<Option<&str>, &'static str> {
             continue;
         }
         let known = parse_open_tag(s, 0).and_then(|open| Some((known_tag(open.name)?, open)));
-        if !matches!(known, Some((TagKind::Drop, _)))
-            && let Some(rest) = strip_trailing_block(s)
-        {
-            let block = known_tags(&s[rest.len()..]);
-            let mut closes = block.iter().filter(|tag| !tag.is_open);
-            if closes.any(|tag| started.contains(&tag.name)) {
-                return Err(AMBIGUOUS);
+        if !matches!(known, Some((TagKind::Drop, _))) {
+            if let Some(rest) = strip_trailing_line(s) {
+                s = rest;
+                removed = removed.at_end();
+                continue;
             }
-            s = rest;
-            removed = removed.at_end();
-            continue;
+            if let Some(rest) = strip_trailing_block(s) {
+                let block = known_tags(&s[rest.len()..]);
+                let mut closes = block.iter().filter(|tag| !tag.is_open);
+                if closes.any(|tag| started.contains(&tag.name)) {
+                    return Err(AMBIGUOUS);
+                }
+                s = rest;
+                removed = removed.at_end();
+                continue;
+            }
         }
         let Some((kind, open)) = known else {
             let own = undisputed(s, removed).ok_or(AMBIGUOUS)?;
@@ -168,16 +174,23 @@ pub(in crate::import) fn thread_title_bounded(raw: &str, max_bytes: usize) -> Op
     (!clipped.is_empty()).then_some(clipped)
 }
 
-/// Classifies Umcode ownership from the leading injected block chain; `cut` means read limit hit.
+/// Classifies Umcode ownership from leading and trailing injected block chains; `cut` means read limit hit.
 pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
     let mut s = raw.trim_start();
     let mut best = Signal::None;
-    let mut saw_t3_instructions = false;
     let mut unwraps = 0usize;
+    let mut blocks = 0usize;
     let mut scanned = 0usize;
-    for _ in 0..MAX_BLOCKS {
+    let mut hit_limit = false;
+    loop {
+        if blocks >= MAX_BLOCKS {
+            hit_limit = true;
+            break;
+        }
+        blocks += 1;
         scanned += s.len();
         if scanned > MAX_SCANNED_BYTES {
+            hit_limit = true;
             break;
         }
         if let Some(rest) = strip_leading_line(s) {
@@ -185,10 +198,10 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             continue;
         }
         let Some(open) = parse_open_tag(s, 0) else {
-            return best;
+            break;
         };
         let Some(kind) = known_tag(open.name) else {
-            return best;
+            break;
         };
         let span = find_close(s, &open);
         // An empty or self-closing tag is an example, never what Umcode injects.
@@ -197,10 +210,11 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             None => cut,
         };
         if has_body {
-            if saw_t3_instructions && open.name == "user_request" {
-                return Signal::Strong;
-            }
-            if is_strong_block(&open) {
+            let body = match &span {
+                Some(span) => &s[span.body_start..span.body_end],
+                None => open.end.map_or("", |start| &s[start..]),
+            };
+            if is_strong_block(&open, body) {
                 return Signal::Strong;
             }
             if is_weak_block(open.name) {
@@ -217,16 +231,8 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
                 s = s[body_start..].trim_start();
                 continue;
             }
-            return best;
+            break;
         };
-        if has_body
-            && matches!(
-                open.name,
-                "t3_code_instructions" | "t3_code_orchestration_instructions"
-            )
-        {
-            saw_t3_instructions = true;
-        }
         match kind {
             TagKind::Drop => {
                 s = s[span.end..].trim_start();
@@ -234,6 +240,7 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             TagKind::Unwrap => {
                 unwraps += 1;
                 if unwraps > MAX_UNWRAP_DEPTH {
+                    hit_limit = true;
                     break;
                 }
                 let inner = s[span.body_start..span.body_end].trim_start();
@@ -246,11 +253,79 @@ pub(in crate::import) fn managed_signal(raw: &str, cut: bool) -> Signal {
             }
         }
     }
-    tracing::warn!(
-        reason = "ownership_scan_limit",
-        "the start of a message was not read to its end"
-    );
+    if !hit_limit {
+        match trailing_runtime_signal(raw, &mut blocks, &mut scanned) {
+            TrailingSignal::Found(Signal::Strong) => return Signal::Strong,
+            TrailingSignal::Found(Signal::Weak) => best = Signal::Weak,
+            TrailingSignal::Found(Signal::None) => {}
+            TrailingSignal::HitLimit => hit_limit = true,
+        }
+    }
+    if hit_limit {
+        tracing::warn!(
+            reason = "ownership_scan_limit",
+            "the start of a message was not read to its end"
+        );
+    }
     best
+}
+
+enum TrailingSignal {
+    Found(Signal),
+    HitLimit,
+}
+
+fn trailing_runtime_signal(raw: &str, blocks: &mut usize, scanned: &mut usize) -> TrailingSignal {
+    let mut tail = raw.trim_end();
+    let mut best = Signal::None;
+    loop {
+        if let Some(rest) = strip_trailing_line(tail) {
+            if *blocks >= MAX_BLOCKS {
+                return TrailingSignal::HitLimit;
+            }
+            *blocks += 1;
+            tail = rest;
+            continue;
+        }
+        if tail.as_bytes().last() != Some(&b'>') {
+            return TrailingSignal::Found(best);
+        }
+        if *blocks >= MAX_BLOCKS || *scanned + tail.len() > MAX_SCANNED_BYTES {
+            return TrailingSignal::HitLimit;
+        }
+        *blocks += 1;
+        *scanned += tail.len();
+        let Some(block) = parse_trailing_block(tail) else {
+            return TrailingSignal::Found(best);
+        };
+        if !block.balanced || !is_trailing_block_boundary(tail, block.open_start) {
+            return TrailingSignal::Found(best);
+        }
+        if block.name == "runtime_info" {
+            let body = &tail[block.body_start..block.body_end];
+            if !body.trim().is_empty() {
+                if has_umcode_runtime_marker(body) {
+                    return TrailingSignal::Found(Signal::Strong);
+                }
+                best = Signal::Weak;
+            }
+        }
+        tail = tail[..block.open_start].trim_end();
+    }
+}
+
+fn is_trailing_block_boundary(s: &str, open_start: usize) -> bool {
+    let before = &s[..open_start];
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    trimmed.is_empty()
+        || trimmed.ends_with('\n')
+        || trimmed.ends_with('\r')
+        || (trimmed.ends_with('>') && !is_blockquote_marker(trimmed))
+}
+
+fn is_blockquote_marker(trimmed: &str) -> bool {
+    let line = trimmed.rsplit('\n').next().unwrap_or(trimmed);
+    !line.is_empty() && line.bytes().all(|b| matches!(b, b'>' | b' ' | b'\t'))
 }
 
 fn known_tag(name: &str) -> Option<TagKind> {
@@ -270,12 +345,29 @@ fn known_tag(name: &str) -> Option<TagKind> {
         | "role_guidelines"
         | "t3_context"
         | "runtime_info"
+        | "pull_request_linking"
+        | "workspace_folders"
         | "ADDITIONAL_METADATA"
         | "environment_context"
         | "user_instructions"
         | "INSTRUCTIONS"
         | "recommended_plugins"
         | "in-app-browser-context"
+        | "permissions instructions"
+        | "collaboration_mode"
+        | "skills_instructions"
+        | "app-context"
+        | "apps_instructions"
+        | "plugins_instructions"
+        | "memories_instructions"
+        | "personality_spec"
+        | "turn_aborted"
+        | "subagent_notification"
+        | "user_shell_command"
+        | "fast_mode_info"
+        | "available-deferred-tools"
+        | "user-prompt-submit-hook"
+        | "teammate-message"
         | "task-notification"
         | "bash-input"
         | "bash-stdout"
@@ -296,21 +388,35 @@ fn is_tag_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn is_strong_block(open: &OpenTag<'_>) -> bool {
+fn is_strong_block(open: &OpenTag<'_>, body: &str) -> bool {
     match open.name {
         "external_umcode_orchestration"
         | "external_umcode_orchestration_roles"
         | "external_umcode_orchestration_status"
-        | "external_umcode_orchestration_promotion" => true,
+        | "external_umcode_orchestration_promotion"
+        | "t3_code_instructions"
+        | "t3_code_orchestration_instructions" => true,
         "role_guidelines" => {
             let is_role = |role: &str| !role.is_empty() && role.bytes().all(is_tag_name_byte);
-            open.end.is_some()
-                && attr(open.attrs, "role").is_some_and(is_role)
-                && attr(open.attrs, "bytes").is_some_and(is_number)
+            open.end.is_some() && attr(open.attrs, "role").is_some_and(is_role)
         }
         "t3_context" => open.end.is_some() && attr(open.attrs, "version").is_some_and(is_number),
+        "runtime_info" => has_umcode_runtime_marker(body),
         _ => false,
     }
+}
+
+fn has_umcode_runtime_marker(body: &str) -> bool {
+    contains_ascii_ignore_case(body, "running in t3 code")
+        || contains_ascii_ignore_case(body, "running in umcode")
+        || contains_ascii_ignore_case(body, "t3 code's files viewer")
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn is_weak_block(name: &str) -> bool {
@@ -401,6 +507,35 @@ fn strip_leading_line(s: &str) -> Option<&str> {
     None
 }
 
+fn strip_trailing_line(s: &str) -> Option<&str> {
+    let (head, last_line) = match s.rfind('\n') {
+        Some(nl) => (&s[..nl], &s[nl + 1..]),
+        None => ("", s),
+    };
+    if matches!(
+        last_line.trim(),
+        "Use `t3_feedback` only when the user asks you to send T3 feedback."
+            | "`t3_feedback` reports are wanted and cheap. Send one, then continue, when a T3 tool or `t3` command fails or gives a wrong result, the user corrects how you use T3 Code, or a T3 capability you looked for is missing. Once per problem; also when the user asks. Only about T3 Code, never the user's code or other tools."
+    ) {
+        return Some(head.trim_end());
+    }
+    None
+}
+
+fn extend_spaced_tag_name(s: &str, name_start: usize, word_end: usize) -> usize {
+    for &full in SPACED_TAG_NAMES {
+        if let Some(after) = s[name_start..].strip_prefix(full)
+            && after
+                .as_bytes()
+                .first()
+                .is_none_or(|b| *b == b'>' || b.is_ascii_whitespace())
+        {
+            return name_start + full.len();
+        }
+    }
+    word_end
+}
+
 fn parse_open_tag(s: &str, start: usize) -> Option<OpenTag<'_>> {
     let bytes = s.as_bytes();
     if bytes.get(start) != Some(&b'<') {
@@ -414,6 +549,7 @@ fn parse_open_tag(s: &str, start: usize) -> Option<OpenTag<'_>> {
     if i == name_start {
         return None;
     }
+    i = extend_spaced_tag_name(s, name_start, i);
     let next = *bytes.get(i)?;
     if next != b'>' && !next.is_ascii_whitespace() {
         return None;
@@ -466,6 +602,7 @@ fn parse_close_tag(s: &str, start: usize) -> Option<(&str, usize)> {
     if i == name_start {
         return None;
     }
+    i = extend_spaced_tag_name(s, name_start, i);
     let name = &s[name_start..i];
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
@@ -661,7 +798,19 @@ fn find_close(s: &str, open: &OpenTag<'_>) -> Option<BlockSpan> {
     None
 }
 
+struct TrailingBlock<'a> {
+    name: &'a str,
+    open_start: usize,
+    body_start: usize,
+    body_end: usize,
+    balanced: bool,
+}
+
 fn strip_trailing_block(s: &str) -> Option<&str> {
+    parse_trailing_block(s).map(|block| s[..block.open_start].trim_end())
+}
+
+fn parse_trailing_block(s: &str) -> Option<TrailingBlock<'_>> {
     let bytes = s.as_bytes();
     if bytes.last() != Some(&b'>') {
         return None;
@@ -671,17 +820,33 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
         i -= 1;
     }
     let name_end = i;
-    while i > 0 && is_tag_name_byte(bytes[i - 1]) {
-        i -= 1;
-    }
-    if i < 2 || i == name_end || bytes[i - 1] != b'/' || bytes[i - 2] != b'<' {
+    let name_start = SPACED_TAG_NAMES
+        .iter()
+        .find_map(|&full| {
+            let start = name_end.checked_sub(full.len())?;
+            (start >= 2
+                && &bytes[start - 2..start] == b"</"
+                && &bytes[start..name_end] == full.as_bytes())
+            .then_some(start)
+        })
+        .unwrap_or_else(|| {
+            while i > 0 && is_tag_name_byte(bytes[i - 1]) {
+                i -= 1;
+            }
+            i
+        });
+    if name_start < 2
+        || name_start == name_end
+        || bytes[name_start - 1] != b'/'
+        || bytes[name_start - 2] != b'<'
+    {
         return None;
     }
-    let name = &s[i..name_end];
+    let name = &s[name_start..name_end];
     if !matches!(known_tag(name), Some(TagKind::Drop)) {
         return None;
     }
-    let close_start = i - 2;
+    let close_start = name_start - 2;
     let mut depth: usize = 1;
     let mut quotes = Quotes::default();
     let mut earliest = None;
@@ -701,17 +866,29 @@ fn strip_trailing_block(s: &str) -> Option<&str> {
         if let Some(open) = parse_open_tag(s, pos)
             && open.name == name
             && !open.self_closing
-            && open
-                .end
-                .is_some_and(|end| end <= close_start && !quotes.hold(bytes, pos, end))
+            && let Some(end) = open.end
+            && end <= close_start
+            && !quotes.hold(bytes, pos, end)
         {
-            earliest = Some(pos);
+            earliest = Some((pos, end));
             depth -= 1;
             if depth == 0 {
-                return Some(s[..pos].trim_end());
+                return Some(TrailingBlock {
+                    name,
+                    open_start: pos,
+                    body_start: end,
+                    body_end: close_start,
+                    balanced: true,
+                });
             }
         }
     }
     // Its text holds more closes than openings, so all from the first opening on may be its own.
-    earliest.map(|pos| s[..pos].trim_end())
+    earliest.map(|(open_start, body_start)| TrailingBlock {
+        name,
+        open_start,
+        body_start,
+        body_end: close_start,
+        balanced: false,
+    })
 }

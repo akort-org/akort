@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::import::envelope::thread_title;
 use crate::import::snapshots::header::{
-    HeadLine, HeadRecords, MAX_HEAD_BYTES, Opening, ReadBudget,
+    HeadLine, HeadRecords, MAX_HEAD_BYTES, Opening, ReadBudget, is_managed_cwd,
 };
 use crate::import::snapshots::nest::{ChildHead, Identity};
 use crate::import::snapshots::session::{SessionFile, file_stem_of, named_folder, non_empty_str};
@@ -234,8 +234,10 @@ impl Head {
                 Class::Empty
             };
         }
-        let folder = self.folder.as_ref().map(|(named, _)| named.as_str());
-        let ownership_unknown = self.opening.is_ownership_unknown(folder);
+        if is_managed_cwd(self.folder.as_ref()) {
+            return Class::Managed;
+        }
+        let ownership_unknown = self.opening.is_ownership_unknown();
         Class::Root {
             thread: Box::new(self.into_thread(file, rel_path, mtime_ns)),
             ownership_unknown,

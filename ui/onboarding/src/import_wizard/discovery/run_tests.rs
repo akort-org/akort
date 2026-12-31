@@ -16,6 +16,15 @@ fn previews() -> [SourcePlan; 3] {
     })
 }
 
+/// Previews every source: T3 Code runs past its deadline, which lets the others start.
+fn preview_all(run: &mut DiscoveryRun) {
+    let generation = run.generation;
+    assert_eq!(run.plan_sources(previews()).len(), 1);
+    run.preview_settled(generation, T3_CODE, false);
+    run.source_settled(generation, T3_CODE, false);
+    assert_eq!(run.plan_sources(previews()).len(), 2);
+}
+
 #[test]
 fn the_total_is_constant_and_the_bar_never_moves_back() {
     let mut run = DiscoveryRun::default();
@@ -46,12 +55,18 @@ fn the_total_is_constant_and_the_bar_never_moves_back() {
     run.items_settled(0, "a".to_owned(), false);
     step(&run, 2);
     assert!(run.can_plan_sources());
-    assert_eq!(run.plan_sources(previews()).len(), 3);
-    assert!(!run.can_plan_sources(), "planned once");
+    assert_eq!(run.plan_sources(previews()).len(), 1);
+    assert!(!run.can_plan_sources(), "the others wait for T3 Code");
     step(&run, 2);
-    for (index, completed) in [(2, 3), (0, 4), (1, 5)] {
+    run.source_settled(0, T3_CODE, false);
+    step(&run, 3);
+    assert!(run.can_plan_sources());
+    assert_eq!(run.plan_sources(previews()).len(), 2);
+    assert!(!run.can_plan_sources(), "planned once");
+    step(&run, 3);
+    for (index, completed) in [(2, 4), (1, 5)] {
         assert!(!run.is_settled());
-        run.source_settled(0, index, index != 0);
+        run.source_settled(0, index, true);
         step(&run, completed);
     }
     let progress = step(&run, 5);
@@ -69,7 +84,7 @@ fn results_of_an_older_run_are_ignored_but_its_previews_are_waited_for() {
         saved: Done,
         ..DiscoveryRun::default()
     };
-    run.plan_sources(previews());
+    preview_all(&mut run);
     run.restart();
     assert_eq!(run.progress().completed_steps, 0);
     assert!(
@@ -116,8 +131,7 @@ fn a_source_stays_reserved_until_its_own_preview_is_answered() {
         saved: Done,
         ..DiscoveryRun::default()
     };
-    run.plan_sources(previews());
-    run.preview_settled(0, 0, false);
+    preview_all(&mut run);
     run.preview_ended(0, 1, PreviewEnd::Unanswered);
     run.preview_ended(0, 2, PreviewEnd::Refused);
     run.restart();
@@ -217,10 +231,68 @@ fn a_folder_is_the_same_however_its_path_is_spelled() {
 #[test]
 fn an_unanswered_preview_outlives_every_refresh() {
     let mut run = DiscoveryRun::default();
-    run.plan_sources(previews());
+    preview_all(&mut run);
     run.preview_ended(0, 1, PreviewEnd::Unanswered);
     for _ in 0..2 {
         run.restart();
         assert!(run.lost_preview(&a_ref("claude")).is_some());
     }
+}
+
+#[test]
+fn the_other_sources_wait_for_the_preview_of_t3_code_only() {
+    let mut run = DiscoveryRun {
+        local: Done,
+        saved: Done,
+        ..DiscoveryRun::default()
+    };
+    for end in [None, Some(PreviewEnd::Imported)] {
+        match end {
+            None => assert_eq!(run.plan_sources(previews())[0].0, T3_CODE),
+            Some(end) => run.preview_ended(0, T3_CODE, end),
+        }
+        assert!(!run.can_plan_sources(), "{end:?}");
+        assert!(run.plan_sources(previews()).is_empty(), "{end:?}");
+        assert_eq!(run.sources, [Scanning, Pending, Pending], "{end:?}");
+        assert!(
+            run.answer(1).is_none() && run.answer(2).is_none(),
+            "{end:?}"
+        );
+    }
+    run.preview_settled(0, T3_CODE, true);
+    run.source_settled(0, T3_CODE, true);
+    let started: Vec<_> = run.plan_sources(previews()).iter().map(|p| p.0).collect();
+    assert_eq!(started, [1, 2]);
+    assert_eq!(run.sources, [Done, Scanning, Scanning], "T3 Code only once");
+
+    for known in [Done, DiscoveryStatus::NotFound, Failed] {
+        run = DiscoveryRun::default();
+        let [_, claude, codex] = previews();
+        let started = run.plan_sources([SourcePlan::Finished(known), claude, codex]);
+        assert_eq!(started.len(), 2, "{known:?} needs no wait");
+    }
+}
+
+#[test]
+fn only_the_current_run_releases_the_sources_that_wait() {
+    let mut run = DiscoveryRun {
+        local: Done,
+        saved: Done,
+        ..DiscoveryRun::default()
+    };
+    run.plan_sources(previews());
+    run.preview_ended(0, T3_CODE, PreviewEnd::Unanswered);
+    run.restart();
+    (run.local, run.saved) = (Done, Done);
+    assert!(run.lost_preview(&a_ref("t3")).is_some(), "sent again as is");
+    assert_eq!(run.plan_sources(previews()).len(), 1);
+    run.preview_settled(0, T3_CODE, false);
+    run.source_settled(0, T3_CODE, false);
+    assert!(!run.can_plan_sources(), "a late callback of the older run");
+    assert_eq!(run.answer(T3_CODE), Some(PreviewAnswer::Awaited));
+    run.preview_ended(1, T3_CODE, PreviewEnd::Refused);
+    assert!(!run.can_plan_sources(), "not settled yet");
+    run.preview_settled(1, T3_CODE, false);
+    run.source_settled(1, T3_CODE, false);
+    assert_eq!(run.plan_sources(previews()).len(), 2);
 }
