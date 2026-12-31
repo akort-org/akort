@@ -7,6 +7,7 @@ use crate::mcp::catalog::{Access, McpTool};
 mod action_table;
 mod agents;
 mod browser;
+mod design;
 mod findings;
 mod grants;
 mod lane;
@@ -21,6 +22,7 @@ pub(super) use action_table::tool_actions;
 use action_table::{classify_call, enforce_access, without};
 use agents::{dispatch_agent_control, dispatch_watcher_set};
 use browser::handle_browser;
+use design::dispatch_attach_design;
 use findings::{dispatch_finding_triage, dispatch_finding_update};
 use grants::{dispatch_contract_publish, dispatch_contract_read, dispatch_file_grant};
 use lane::{dispatch_lane_verify, dispatch_lease_manage};
@@ -126,6 +128,7 @@ pub(super) async fn dispatch_mcp_tool(
         McpTool::DeleteScheduledTask => {
             super::schedule::handle_delete_scheduled_task(daemon, actor, &args, &request_id).await?
         }
+        McpTool::AttachDesign => dispatch_attach_design(daemon, actor, &args, &request_id).await?,
     };
     Ok(payload)
 }

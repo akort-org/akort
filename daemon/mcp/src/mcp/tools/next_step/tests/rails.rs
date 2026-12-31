@@ -7,7 +7,7 @@ use super::{LEAD, WORKER, lane, meta, open, rail_for, rail_payload, seed, view};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::fixture::ids;
 use crate::mcp::McpError;
-use crate::mcp::catalog::McpTool;
+use crate::mcp::catalog::{McpTool, NextStep};
 use crate::mcp::tools::next_step::{next_step_for, rejection_code};
 
 #[tokio::test]
@@ -166,6 +166,7 @@ async fn rail_recovers_typed_rejections_and_generic_errors() {
         Some(&unreviewed),
     );
     assert_eq!(step.recommended_tool.as_deref(), Some("akort.ask_parent"));
+    assert_asks(&step);
     assert!(step.hint.starts_with("PLAN_UNREVIEWED"), "{}", step.hint);
 
     let files: Vec<String> = (0..6).map(|i| format!("src/f{i}.rs")).collect();
@@ -186,12 +187,19 @@ async fn rail_recovers_typed_rejections_and_generic_errors() {
     let denied = McpError::PermissionDenied("nope".into());
     let step = rail_for(&daemon, WORKER, CanonicalRole::Implementer, Some(&denied));
     assert_eq!(step.recommended_tool.as_deref(), Some("akort.ask_parent"));
+    assert_asks(&step);
 
     let blocked = McpError::GateBlocked("lane gate".into());
     let step = rail_for(&daemon, WORKER, CanonicalRole::Implementer, Some(&blocked));
     assert_eq!(step.hint, "GATE_BLOCKED: re-read state before retrying");
     assert_eq!(step.recommended_tool.as_deref(), Some("akort.plan_manage"));
     daemon.shutdown();
+}
+
+fn assert_asks(step: &NextStep) {
+    let args = step.recommended_args.as_ref().expect("complete args");
+    let question = args["question"].as_str().expect("question");
+    assert!(question.ends_with('?'), "{question}");
 }
 
 pub(super) fn gate_blocked_payload(kind: &str, id: &str) -> Value {
