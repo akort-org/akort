@@ -38,7 +38,6 @@ fn question(id: &str, thread: Option<usize>) -> v1::OwnerRequest {
         option_key: key.to_owned(),
         label: format!("Choose {key}"),
         recommended,
-        ..Default::default()
     };
     let decision = v1::DecisionBody {
         options: vec![option("a", true), option("b", false)],
@@ -267,7 +266,6 @@ fn a_review_from_a_pop_out_waits_for_the_import_dialog(cx: &mut TestAppContext) 
         row.body = Some(v1::transcript_item::Body::Approval(v1::ApprovalNotice {
             request_id: ONE.to_owned(),
             summary: "Run the snapshot".to_owned(),
-            ..Default::default()
         }));
         Arc::make_mut(&mut snapshot.transcript).insert(row_id(0, 20), row);
     });
