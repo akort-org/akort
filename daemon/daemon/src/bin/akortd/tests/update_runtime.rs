@@ -57,7 +57,7 @@ pub(super) fn update_runtime(
         daemon,
         hibernator,
         Arc::new(tokio::sync::watch::channel(false).0),
-        install_path.to_path_buf(),
+        installed_at(install_path),
         operator_shutdown.clone(),
         None,
     );
@@ -131,13 +131,57 @@ async fn the_icon_shows_an_update_through_a_rollback() {
 #[test]
 fn only_a_successor_learns_of_the_desktops_to_reap() {
     let handed = |desktops: Option<&str>| {
-        let command = successor("akortd".as_ref(), desktops.map(OsString::from));
+        let command = successor("akortd".as_ref(), desktops.map(OsString::from), None);
         let mut vars = command.get_envs();
         let var = vars.find(|(name, _)| *name == HANDOVER_ENV);
         var.expect("set or removed").1.map(OsString::from)
     };
     assert_eq!(handed(Some("7,9")), Some(OsString::from("7,9")));
     assert_eq!(handed(None), None, "an inherited value is not passed on");
+}
+
+#[test]
+fn only_an_image_reexec_carries_a_count_and_it_keeps_the_desktops() {
+    let vars = |count| {
+        let command = successor("akortd".as_ref(), Some("7,9".into()), count);
+        let var = |wanted: &str| {
+            let mut vars = command.get_envs();
+            let var = vars.find(|(name, _)| *name == wanted);
+            var.expect("set or removed").1.map(OsString::from)
+        };
+        (var(IMAGE_REEXEC_ENV), var(HANDOVER_ENV))
+    };
+    let desktops = || Some(OsString::from("7,9"));
+    assert_eq!(vars(Some(2)), (Some("2".into()), desktops()));
+    assert_eq!(vars(None), (None, desktops()), "an update counts from 0");
+}
+
+#[tokio::test]
+async fn an_activation_gets_the_fence_akortd_booted_with() {
+    use akort_daemon_updater::updater::activate::{ActivationRuntimeHooks, InstallFence};
+    let dir = temp_state_dir("hook-fence");
+    let folder = temp_state_dir("hook-fence-bin");
+    std::fs::create_dir_all(&folder).unwrap();
+    let install = folder.join("akortd");
+    let (mut runtime, _) = update_runtime(&dir, &install);
+    let booted = InstallFence::enter(&install).expect("a free folder");
+    assert!(booted.holds_in_use());
+    runtime.installed.fence = booted.clone();
+    let fence = runtime.install_fence().unwrap();
+    assert!(Arc::ptr_eq(&fence, &booted));
+    let second = InstallFence::for_binary(&install).unwrap();
+    assert!(
+        second.begin_update().is_err(),
+        "a second fence is locked out"
+    );
+    drop(second);
+    fence
+        .begin_update()
+        .expect("this akortd's own hold is no obstacle");
+    fence.hand_back();
+    runtime.daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[tokio::test]

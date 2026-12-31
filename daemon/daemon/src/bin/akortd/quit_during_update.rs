@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use akort_daemon_kernel::identity::Actor;
 use akort_daemon_kernel::storage::LATEST_SCHEMA_VERSION;
-use akort_daemon_updater::updater::activate::{BUNDLE_BINARIES, DAEMON_BINARY_NAME};
+use akort_daemon_updater::updater::activate::{BUNDLE_BINARIES, DAEMON_BINARY_NAME, InstallFence};
 use akort_daemon_updater::updater::control::{UpdaterRuntimeOverrides, install_runtime_overrides};
 use akort_daemon_updater::updater::manifest::{
     KNOWN_TARGETS, ReleaseManifest, TargetArtifact, canonical_unsigned_bytes,
@@ -216,10 +216,13 @@ fn update(quit: Quit) {
     let providers = production(&provider_settings(&args)).expect("providers");
     let held = dir.0.join("held");
     let (done, finished) = std::sync::mpsc::channel();
-    let path = install_path.clone();
+    let installed = Installed {
+        path: install_path.clone(),
+        fence: InstallFence::enter(&install_path).expect("a free install folder"),
+    };
     std::thread::spawn(move || {
         let icon = |port, worker| icon(quit, &held, port, worker);
-        done.send(serve_with_tray(args, providers, path, icon).0)
+        done.send(serve_with_tray(args, providers, installed, icon).0)
     });
     let outcome = finished.recv_timeout(LIMIT * 2).expect("akortd ends");
     let expected = (quit == Quit::Never).then(|| install_path.clone());

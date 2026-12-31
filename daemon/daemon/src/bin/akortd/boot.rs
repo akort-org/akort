@@ -3,11 +3,113 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::containment::egress::EgressPolicy;
+use akort_daemon_harness::provider_wiring::AccountPort;
+use akort_daemon_kernel::Io;
+use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::mesh::{PeerDaemons, SecretVault};
 use akort_daemon_mesh::coord_tunnel::CoordConfig;
-use akort_daemon_runtime::daemon::AkortDaemon;
-use akort_providers::registry::RuntimeTable;
+use akort_daemon_mesh::credentials::{CredentialError, LeaseStore};
+use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
+use akort_providers::registry::{ProviderRegistry, RuntimeTable};
+use zeroize::Zeroizing;
 
-use super::POOL_SHUTDOWN;
+use super::args::Args;
+use super::listeners::SocketList;
+use super::writer_exit::failure_hook;
+use super::{POOL_SHUTDOWN, StartupError};
+
+/// What the store opens with; akortd never links computers, whatever the build's default says.
+pub(super) fn daemon_config(
+    args: &Args,
+    providers: &Arc<ProviderRegistry>,
+    workspaces: &Arc<WorkspaceResolver>,
+    sockets: &Arc<SocketList>,
+) -> DaemonConfig {
+    let mut config = DaemonConfig::new(&args.state_dir)
+        .with_peer_daemons(PeerDaemons::HeldBack)
+        .with_writer_failure_hook(failure_hook(sockets.clone()))
+        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
+        .with_workspaces(workspaces.clone())
+        .with_account_providers(Arc::new(AccountPort(providers.clone())))
+        .with_user_home(args.user_home.clone());
+    #[cfg(feature = "dev-insecure-plaintext")]
+    {
+        config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
+    }
+    if let Some(id) = &args.environment_id {
+        config.environment_id = Some(id.clone());
+    }
+    if let Some(name) = &args.environment_name {
+        config.environment_name = name.clone();
+    }
+    if args.seed_atlas {
+        config = config.with_atlas_seed();
+    }
+    config
+}
+
+/// Why the store did not open; a panicked writer ends the process without any shutdown, which could wait for it.
+pub(super) fn open_failure(state_dir: &std::path::Path, error: DaemonError) -> StartupError {
+    let message = format!("akortd: cannot open {}: {error}", state_dir.display());
+    match error {
+        DaemonError::WriterPanicked => StartupError::WriterFailed(message),
+        _ => StartupError::Failed(message),
+    }
+}
+
+/// Stands in for a missing secret store: every read fails, so a CLIProxy launch is refused with the reason.
+struct NoSecretStore;
+
+impl NoSecretStore {
+    fn refuse<T: 'static>() -> Io<'static, Result<T, DaemonError>> {
+        Box::pin(async {
+            Err(DaemonError::VaultUnavailable(
+                "this machine has no secret store for account keys".into(),
+            ))
+        })
+    }
+}
+
+impl SecretVault for NoSecretStore {
+    fn put<'a>(&'a self, _key: &'a str, _secret: &'a [u8]) -> Io<'a, Result<(), DaemonError>> {
+        Self::refuse()
+    }
+
+    fn get<'a>(&'a self, _key: &'a str) -> Io<'a, Result<Option<Zeroizing<Vec<u8>>>, DaemonError>> {
+        Self::refuse()
+    }
+
+    fn delete<'a>(&'a self, _key: &'a str) -> Io<'a, Result<(), DaemonError>> {
+        Self::refuse()
+    }
+}
+
+/// Where launches read the client keys of CLIProxy accounts.
+pub(super) fn client_key_vault(store: Option<Arc<LeaseStore>>) -> Arc<dyn SecretVault> {
+    let vault = match &store {
+        Some(store) => store.vault().cloned(),
+        None => Err(CredentialError::NoVault),
+    };
+    vault.unwrap_or_else(|error| {
+        tracing::warn!(
+            code = "account_secret_store_missing",
+            %error,
+            "no secret store: launches of CLIProxy accounts are refused"
+        );
+        Arc::new(NoSecretStore)
+    })
+}
+
+/// Ends a task that has no stop signal and waits until it is gone, so nothing of it runs against a closed store.
+pub(super) async fn abort_and_join(name: &'static str, task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    if let Err(error) = task.await
+        && !error.is_cancelled()
+    {
+        tracing::error!(task = name, %error, "worker failed before shutdown");
+    }
+}
 
 /// Mode 2 serves paired clients' commits, so it opens only after boot reconciliation succeeded.
 pub(super) async fn boot_then_mode2<T>(

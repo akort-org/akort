@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use akort_daemon_mesh::coord_tunnel::CoordConfig;
@@ -6,53 +5,8 @@ use akort_daemon_mesh::coord_tunnel::CoordConfig;
 use super::StartupError;
 use super::args::Args;
 
-/// Resolves `path` as the OS would once it exists: the deepest existing ancestor canonicalized, the rest appended; creates nothing.
-fn resolve_without_creating(path: &std::path::Path) -> PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut missing = Vec::new();
-    let mut existing = path.as_path();
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return missing
-                .iter()
-                .rev()
-                .fold(real, |resolved, part| resolved.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_owned());
-                existing = parent;
-            }
-            _ => return path,
-        }
-    }
-}
-
-/// Contained git refuses sandbox paths overlapping the state dir, so neither may contain the other.
-pub(super) fn paths_overlap(state_dir: &std::path::Path, root: &std::path::Path) -> bool {
-    let (state, root) = (
-        resolve_without_creating(state_dir),
-        resolve_without_creating(root),
-    );
-    state.starts_with(&root) || root.starts_with(&state)
-}
-
 /// Every config check that needs no state, run before any directory, lock, key, token or socket exists.
 pub(super) fn validate_startup_config(args: &Args) -> Result<CoordConfig, StartupError> {
-    if args.mesh_work_root.is_some() && !args.mesh_lanes {
-        return Err(StartupError::Usage(
-            "--mesh-work-root needs --mesh-lanes".into(),
-        ));
-    }
-    if let Some(root) = &args.mesh_work_root
-        && paths_overlap(&args.state_dir, root)
-    {
-        return Err(StartupError::Usage(format!(
-            "--mesh-work-root {} overlaps --state-dir {}",
-            root.display(),
-            args.state_dir.display()
-        )));
-    }
     let coord = args
         .coord
         .config()

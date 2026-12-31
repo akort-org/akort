@@ -170,18 +170,27 @@ fn mock_handle(
 }
 
 #[cfg(unix)]
-fn mock_status(mode: akort_shim::StdioMode) -> akort_shim::ShimFrame {
+fn mock_status_with(
+    mode: akort_shim::StdioMode,
+    label: &str,
+    shim_pid: u32,
+) -> akort_shim::ShimFrame {
     akort_shim::ShimFrame::Status {
         version: akort_shim::PROTOCOL_VERSION,
         mode,
-        shim_pid: std::process::id(),
-        child_pid: Some(std::process::id()),
+        shim_pid,
+        child_pid: Some(shim_pid.saturating_add(1)),
         child_alive: true,
         attached: false,
         bind_token: "tok".to_owned(),
-        label: "mock".to_owned(),
+        label: label.to_owned(),
         exited: None,
     }
+}
+
+#[cfg(unix)]
+fn mock_status(mode: akort_shim::StdioMode) -> akort_shim::ShimFrame {
+    mock_status_with(mode, "mock", std::process::id())
 }
 
 #[cfg(unix)]
@@ -330,9 +339,11 @@ async fn boot_orphan_reaper_preserves_non_terminal_skips_inherit_unlinks_stale_a
     }));
 
     let started = tokio::time::Instant::now();
+    let boot_handles = akort_daemon_harness::shim_reaper::BootHandles::new(&root, &handles);
     let summary = reap_orphan_shims_with(
         &root,
         &preserved,
+        &boot_handles,
         Duration::from_secs(2),
         Duration::from_millis(150),
     )
@@ -387,9 +398,11 @@ async fn boot_orphan_reaper_enforces_total_time_budget_across_many_wedged_shims(
     }
 
     let started = tokio::time::Instant::now();
+    let boot_handles = akort_daemon_harness::shim_reaper::BootHandles::new(&root, &[]);
     let summary = reap_orphan_shims_with(
         &root,
         &std::collections::BTreeSet::new(),
+        &boot_handles,
         Duration::from_millis(120),
         Duration::from_millis(500),
     )
@@ -498,5 +511,168 @@ async fn operator_stop_sweep_gates_on_update_state_and_sweeps_within_budget() {
         task.await.unwrap();
     }
     wedged_task.abort();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+fn write_host_record(
+    state: &std::path::Path,
+    provider: &str,
+    instance: &str,
+    agent: &str,
+    pid: u32,
+) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let folder = state.join(provider).join(instance);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let record = match provider {
+        "codex" => {
+            serde_json::json!({ "agent_id": agent, "pid": pid, "codex_home": "/moved/away" })
+        }
+        _ => serde_json::json!({
+            "agent_id": agent,
+            "launcher": { "pid": pid, "start_identity": "s" },
+        }),
+    };
+    let file = folder.join("host.json");
+    std::fs::write(&file, record.to_string().as_bytes()).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn boot_orphan_reaper_decides_inherit_host_shims() {
+    use akort_daemon_harness::shim_reaper::BootHandles;
+    use akort_daemon_kernel::session::HandleState;
+    use akort_shim::proto::{read_client_frame, write_shim_frame};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SHIM_PID: u32 = 4242;
+    const ORPHAN_INSTANCE: &str = "0197-orphan";
+    const NAMED_INSTANCE: &str = "0197-named";
+
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    let root = PathBuf::from(format!("/tmp/aki-{}", &id[24..]));
+    let shims_dir = root.join(akort_shim::SHIMS_DIR);
+    std::fs::create_dir_all(&shims_dir).unwrap();
+
+    write_host_record(&root, "codex", ORPHAN_INSTANCE, "a1", SHIM_PID);
+    write_host_record(&root, "codex", NAMED_INSTANCE, "a1", SHIM_PID);
+
+    let handles = vec![mock_handle(
+        "a1",
+        HandleState::Hibernated,
+        Some(format!("unix:///run/a1/cx/abc/app.sock#{NAMED_INSTANCE}")),
+    )];
+    let preserved = preserved_shim_ids(&handles);
+    let boot_handles = BootHandles::new(&root, &handles);
+
+    let orphan_sock = akort_shim::socket_path(&root, &akort_shim::ShimId::new()).unwrap();
+    let orphan_listener = tokio::net::UnixListener::bind(&orphan_sock).unwrap();
+    let orphan_shutdowns = Arc::new(AtomicUsize::new(0));
+    let orphan_shutdowns_task = orphan_shutdowns.clone();
+    let orphan_task = tokio::spawn(async move {
+        let (mut s1, _) = orphan_listener.accept().await.unwrap();
+        assert_eq!(
+            read_client_frame(&mut s1).await.unwrap(),
+            Some(akort_shim::ClientFrame::Inspect)
+        );
+        write_shim_frame(
+            &mut s1,
+            &mock_status_with(
+                akort_shim::StdioMode::Inherit,
+                &format!("codex:a1:{ORPHAN_INSTANCE}"),
+                SHIM_PID,
+            ),
+        )
+        .await
+        .unwrap();
+        let (mut s2, _) = orphan_listener.accept().await.unwrap();
+        assert_eq!(
+            read_client_frame(&mut s2).await.unwrap(),
+            Some(akort_shim::ClientFrame::AdminShutdown)
+        );
+        orphan_shutdowns_task.fetch_add(1, Ordering::SeqCst);
+        write_shim_frame(
+            &mut s2,
+            &akort_shim::ShimFrame::Exited {
+                seq: 1,
+                exit: akort_shim::ExitStatusInfo {
+                    code: Some(0),
+                    signal: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut bg_tasks = Vec::new();
+    let mut kept_shutdowns = Vec::new();
+    for label in [format!("codex:a1:{NAMED_INSTANCE}"), "unknown-label".into()] {
+        let sock = akort_shim::socket_path(&root, &akort_shim::ShimId::new()).unwrap();
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+        kept_shutdowns.push(shutdowns.clone());
+        bg_tasks.push(tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                match read_client_frame(&mut stream).await {
+                    Ok(Some(akort_shim::ClientFrame::Inspect)) => {
+                        let _ = write_shim_frame(
+                            &mut stream,
+                            &mock_status_with(akort_shim::StdioMode::Inherit, &label, SHIM_PID),
+                        )
+                        .await;
+                    }
+                    Ok(Some(akort_shim::ClientFrame::AdminShutdown)) => {
+                        shutdowns.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }));
+    }
+
+    let started = tokio::time::Instant::now();
+    let summary = reap_orphan_shims_with(
+        &root,
+        &preserved,
+        &boot_handles,
+        Duration::from_secs(2),
+        Duration::from_millis(200),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        summary,
+        ShimReapSummary {
+            preserved: 0,
+            skipped_inherit: 2,
+            reaped: 1,
+            unlinked_stale: 0,
+            failed: 0,
+            timed_out: false,
+        }
+    );
+    assert_eq!(orphan_shutdowns.load(Ordering::SeqCst), 1);
+    assert_eq!(kept_shutdowns[0].load(Ordering::SeqCst), 0);
+    assert_eq!(kept_shutdowns[1].load(Ordering::SeqCst), 0);
+
+    tokio::time::timeout(Duration::from_secs(2), orphan_task)
+        .await
+        .expect("orphan shim task completes within timeout")
+        .unwrap();
+    for task in bg_tasks {
+        task.abort();
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

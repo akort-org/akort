@@ -5,16 +5,12 @@ async fn bad_config_fails_before_any_state_is_created() {
     let ca = temp_state_dir("bad-ca").with_extension("pem");
     std::fs::write(&ca, b"not a certificate").unwrap();
     let ca = ca.to_string_lossy().into_owned();
-    let cases: [(&str, Vec<&str>); 3] = [
+    let cases: [(&str, Vec<&str>); 2] = [
         (
             "bad --coord-ca",
             vec!["--coord-url", "https://relay.example", "--coord-ca", &ca],
         ),
         ("non-loopback plaintext", vec!["--listen", "0.0.0.0:0"]),
-        (
-            "work root without lanes",
-            vec!["--mesh-work-root", "/tmp/akortd-wr"],
-        ),
     ];
     for (label, extra) in cases {
         let dir = temp_state_dir("precheck");
@@ -45,7 +41,8 @@ async fn tcp_binds_before_any_ipc_socket() {
     // A directory at the socket path makes a UDS-first bind fail with a different error.
     std::fs::create_dir(dir.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE)).unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let failed = bind_listeners(&daemon, &dir, Some(occupied.local_addr().unwrap()), None)
+    let taken = occupied.local_addr().unwrap();
+    let failed = bind_listeners(&daemon, &dir, Some(taken), None, Arc::default())
         .await
         .err()
         .expect("the TCP port is taken");
@@ -64,12 +61,14 @@ fn socket_files_never_unlink_a_successors_replacement() {
     let replaced = dir.join("replaced.sock");
     std::fs::write(&ours, b"").unwrap();
     std::fs::write(&replaced, b"").unwrap();
-    let mut sockets = SocketFiles::default();
-    sockets.track(ours.clone()).expect("identity");
-    sockets.track(replaced.clone()).expect("identity");
+    let sockets = SocketFiles::default();
+    sockets.0.track(ours.clone()).expect("identity");
+    sockets.0.track(replaced.clone()).expect("identity");
     let successor = dir.join("successor.sock");
     std::fs::write(&successor, b"successor").unwrap();
     std::fs::rename(&successor, &replaced).unwrap();
+    drop(Arc::clone(&sockets.0));
+    assert!(ours.exists(), "a dropped clone of the list removes nothing");
     drop(sockets);
     assert!(!ours.exists(), "our own socket file is removed");
     assert!(
@@ -136,13 +135,14 @@ async fn a_listener_failure_starts_nothing_and_leaves_no_socket_files() {
         ("TCP bind", Some(taken), None),
         ("TLS bind", None, Some(taken)),
     ] {
-        let failed = bind_listeners(&daemon, &dir, listen, listen_tls).await;
+        let failed = bind_listeners(&daemon, &dir, listen, listen_tls, Arc::default()).await;
         assert!(failed.is_err(), "{label}");
         for path in &sockets {
             assert!(!path.exists(), "{label} left {}", path.display());
         }
     }
-    let listeners = bind_listeners(&daemon, &dir, Some("127.0.0.1:0".parse().unwrap()), None)
+    let any_port = Some("127.0.0.1:0".parse().unwrap());
+    let listeners = bind_listeners(&daemon, &dir, any_port, None, Arc::default())
         .await
         .expect("a failed attempt holds nothing, so a retry binds");
     assert!(sockets.iter().all(|path| path.exists()));
@@ -192,67 +192,25 @@ async fn run_fails_on_a_listener_bind_and_leaves_nothing_running() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test]
-async fn an_overlapping_mesh_work_root_fails_before_the_state_dir_exists() {
-    for nested in [true, false] {
-        let dir = temp_state_dir("overlap");
-        let state_dir = dir.to_string_lossy().into_owned();
-        let root = if nested {
-            dir.join("work")
-        } else {
-            dir.parent().expect("temp parent").to_path_buf()
-        };
-        let root = root.to_string_lossy().into_owned();
-        let parsed = parse(
-            args(&[
-                "--state-dir",
-                &state_dir,
-                "--mesh-lanes",
-                "--mesh-work-root",
-                &root,
-            ]),
-            no_env,
-        )
-        .expect("parse");
-        assert!(
-            matches!(validate_startup_config(&parsed), Err(StartupError::Usage(message)) if message.contains("overlaps")),
-            "nested={nested}"
-        );
-        let providers = providers_of(&parsed);
-        assert!(
-            run(parsed, providers, test_install_path(), None)
-                .await
-                .is_err()
-        );
-        assert!(
-            !dir.exists(),
-            "an overlapping work root created the state dir or akortd.lock"
-        );
-    }
-    let disjoint = temp_state_dir("disjoint");
-    assert!(!paths_overlap(
-        &temp_state_dir("state"),
-        &disjoint.join("work")
-    ));
-}
-
 #[cfg(unix)]
 #[test]
 fn socket_files_fail_closed_without_an_identity_and_never_unlink_a_mismatch() {
     let dir = temp_state_dir("inode-closed");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut sockets = SocketFiles::default();
+    let sockets = SocketFiles::default();
+    let vanished = dir.join("vanished.sock");
     assert!(
-        sockets.track(dir.join("vanished.sock")).is_err(),
+        sockets.0.track(vanished.clone()).is_err(),
         "a socket without a (dev, ino) is refused"
     );
-    assert!(sockets.0.is_empty(), "nothing is tracked by path alone");
+    std::fs::write(&vanished, b"later").unwrap();
     let ours = dir.join("ours.sock");
     std::fs::write(&ours, b"").unwrap();
-    sockets.track(ours.clone()).expect("identity");
+    sockets.0.track(ours.clone()).expect("identity");
     std::fs::remove_file(&ours).unwrap();
     std::fs::write(&ours, b"successor").unwrap();
     drop(sockets);
+    assert!(vanished.exists(), "nothing is tracked by path alone");
     assert!(ours.exists(), "a file with another inode is never unlinked");
     std::fs::remove_dir_all(&dir).unwrap();
 }

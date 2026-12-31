@@ -22,7 +22,6 @@ use super::boot::{
 #[cfg(unix)]
 use super::listeners::{SocketFiles, bind_listeners};
 use super::mcp_setup::load_or_create_mcp_hmac_key;
-use super::preflight::{paths_overlap, validate_startup_config};
 #[cfg(unix)]
 use super::shims::{
     ShimReapSummary, check_shim_present, preserved_shim_ids, reap_orphan_shims_with,
@@ -33,11 +32,14 @@ use super::*;
 
 mod args;
 mod boot;
+#[cfg(unix)]
+mod installation;
 mod listeners;
 mod mcp;
 mod routes;
 mod shims;
 mod update_runtime;
+mod wiring;
 
 /// Absolute on every platform: Windows refuses a root-relative `/s` state dir.
 #[cfg(windows)]
@@ -53,8 +55,17 @@ const CGROUP_DIR: &str = r"C:\cgroup\akort";
 #[cfg(not(windows))]
 const CGROUP_DIR: &str = "/sys/fs/cgroup/akort";
 
-fn test_install_path() -> PathBuf {
-    std::env::current_exe().expect("test binary path")
+/// This test binary as the installed akortd; its fence holds no lock, so parallel tests share the folder.
+fn test_install_path() -> Installed {
+    installed_at(&std::env::current_exe().expect("test binary path"))
+}
+
+fn installed_at(path: &std::path::Path) -> Installed {
+    use akort_daemon_updater::updater::activate::InstallFence;
+    Installed {
+        path: path.to_path_buf(),
+        fence: InstallFence::for_binary(path).expect("a parent folder"),
+    }
 }
 
 fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {

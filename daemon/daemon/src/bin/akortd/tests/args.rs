@@ -234,6 +234,17 @@ fn windows_parse_refuses_drive_relative_and_device_state_dirs() {
 }
 
 #[test]
+fn the_mesh_lane_flags_are_unknown_arguments() {
+    for flags in [&["--mesh-lanes"][..], &["--mesh-work-root", "/srv/work"]] {
+        let raw = [&["--state-dir", S_DIR], flags].concat();
+        let error = parse(args(&raw), no_env).err().expect("refused");
+        let unknown = format!("unknown argument {:?}", flags[0]);
+        assert!(error.starts_with(&unknown), "{error}");
+    }
+    assert!(!USAGE.contains("--mesh"));
+}
+
+#[test]
 fn update_flags_parse_with_a_six_hour_default_check() {
     let bare = parse(args(&["--state-dir", S_DIR]), no_env).unwrap();
     assert!(!bare.update_preflight);

@@ -1,8 +1,15 @@
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 
 use akort_daemon_runtime::daemon::AkortDaemon;
+
+/// How long a dying process waits for another thread that is using the list.
+#[cfg(unix)]
+const EXIT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// The `(dev, ino)` of a socket file this process created.
 #[cfg(unix)]
@@ -11,17 +18,31 @@ fn socket_identity(path: &std::path::Path) -> std::io::Result<(u64, u64)> {
     std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
 }
 
-/// Removes the socket files it created when dropped, never a successor's file that replaced one at the same path.
-#[derive(Default)]
-pub(super) struct SocketFiles(pub(super) Vec<(PathBuf, (u64, u64))>);
+/// Forgets every tracked file and unlinks those still ours, never a successor's file at the same path.
+#[cfg(unix)]
+fn unlink_own(created: &mut Vec<(PathBuf, (u64, u64))>) {
+    for (path, identity) in created.drain(..) {
+        if socket_identity(&path).is_ok_and(|current| current == identity) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
 
-impl SocketFiles {
-    /// Records a just-bound socket; without its identity the file is removed now, since no later drop could tell it is ours.
+/// The socket files this process created, shared with the writer failure hook; dropping it removes nothing.
+#[derive(Default)]
+pub(super) struct SocketList {
+    /// Held while unlinking, so an exit that finds the list empty knows the files are gone.
     #[cfg(unix)]
-    pub(super) fn track(&mut self, path: PathBuf) -> std::io::Result<()> {
+    created: parking_lot::Mutex<Vec<(PathBuf, (u64, u64))>>,
+}
+
+impl SocketList {
+    /// Records a just-bound socket; without its identity the file is removed now, since no later removal could tell it is ours.
+    #[cfg(unix)]
+    pub(super) fn track(&self, path: PathBuf) -> std::io::Result<()> {
         match socket_identity(&path) {
             Ok(identity) => {
-                self.0.push((path, identity));
+                self.created.lock().push((path, identity));
                 Ok(())
             }
             Err(error) => {
@@ -30,16 +51,32 @@ impl SocketFiles {
             }
         }
     }
+
+    fn remove_files(&self) {
+        #[cfg(unix)]
+        unlink_own(&mut self.created.lock());
+    }
+
+    /// Leaves the files to the next start rather than let a stuck holder of the list delay the exit.
+    pub(super) fn remove_files_before_exit(&self) {
+        #[cfg(unix)]
+        match self.created.try_lock_for(EXIT_LOCK_WAIT) {
+            Some(mut created) => unlink_own(&mut created),
+            None => tracing::error!(
+                code = "exit_left_socket_files",
+                "the socket list is still in use; exiting without removing the socket files"
+            ),
+        }
+    }
 }
+
+/// Removes the listed socket files when dropped.
+#[derive(Default)]
+pub(super) struct SocketFiles(pub(super) Arc<SocketList>);
 
 impl Drop for SocketFiles {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        for (path, created) in &self.0 {
-            if socket_identity(path).is_ok_and(|current| current == *created) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        self.0.remove_files();
     }
 }
 
@@ -61,6 +98,7 @@ pub(super) async fn bind_listeners(
     state_dir: &std::path::Path,
     listen: Option<SocketAddr>,
     listen_tls: Option<SocketAddr>,
+    sockets: Arc<SocketList>,
 ) -> Result<Listeners, String> {
     // TCP and TLS bind first, so their failure never creates an IPC socket file.
     let tcp = match listen {
@@ -93,8 +131,7 @@ pub(super) async fn bind_listeners(
         }
         None => None,
     };
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut sockets = SocketFiles::default();
+    let sockets = SocketFiles(sockets);
     #[cfg(unix)]
     let uds = {
         let path = state_dir.join(akort_daemon_kernel::ipc::UNIX_SOCKET_FILE);
@@ -102,6 +139,7 @@ pub(super) async fn bind_listeners(
             .await
             .map_err(|error| format!("cannot bind unix socket {}: {error}", path.display()))?;
         sockets
+            .0
             .track(path.clone())
             .map_err(|error| format!("cannot identify unix socket {}: {error}", path.display()))?;
         (path, listener)
@@ -112,7 +150,7 @@ pub(super) async fn bind_listeners(
         let listener = akort_daemon_mcp::mcp::bind_mcp_uds(&path)
             .await
             .map_err(|error| format!("cannot bind MCP unix socket {}: {error}", path.display()))?;
-        sockets.track(path.clone()).map_err(|error| {
+        sockets.0.track(path.clone()).map_err(|error| {
             format!(
                 "cannot identify MCP unix socket {}: {error}",
                 path.display()

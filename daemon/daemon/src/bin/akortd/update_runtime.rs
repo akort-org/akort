@@ -1,21 +1,52 @@
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_kernel::error::DaemonError;
 use akort_daemon_runtime::daemon::AkortDaemon;
+use akort_daemon_updater::updater::activate::{ImageCheck, InstallFence, check_installed_image};
 
 use super::tray_host::TrayHandle;
 
 type HookFuture<'a, T> = akort_daemon_updater::updater::activate::HookFuture<'a, T>;
 type ResumeEntry = akort_daemon_kernel::storage::UpdateResumeEntry;
 
+/// The installed akortd this process runs as, with its hold on the install folder.
+pub(super) struct Installed {
+    /// Read at startup; `current_exe()` after a swap names an unlinked inode.
+    pub(super) path: PathBuf,
+    /// Shared by this process's updates: a second fence would wait for the locks this one holds.
+    pub(super) fence: Arc<InstallFence>,
+}
+
+pub(super) enum InstallStart {
+    Continue(Installed),
+    /// Another image is installed by now; the folder is released so that image can enter it.
+    Reexecute {
+        count: u32,
+    },
+}
+
+/// Boot steps 1 to 4: settles an interrupted update, holds the folder and compares images. Blocks for up to 40 s.
+pub(super) fn enter_installation(
+    path: PathBuf,
+    own_id: &str,
+    reexecs: Option<&OsStr>,
+) -> Result<InstallStart, DaemonError> {
+    let fence = InstallFence::enter(&path)?;
+    Ok(match check_installed_image(&path, own_id, reexecs)? {
+        ImageCheck::Current => InstallStart::Continue(Installed { path, fence }),
+        ImageCheck::Reexecute { count } => InstallStart::Reexecute { count },
+    })
+}
+
 /// The live daemon's side of an activation: a two-phase stop (drain, then release) shared with `run`.
 pub(super) struct UpdateRuntime {
     pub(super) daemon: Arc<AkortDaemon>,
     hibernator: Arc<akort_daemon_harness::hibernation::Hibernator>,
     pub(super) stop: Arc<tokio::sync::watch::Sender<bool>>,
-    /// The binary path read at startup; `current_exe()` after a swap names an unlinked inode.
-    install_path: PathBuf,
+    pub(super) installed: Installed,
     /// Set by SIGTERM / Ctrl-C: the operator asked akortd to stop, so no activation outcome restarts it.
     operator_shutdown: Arc<std::sync::atomic::AtomicBool>,
     activating: std::sync::atomic::AtomicBool,
@@ -32,7 +63,7 @@ impl UpdateRuntime {
         daemon: Arc<AkortDaemon>,
         hibernator: Arc<akort_daemon_harness::hibernation::Hibernator>,
         stop: Arc<tokio::sync::watch::Sender<bool>>,
-        install_path: PathBuf,
+        installed: Installed,
         operator_shutdown: Arc<std::sync::atomic::AtomicBool>,
         tray: Option<TrayHandle>,
     ) -> Self {
@@ -40,7 +71,7 @@ impl UpdateRuntime {
             daemon,
             hibernator,
             stop,
-            install_path,
+            installed,
             operator_shutdown,
             activating: std::sync::atomic::AtomicBool::new(false),
             drain_grace: std::sync::Mutex::new(None),
@@ -207,14 +238,18 @@ impl akort_daemon_updater::updater::activate::ActivationRuntimeHooks for UpdateR
     fn resume_after_rollback(&self, _runtime_released: bool) -> HookFuture<'_, ()> {
         Box::pin(async move {
             // Admission and dispatch were closed for good, so the restored binary restarts and resumes from the handoff.
-            self.request_restart(self.install_path.clone());
+            self.request_restart(self.installed.path.clone());
             self.stop.send_replace(true);
             Ok(())
         })
     }
 
-    fn current_binary_path(&self) -> Result<PathBuf, akort_daemon_kernel::error::DaemonError> {
-        Ok(self.install_path.clone())
+    fn current_binary_path(&self) -> Result<PathBuf, DaemonError> {
+        Ok(self.installed.path.clone())
+    }
+
+    fn install_fence(&self) -> Result<Arc<InstallFence>, DaemonError> {
+        Ok(self.installed.fence.clone())
     }
 }
 

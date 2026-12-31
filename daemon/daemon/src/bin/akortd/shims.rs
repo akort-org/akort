@@ -228,9 +228,69 @@ enum ReapOutcome {
 }
 
 #[cfg(unix)]
+async fn should_reap_inherit_shim(
+    boot_handles: Arc<akort_daemon_harness::shim_reaper::BootHandles>,
+    socket: &std::path::Path,
+    status: akort_shim::StatusInfo,
+    deadline: tokio::time::Instant,
+    rpc_timeout: Duration,
+) -> bool {
+    use akort_daemon_harness::shim_reaper::{Reap, decide};
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        tracing::warn!(
+            code = "boot_shim_reap_decide_timeout",
+            socket = %socket.display(),
+            "host shim reap decision skipped because boot budget expired; keeping"
+        );
+        return false;
+    }
+    let label = status.label.clone();
+    match tokio::time::timeout(
+        remaining.min(rpc_timeout),
+        tokio::task::spawn_blocking(move || decide(&boot_handles, &status)),
+    )
+    .await
+    {
+        Ok(Ok(Reap::Reap)) => true,
+        Ok(Ok(Reap::Keep { reason })) => {
+            tracing::info!(
+                code = "boot_shim_reap_keep_inherit",
+                socket = %socket.display(),
+                %label,
+                %reason,
+                "keeping host shim during boot reap"
+            );
+            false
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                code = "boot_shim_reap_decide_failed",
+                socket = %socket.display(),
+                %label,
+                %error,
+                "host shim reap decision failed; keeping"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                code = "boot_shim_reap_decide_timeout",
+                socket = %socket.display(),
+                %label,
+                "host shim reap decision timed out; keeping"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
 pub(super) async fn reap_orphan_shims_with(
     state_dir: &std::path::Path,
     preserved: &std::collections::BTreeSet<akort_shim::ShimId>,
+    boot_handles: &akort_daemon_harness::shim_reaper::BootHandles,
     total_budget: Duration,
     rpc_timeout: Duration,
 ) -> ShimReapSummary {
@@ -245,6 +305,7 @@ pub(super) async fn reap_orphan_shims_with(
     let deadline = tokio::time::Instant::now() + total_budget;
     let mut summary = ShimReapSummary::default();
     let sem = Arc::new(tokio::sync::Semaphore::new(SHIM_SWEEP_CONCURRENCY));
+    let boot_handles = Arc::new(boot_handles.clone());
     let mut tasks = tokio::task::JoinSet::new();
     for socket in sockets {
         let shim_id = socket
@@ -277,13 +338,24 @@ pub(super) async fn reap_orphan_shims_with(
             break;
         }
         let inspect_timeout = remaining.min(rpc_timeout);
+        let boot_handles = Arc::clone(&boot_handles);
         tasks.spawn(async move {
             let _permit = permit;
             match shim_inspect_bounded(&socket, inspect_timeout).await {
-                Ok(status) if status.mode == akort_shim::StdioMode::Inherit => {
-                    ReapOutcome::SkippedInherit
-                }
-                Ok(_) => {
+                Ok(status) => {
+                    let mode = status.mode;
+                    if mode == akort_shim::StdioMode::Inherit
+                        && !should_reap_inherit_shim(
+                            boot_handles,
+                            &socket,
+                            status,
+                            deadline,
+                            rpc_timeout,
+                        )
+                        .await
+                    {
+                        return ReapOutcome::SkippedInherit;
+                    }
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         return ReapOutcome::Failed;
@@ -295,7 +367,12 @@ pub(super) async fn reap_orphan_shims_with(
                             ReapOutcome::UnlinkedStale
                         }
                         Err(error) => {
-                            tracing::warn!(socket = %socket.display(), ?error, "orphan Pipe shim shutdown failed");
+                            tracing::warn!(
+                                socket = %socket.display(),
+                                ?mode,
+                                ?error,
+                                "orphan shim shutdown failed"
+                            );
                             ReapOutcome::Failed
                         }
                     }
@@ -358,9 +435,11 @@ pub(super) async fn reap_orphan_shims_on_boot(
             )
         })?;
     let preserved = preserved_shim_ids(&handles);
+    let boot_handles = akort_daemon_harness::shim_reaper::BootHandles::new(state_dir, &handles);
     Ok(reap_orphan_shims_with(
         state_dir,
         &preserved,
+        &boot_handles,
         BOOT_SHIM_REAP_BUDGET,
         SHIM_RPC_TIMEOUT,
     )

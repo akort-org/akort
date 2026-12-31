@@ -20,7 +20,7 @@ pub(super) const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
+[--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
 [--tray [--desktop-bin <path>] [--desktop-managed]] [--allow-insecure-plaintext-remote]\n\
 The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.\n\
 --route-endpoint overrides the address of an account that already exists; it creates none.";
@@ -34,7 +34,7 @@ pub(super) const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.
 [--forge-token github=env:NAME|file:/abs]... \
 [--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
 [--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
-[--mesh-lanes [--mesh-work-root <dir>]] [--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
+[--update-check-interval-secs <secs>] [--update-preflight [--preflight-update-id <id>]] \
 [--tray [--desktop-bin <path>] [--desktop-managed]]\n\
 The local API is always served over owner-only IPC (<state-dir>/akortd.sock, or \\\\.\\pipe\\akortd-<SID> on Windows); --listen adds TCP.\n\
 --route-endpoint overrides the address of an account that already exists; it creates none.";
@@ -66,9 +66,6 @@ pub(super) struct Args {
     pub(super) forge_tokens: BTreeMap<String, SecretRef>,
     pub(super) cgroup_delegated: Option<PathBuf>,
     pub(super) egress_trusted: Vec<SocketAddr>,
-    /// Contained git and lanes (origin dispatch and peer); needs exclusive cgroup v2 delegation.
-    pub(super) mesh_lanes: bool,
-    pub(super) mesh_work_root: Option<PathBuf>,
     pub(super) coord: Coord,
     /// Run only the write-free candidate preflight of `--state-dir` and exit.
     pub(super) update_preflight: bool,
@@ -379,8 +376,6 @@ pub(super) fn parse(
             workspaces.push(workspace_entry(raw, WORKSPACES_ENV)?);
         }
     }
-    let mut mesh_lanes = false;
-    let mut mesh_work_root = None;
     let mut update_preflight = false;
     let mut preflight_update_id = None;
     let mut update_check_interval_secs = DEFAULT_UPDATE_CHECK_INTERVAL_SECS;
@@ -440,8 +435,6 @@ pub(super) fn parse(
             }
             "--desktop-managed" => desktop_managed = true,
             "--seed-atlas" => seed_atlas = true,
-            "--mesh-lanes" => mesh_lanes = true,
-            "--mesh-work-root" => mesh_work_root = Some(PathBuf::from(value("--mesh-work-root")?)),
             "--allow-uncontained-local-workers" => allow_uncontained_local_workers = true,
             #[cfg(feature = "dev-insecure-plaintext")]
             "--allow-insecure-plaintext-remote" => allow_insecure_plaintext_remote = true,
@@ -559,8 +552,6 @@ pub(super) fn parse(
         forge_tokens,
         cgroup_delegated,
         egress_trusted,
-        mesh_lanes,
-        mesh_work_root,
         coord,
         update_preflight,
         preflight_update_id,

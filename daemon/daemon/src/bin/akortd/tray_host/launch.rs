@@ -87,7 +87,9 @@ pub(super) fn launch(
         .arg(state_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .env_remove(HANDOVER_ENV);
+        .env_remove(HANDOVER_ENV)
+        // An akortd the desktop starts later counts its own re-executions.
+        .env_remove(akort_daemon_updater::updater::activate::IMAGE_REEXEC_ENV);
     // akortd's own token, if any, was meant for another window.
     match activation_token {
         Some(token) => command.env("XDG_ACTIVATION_TOKEN", token),

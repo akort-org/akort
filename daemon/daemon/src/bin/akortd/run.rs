@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use akort_daemon_containment::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
-use akort_daemon_harness::provider_wiring::AccountPort;
-use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
+use akort_daemon_harness::routing::upstream::VaultUpstreams;
+use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_providers::pool::RuntimeAdapter;
 use akort_providers::provider::RuntimeWiring;
 use akort_providers::registry::ProviderRegistry;
@@ -13,23 +12,26 @@ use akort_providers::registry::ProviderRegistry;
 use super::OPERATOR_STOP_SHIM_BUDGET;
 use super::args::Args;
 use super::boot::{
-    boot_then_mode2, drain_boot_failure, egress_policy, join_lane_movers, probe_cgroup_delegation,
+    abort_and_join, boot_then_mode2, client_key_vault, daemon_config, drain_boot_failure,
+    egress_policy, join_lane_movers, open_failure, probe_cgroup_delegation,
     wrap_adapters_with_agent_sockets,
 };
-use super::listeners::{ListenerFailure, Listeners, bind_listeners};
+use super::listeners::{ListenerFailure, Listeners, SocketList, bind_listeners};
 use super::mcp_setup::load_or_create_mcp_hmac_key;
 use super::preflight::validate_startup_config;
 #[cfg(unix)]
 use super::shims::{reap_orphan_shims_on_boot, sweep_shims_on_operator_stop};
 use super::tray_host::TrayHandle;
-use super::update_runtime::{BootResume, UpdateRuntime, rolled_back_relaunch, wait_true};
+use super::update_runtime::{
+    BootResume, Installed, UpdateRuntime, rolled_back_relaunch, wait_true,
+};
 use super::{LANE_MOVE_DRAIN, POOL_SHUTDOWN, RunOutcome, SERVER_DRAIN, StartupError};
 
 /// Serves until shutdown; `Some(binary)` asks `main` to re-exec it after an update activation or rollback.
 pub(super) async fn run(
     args: Args,
     providers: Arc<ProviderRegistry>,
-    install_path: PathBuf,
+    installed: Installed,
     tray: Option<TrayHandle>,
 ) -> RunOutcome {
     let coord_config = validate_startup_config(&args)?;
@@ -58,27 +60,8 @@ pub(super) async fn run(
         Ok(resolver) => std::sync::Arc::new(resolver.with_state_dir(&args.state_dir)),
         Err(error) => return Err(StartupError::Usage(format!("akortd: {error}"))),
     };
-    let mut config = DaemonConfig::new(&args.state_dir)
-        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
-        .with_workspaces(workspaces.clone())
-        .with_account_providers(Arc::new(AccountPort(providers.clone())))
-        .with_user_home(args.user_home.clone());
-    #[cfg(feature = "dev-insecure-plaintext")]
-    {
-        config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
-    }
-    if let Some(root) = args.mesh_work_root.clone() {
-        config = config.with_mesh_work_root(root);
-    }
-    if let Some(id) = args.environment_id {
-        config.environment_id = Some(id);
-    }
-    if let Some(name) = args.environment_name {
-        config.environment_name = name;
-    }
-    if args.seed_atlas {
-        config = config.with_atlas_seed();
-    }
+    let socket_list = Arc::new(SocketList::default());
+    let config = daemon_config(&args, &providers, &workspaces, &socket_list);
     if args.allow_uncontained_local_workers {
         tracing::warn!(
             audit = true,
@@ -90,12 +73,7 @@ pub(super) async fn run(
     let maintenance_interval = config.maintenance_interval;
     let daemon = match AkortDaemon::open(config) {
         Ok(daemon) => daemon,
-        Err(error) => {
-            return Err(StartupError::Failed(format!(
-                "akortd: cannot open {}: {error}",
-                args.state_dir.display()
-            )));
-        }
+        Err(error) => return Err(open_failure(&args.state_dir, error)),
     };
     let mcp_authority = match load_or_create_mcp_hmac_key(&args.state_dir) {
         Ok(key) => std::sync::Arc::new(akort_daemon_mcp::mcp::McpTokenAuthority::from_key(*key)),
@@ -116,7 +94,15 @@ pub(super) async fn run(
         tcp: tcp_listener,
         tls: tls_listener,
         sockets,
-    } = match bind_listeners(&daemon, &args.state_dir, args.listen, args.listen_tls).await {
+    } = match bind_listeners(
+        &daemon,
+        &args.state_dir,
+        args.listen,
+        args.listen_tls,
+        socket_list,
+    )
+    .await
+    {
         Ok(listeners) => listeners,
         Err(message) => {
             daemon.shutdown();
@@ -164,10 +150,14 @@ pub(super) async fn run(
                 daemon.clone(),
             )),
         ]));
-    let agent_sockets = akort_daemon_harness::agent_sockets::AgentSockets::new(
+    let agent_sockets = akort_daemon_harness::agent_sockets::AgentSockets::with_upstreams(
         args.state_dir.clone(),
         mcp_gateway.clone(),
         Some(egress_policy(&args.egress_trusted)),
+        Arc::new(VaultUpstreams::new(
+            args.state_dir.clone(),
+            client_key_vault(daemon.mesh().credentials()),
+        )),
     );
     let endpoints = Arc::new(
         akort_daemon_harness::routing::endpoint_source::RouteEndpoints::new(
@@ -182,7 +172,7 @@ pub(super) async fn run(
         host: Arc::new(akort_daemon_containment::process::ProcfsHost),
         observer: Some(turn_observer),
         endpoints: Some(endpoints.clone()),
-        permissions,
+        permissions: permissions.clone(),
     });
     let adapters = wrap_adapters_with_agent_sockets(adapters, &agent_sockets);
     tracing::info!(
@@ -225,7 +215,6 @@ pub(super) async fn run(
         .as_ref()
         .map(|(_, bound)| format!(" listen_tls={bound}"))
         .unwrap_or_default();
-    let mut mesh_lanes = None;
     let mut harness_sync = None;
     let boot = async {
         let recovered_moves =
@@ -282,15 +271,9 @@ pub(super) async fn run(
             .await
             .map_err(|error| format!("harness catalogue sync failed: {error}"))?,
         );
-        // The last gate: any earlier boot failure leaves no dispatcher running; Mode 2's failure stops it via shutdown.
-        if args.mesh_lanes {
-            use akort_daemon_mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
-            mesh_lanes = Some(
-                boot_mesh_lanes(&daemon, MeshLanesConfig::production())
-                    .await
-                    .map_err(|error| format!("--mesh-lanes: {error}"))?,
-            );
-        }
+        // The sessions are reconciled, and nothing can ask, answer or place a file before Mode 2 opens.
+        permissions.recover().await;
+        akort_daemon_harness::turn_attachments::sweep(&daemon).await;
         #[cfg(unix)]
         tracing::info!(
             adopted,
@@ -320,7 +303,6 @@ pub(super) async fn run(
         akort_daemon_runtime::mesh_rpc::coord::start,
     )
     .await;
-    let _mesh_lanes = mesh_lanes;
     // Held for the daemon's lifetime: dropping the handle turns Mode 2 off.
     let _mode2 = match started {
         Ok(mode2) => mode2,
@@ -395,6 +377,12 @@ pub(super) async fn run(
         daemon.clone(),
         std::time::Duration::from_secs(60),
     );
+    let cliproxy_refresh_task =
+        akort_daemon_supervisor::cliproxy_refresh::spawn_cliproxy_refresh_loop(
+            daemon.clone(),
+            None,
+            std::time::Duration::from_secs(60),
+        );
     let auto_check_task = akort_daemon_supervisor::update_check::spawn_auto_check(
         daemon.clone(),
         args.update_check_interval_secs,
@@ -406,7 +394,7 @@ pub(super) async fn run(
         daemon.clone(),
         hibernator.clone(),
         stop_tx.clone(),
-        install_path,
+        installed,
         operator_shutdown.clone(),
         tray.clone(),
     ));
@@ -599,6 +587,7 @@ pub(super) async fn run(
             _ = &mut activation_dispatcher => dispatcher_done = true,
         }
     }
+    abort_and_join("CLIProxy refresh", cliproxy_refresh_task).await;
     turn_ledger.flush_durably().await;
     daemon.signal_shutdown();
     let lane_movers = [
