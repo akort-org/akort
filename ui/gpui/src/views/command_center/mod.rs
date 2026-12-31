@@ -4,3 +4,5 @@ pub(crate) mod exposure;
 pub(crate) mod keys;
 pub(crate) mod rows;
 pub(crate) mod trigger;
+
+pub use trigger::trigger_width;

@@ -2,6 +2,7 @@
 
 mod action_prompt;
 mod actions;
+mod command_center;
 mod home;
 mod home_navigation;
 pub(crate) mod home_support;
