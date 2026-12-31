@@ -16,16 +16,23 @@ fn akortd_holds_peer_daemons_back_and_hears_of_a_failed_writer() {
     let parsed = parse(args(&raw), no_env).expect("parse");
     let providers = providers_of(&parsed);
     let workspaces = Arc::new(WorkspaceResolver::new(Vec::new()).expect("no workspaces"));
+    let resources = no_memory_groups();
     let config = daemon_config(
         &parsed,
         &providers,
         &workspaces,
         &Arc::<SocketList>::default(),
+        &resources,
     );
     assert_eq!(config.peer_daemons, PeerDaemons::HeldBack);
     assert!(config.writer_failure_hook.is_some());
     assert_eq!(config.environment_name, "Desk");
     assert_eq!(config.state_dir, PathBuf::from(S_DIR));
+    assert!(
+        config
+            .resources
+            .is_some_and(|used| Arc::ptr_eq(&used, &resources))
+    );
 }
 
 #[test]

@@ -20,9 +20,15 @@ async fn bad_config_fails_before_any_state_is_created() {
         let parsed = parse(args(&raw), no_env).expect("parse");
         let providers = providers_of(&parsed);
         assert!(
-            run(parsed, providers, test_install_path(), None)
-                .await
-                .is_err(),
+            run(
+                parsed,
+                providers,
+                no_memory_groups(),
+                test_install_path(),
+                None
+            )
+            .await
+            .is_err(),
             "{label}"
         );
         assert!(
@@ -170,7 +176,14 @@ async fn run_fails_on_a_listener_bind_and_leaves_nothing_running() {
     let providers = providers_of(&parsed);
     let metrics = tokio::runtime::Handle::current().metrics();
     let alive_before = metrics.num_alive_tasks();
-    let failed = run(parsed, providers, test_install_path(), None).await;
+    let failed = run(
+        parsed,
+        providers,
+        no_memory_groups(),
+        test_install_path(),
+        None,
+    )
+    .await;
     assert!(
         matches!(&failed, Err(StartupError::Failed(message)) if message.contains("cannot listen")),
         "{failed:?}"

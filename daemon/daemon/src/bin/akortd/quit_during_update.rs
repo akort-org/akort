@@ -214,6 +214,7 @@ fn update(quit: Quit) {
     let state = state_dir.to_str().expect("utf8").to_owned();
     let args = parse(flags.chain([state]), |_| None).expect("args");
     let providers = production(&provider_settings(&args)).expect("providers");
+    let resources = resources::probe(&args).expect("a usable state folder");
     let held = dir.0.join("held");
     let (done, finished) = std::sync::mpsc::channel();
     let installed = Installed {
@@ -222,7 +223,7 @@ fn update(quit: Quit) {
     };
     std::thread::spawn(move || {
         let icon = |port, worker| icon(quit, &held, port, worker);
-        done.send(serve_with_tray(args, providers, installed, icon).0)
+        done.send(serve_with_tray(args, providers, resources, installed, icon).0)
     });
     let outcome = finished.recv_timeout(LIMIT * 2).expect("akortd ends");
     let expected = (quit == Quit::Never).then(|| install_path.clone());

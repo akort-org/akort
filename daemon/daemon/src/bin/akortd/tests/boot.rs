@@ -231,7 +231,14 @@ async fn an_account_that_boot_recovery_turns_off_gets_no_flag_endpoint() {
     )
     .expect("parse");
     let providers = providers_of(&parsed);
-    let failed = run(parsed, providers, test_install_path(), None).await;
+    let failed = run(
+        parsed,
+        providers,
+        no_memory_groups(),
+        test_install_path(),
+        None,
+    )
+    .await;
     assert!(
         matches!(&failed, Err(StartupError::Failed(message)) if message.contains("forge token")),
         "{failed:?}"

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use akort_daemon_containment::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
+use akort_daemon_containment::resources::{Resources, scopes};
 use akort_daemon_harness::routing::upstream::VaultUpstreams;
 use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_providers::pool::RuntimeAdapter;
@@ -19,6 +20,7 @@ use super::boot::{
 use super::listeners::{ListenerFailure, Listeners, SocketList, bind_listeners};
 use super::mcp_setup::load_or_create_mcp_hmac_key;
 use super::preflight::validate_startup_config;
+use super::resources;
 #[cfg(unix)]
 use super::shims::{reap_orphan_shims_on_boot, sweep_shims_on_operator_stop};
 use super::tray_host::TrayHandle;
@@ -31,6 +33,7 @@ use super::{LANE_MOVE_DRAIN, POOL_SHUTDOWN, RunOutcome, SERVER_DRAIN, StartupErr
 pub(super) async fn run(
     args: Args,
     providers: Arc<ProviderRegistry>,
+    memory: Arc<Resources>,
     installed: Installed,
     tray: Option<TrayHandle>,
 ) -> RunOutcome {
@@ -61,7 +64,7 @@ pub(super) async fn run(
         Err(error) => return Err(StartupError::Usage(format!("akortd: {error}"))),
     };
     let socket_list = Arc::new(SocketList::default());
-    let config = daemon_config(&args, &providers, &workspaces, &socket_list);
+    let config = daemon_config(&args, &providers, &workspaces, &socket_list, &memory);
     if args.allow_uncontained_local_workers {
         tracing::warn!(
             audit = true,
@@ -109,6 +112,8 @@ pub(super) async fn run(
             return Err(StartupError::Failed(format!("akortd: {message}")));
         }
     };
+    // Before boot recovery, which launches agents and ends what an earlier akortd left in memory groups.
+    let wish_follower = resources::start(&daemon, &memory).await;
     let mesh_sweep = akort_daemon_mesh::host_keys::start(&daemon);
     let mcp_pool = akort_daemon_mcp::mcp::ExternalMcpPool::with_config(
         akort_daemon_mcp::mcp::ExternalPoolConfig::from_daemon(&daemon)
@@ -188,10 +193,18 @@ pub(super) async fn run(
             }
         },
         None => {
-            tracing::info!("no --cgroup-delegated: lease revocation stays Owner-confirm");
+            match memory.capability() {
+                Ok(()) => tracing::info!(
+                    "leases are proven free by the memory groups of their holders' sessions"
+                ),
+                Err(_) => {
+                    tracing::info!("no --cgroup-delegated: lease revocation stays Owner-confirm")
+                }
+            }
             Arc::new(Undelegated)
         }
     };
+    let scopes: Arc<dyn ScopeFs> = Arc::new(scopes::ScopeFs::new(scopes, &memory));
     let hibernator = std::sync::Arc::new(
         akort_daemon_harness::hibernation::Hibernator::new(
             daemon.clone(),
@@ -321,6 +334,7 @@ pub(super) async fn run(
                 mesh_sweep,
             )
             .await;
+            let _ = wish_follower.await;
             return Err(StartupError::Failed(format!("akortd: {message}")));
         }
     };
@@ -596,8 +610,15 @@ pub(super) async fn run(
     ];
     join_lane_movers(lane_movers, LANE_MOVE_DRAIN).await;
     daemon.drain_pasted_logins().await;
+    #[cfg(unix)]
+    let scopes_at_stop = resources::ScopesAtStop::note(&memory).await;
     daemon.shutdown();
-    let _ = tokio::join!(verify_worker, revocation_worker, pr_sync_task);
+    let _ = tokio::join!(
+        verify_worker,
+        revocation_worker,
+        pr_sync_task,
+        wish_follower
+    );
     if let Some(auto_check) = auto_check_task {
         let _ = auto_check.await;
     }
@@ -612,6 +633,7 @@ pub(super) async fn run(
     #[cfg(unix)]
     if update_runtime.should_sweep_shims_on_stop(restart.as_deref()) {
         sweep_shims_on_operator_stop(&args.state_dir, OPERATOR_STOP_SHIM_BUDGET).await;
+        scopes_at_stop.end().await;
     }
     match failure.take() {
         None => Ok(restart),

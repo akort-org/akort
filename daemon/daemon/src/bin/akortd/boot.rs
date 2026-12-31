@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_containment::containment::egress::EgressPolicy;
+use akort_daemon_containment::resources::Resources;
 use akort_daemon_harness::provider_wiring::AccountPort;
 use akort_daemon_kernel::Io;
 use akort_daemon_kernel::error::DaemonError;
@@ -25,6 +26,7 @@ pub(super) fn daemon_config(
     providers: &Arc<ProviderRegistry>,
     workspaces: &Arc<WorkspaceResolver>,
     sockets: &Arc<SocketList>,
+    resources: &Arc<Resources>,
 ) -> DaemonConfig {
     let mut config = DaemonConfig::new(&args.state_dir)
         .with_peer_daemons(PeerDaemons::HeldBack)
@@ -32,7 +34,8 @@ pub(super) fn daemon_config(
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers)
         .with_workspaces(workspaces.clone())
         .with_account_providers(Arc::new(AccountPort(providers.clone())))
-        .with_user_home(args.user_home.clone());
+        .with_user_home(args.user_home.clone())
+        .with_resources(resources.clone());
     #[cfg(feature = "dev-insecure-plaintext")]
     {
         config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);

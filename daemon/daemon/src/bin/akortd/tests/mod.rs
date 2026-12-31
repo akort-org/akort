@@ -36,6 +36,8 @@ mod boot;
 mod installation;
 mod listeners;
 mod mcp;
+#[cfg(unix)]
+mod resources;
 mod routes;
 mod shims;
 mod update_runtime;
@@ -93,6 +95,14 @@ fn args(raw: &[&str]) -> impl Iterator<Item = String> {
 
 fn providers_of(args: &Args) -> Arc<ProviderRegistry> {
     production(&provider_settings(args)).expect("provider registry")
+}
+
+/// A computer without memory groups, where launches run as they did before them.
+fn no_memory_groups() -> Arc<Resources> {
+    Resources::with(Err(akort_daemon_containment::resources::Unavailable {
+        step: "test",
+        detail: "a test without memory groups".to_owned(),
+    }))
 }
 
 fn held_agent(account: &str) -> akort_daemon_kernel::state::AgentMeta {

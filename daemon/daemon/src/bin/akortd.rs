@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_containment::resources::Resources;
 use akort_daemon_harness::provider_wiring::production;
 #[cfg(test)]
 use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
@@ -33,6 +34,8 @@ mod listeners;
 mod mcp_setup;
 #[path = "akortd/preflight.rs"]
 mod preflight;
+#[path = "akortd/resources.rs"]
+mod resources;
 #[path = "akortd/run.rs"]
 mod run;
 #[path = "akortd/shims.rs"]
@@ -128,11 +131,15 @@ fn start() -> Result<ExitCode, StartupError> {
     #[cfg(unix)]
     let args =
         require_shim(args, &install_path, cfg!(debug_assertions)).map_err(StartupError::Usage)?;
-    let (args, providers) = with_providers(args, &install_path).map_err(StartupError::Usage)?;
+    // Here, because it blocks and the providers need its result.
+    let resources = resources::probe(&args)?;
+    let (args, providers) =
+        with_providers(args, &install_path, &resources).map_err(StartupError::Usage)?;
     let (outcome, desktops) = if args.tray {
-        serve_with_tray(args, providers, installed, akort_tray::host)
+        serve_with_tray(args, providers, resources, installed, akort_tray::host)
     } else {
-        (on_runtime(run(args, providers, installed, None)), None)
+        let daemon = run(args, providers, resources, installed, None);
+        (on_runtime(daemon), None)
     };
     Ok(match outcome? {
         None => ExitCode::SUCCESS,
@@ -157,14 +164,16 @@ fn preflight_update(args: &Args) -> Result<(), StartupError> {
 fn with_providers(
     mut args: Args,
     install_path: &std::path::Path,
+    resources: &Resources,
 ) -> Result<(Args, Arc<ProviderRegistry>), String> {
     if args.mcp_bridge.is_none() {
         args.mcp_bridge = sibling_bridge(install_path);
     }
     args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
     args.user_home = absolute_user_home(akort_daemon_routing::routing::accounts::env_user_home());
-    let providers =
-        production(&provider_settings(&args)).map_err(|error| format!("akortd: {error}"))?;
+    let mut settings = provider_settings(&args);
+    settings.containment = settings.containment.with_placements(resources.placements());
+    let providers = production(&settings).map_err(|error| format!("akortd: {error}"))?;
     if args.mcp_bridge.is_none() {
         tracing::warn!(
             "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
@@ -198,6 +207,7 @@ type Hosted = (RunOutcome, TrayHost);
 fn serve_with_tray(
     args: Args,
     providers: Arc<ProviderRegistry>,
+    resources: Arc<Resources>,
     installed: Installed,
     host: impl FnOnce(akort_tray::TrayPort, Box<dyn FnOnce() -> Hosted + Send>) -> Hosted,
 ) -> (RunOutcome, Option<OsString>) {
@@ -213,8 +223,8 @@ fn serve_with_tray(
     }
     let worker = move || {
         let handle = tray.handle();
-        let outcome =
-            on_runtime(tray.drive(Box::pin(run(args, providers, installed, Some(handle)))));
+        let daemon = run(args, providers, resources, installed, Some(handle));
+        let outcome = on_runtime(tray.drive(Box::pin(daemon)));
         (outcome, tray)
     };
     let (outcome, mut tray) = host(port, Box::new(worker));
