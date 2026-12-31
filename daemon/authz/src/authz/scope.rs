@@ -180,6 +180,35 @@ pub fn coordinator_scopes_node(
     root || node_in_subtree(state, agent_id, node_id)
 }
 
+/// Root: any live step of its mission. Sub-coordinator and Lead: their subtree. Implementer: a live step it owns.
+pub fn agent_may_attach(
+    state: &DaemonState,
+    agent_id: &str,
+    mission_id: &str,
+    node: &v1::PlanNode,
+) -> bool {
+    let is_live = state
+        .internal
+        .nodes
+        .get(&node.id)
+        .is_some_and(|meta| meta.mission_id == mission_id && !meta.done);
+    if !is_live || canonical_agent_mission(state, agent_id) != Some(mission_id) {
+        return false;
+    }
+    let role = state
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| CanonicalRole::parse(&agent.role_key));
+    match role {
+        Some(CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead) => {
+            coordinator_scopes_node(state, agent_id, mission_id, &node.id)
+        }
+        Some(CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer) => {
+            node.owner == agent_id
+        }
+        _ => false,
+    }
+}
+
 /// The slot's current assignment under `parent_id`: the bound agent holding the highest round.
 pub fn review_slot_holder<'a>(
     state: &'a DaemonState,

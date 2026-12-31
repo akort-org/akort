@@ -27,7 +27,7 @@ use crate::error::{Rejection, invalid, issue, not_found};
 use crate::state::{DaemonState, DesignBinding, DesignDecision, NodeMeta};
 use crate::storage::Tx;
 
-pub use self::agent_attach::{agent_may_attach, design_gate_hint, roots_in_use};
+pub use self::agent_attach::{design_gate_hint, roots_in_use};
 pub use self::check::{
     check_design_gate, check_design_gate_for_adopt, check_design_gate_for_grant, design_gate_open,
     verify_design_gate,
@@ -49,6 +49,7 @@ pub use self::read::{
 };
 pub use self::roots::record_workspace_roots;
 pub use self::scope::{UI_GLOBS, is_ui_path, is_ui_scope, scope_covers};
+pub use crate::authz::agent_may_attach;
 
 pub(crate) fn bound<'a>(state: &'a DaemonState, node_id: &str) -> Option<&'a DesignBinding> {
     state

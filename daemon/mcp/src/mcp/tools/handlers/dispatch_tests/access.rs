@@ -61,9 +61,9 @@ fn read_only_access_rejects_every_mutating_action() {
 
 #[test]
 fn an_accepted_run_ready_names_the_nodes_it_did_not_launch() {
-    let reply = |id: &str, count: u64| {
+    let reply_of = |kind: &str, id: &str, count: u64| {
         let blockers = v1::Ref {
-            kind: plan_engine::DESIGN_VERIFICATION_BUDGET.into(),
+            kind: kind.into(),
             id: id.into(),
             ..Default::default()
         };
@@ -78,6 +78,7 @@ fn an_accepted_run_ready_names_the_nodes_it_did_not_launch() {
         attach_not_launched(&receipt, &mut payload);
         payload
     };
+    let reply = |id: &str, count| reply_of(plan_engine::DESIGN_VERIFICATION_BUDGET, id, count);
     let reason = "design verification budget reached; run these nodes again";
     assert_eq!(
         reply(r#"["n1","n2"]"#, 2)["not_launched"],
@@ -94,6 +95,21 @@ fn an_accepted_run_ready_names_the_nodes_it_did_not_launch() {
     assert_eq!(unreadable.get("not_launched"), None);
     let error = unreadable["not_launched_error"].as_str().expect("error");
     assert!(error.contains("n1,n2"), "{error}");
+    assert!(error.contains("design verification budget"), "{error}");
+
+    let owner = plan_engine::RUN_READY_OWNER_UNAVAILABLE;
+    let left = reply_of(owner, r#"["n3"]"#, 1);
+    assert_eq!(left["not_launched"][0]["node_id"], "n3");
+    let reason = left["not_launched"][0]["reason"].as_str().expect("reason");
+    assert!(reason.contains("once the owner is resumed"), "{reason}");
+    let unreadable = reply_of(owner, "n3", 1);
+    let error = unreadable["not_launched_error"].as_str().expect("error");
+    assert!(
+        error.contains("owners") && !error.contains("design"),
+        "{error}"
+    );
+    let other = reply_of("another_kind", r#"["n4"]"#, 1);
+    assert_eq!(other.get("not_launched"), None);
 
     let mut plain = json!({});
     attach_not_launched(&v1::Receipt::default(), &mut plain);

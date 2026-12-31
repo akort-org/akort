@@ -16,6 +16,8 @@ use crate::state::{DaemonState, ref_id};
 
 mod actions;
 mod adopt;
+#[cfg(test)]
+mod attach_design_tests;
 mod commit_dag;
 mod cross_read;
 mod handlers;

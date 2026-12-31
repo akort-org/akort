@@ -62,6 +62,7 @@ fn every_action() -> Vec<CommandAction> {
             selection_ref: None,
         },
         CommandAction::ReviewDelta,
+        CommandAction::AttachDesign,
         CommandAction::PlanCompact {
             selection: Vec::new(),
             selection_ref: None,
@@ -106,7 +107,7 @@ fn every_action_reaches_an_arm_of_its_family() {
     let state = spawn_tree(&[]);
     let actions = every_action();
     let kinds: std::collections::HashSet<_> = actions.iter().map(std::mem::discriminant).collect();
-    assert_eq!(kinds.len(), 42);
+    assert_eq!(kinds.len(), 43);
     for role in CanonicalRole::ALL {
         for action in &actions {
             let result =

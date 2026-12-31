@@ -8,7 +8,8 @@ use super::super::decide::waive_design_gate;
 use super::super::native::{NativeBindingMeta, native_root_key, write_native_binding};
 use super::super::{DesignSource, attach_design};
 use super::*;
-use crate::state::{AgentMeta, NodeMeta};
+use crate::authz::agent_may_attach;
+use crate::state::{AgentMeta, DaemonState, NodeMeta};
 use crate::storage::run_detached;
 
 const MISSION: &str = "m1";

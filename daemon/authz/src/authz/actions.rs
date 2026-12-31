@@ -136,6 +136,7 @@ pub enum CommandAction {
         selection_ref: Option<v1::Ref>,
     },
     ReviewDelta,
+    AttachDesign,
     PlanCompact {
         selection: Vec<v1::NodeRevisionPrecondition>,
         selection_ref: Option<v1::Ref>,

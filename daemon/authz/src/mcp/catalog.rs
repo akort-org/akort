@@ -78,10 +78,11 @@ pub enum McpTool {
     ScheduleTask,
     ListScheduledTasks,
     DeleteScheduledTask,
+    AttachDesign,
 }
 
 impl McpTool {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::StageUpdate,
         Self::TodoUpdate,
         Self::AskParent,
@@ -115,6 +116,7 @@ impl McpTool {
         Self::ScheduleTask,
         Self::ListScheduledTasks,
         Self::DeleteScheduledTask,
+        Self::AttachDesign,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -152,6 +154,7 @@ impl McpTool {
             Self::ScheduleTask => "akort.schedule_task",
             Self::ListScheduledTasks => "akort.list_scheduled_tasks",
             Self::DeleteScheduledTask => "akort.delete_scheduled_task",
+            Self::AttachDesign => "akort.attach_design",
         }
     }
 
@@ -227,6 +230,7 @@ const ROOT: &[(McpTool, Access)] = &[
     (M::ScheduleTask, F),
     (M::ListScheduledTasks, F),
     (M::DeleteScheduledTask, F),
+    (M::AttachDesign, F),
 ];
 
 const SUB_COORDINATOR: &[(McpTool, Access)] = &[
@@ -252,6 +256,7 @@ const SUB_COORDINATOR: &[(McpTool, Access)] = &[
     (M::ScheduleTask, F),
     (M::ListScheduledTasks, F),
     (M::DeleteScheduledTask, F),
+    (M::AttachDesign, F),
 ];
 
 const LEAD: &[(McpTool, Access)] = &[
@@ -282,6 +287,7 @@ const LEAD: &[(McpTool, Access)] = &[
     (M::ScheduleTask, F),
     (M::ListScheduledTasks, F),
     (M::DeleteScheduledTask, F),
+    (M::AttachDesign, F),
 ];
 
 const IMPLEMENTER: &[(McpTool, Access)] = &[
@@ -296,6 +302,7 @@ const IMPLEMENTER: &[(McpTool, Access)] = &[
     (M::LaneVerify, F),
     (M::FindingManage, U8),
     (M::Browser, F),
+    (M::AttachDesign, F),
 ];
 
 const HIGH_REASONING_IMPLEMENTER: &[(McpTool, Access)] = &[
@@ -310,6 +317,7 @@ const HIGH_REASONING_IMPLEMENTER: &[(McpTool, Access)] = &[
     (M::LaneVerify, F),
     (M::FindingManage, U8),
     (M::Browser, F),
+    (M::AttachDesign, F),
 ];
 
 const FANOUT: &[(McpTool, Access)] = &[
@@ -513,6 +521,7 @@ pub const fn capabilities(tool: McpTool, access: Access) -> &'static [BuiltInToo
         (M::FindingManage, _) => &[C::FindingTriage, C::FindingUpdate],
         (M::LaneComplete, _) => &[C::LaneComplete],
         (M::PrManage, _) => &[C::PrManage],
+        (M::AttachDesign, _) => &[C::AttachDesign],
     }
 }
 
@@ -587,37 +596,10 @@ pub struct NextStep {
 
 pub const MCP_TOOL_PREFIX: &str = "akort.";
 
-const ALL_BUILTIN_TOOLS: [BuiltInTool; 23] = [
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::Escalate,
-    BuiltInTool::Delegate,
-    BuiltInTool::WaveManage,
-    BuiltInTool::AgentControl,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::WatcherSet,
-    BuiltInTool::WatcherNotify,
-    BuiltInTool::PlanRead,
-    BuiltInTool::PlanEdit,
-    BuiltInTool::PlanCompact,
-    BuiltInTool::FileGrant,
-    BuiltInTool::ContractRead,
-    BuiltInTool::ContractPublish,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::ReviewSubmit,
-    BuiltInTool::FindingTriage,
-    BuiltInTool::FindingUpdate,
-    BuiltInTool::LaneComplete,
-    BuiltInTool::PrManage,
-];
-
 pub fn builtin_tool_for_name(name: &str) -> Option<BuiltInTool> {
     let suffix = name.strip_prefix(MCP_TOOL_PREFIX)?;
-    ALL_BUILTIN_TOOLS
-        .iter()
-        .copied()
+    BuiltInTool::ALL
+        .into_iter()
         .find(|tool| tool.name() == suffix)
 }
 
@@ -628,11 +610,11 @@ mod tests {
     #[test]
     fn per_role_tool_counts_match_doc_07() {
         let expected: [(CanonicalRole, usize); 11] = [
-            (CanonicalRole::Root, 23),
-            (CanonicalRole::SubCoordinator, 22),
-            (CanonicalRole::Lead, 27),
-            (CanonicalRole::Implementer, 11),
-            (CanonicalRole::HighReasoningImplementer, 11),
+            (CanonicalRole::Root, 24),
+            (CanonicalRole::SubCoordinator, 23),
+            (CanonicalRole::Lead, 28),
+            (CanonicalRole::Implementer, 12),
+            (CanonicalRole::HighReasoningImplementer, 12),
             (CanonicalRole::Fanout, 11),
             (CanonicalRole::Researcher, 8),
             (CanonicalRole::Reviewer, 12),
@@ -658,7 +640,7 @@ mod tests {
                 role.as_str()
             );
         }
-        assert_eq!(McpTool::ALL.len(), 33);
+        assert_eq!(McpTool::ALL.len(), 34);
         for tool in McpTool::ALL {
             assert!(tool.name().starts_with("akort."));
             assert_eq!(McpTool::from_name(tool.name()), Some(tool));
@@ -669,6 +651,10 @@ mod tests {
                 "{} is mounted on no role",
                 tool.name()
             );
+        }
+        for tool in BuiltInTool::ALL {
+            let name = format!("{MCP_TOOL_PREFIX}{}", tool.name());
+            assert_eq!(builtin_tool_for_name(&name), Some(tool));
         }
         assert_eq!(McpTool::from_name("akort.delegate"), None);
         assert_eq!(McpTool::from_name(DELEGATE_CUSTOM_TOOL_NAME), None);
@@ -792,7 +778,7 @@ mod tests {
             action_capability(M::SubtreeRead, Some("read_transcript")),
             Some(BuiltInTool::SubtreeRead)
         );
-        assert_eq!(McpTool::ALL.len(), 33);
+        assert_eq!(McpTool::ALL.len(), 34);
     }
 
     #[test]

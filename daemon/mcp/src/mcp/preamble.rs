@@ -324,6 +324,7 @@ fn shared_protocol_rules(role: CanonicalRole) -> &'static str {
             "Use only authorized akort.* MCP tools; stay inside your mission, lane, and granted file locks.\n\
              Bind stage evidence to each check's expected_kind (or waive honestly via waive_reason if authorized).\n\
              On spilled=true, inspect preview first and read chunks only if needed. Keep disjoint lanes parallel; keep final chat replies brief (no arrow chains or edge lists).\n\
+             Results and questions arrive as system messages: end your turn instead of polling for them.\n\
              On akort.implement, list ONLY exact named owned_files (never invent unmentioned test/helper paths) and ALWAYS omit wave_id unless opened via akort.wave_manage(open) (never pass a lane/node id).\n\
              Spawned children run after your turn ends. Calling akort.lane_complete(mark_done) is the server turn-close gate (separate server verification/review gates enforce quality before landing—always call mark_done after lane_verify even while children/verify are queued); on a stage_check_unmet nudge, NEVER wait for spawned children—immediately call akort.stage_update(check_id, expected_revision, waive_reason='delegated; closing lead handoff') (or expected_kind ref) and retry akort.lane_complete(mark_done) in the same turn."
         }
@@ -331,6 +332,7 @@ fn shared_protocol_rules(role: CanonicalRole) -> &'static str {
             "Use only authorized akort.* MCP tools; stay inside your mission, lane, and granted file locks.\n\
              Bind stage evidence to each check's expected_kind (or waive honestly via waive_reason if authorized).\n\
              On spilled=true, inspect preview first and read chunks only if needed. Keep disjoint lanes parallel; keep final chat replies brief (no arrow chains or edge lists).\n\
+             Results and questions arrive as system messages: end your turn instead of polling for them.\n\
              Spawned children run after your turn ends. Calling akort.lane_complete(mark_done) is the server turn-close gate; on a stage_check_unmet nudge, NEVER wait for spawned children—call akort.stage_update(waive_reason='delegated; closing handoff') and retry akort.lane_complete(mark_done) now."
         }
         _ => {
@@ -368,7 +370,7 @@ fn role_contract_rules(role: CanonicalRole) -> &'static str {
         CanonicalRole::Implementer => {
             "Role: implementer. Stay within granted file locks and contracts.\n\
              Before summarizing/editing, call akort.docs(for_files) followed by bounded akort.docs(read).\n\
-             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (BEFORE any lease_manage/run_tests; context_ref only, no request_id), then immediately run non-blocked lease/build work in the same turn.\n\
+             If a task needs an edit outside your granted file locks, ask parent FIRST via akort.ask_parent (BEFORE any lease_manage/run_tests; question required, no request_id), then immediately run non-blocked lease/build work in the same turn.\n\
              Always wrap shared-resource work (e.g. cargo-target-slot) in akort.lease_manage acquire -> release (omit holder_id; never acquire before ask_parent when a file grant is needed). Release via akort.lease_manage(release, lease_id) in the SAME turn (with fence) — never leave a lease held at turn end.\n\
              Fix root causes across the full invariant class with production-helper tests; never resolve untriaged findings."
         }

@@ -20,7 +20,7 @@ use akort_daemon_mcp::mcp::{
     list_tools_for_role,
 };
 
-pub const EXPECTED_COUNTS: [usize; 11] = [23, 22, 27, 11, 11, 11, 8, 12, 9, 11, 7];
+pub const EXPECTED_COUNTS: [usize; 11] = [24, 23, 28, 12, 12, 11, 8, 12, 9, 11, 7];
 
 pub const fn is_coordinator(role: CanonicalRole) -> bool {
     matches!(

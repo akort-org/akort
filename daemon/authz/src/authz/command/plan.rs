@@ -14,7 +14,7 @@ use crate::authz::resolve::{
 };
 use crate::authz::roles::{BuiltInTool, CanonicalRole};
 use crate::authz::scope::{
-    canonical_agent_mission, is_same_or_descendant, node_in_subtree, non_empty,
+    agent_may_attach, canonical_agent_mission, is_same_or_descendant, node_in_subtree, non_empty,
 };
 use crate::selection::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
 use crate::staging::STAGED_BATCH_KIND;
@@ -147,6 +147,28 @@ pub(super) fn authorize(
                 ));
             };
             require_live_node_in_mission(state, mission_id, nid)
+        }
+        CommandAction::AttachDesign => {
+            if !has(BuiltInTool::AttachDesign) {
+                return Err(Status::permission_denied(
+                    "attach_design capability required",
+                ));
+            }
+            let Some(nid) = non_empty(target.node_id.as_ref()) else {
+                return Err(Status::permission_denied(
+                    "attach_design requires target node_id",
+                ));
+            };
+            // One message for every refusal, so it never tells whether another mission has the step.
+            if !state
+                .get::<v1::PlanNode>(nid)
+                .is_some_and(|node| agent_may_attach(state, agent_id, mission_id, node))
+            {
+                return Err(Status::permission_denied(
+                    "attach_design is limited to live steps the caller owns or coordinates",
+                ));
+            }
+            Ok(())
         }
         CommandAction::PlanCompact {
             selection,

@@ -4,6 +4,7 @@ use crate::mcp::McpError;
 
 pub(super) fn parse_todo_action(raw: &str) -> Result<v1::TodoAction, McpError> {
     match raw {
+        "add" => Ok(v1::TodoAction::Add),
         "start" => Ok(v1::TodoAction::Start),
         "complete" => Ok(v1::TodoAction::Complete),
         "block" => Ok(v1::TodoAction::Block),

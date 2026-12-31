@@ -9,6 +9,7 @@ use super::handlers::action_permitted;
 #[cfg(test)]
 use super::{RoleSurface, actions, authorize_call, handlers, test_support};
 use crate::daemon::{Actor, AkortDaemon};
+use crate::design::gate::design_gate_hint;
 use crate::mcp::McpError;
 use crate::mcp::advisories::LeadDelegationNudge;
 use crate::mcp::catalog::{McpTool, NextStep, SLICE_CAP_MAX_FILES, action_survives, tool_access};
@@ -232,7 +233,12 @@ fn rejection_step(
         v1::IssueCode::PlanUnreviewed => Some(view.step(
             "PLAN_UNREVIEWED: ask your parent to get the plan reviewed".into(),
             Some(McpTool::AskParent),
-            None,
+            Some(json!({
+                "question": format!(
+                    "Plan {} has no approved review, so my launch was refused. Can you get it reviewed?",
+                    view.mission_id
+                )
+            })),
         )),
         v1::IssueCode::GateBlocked
             if blockers("kind")
@@ -285,6 +291,15 @@ fn rejection_step(
         v1::IssueCode::GateBlocked => {
             // Only a rejection that names the PR gap gets its hint; a `lane_blockers` ref carries no reason codes.
             let node_id = blockers("id").unwrap_or_default();
+            let block = v1::Ref {
+                kind: blockers("kind").unwrap_or_default().to_owned(),
+                id: node_id.to_owned(),
+                ..Default::default()
+            };
+            // `attach_design` needs a path the rail cannot know, so it stays a hint.
+            if let Some(hint) = design_gate_hint(&block) {
+                return Some(view.step(hint, None, None));
+            }
             match blockers("kind") {
                 Some(NO_LINKED_PR) => Some(view.step(
                     format!("no_linked_pr: node {node_id} has no linked PR; link its PR before land_lane"),
@@ -334,7 +349,14 @@ fn error_step(
             let hint =
                 format!("PERMISSION_DENIED: {name} is outside your role surface; ask instead");
             if view.has(McpTool::AskParent) {
-                return Some(view.step(hint, Some(McpTool::AskParent), None));
+                let question = format!(
+                    "{name} is outside my role. Can you do this step for me, or tell me how to go on without it?"
+                );
+                return Some(view.step(
+                    hint,
+                    Some(McpTool::AskParent),
+                    Some(json!({ "question": question })),
+                ));
             }
             Some(escalate_step(
                 view,
