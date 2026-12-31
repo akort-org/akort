@@ -13,6 +13,7 @@
 | `mission/src/scheduler.rs` | Pure decisions about stages, queues, waits, recovery, route selection and slot reservations. `harness/src/outage.rs` owns clocks, network notifications and lightweight probes. |
 | `plan-engine/src/plan_engine.rs` | Structural review, ownership, DAG edits, verification evidence, triage, compaction and landing decisions. Forge operations run through an effect adapter. |
 | `containment/src/process.rs` | Captured process identity, liveness, resource leases, checkpoints, owned worktree and container operations. |
+| `containment/src/resources/` | Project memory limits: the boot probe, systemd slices and scopes, launch permits and the keeper that moves limits. See [Project memory limits](#project-memory-limits). |
 | `mission/src/remote.rs`, `mesh/src/`, `runtime/src/mesh_rpc/` | Paired devices, machine identity, peer receipts, branch dispatch, owner fencing and transfer. |
 
 **Rust boundary signatures.** `Io<'a, T>` denotes `Pin<Box<dyn Future<Output = T> + Send + 'a>>`. All adapter traits are `Send + Sync`. Inputs are owned. Return values cross tasks without holding borrowed locks. Internal types below encapsulate validated generated values and host-only handles.
@@ -27,7 +28,7 @@
 
 ## SQLite durability contract
 
-The whole schema is one file, `daemon/kernel/migrations/0001_init.sql`, whose version and checksum are recorded in `schema_migrations`. From 0.1.0 on, ship each later change as a new numbered migration, `0002` and up, and never rewrite a shipped one. A database from before 0.1.0 or one that is not Akort's is refused before any write; for a pre-0.1.0 database, reset the local Akort state directory. Use WAL, synchronous FULL and foreign keys on each applicable connection. Keep one bounded writer mailbox and dedicated blocking writer thread per state database. Run independent read transactions off the Tokio executor. WAL is SQLite's physical journal. The following logical records survive SQLite checkpointing.
+The schema is the numbered files in `daemon/kernel/migrations/`, whose versions and checksums are recorded in `schema_migrations`. From 0.1.0 on, ship each later change as a new numbered migration and never rewrite a shipped one. A database from before 0.1.0 or one that is not Akort's is refused before any write; for a pre-0.1.0 database, reset the local Akort state directory. Use WAL, synchronous FULL and foreign keys on each applicable connection. Keep one bounded writer mailbox and dedicated blocking writer thread per state database. Run independent read transactions off the Tokio executor. WAL is SQLite's physical journal. The following logical records survive SQLite checkpointing.
 
 | Records | Key and invariant |
 | --- | --- |
@@ -73,6 +74,39 @@ For each SyncEvents `(interest_id, generation)` register atomically at a committ
 - Persistent Watchers belong to Root. Observe → Compare → Notify persists trigger, time zone, overlap/missed-run policy, cursor and wake receipt. Unchanged pre-check consumes zero model tokens. Coalesce duplicate PR/head/run events. Waiting is armed, Running evaluates. Exclude watchers from ordinary waves unless explicitly required. Only Root can terminate one.
 - Account capacity and device resources are independent. Host-local `compile` is a semaphore (two slots in Atlas), `cargo-build` and `gpu` are exclusive in the fixture. Reserve by resource, holder, quantity and monotonic fence. Release wakes the next eligible waiter. Cancel-wait removes only its ticket. Confirm force release and establish revocation before regrant. Uncertain remote ownership blocks regrant. A full local GPU queue stays Queued.
 - Pause Tree closes launch, queue and barrier gates before checkpointing. Quiesce owned work and reap only verified process handles with matching start identities and owned scratch containers. No inference from process name or silence. Keep durable worktrees. Report “Pause pending on Studio” until every participant acknowledges. Resume Tree restores prior watcher settings, verifies pins/checkpoints, reacquires capacity and resumes once per lead and pause generation. Stop Agent, Stop Subtree and Root-confirmed Stop All are distinct scopes.
+
+## Project memory limits
+
+A project can have a memory limit, and a lower value from which the kernel slows it down. On Linux with cgroup v2 and a systemd user manager of version 254 or newer, akortd starts every agent and every verify command in its project's memory group.
+
+**Layout.** All names start with `akort<R>`, where `R` comes from the real path of the state folder, so two akortd never share a group.
+
+| Unit | Holds |
+| --- | --- |
+| `akort<R>-p<K>.slice` | A project with a limit. |
+| `akort<R>-shared.slice` | One slice below it for each project without a limit. Its limit is the pool minus all own limits. |
+| `akort<R>-a<A>-<uuid>.scope` | One agent start: shim, sandbox, CLI and everything they start, in the subgroup `main`. |
+| `akort<R>-v<attempt>-<generation>-<index>.scope` | One verify command. |
+
+The pool is RAM minus the larger of 4 GiB and an eighth of it. At least 4 GiB always stay for `shared`. Without any project limit, no slice has a limit.
+
+**Probe.** Before the providers are built, akortd runs the real sequence once in a slice of its own, for 5 s at most. The first step that fails is the reason limits are unavailable (`resource_probe_failed`). `--cgroup-delegated` also turns them off.
+
+**Permits.** Each `prepare`, `spawn` and `resume` of an agent and each verify command needs a permit from the keeper. The permit first commits a row in `resource_scopes`, then names the scope. The launch goes through `systemd-run --user --scope`, which replaces itself with the program, so the process ID stays the one akortd tracks. A launch without a permit is refused. So is one whose project is unknown.
+
+**`resource_scopes`** lists everything that was started. `kind` is `session`, `verify`, `in_process` (Local /v1, no process of its own) or `unplaced` (outside a memory group). `ended_at` is set only once the group was seen gone. An ended row stays while a lease granted before its end lives, because the proof that a lease is free reads these rows. A new kernel boot ends all older rows.
+
+**Keeper.** One task owns all limits. The stored settings are the wish, the slices are the state, and it takes one step at a time, reading both values back after each. A project has one home, its own slice or its slice below `shared`, and changes it only while nothing of it runs. A limit that is new therefore caps the project at once (`CAPPED`), but protects its memory from the others (`APPLIED`) only after its running agents stopped.
+
+**What a decrease promises.** The keeper first slows the slice down at the new limit minus a margin (256 MiB or 5%, whichever is more). It writes the new limit only after usage was seen at or below that value. If usage does not fall within 10 s, the old limit stays and the project waits for memory; the keeper tries again when something ends, and every 60 s. A process that grows at the moment of the write can still be ended by the kernel, but only inside the slice being lowered. The keeper logs that as `limit_change_killed` and says so in the project's state. When a project reaches its limit, the kernel picks among all its processes, CLIs included, and none outside it.
+
+**Verify commands** wait at a gate until their scope exists and the claim still holds. After each command, everything left in its scope is ended before the next step. Recovery first ends the scopes of all generations of an attempt, and only then reads the journal, cleans the snapshot or queues the attempt again. If one cannot be ended, the claim waits for the next pass.
+
+**Without support** (macOS, Windows, no user manager, an older systemd) agents start outside memory groups, and the reason is logged once per start as `resource_limits_unavailable`. A new limit is refused with that reason. If a limit is already stored, launches of that project are refused until the limit is removed or the cause is fixed.
+
+**Boot and stop.** The keeper starts after the store and the listeners are open and before anything recovers or launches: `Resources::start`, then `reconcile_on_boot`, the shim reaper and `boot_pass`. If a keeper start fails (`resource_keeper_start_failed`), akortd goes on and the keeper refuses what it cannot place. A crash or an update restart leaves scopes and limits as they are; the next start reads them back and continues. At an operator stop the shims end their agents as before. Then akortd gives its remaining scopes 5 s to empty and ends them (`scopes_killed_at_stop`).
+
+Projects without a limit can still take memory from each other. Other programs on the computer are outside all of this.
 
 ## Plan engine and shipping
 
