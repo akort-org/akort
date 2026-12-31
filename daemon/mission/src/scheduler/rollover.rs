@@ -251,6 +251,22 @@ pub(super) fn fail_over(
     cause: ErrorClass,
     reason: &str,
 ) -> Result<bool, Rejection> {
+    if !move_with_sends(tx, agent_id, leaving, cause, reason)? {
+        return Ok(false);
+    }
+    credential::leave_hold(tx, agent_id)?;
+    tx.wake_outbox();
+    Ok(true)
+}
+
+/// [`fail_over`] for an agent without a hold: only its pin and its pending Sends change.
+pub(super) fn move_with_sends(
+    tx: &mut Tx,
+    agent_id: &str,
+    leaving: &str,
+    cause: ErrorClass,
+    reason: &str,
+) -> Result<bool, Rejection> {
     if restart_pending(tx, agent_id)? {
         tracing::info!(%agent_id, account_id = %leaving, "no failover: an open restart belongs to the pin it was made for");
         return Ok(false);
@@ -270,8 +286,6 @@ pub(super) fn fail_over(
     }
     install_failover(tx, agent_id, found, Some(cause), reason)?;
     continue_pending_sends(tx, agent_id, fence)?;
-    credential::leave_hold(tx, agent_id)?;
-    tx.wake_outbox();
     Ok(true)
 }
 

@@ -65,7 +65,7 @@ fn account_health_rank(account: &v1::Account) -> u8 {
     }
 }
 
-fn used_fraction(state: &DaemonState, account_key: &str) -> f64 {
+pub(super) fn used_fraction(state: &DaemonState, account_key: &str) -> f64 {
     state
         .tables
         .quotas

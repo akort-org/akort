@@ -154,7 +154,6 @@ async fn e1_an_agent_goes_on_under_another_account_in_the_same_worktree() {
 }
 
 #[tokio::test]
-#[ignore = "production gap: idle agents pinned to an exhausted account do not move to a free one"]
 async fn idle_agents_of_an_exhausted_account_go_on_under_a_free_one() {
     let rig = Rig::new(RuntimeClass::PerSessionSubprocess).await;
     let root = rig.isolated_mission("SHARED-GOAL").await;

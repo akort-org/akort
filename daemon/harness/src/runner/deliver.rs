@@ -445,6 +445,10 @@ impl PoolRunner {
         {
             Ok(governance) => governance,
             Err(error) => {
+                if self.left_exhausted(&intent.agent_id, &claim).await {
+                    let why = format!("moved to another account after: {error}");
+                    return Err(DispatchError::Transient(why).into());
+                }
                 self.release_reserved(&intent.agent_id, &intent.intent_key)
                     .await;
                 return Err(Failed {
@@ -511,6 +515,20 @@ impl PoolRunner {
                 .rejected(&intent.agent_id, claim, auth.pin_gen, error, delivery)
                 .await),
         }
+    }
+
+    /// Whether the agent left an account that ran out after the claim; its Send is then pending again, unclaimed.
+    async fn left_exhausted(&self, agent_id: &str, claim: &OutboxClaim) -> bool {
+        let (agent, claim) = (agent_id.to_owned(), claim.clone());
+        let left = store::write(&self.daemon, move |tx| {
+            crate::scheduler::requeue_off_exhausted_in_tx(tx, &agent, &claim)
+                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
+        })
+        .await;
+        left.unwrap_or_else(|error| {
+            tracing::error!(%agent_id, %error, "an exhausted account could not be left; the refusal stands");
+            false
+        })
     }
 
     /// A session found over before it took this turn is let go. One that was warm already is relaunched, once per Send;

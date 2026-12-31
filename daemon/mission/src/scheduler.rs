@@ -34,6 +34,7 @@ mod accounts;
 #[doc(hidden)]
 pub mod credential;
 mod dispatch_governance;
+mod exhausted;
 mod failback;
 pub(crate) mod initial_route;
 mod outage;
@@ -65,6 +66,9 @@ pub use accounts::{
 pub use accounts::{advance_congestion_window, sourced_ranked_accounts};
 use accounts::{report_missing_source, resolve_route_account, route_accounts};
 use dispatch_governance::dispatch_endpoint_fingerprint;
+pub(crate) use exhausted::leave_before_claim;
+#[doc(hidden)]
+pub use exhausted::requeue_off_exhausted_in_tx;
 #[doc(hidden)]
 pub use failback::failback;
 pub(crate) use failback::policy_primary;

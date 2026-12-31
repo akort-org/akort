@@ -21,6 +21,7 @@ use crate::harness::session_store::{
 };
 use crate::ledger::bump;
 use crate::restart_keys::release_attempt_in_tx;
+use crate::scheduler::leave_before_claim;
 use crate::storage::{Tx, blob_payload};
 
 #[doc(hidden)]
@@ -56,6 +57,21 @@ fn starts_turn(action: &AgentDispatchAction) -> bool {
     }
 }
 
+/// The payload and claim generation of `intent_key` while it is pending.
+fn pending_row(
+    tx: &Tx,
+    intent_key: &str,
+) -> Result<Option<(Option<Vec<u8>>, i64)>, crate::error::Rejection> {
+    tx.sql
+        .query_row(
+            "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key],
+            |row| Ok((blob_payload(row, 0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
 /// [`claim_intent`] with the folder gate as an argument, so a test can close it.
 fn claim_through(
     tx: &mut Tx,
@@ -63,20 +79,11 @@ fn claim_through(
     admission_open: bool,
     folder_gate: impl FnOnce(&mut Tx, &str) -> Result<ClaimGate, crate::error::Rejection>,
 ) -> Result<IntentClaim, crate::error::Rejection> {
-    let row: Option<(Option<Vec<u8>>, i64)> = tx
-        .sql
-        .query_row(
-            "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
-            params![intent_key],
-            |row| Ok((blob_payload(row, 0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    let Some((payload, generation)) = row else {
+    let Some((payload, generation)) = pending_row(tx, intent_key)? else {
         return Ok(IntentClaim::Gone);
     };
     let next_gen = (generation.max(0) as u64) + 1;
-    let Some(payload) = payload else {
+    let Some(mut payload) = payload else {
         hold_undecodable(tx, intent_key.to_owned());
         return Ok(IntentClaim::Gone);
     };
@@ -135,6 +142,16 @@ fn claim_through(
             ClaimGate::Blocked => return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved)),
             ClaimGate::Failed { reason } => return fail_without_folder(tx, &intent, reason),
         }
+    }
+    // Before `check_dispatch`, which would wake the session of the account the agent leaves.
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
+        && leave_before_claim(tx, &intent.dispatch.agent_id, intent_key)?
+    {
+        let Some((Some(restamped), _)) = pending_row(tx, intent_key)? else {
+            return Err(issue(IssueCode::Unsupported));
+        };
+        intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &restamped)?;
+        payload = restamped;
     }
     let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
         DispatchCheck::Authorized(auth) => auth,
