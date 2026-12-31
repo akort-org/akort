@@ -169,7 +169,7 @@ enum Message {
 }
 
 /// A scrubbed turn of at most `limit` bytes, and whether its text was shortened.
-pub(super) fn bounded_turn(
+pub(in crate::import) fn bounded_turn(
     role: &str,
     bytes: &[u8],
     at: Option<String>,

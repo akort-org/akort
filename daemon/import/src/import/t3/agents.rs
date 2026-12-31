@@ -19,7 +19,7 @@ use crate::import::snapshots::MigrationTurn;
 use crate::import::umcode::LoadedAgent;
 
 const SUBAGENTS: &str = "orchestration_v2_projection_subagents";
-const MAX_CHILD_TURN_BYTES: usize = 16 * 1024;
+pub(in crate::import) const MAX_CHILD_TURN_BYTES: usize = 16 * 1024;
 
 pub(super) fn load_agents(
     main: &Reader<'_>,

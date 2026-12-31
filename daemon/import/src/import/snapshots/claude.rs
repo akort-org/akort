@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Live-safe, read-only scanner and turn loader for Claude Code JSONL snapshots.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs;
-use std::io::{BufReader, Read, Seek};
+use std::io::BufReader;
 use std::path::Path;
 
 use serde_json::Value;
@@ -14,16 +13,18 @@ use super::super::umcode::TreeOutline;
 use super::super::worktree_collapse::resolve_thread_workspaces;
 use super::dir::{Dir, Entry, Loaded, has, load_bounded, read_bounded_line, same_file, split};
 use super::mcp::{parse_mcp_server, push_mcp_server};
+use super::nest::ChildMap;
 use super::plan::project_key_from_cwd;
 use super::session::{
-    SessionCandidate, file_stem_of, named_folder, non_empty_str, push_raw_ring, scrubbed_turn,
-    sort_and_cap_candidates, tail_jsonl_reader,
+    RawTurns, SessionCandidate, SessionFile, file_stem_of, named_folder, non_empty_str,
+    sort_and_cap_candidates,
 };
 use super::title::{clip_clean, scrub_title};
 use super::types::{LoadedThreadTurns, MigrationPlan, MigrationThread, SessionHeader};
 use super::{
-    MAX_DETAIL_BYTES, MAX_HEADER_BYTES, MAX_JSONL_LINE_BYTES, MAX_PREVIEW_CLAUDE_SESSIONS,
-    MAX_RECORD_BYTES, MAX_TITLE_BYTES, is_denylisted_path, thread_key,
+    MAX_DETAIL_BYTES, MAX_HEADER_BYTES, MAX_JSONL_LINE_BYTES, MAX_JSONL_TAIL_BYTES,
+    MAX_PREVIEW_CLAUDE_SESSIONS, MAX_RECORD_BYTES, MAX_TITLE_BYTES, SessionScan,
+    is_denylisted_path, thread_key,
 };
 use crate::error::{Rejection, invalid};
 
@@ -34,7 +35,7 @@ pub(super) fn scan(
     is_dir: bool,
     state_dir: &Path,
     budget: &mut usize,
-) -> Result<(MigrationPlan, String), Rejection> {
+) -> Result<SessionScan, Rejection> {
     let mut plan = MigrationPlan {
         flavor: SourceKind::ClaudeCode,
         projects: Vec::new(),
@@ -49,12 +50,11 @@ pub(super) fn scan(
     if !is_dir {
         let (parent, name) = split(root)?;
         let dir = Dir::open(parent)?;
-        let size = dir.stat(name).map_or(0, |(_, s)| s);
-        if let Some(thread) = preview_session_file(&dir, name, size, None)? {
+        if let Some(thread) = preview_session_file(&dir, name, None)? {
             plan.threads.push(thread);
         }
         resolve_thread_workspaces(&mut plan);
-        return Ok((plan, VERSION.into()));
+        return Ok(SessionScan::flat(plan, VERSION));
     }
 
     let dir = Dir::open(root)?;
@@ -77,7 +77,6 @@ pub(super) fn scan(
             candidates.push(SessionCandidate {
                 rel_path: entry.name.clone(),
                 mtime_ns: entry.mtime_ns,
-                size: entry.size,
             });
         }
     }
@@ -98,7 +97,6 @@ pub(super) fn scan(
                     candidates.push(SessionCandidate {
                         rel_path: format!("projects/{}/{}", proj.name, entry.name),
                         mtime_ns: entry.mtime_ns,
-                        size: entry.size,
                     });
                 }
             }
@@ -107,17 +105,14 @@ pub(super) fn scan(
 
     sort_and_cap_candidates(&mut candidates, MAX_PREVIEW_CLAUDE_SESSIONS);
     for candidate in candidates {
-        if let Some(thread) = preview_session_file(
-            &dir,
-            &candidate.rel_path,
-            candidate.size,
-            Some(candidate.mtime_ns),
-        )? {
+        if let Some(thread) =
+            preview_session_file(&dir, &candidate.rel_path, Some(candidate.mtime_ns))?
+        {
             plan.threads.push(thread);
         }
     }
     resolve_thread_workspaces(&mut plan);
-    Ok((plan, VERSION.into()))
+    Ok(SessionScan::flat(plan, VERSION))
 }
 
 fn read_sibling_claude_json(parent: &Path, state_dir: &Path, plan: &mut MigrationPlan) {
@@ -208,25 +203,24 @@ fn extract_claude_config(bytes: &[u8], is_settings: bool, plan: &mut MigrationPl
 fn preview_session_file(
     dir: &Dir,
     rel_path: &str,
-    file_size: u64,
     mtime_ns: Option<i64>,
 ) -> Result<Option<MigrationThread>, Rejection> {
-    let Ok(file) = dir.open_relative_file(rel_path) else {
+    let Ok(file) = SessionFile::open(dir, rel_path) else {
         return Ok(None);
     };
-    Ok(session_thread(&file, rel_path, file_size, mtime_ns))
+    Ok(session_thread(&file, rel_path, mtime_ns))
 }
 
 /// The thread as the bounded start of its opened file tells it.
 fn session_thread(
-    file: &fs::File,
+    file: &SessionFile,
     rel_path: &str,
-    file_size: u64,
     mtime_ns: Option<i64>,
 ) -> Option<MigrationThread> {
-    let file_mtime = super::time::file_mtime_ms(file)
+    let file_mtime = file
+        .mtime_ms()
         .or_else(|| mtime_ns.and_then(super::time::checked_mtime_ns_to_ms));
-    let mut reader = BufReader::new(Read::take(file, MAX_HEADER_BYTES as u64));
+    let mut reader = BufReader::new(file.head(MAX_HEADER_BYTES as u64).ok()?);
     let mut line_buf = Vec::new();
     let mut session_id: Option<String> = None;
     let mut cwd: Option<(String, String)> = None;
@@ -298,7 +292,7 @@ fn session_thread(
         return None;
     }
     if message_count == 0 {
-        if file_size > MAX_HEADER_BYTES as u64 && (session_id.is_some() || cwd.is_some()) {
+        if file.len() > MAX_HEADER_BYTES as u64 && (session_id.is_some() || cwd.is_some()) {
             message_count = 1;
         } else {
             return None;
@@ -347,6 +341,7 @@ pub(super) fn load_threads_turns(
     root: &Path,
     is_dir: bool,
     thread_source_paths: &[String],
+    _children: &ChildMap,
     max_messages_per_thread: usize,
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
     let mut out = BTreeMap::new();
@@ -355,10 +350,10 @@ pub(super) fn load_threads_turns(
         let dir = Dir::open(parent)?;
         for requested in thread_source_paths {
             if thread_key(requested)? == name {
-                let file = dir.open_file(name)?;
+                let file = SessionFile::open(&dir, name)?;
                 out.insert(
                     requested.clone(),
-                    load_session(file, name, max_messages_per_thread)?,
+                    load_session(&file, name, max_messages_per_thread)?,
                 );
             }
         }
@@ -368,10 +363,10 @@ pub(super) fn load_threads_turns(
     let dir = Dir::open(root)?;
     for requested in thread_source_paths {
         let rel = thread_key(requested)?;
-        if let Ok(file) = dir.open_relative_file(rel) {
+        if let Ok(file) = SessionFile::open(&dir, rel) {
             out.insert(
                 requested.clone(),
-                load_session(file, rel, max_messages_per_thread)?,
+                load_session(&file, rel, max_messages_per_thread)?,
             );
         }
     }
@@ -380,27 +375,25 @@ pub(super) fn load_threads_turns(
 
 /// Header and turns of one opened file, so that the folder belongs to the turns.
 fn load_session(
-    mut file: fs::File,
+    file: &SessionFile,
     rel_path: &str,
     max_messages_per_thread: usize,
 ) -> Result<LoadedThreadTurns, Rejection> {
-    let size = file.metadata().map_err(|_| invalid())?.len();
-    let session = session_thread(&file, rel_path, size, None).map(SessionHeader::from);
-    file.rewind().map_err(|_| invalid())?;
-    Ok(LoadedThreadTurns {
-        session,
-        ..stream_turns(file, max_messages_per_thread)?
-    })
+    let session = session_thread(file, rel_path, None).map(SessionHeader::from);
+    let turns = stream_turns(file, MAX_JSONL_TAIL_BYTES, max_messages_per_thread)?;
+    Ok(turns.into_loaded(session))
 }
 
+/// The newest messages in the last `tail_bytes` of the file.
 fn stream_turns(
-    file: fs::File,
-    max_messages_per_thread: usize,
-) -> Result<LoadedThreadTurns, Rejection> {
-    let (mut reader, sought) = tail_jsonl_reader(file)?;
+    file: &SessionFile,
+    tail_bytes: u64,
+    max_turns: usize,
+) -> Result<RawTurns, Rejection> {
+    let (mut reader, cut) = file.tail(tail_bytes)?;
     let mut line_buf = Vec::new();
-    let mut ring = VecDeque::with_capacity(max_messages_per_thread.min(1024));
-    let mut total = 0usize;
+    let mut turns = RawTurns::new(max_turns);
+    turns.cut = cut;
 
     while let Some(oversized) = read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
         .map_err(|_| invalid())?
@@ -436,28 +429,8 @@ fn stream_turns(
         };
         let created_at = non_empty_str(value.get("timestamp")).map(str::to_owned);
         let body = content_text(message.get("content"));
-        push_raw_ring(
-            &mut ring,
-            &mut total,
-            max_messages_per_thread,
-            role,
-            body,
-            created_at,
-        );
+        turns.push(role, body, created_at);
     }
 
-    let truncated_earlier = total
-        .saturating_sub(ring.len())
-        .saturating_add(usize::from(sought));
-    let turns = ring
-        .into_iter()
-        .filter_map(|raw| scrubbed_turn(raw.role, &raw.text, raw.created_at))
-        .collect();
-    Ok(LoadedThreadTurns {
-        turns,
-        truncated_earlier,
-        tree: None,
-        notices: Vec::new(),
-        session: None,
-    })
+    Ok(turns)
 }

@@ -29,16 +29,21 @@ use std::path::Path;
 
 use rusqlite::{Transaction, TransactionBehavior};
 
+pub(super) use self::agents::MAX_CHILD_TURN_BYTES;
 use self::assemble::{Fork, Selection, Source, list, list_and_load};
+pub(super) use self::assemble::{MAX_AGENTS, turn_share};
 use self::fork_db::{ForkDb, open_fork};
+pub(super) use self::graph::allocate;
 use self::projects::read_projects;
 use self::reader::Reader;
+pub(super) use self::roles::{FALLBACK as FALLBACK_ROLE, role_key};
 use self::schema::{Schema, version};
 use self::sqlite::{OpenedSqlite, open_sqlite_readonly, sql_failed};
 pub(super) use self::threads::bounds::shown;
 use self::threads::read_candidates;
 use self::threads::sql::V2_THREADS;
 pub(super) use self::threads::{messages_text, shown_count};
+pub(super) use self::turns::bounded_turn;
 use super::snapshots::{LoadedThreadTurns, MigrationPlan, thread_key};
 use super::source::SourceKind;
 use super::umcode::{OVER_LIMIT, SkippedMarker};

@@ -71,7 +71,7 @@ pub(super) struct KeptAgent {
 
 /// Per-child transcript limits, equal for every child of one import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct TurnShare {
+pub(in crate::import) struct TurnShare {
     pub turns: usize,
     pub bytes: usize,
 }

@@ -17,6 +17,7 @@ use super::threads::Candidates;
 use crate::error::Rejection;
 use crate::import::commit::tree::tree_detail;
 use crate::import::snapshots::{LoadedThreadTurns, MigrationThread};
+pub(in crate::import) use budget::{MAX_AGENTS, turn_share};
 use budget::{Shares, share};
 use load::Loader;
 use survey::{Survey, survey};

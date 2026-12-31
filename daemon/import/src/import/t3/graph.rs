@@ -356,7 +356,7 @@ pub(super) fn cap(forest: &Forest, limit: usize) -> Vec<KeptAgent> {
 }
 
 /// Max-min fair shares in O(n log n); an indivisible rest goes to the earliest unmet demands.
-pub(super) fn allocate(demand: &[u32], budget: u32) -> Vec<u32> {
+pub(in crate::import) fn allocate(demand: &[u32], budget: u32) -> Vec<u32> {
     let mut order: Vec<usize> = (0..demand.len()).collect();
     order.sort_by_key(|&index| (demand[index], Reverse(index)));
     let mut shares = vec![0; demand.len()];

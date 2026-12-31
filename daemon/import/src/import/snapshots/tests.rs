@@ -197,6 +197,7 @@ fn commit_turn_loader_bounds_and_scrubs_messages_per_thread() {
         &root,
         &state.0,
         std::slice::from_ref(&plan.threads[0].source_path),
+        &ChildMap::default(),
         5,
     )
     .unwrap();
@@ -409,6 +410,7 @@ fn claude_reads_sibling_dot_claude_json_skips_symlinks_and_streams_large_jsonl()
         &claude_dir,
         &state.0,
         std::slice::from_ref(&plan.threads[0].source_path),
+        &ChildMap::default(),
         3,
     )
     .unwrap();
@@ -521,6 +523,7 @@ fn codex_parses_quoted_toml_keys_session_index_and_streams_large_rollout() {
         &root,
         &state.0,
         std::slice::from_ref(&plan.threads[0].source_path),
+        &ChildMap::default(),
         4,
     )
     .unwrap();
@@ -682,6 +685,7 @@ fn jsonl_stream_turns_seeks_last_16_mib_and_marks_truncated() {
         &claude_path,
         &state.0,
         &["thread:huge-claude.jsonl".into()],
+        &ChildMap::default(),
         2,
     )
     .unwrap();
@@ -729,6 +733,7 @@ fn jsonl_stream_turns_seeks_last_16_mib_and_marks_truncated() {
         &codex_path,
         &state.0,
         &["thread:huge-codex.jsonl".into()],
+        &ChildMap::default(),
         2,
     )
     .unwrap();

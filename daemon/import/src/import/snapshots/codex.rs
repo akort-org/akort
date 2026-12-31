@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Live-safe, read-only scanner and turn loader for Codex CLI rollout snapshots.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use serde_json::Value;
@@ -16,15 +16,17 @@ use super::codex_toml::parse_config_toml;
 pub(super) use super::codex_toml::toml_mcp_servers;
 use super::dir::{Dir, Entry, Loaded, has, load_bounded, read_bounded_line, split};
 use super::mcp::{parse_mcp_server, push_mcp_server};
+use super::nest::ChildMap;
 use super::session::{
-    SessionCandidate, file_stem_of, named_folder, non_empty_str, push_raw_ring, scrubbed_turn,
-    sort_and_cap_candidates, tail_jsonl_reader,
+    RawTurns, SessionCandidate, SessionFile, file_stem_of, named_folder, non_empty_str,
+    sort_and_cap_candidates,
 };
 use super::title::{clip_clean, scrub_title};
 use super::types::{LoadedThreadTurns, MigrationPlan, MigrationThread, SessionHeader};
 use super::{
     MAX_CODEX_INDEX_BYTES, MAX_DEPTH, MAX_DETAIL_BYTES, MAX_HEADER_BYTES, MAX_JSONL_LINE_BYTES,
-    MAX_PREVIEW_CODEX_SESSIONS, MAX_RECORD_BYTES, MAX_TITLE_BYTES, thread_key,
+    MAX_JSONL_TAIL_BYTES, MAX_PREVIEW_CODEX_SESSIONS, MAX_RECORD_BYTES, MAX_TITLE_BYTES,
+    SessionScan, thread_key,
 };
 use crate::error::{Rejection, invalid};
 
@@ -34,7 +36,7 @@ pub(super) fn scan(
     root: &Path,
     is_dir: bool,
     budget: &mut usize,
-) -> Result<(MigrationPlan, String), Rejection> {
+) -> Result<SessionScan, Rejection> {
     let mut plan = MigrationPlan {
         flavor: SourceKind::Codex,
         projects: Vec::new(),
@@ -49,13 +51,12 @@ pub(super) fn scan(
     if !is_dir {
         let (parent, name) = split(root)?;
         let dir = Dir::open(parent)?;
-        let size = dir.stat(name).map_or(0, |(_, s)| s);
         let empty_index = HashMap::new();
-        if let Some(thread) = preview_rollout_file(&dir, name, size, None, &empty_index)? {
+        if let Some(thread) = preview_rollout_file(&dir, name, None, &empty_index)? {
             plan.threads.push(thread);
         }
         resolve_thread_workspaces(&mut plan);
-        return Ok((plan, VERSION.into()));
+        return Ok(SessionScan::flat(plan, VERSION));
     }
 
     let dir = Dir::open(root)?;
@@ -95,7 +96,6 @@ pub(super) fn scan(
             candidates.push(SessionCandidate {
                 rel_path: entry.name.clone(),
                 mtime_ns: entry.mtime_ns,
-                size: entry.size,
             });
         }
     }
@@ -111,18 +111,14 @@ pub(super) fn scan(
 
     sort_and_cap_candidates(&mut candidates, MAX_PREVIEW_CODEX_SESSIONS);
     for candidate in candidates {
-        if let Some(thread) = preview_rollout_file(
-            &dir,
-            &candidate.rel_path,
-            candidate.size,
-            Some(candidate.mtime_ns),
-            &index,
-        )? {
+        if let Some(thread) =
+            preview_rollout_file(&dir, &candidate.rel_path, Some(candidate.mtime_ns), &index)?
+        {
             plan.threads.push(thread);
         }
     }
     resolve_thread_workspaces(&mut plan);
-    Ok((plan, VERSION.into()))
+    Ok(SessionScan::flat(plan, VERSION))
 }
 
 fn collect_sessions(
@@ -141,7 +137,6 @@ fn collect_sessions(
             out.push(SessionCandidate {
                 rel_path: format!("{prefix}/{}", entry.name),
                 mtime_ns: entry.mtime_ns,
-                size: entry.size,
             });
         }
     }
@@ -231,27 +226,26 @@ fn role_str(value: &Value) -> Option<&'static str> {
 fn preview_rollout_file(
     dir: &Dir,
     rel_path: &str,
-    file_size: u64,
     mtime_ns: Option<i64>,
     index: &HashMap<String, (String, Option<String>)>,
 ) -> Result<Option<MigrationThread>, Rejection> {
-    let Ok(file) = dir.open_relative_file(rel_path) else {
+    let Ok(file) = SessionFile::open(dir, rel_path) else {
         return Ok(None);
     };
-    Ok(rollout_thread(&file, rel_path, file_size, mtime_ns, index))
+    Ok(rollout_thread(&file, rel_path, mtime_ns, index))
 }
 
 /// The thread as the bounded start of its opened file tells it.
 fn rollout_thread(
-    file: &fs::File,
+    file: &SessionFile,
     rel_path: &str,
-    file_size: u64,
     mtime_ns: Option<i64>,
     index: &HashMap<String, (String, Option<String>)>,
 ) -> Option<MigrationThread> {
-    let file_mtime = super::time::file_mtime_ms(file)
+    let file_mtime = file
+        .mtime_ms()
         .or_else(|| mtime_ns.and_then(super::time::checked_mtime_ns_to_ms));
-    let mut reader = BufReader::new(Read::take(file, MAX_HEADER_BYTES as u64));
+    let mut reader = BufReader::new(file.head(MAX_HEADER_BYTES as u64).ok()?);
     let mut line_buf = Vec::new();
     let mut session_id: Option<String> = None;
     let mut cwd: Option<(String, String)> = None;
@@ -373,7 +367,7 @@ fn rollout_thread(
         .find(|&n| n > 0)
         .unwrap_or(0);
     if message_count == 0 {
-        if file_size > MAX_HEADER_BYTES as u64 && (session_id.is_some() || cwd.is_some()) {
+        if file.len() > MAX_HEADER_BYTES as u64 && (session_id.is_some() || cwd.is_some()) {
             message_count = 1;
         } else {
             return None;
@@ -432,6 +426,7 @@ pub(super) fn load_threads_turns(
     root: &Path,
     is_dir: bool,
     thread_source_paths: &[String],
+    _children: &ChildMap,
     max_messages_per_thread: usize,
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
     let mut out = BTreeMap::new();
@@ -440,10 +435,10 @@ pub(super) fn load_threads_turns(
         let dir = Dir::open(parent)?;
         for requested in thread_source_paths {
             if thread_key(requested)? == name {
-                let file = dir.open_file(name)?;
+                let file = SessionFile::open(&dir, name)?;
                 out.insert(
                     requested.clone(),
-                    load_session(file, name, max_messages_per_thread)?,
+                    load_session(&file, name, max_messages_per_thread)?,
                 );
             }
         }
@@ -453,10 +448,10 @@ pub(super) fn load_threads_turns(
     let dir = Dir::open(root)?;
     for requested in thread_source_paths {
         let rel = thread_key(requested)?;
-        if let Ok(file) = dir.open_relative_file(rel) {
+        if let Ok(file) = SessionFile::open(&dir, rel) {
             out.insert(
                 requested.clone(),
-                load_session(file, rel, max_messages_per_thread)?,
+                load_session(&file, rel, max_messages_per_thread)?,
             );
         }
     }
@@ -465,31 +460,26 @@ pub(super) fn load_threads_turns(
 
 /// Header and turns of one opened file, so that the folder belongs to the turns.
 fn load_session(
-    mut file: fs::File,
+    file: &SessionFile,
     rel_path: &str,
     max_messages_per_thread: usize,
 ) -> Result<LoadedThreadTurns, Rejection> {
-    let size = file.metadata().map_err(|_| invalid())?.len();
-    let session =
-        rollout_thread(&file, rel_path, size, None, &HashMap::new()).map(SessionHeader::from);
-    file.rewind().map_err(|_| invalid())?;
-    Ok(LoadedThreadTurns {
-        session,
-        ..stream_turns(file, max_messages_per_thread)?
-    })
+    let session = rollout_thread(file, rel_path, None, &HashMap::new()).map(SessionHeader::from);
+    let turns = stream_turns(file, MAX_JSONL_TAIL_BYTES, max_messages_per_thread)?;
+    Ok(turns.into_loaded(session))
 }
 
+/// The newest messages in the last `tail_bytes` of the file.
 fn stream_turns(
-    file: fs::File,
-    max_messages_per_thread: usize,
-) -> Result<LoadedThreadTurns, Rejection> {
-    let (mut reader, sought) = tail_jsonl_reader(file)?;
+    file: &SessionFile,
+    tail_bytes: u64,
+    max_turns: usize,
+) -> Result<RawTurns, Rejection> {
+    let (mut reader, cut) = file.tail(tail_bytes)?;
     let mut line_buf = Vec::new();
-    let cap = max_messages_per_thread.min(1024);
-    let mut responses = VecDeque::with_capacity(cap);
-    let mut legacy = VecDeque::with_capacity(cap);
-    let mut events = VecDeque::with_capacity(cap);
-    let (mut total_resp, mut total_legacy, mut total_events) = (0usize, 0usize, 0usize);
+    let mut responses = RawTurns::new(max_turns);
+    let mut legacy = RawTurns::new(max_turns);
+    let mut events = RawTurns::new(max_turns);
 
     while let Some(oversized) = read_bounded_line(&mut reader, &mut line_buf, MAX_JSONL_LINE_BYTES)
         .map_err(|_| invalid())?
@@ -517,14 +507,7 @@ fn stream_turns(
                 if payload.get("type").and_then(Value::as_str) == Some("message")
                     && let Some(role) = role_str(payload)
                 {
-                    push_raw_ring(
-                        &mut responses,
-                        &mut total_resp,
-                        max_messages_per_thread,
-                        role,
-                        text_of(payload.get("content")),
-                        created_at,
-                    );
+                    responses.push(role, text_of(payload.get("content")), created_at);
                 }
             }
             Some("event_msg") => {
@@ -537,52 +520,23 @@ fn stream_turns(
                         "user"
                     };
                     let msg = payload.get("message").and_then(Value::as_str).unwrap_or("");
-                    push_raw_ring(
-                        &mut events,
-                        &mut total_events,
-                        max_messages_per_thread,
-                        role,
-                        msg.to_owned(),
-                        created_at,
-                    );
+                    events.push(role, msg.to_owned(), created_at);
                 }
             }
             None | Some("message") => {
                 if let Some(role) = role_str(&value) {
-                    push_raw_ring(
-                        &mut legacy,
-                        &mut total_legacy,
-                        max_messages_per_thread,
-                        role,
-                        text_of(value.get("content")),
-                        created_at,
-                    );
+                    legacy.push(role, text_of(value.get("content")), created_at);
                 }
             }
             Some(_) => {}
         }
     }
 
-    let (chosen, total) = [
-        (responses, total_resp),
-        (legacy, total_legacy),
-        (events, total_events),
-    ]
-    .into_iter()
-    .find(|(_, total)| *total > 0)
-    .unwrap_or_else(|| (VecDeque::new(), 0));
-    let truncated_earlier = total
-        .saturating_sub(chosen.len())
-        .saturating_add(usize::from(sought));
-    let turns = chosen
+    let read = [responses, legacy, events];
+    let mut chosen = read
         .into_iter()
-        .filter_map(|raw| scrubbed_turn(raw.role, &raw.text, raw.created_at))
-        .collect();
-    Ok(LoadedThreadTurns {
-        turns,
-        truncated_earlier,
-        tree: None,
-        notices: Vec::new(),
-        session: None,
-    })
+        .find(|turns| turns.total > 0)
+        .unwrap_or_else(|| RawTurns::new(max_turns));
+    chosen.cut = cut;
+    Ok(chosen)
 }

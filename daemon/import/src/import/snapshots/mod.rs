@@ -5,7 +5,9 @@ mod claude;
 mod codex;
 mod codex_toml;
 mod dir;
+mod header;
 mod mcp;
+mod nest;
 mod plan;
 mod session;
 #[cfg(test)]
@@ -23,6 +25,7 @@ use super::source::{
 };
 use super::t3;
 use crate::error::{Rejection, invalid};
+use nest::ChildMap;
 use plan::finalize_plan;
 
 pub(super) use dir::{Dir, Entry, Loaded, load_bounded, same_file, split};
@@ -53,6 +56,25 @@ pub(super) const MAX_DETAIL_BYTES: usize = 160;
 pub(super) const UNTITLED_PROJECT_TITLE: &str = "Untitled project";
 pub(super) const T3_DB: &str = "statev2.sqlite";
 pub(super) const REDACTED: &str = "[redacted]";
+
+/// What one scan of Claude Code or Codex found.
+struct SessionScan {
+    plan: MigrationPlan,
+    version: String,
+    /// The subagents of the threads in `plan`, for a load by the same scan.
+    children: ChildMap,
+}
+
+impl SessionScan {
+    /// A scan that looked for no subagents.
+    fn flat(plan: MigrationPlan, version: &str) -> Self {
+        Self {
+            plan,
+            version: version.to_owned(),
+            children: ChildMap::default(),
+        }
+    }
+}
 
 /// A credential-bearing name: `secrets`, `.credentials.json`, `auth.json`, `.env`, `.env.*`, `*.key`, `*.pem`.
 pub(crate) fn is_denylisted_name(name: &str) -> bool {
@@ -101,12 +123,16 @@ pub fn scan_and_load_snapshot(
     let path = path_string(&root)?;
     let mut budget = MAX_ENTRIES;
     let mut loaded = BTreeMap::new();
-    let (plan, version) = match kind {
+    let SessionScan {
+        plan,
+        version,
+        children,
+    } = match kind {
         SourceKind::T3Code => {
             let (paths, max) = (thread_source_paths, max_messages_per_thread);
             let scanned = t3::scan(&root, meta.is_dir(), state_dir, paths, max)?;
             loaded = scanned.loaded;
-            (scanned.plan, scanned.version)
+            SessionScan::flat(scanned.plan, &scanned.version)
         }
         SourceKind::ClaudeCode => claude::scan(&root, meta.is_dir(), state_dir, &mut budget)?,
         SourceKind::Codex => codex::scan(&root, meta.is_dir(), &mut budget)?,
@@ -124,6 +150,7 @@ pub fn scan_and_load_snapshot(
             Path::new(&path),
             state_dir,
             thread_source_paths,
+            &children,
             max_messages_per_thread,
         )?;
     }
@@ -198,6 +225,7 @@ fn load_snapshot_threads_turns(
     source_root: &Path,
     state_dir: &Path,
     thread_source_paths: &[String],
+    children: &ChildMap,
     max_messages_per_thread: usize,
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
     if thread_source_paths.is_empty() {
@@ -216,12 +244,14 @@ fn load_snapshot_threads_turns(
             &root,
             meta.is_dir(),
             thread_source_paths,
+            children,
             max_messages_per_thread,
         ),
         SourceKind::Codex => codex::load_threads_turns(
             &root,
             meta.is_dir(),
             thread_source_paths,
+            children,
             max_messages_per_thread,
         ),
         SourceKind::T3Code | SourceKind::Repo | SourceKind::Dir | SourceKind::Session => {

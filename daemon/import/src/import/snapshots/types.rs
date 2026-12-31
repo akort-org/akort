@@ -112,7 +112,7 @@ pub struct LoadedThreadTurns {
     pub tree: Option<Box<LoadedTree>>,
     /// What the read that loaded an Umcode thread could not reach.
     pub notices: Vec<SkippedMarker>,
-    /// Claude Code and Codex only: the header of the file the turns came from, `None` when it is no thread any more.
+    /// Claude Code and Codex only: the header of the turns' file, `None` when it or an agent's file is another session now.
     pub session: Option<SessionHeader>,
 }
 
