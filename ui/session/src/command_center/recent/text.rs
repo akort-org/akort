@@ -73,10 +73,12 @@ pub(super) fn single_title(kind: v1::ActivityKind, row: &v1::ActivityEvent) -> S
             (None, Some(m)) => format!("Agent failed in {m}"),
             (None, None) => "Agent failed".to_owned(),
         },
-        K::RouteRollover => match (agent, mission) {
-            (Some(a), _) => format!("{a} rolled over"),
-            (None, Some(m)) => format!("Route rolled over in {m}"),
-            (None, None) => "Route rolled over".to_owned(),
+        // The subject names the provider an agent moved to; without one, only its account or model changed.
+        K::RouteRollover => match (agent, subject, mission) {
+            (Some(a), Some(to), _) => format!("{a} moved to {to}"),
+            (Some(a), None, _) => format!("{a} rolled over"),
+            (None, _, Some(m)) => format!("Route rolled over in {m}"),
+            (None, _, None) => "Route rolled over".to_owned(),
         },
         K::RouteStopped => match (agent, mission) {
             (Some(a), _) => format!("{a} route stopped"),

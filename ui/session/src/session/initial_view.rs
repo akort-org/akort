@@ -266,6 +266,7 @@ fn drawer_events() -> Vec<(i64, v1::ActivityEvent)> {
             9,
             v1::ActivityEvent {
                 agent_title: "Map view".to_owned(),
+                subject_title: "Codex".to_owned(),
                 ..row(
                     Kind::RouteRollover,
                     Severity::Warning,
@@ -376,7 +377,7 @@ mod tests {
                 let titles: Vec<_> = shown.iter().map(|item| item.title.as_str()).collect();
                 let newest = [
                     "Address import failed",
-                    "Map view rolled over",
+                    "Map view moved to Codex",
                     "Wave finished in Usage export",
                 ];
                 assert_eq!(titles[..3], newest);
