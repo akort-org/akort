@@ -231,8 +231,13 @@ async fn open_bindings_are_read_from_the_file_and_a_lost_one_is_an_error() {
     assert!(launcher.open_bindings(host).await.is_err());
     assert!(launcher.write_binding(host, &second).await.is_err());
     assert!(!path.exists(), "a lost file is not recreated");
-    std::fs::write(&path, good).unwrap();
-    assert_eq!(launcher.open_bindings(host).await, Ok(vec![second]));
+    let long = [good, vec![b' '; 17 << 20]].concat();
+    std::fs::write(&path, long).unwrap();
+    assert_eq!(
+        launcher.open_bindings(host).await,
+        Ok(vec![second]),
+        "no size makes the file unreadable"
+    );
 }
 
 #[tokio::test]

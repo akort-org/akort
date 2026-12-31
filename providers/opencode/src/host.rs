@@ -609,11 +609,7 @@ impl OpenCodeHost {
     }
 }
 
-/// Bounds what a swapped-in file can make akortd hold; a sidecar at about 400 bytes a binding never gets near it.
-#[cfg(unix)]
-const MAX_OWN_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// A daemon-private file in the pinned `dir`, never through a link nor waiting on a FIFO; `None` when it is missing.
+/// A daemon-private file in the pinned `dir`, never through a link nor waiting on a FIFO; `None` when it is missing. Unbounded, as its writer is: akortd must be able to read back all it wrote.
 #[cfg(unix)]
 pub(super) fn read_own_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, PoolError> {
     use akort_providers::private_dir::{open_pinned_private_dir, read_private_file_at};
@@ -625,8 +621,9 @@ pub(super) fn read_own_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, P
     let base = std::path::absolute(dir).map_err(|err| failed(&err))?;
     let pinned = open_pinned_private_dir(&base, &[], false).map_err(|err| failed(&err))?;
     match pinned {
-        Some(pinned) => read_private_file_at(pinned.as_fd(), name, MAX_OWN_FILE_BYTES)
-            .map_err(|err| failed(&err)),
+        Some(pinned) => {
+            read_private_file_at(pinned.as_fd(), name, u64::MAX).map_err(|err| failed(&err))
+        }
         None => Ok(None),
     }
 }

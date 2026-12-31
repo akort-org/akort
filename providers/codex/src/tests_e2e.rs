@@ -543,7 +543,13 @@ async fn open_bindings_are_read_from_the_records_and_a_lost_or_bad_one_is_an_err
         "{misnamed:?}"
     );
     std::fs::remove_file(&copy).unwrap();
-    assert_eq!(launcher.open_bindings(&host).await, Ok(vec![open.clone()]));
+    let long = [good, vec![b' '; 2 << 20]].concat();
+    std::fs::write(&path, long).unwrap();
+    assert_eq!(
+        launcher.open_bindings(&host).await,
+        Ok(vec![open.clone()]),
+        "no size makes a record unreadable"
+    );
 
     let outside = dir.0.join("outside");
     std::fs::DirBuilder::new()

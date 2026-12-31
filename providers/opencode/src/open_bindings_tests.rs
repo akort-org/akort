@@ -58,7 +58,6 @@ async fn open_bindings_are_read_from_the_sidecar_and_a_lost_one_is_an_error() {
     std::fs::remove_dir(&sidecar).unwrap();
     #[cfg(unix)]
     {
-        use rustix::fs::{CWD, FileType, Mode, mknodat};
         use std::os::unix::fs::symlink;
 
         let outside = env.root.join("outside");
@@ -67,7 +66,8 @@ async fn open_bindings_are_read_from_the_sidecar_and_a_lost_one_is_an_error() {
         symlink(outside.join(BINDINGS_FILE), &sidecar).unwrap();
         assert!(launcher.open_bindings(&host).await.is_err(), "a link");
         std::fs::remove_file(&sidecar).unwrap();
-        mknodat(CWD, &sidecar, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&sidecar).status();
+        assert!(made.unwrap().success(), "mkfifo failed");
         assert!(launcher.open_bindings(&host).await.is_err(), "a FIFO");
         std::fs::remove_file(&sidecar).unwrap();
         let moved = env.root.join("moved");
@@ -80,6 +80,11 @@ async fn open_bindings_are_read_from_the_sidecar_and_a_lost_one_is_an_error() {
         std::fs::remove_file(&host.dir).unwrap();
         std::fs::rename(&moved, &host.dir).unwrap();
     }
-    std::fs::write(&sidecar, good).unwrap();
-    assert_eq!(launcher.open_bindings(&host).await, Ok(vec![second]));
+    let long = [good, vec![b' '; 17 << 20]].concat();
+    std::fs::write(&sidecar, long).unwrap();
+    assert_eq!(
+        launcher.open_bindings(&host).await,
+        Ok(vec![second]),
+        "no size makes the sidecar unreadable"
+    );
 }

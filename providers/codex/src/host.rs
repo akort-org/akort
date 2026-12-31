@@ -268,10 +268,6 @@ pub(super) fn read_record(
     dir.binding(&binding_file(session_bind_token))
 }
 
-/// Bounds what a swapped-in file can make akortd hold; a record is under 1 KiB.
-#[cfg(unix)]
-const MAX_RECORD_BYTES: u64 = 1024 * 1024;
-
 /// A folder of daemon-private records, held open so nothing in it is reached through a link.
 pub(super) struct RecordDir {
     path: PathBuf,
@@ -316,8 +312,9 @@ impl RecordDir {
         }))
     }
 
+    /// Unbounded, as its writer is: akortd must be able to read back all it wrote.
     pub(super) fn read(&self, name: &str) -> Result<Option<Vec<u8>>, PoolError> {
-        akort_providers::private_dir::read_private_file_at(self.fd.as_fd(), name, MAX_RECORD_BYTES)
+        akort_providers::private_dir::read_private_file_at(self.fd.as_fd(), name, u64::MAX)
             .map_err(|error| self.failed(name, &error))
     }
 

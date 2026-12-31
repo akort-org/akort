@@ -119,10 +119,6 @@ pub(crate) fn current_uid() -> u32 {
     0
 }
 
-/// Bounds what a swapped-in file can make akortd hold; at about 400 bytes a binding no host gets near it.
-#[cfg(unix)]
-const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
 /// The host folder holding `path`, pinned so it cannot be a link, and the name in it.
 #[cfg(unix)]
 fn pinned_parent(path: &Path) -> std::io::Result<(std::os::fd::OwnedFd, &str)> {
@@ -136,13 +132,13 @@ fn pinned_parent(path: &Path) -> std::io::Result<(std::os::fd::OwnedFd, &str)> {
     Ok((rustix::fs::open(dir, flags, Mode::empty())?, name))
 }
 
-/// Reads one of a host's own files; a link or anything but a regular file is an error.
+/// Reads one of a host's own files; a link or anything but a regular file is an error. Unbounded, as its writer is: akortd must be able to read back all it wrote.
 #[cfg(unix)]
 pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::os::fd::AsFd;
 
     let (dir, name) = pinned_parent(path)?;
-    akort_providers::private_dir::read_private_file_at(dir.as_fd(), name, MAX_FILE_BYTES)
+    akort_providers::private_dir::read_private_file_at(dir.as_fd(), name, u64::MAX)
         .map_err(std::io::Error::other)?
         .ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
