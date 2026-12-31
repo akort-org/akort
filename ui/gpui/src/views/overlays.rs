@@ -15,7 +15,8 @@ use akort_ui_kit::surface::placed;
 use akort_ui_kit::text_input::{TextInput, TextInputConfig, TextInputEvent, input_for};
 use akort_ui_kit::theme::{self, AgentState};
 use akort_ui_session::session::{
-    DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor, SettingsPage,
+    CommandCenterView, DesktopSession, DetailsSubView, ManagementView, PanelTab, SettingsAnchor,
+    SettingsPage,
 };
 use akort_ui_settings::settings::{self, SearchTarget};
 
@@ -264,7 +265,10 @@ pub fn render_overlays_for_window(
         route_picker::sync_route_picker_lifecycle(session, cx);
         let account_open_gen = sync_account_popover_lifecycle(session, cx);
 
-        let recovery = session.active_recovery_banner();
+        let recovery = session.active_recovery_banner().filter(|banner| {
+            session.open_recovery_drawer_id() == Some(banner.recovery_id.as_str())
+                || !session.request_is_listed(&banner.recovery_id)
+        });
         if let Some(banner) = &recovery {
             any = true;
             layers = layers.child(recovery_banner::render_recovery_banner(
@@ -716,7 +720,8 @@ pub fn activate_palette_action(
             session.set_tab(PanelTab::Prs, cx);
         }
         PaletteAction::OpenNeedsYou => {
-            session.set_tab(PanelTab::NeedsYou, cx);
+            session.center.project = None;
+            session.open_command_center(CommandCenterView::NeedsYou, cx);
         }
         PaletteAction::OpenProvider(harness_key) => {
             session.open_settings(SettingsPage::Provider(harness_key), cx);

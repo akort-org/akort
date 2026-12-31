@@ -217,6 +217,9 @@ pub(super) fn render_action_prompt_banner(
 ) -> Option<AnyElement> {
     let (request, prompt) = session.active_action_prompt_banner()?;
     let req_id = request_id(&request);
+    if session.request_is_listed(&req_id) {
+        return None;
+    }
     let bump = layout.type_bump;
     let (_, tone) = prompt_severity(&prompt);
     let w = BANNER_W.min((layout.window.w - 24.0).max(320.0));

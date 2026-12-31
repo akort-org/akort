@@ -6,13 +6,43 @@ use gpui::{
     px,
 };
 
+use crate::views::command_center::rows::{DRAWER_FULL_BELOW, DRAWER_WIDE_WIDTH, DRAWER_WIDTH};
 use akort_ui_kit::components;
-use akort_ui_kit::layout::LayoutRects;
+use akort_ui_kit::layout::{LayoutMode, LayoutRects};
 use akort_ui_kit::perf::ease_out_quint;
 use akort_ui_kit::theme::{self, AgentState, radius};
 use akort_ui_session::session::{DesktopSession, ToastItem, ToastKind};
 
 const TOAST_W: f32 = 340.0;
+const TOAST_MIN_W: f32 = 240.0;
+const TOAST_MARGIN: f32 = 16.0;
+
+fn drawer_width(window_w: f32, mode: LayoutMode) -> Option<f32> {
+    if window_w < DRAWER_FULL_BELOW {
+        return None;
+    }
+    Some(if mode == LayoutMode::Wide {
+        DRAWER_WIDE_WIDTH
+    } else {
+        DRAWER_WIDTH
+    })
+}
+
+/// Returns `(right_inset, width)`, shifting left of the open drawer while staying inside the window.
+fn toast_placement(window_w: f32, mode: LayoutMode, drawer_open: bool) -> (f32, f32) {
+    let max_in_window = (window_w - 2.0 * TOAST_MARGIN).max(TOAST_MIN_W);
+    let default_w = TOAST_W.min(max_in_window);
+    let Some(drawer_w) = drawer_open.then(|| drawer_width(window_w, mode)).flatten() else {
+        return (TOAST_MARGIN, default_w);
+    };
+    let space_left = window_w - drawer_w - 2.0 * TOAST_MARGIN;
+    if space_left >= TOAST_MIN_W {
+        (drawer_w + TOAST_MARGIN, TOAST_W.min(space_left))
+    } else {
+        let max_right = (window_w - default_w - TOAST_MARGIN).max(TOAST_MARGIN);
+        ((drawer_w + TOAST_MARGIN).min(max_right), default_w)
+    }
+}
 
 pub(super) fn render_toasts(
     session: &DesktopSession,
@@ -20,12 +50,13 @@ pub(super) fn render_toasts(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let width = TOAST_W.min((layout.window.w - 32.0).max(240.0));
+    let (right_inset, width) =
+        toast_placement(layout.window.w, layout.mode, session.center.drawer_open);
     let bottom_offset = layout.status.h + 12.0;
 
     let mut stack = div()
         .absolute()
-        .right(px(16.0))
+        .right(px(right_inset))
         .bottom(px(bottom_offset))
         .w(px(width))
         .flex()
@@ -195,5 +226,40 @@ fn render_toast_card(
             |el, delta| el.opacity(0.2 + 0.8 * delta).ml(px((1.0 - delta) * 10.0)),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toasts_shift_left_of_open_drawer_by_real_width() {
+        assert_eq!(
+            toast_placement(1512.0, LayoutMode::Laptop, false),
+            (TOAST_MARGIN, TOAST_W)
+        );
+        assert_eq!(
+            toast_placement(1512.0, LayoutMode::Laptop, true),
+            (DRAWER_WIDTH + TOAST_MARGIN, TOAST_W)
+        );
+        assert_eq!(
+            toast_placement(2400.0, LayoutMode::Wide, true),
+            (DRAWER_WIDE_WIDTH + TOAST_MARGIN, TOAST_W)
+        );
+    }
+
+    #[test]
+    fn toasts_stay_inside_narrow_windows_above_drawer() {
+        let (right, width) = toast_placement(420.0, LayoutMode::Portrait, true);
+        assert_eq!((right, width), (TOAST_MARGIN, TOAST_W));
+
+        let (right, width) = toast_placement(480.0, LayoutMode::Portrait, true);
+        assert!(right >= TOAST_MARGIN);
+        assert!(right + width <= 480.0 - TOAST_MARGIN);
+
+        let (right, width) = toast_placement(720.0, LayoutMode::Portrait, true);
+        assert_eq!(right, DRAWER_WIDTH + TOAST_MARGIN);
+        assert_eq!(width, 720.0 - DRAWER_WIDTH - 2.0 * TOAST_MARGIN);
     }
 }
