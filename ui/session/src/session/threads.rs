@@ -2,7 +2,7 @@
 
 use gpui::Context;
 
-use super::{DesktopSession, ReceiptOutcome, ThreadLaunch, classify_receipt};
+use super::{DesktopSession, ReceiptOutcome, ThreadLaunch, classify_receipt, failures::Failure};
 use crate::v1;
 
 impl DesktopSession {
@@ -145,25 +145,19 @@ impl DesktopSession {
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(reason = %message, action = "create thread", "receipt rejected");
                             let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
-                            session.push_error_toast(message, None, cx);
+                            session.report_failure(Failure::action(message, None), cx);
                         }
                     },
                     Ok(Err(error)) => {
                         let message = format!("create thread: {error}");
                         tracing::warn!(%error, action = "create thread", "mutation failed");
                         let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                     Err(join) => {
                         let message = format!("create thread: {join}");
                         let _ = on_done(ThreadLaunch::failed(&message, form_open), cx);
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                 }
                 cx.notify();

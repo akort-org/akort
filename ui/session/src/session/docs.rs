@@ -2,7 +2,7 @@
 
 use gpui::Context;
 
-use super::DesktopSession;
+use super::{DesktopSession, failures::Failure};
 
 impl DesktopSession {
     pub fn docs_mark_verified(
@@ -25,8 +25,14 @@ impl DesktopSession {
         on_done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static,
     ) {
         let rpc = self.store.docs_mark_verified(project_id, doc_id, commit);
-        self.run_receipt_with_result("verify doc", rpc, cx, move |session, result, cx| {
-            on_done(session, result.map(|_| ()), cx);
-        });
+        self.run_receipt_with_result(
+            "verify doc",
+            rpc,
+            |message| Failure::action(message, None),
+            cx,
+            move |session, result, cx| {
+                on_done(session, result.map(|_| ()), cx);
+            },
+        );
     }
 }

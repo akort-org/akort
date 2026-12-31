@@ -5,7 +5,7 @@ use gpui::Context;
 
 use super::{
     DesktopSession, ManagementView, ReceiptOutcome, SCHEDULE_CREATE_BUSY_KEY, classify_receipt,
-    settled,
+    failures::Failure, settled,
 };
 use crate::v1;
 
@@ -76,8 +76,7 @@ impl DesktopSession {
                     None => session.last_error = None,
                     Some(reason) => {
                         tracing::warn!(%reason, action = LABEL, "schedule list request failed");
-                        session.status_notice = None;
-                        session.last_error = Some(format!("{LABEL}: {reason}"));
+                        session.report_failure(Failure::shown(format!("{LABEL}: {reason}")), cx);
                     }
                 }
                 session.schedules_ui.is_listed |= is_full_list && failure.is_none();
@@ -195,33 +194,27 @@ impl DesktopSession {
                         }
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
                             if surface_form_error {
                                 session.schedule_form_error = Some(message.clone());
                             }
-                            session.push_error_toast(message, None, cx);
+                            session.report_failure(Failure::action(message, None), cx);
                         }
                     },
                     Ok(Err(error)) => {
                         let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
                         if surface_form_error {
                             session.schedule_form_error = Some(message.clone());
                         }
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                     Err(join) => {
                         let message = format!("{label}: {join}");
                         tracing::warn!(%join, action = label, "mutation task failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
                         if surface_form_error {
                             session.schedule_form_error = Some(message.clone());
                         }
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                 }
                 cx.notify();
@@ -329,9 +322,7 @@ impl DesktopSession {
                     }
                     Err(message) => {
                         tracing::warn!(reason = %message, action = RUN_NOW, "run not started");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                 }
                 cx.notify();

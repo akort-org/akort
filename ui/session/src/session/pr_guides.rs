@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use gpui::Context;
 
-use super::DesktopSession;
+use super::{DesktopSession, failures::Failure};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuideLoad {
@@ -66,8 +66,10 @@ impl DesktopSession {
                 match &load {
                     GuideLoad::Failed(reason) => {
                         tracing::warn!(%reason, %pr_id, "PR guide request failed");
-                        session.status_notice = None;
-                        session.last_error = Some(format!("refresh PR guide: {reason}"));
+                        session.report_failure(
+                            Failure::shown(format!("refresh PR guide: {reason}")),
+                            cx,
+                        );
                     }
                     _ => session.last_error = None,
                 }

@@ -1,5 +1,7 @@
 //! What each kind of failure sets, logs and shows, and how long its toast stays.
 
+mod sites;
+
 use std::time::Duration;
 
 use gpui::{Entity, TestAppContext};

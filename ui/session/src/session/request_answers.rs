@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use akort_client::{ClientError, Command};
 use gpui::{Context, Task};
 
-use super::{DesktopSession, ReceiptOutcome, ToastKind, classify_receipt};
+use super::{DesktopSession, ReceiptOutcome, ToastKind, classify_receipt, failures::Failure};
 use crate::request_text::{outcome_label, request_question};
 use crate::v1;
 use crate::v1::request_answer::Answer;
@@ -297,8 +297,7 @@ impl DesktopSession {
             Ok(command) => command,
             Err(error) => {
                 let reason = format!("{}: {error}", sent.label());
-                self.fail(reason.clone(), cx);
-                self.push_error_toast(reason, None, cx);
+                self.report_failure(Failure::action(reason, None), cx);
                 return;
             }
         };
@@ -388,9 +387,7 @@ impl DesktopSession {
             Err(_) if matches!(tracked.phase, Phase::Resolved(_)) => {}
             Err(reason) => {
                 tracked.phase = Phase::Refused(reason.clone());
-                self.status_notice = None;
-                self.last_error = Some(reason.clone());
-                self.push_error_toast(reason, None, cx);
+                self.report_failure(Failure::action(reason, None), cx);
             }
         }
     }

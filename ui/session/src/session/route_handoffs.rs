@@ -4,7 +4,8 @@ use gpui::Context;
 
 use super::{
     DesktopSession, HandoffTiming, ReceiptOutcome, StagedHandoff, ToastUndoAction,
-    classify_receipt, format_receipt_issue, to_proto_apply_timing, to_proto_context_policy,
+    classify_receipt, failures::Failure, format_receipt_issue, to_proto_apply_timing,
+    to_proto_context_policy,
 };
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
@@ -58,9 +59,7 @@ impl DesktopSession {
                     self.push_info_toast(title, None, cx);
                 }
                 Err(message) => {
-                    self.status_notice = None;
-                    self.last_error = Some(message.clone());
-                    self.push_error_toast(message, None, cx);
+                    self.report_failure(Failure::action(message, None), cx);
                 }
             }
         }
@@ -158,9 +157,7 @@ impl DesktopSession {
                                     session.staged_handoffs.remove(&agent_key);
                                     session.backend_queued_handoffs.remove(&agent_key);
                                 }
-                                session.status_notice = None;
-                                session.last_error = Some(message.clone());
-                                session.push_error_toast(message, None, cx);
+                                session.report_failure(Failure::action(message, None), cx);
                             }
                         }
                     }
@@ -170,18 +167,14 @@ impl DesktopSession {
                         if !session.backend_queued_handoffs.contains_key(&agent_key) {
                             session.staged_handoffs.remove(&agent_key);
                         }
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                     Err(join) => {
                         let message = format!("switch route: {join}");
                         if !session.backend_queued_handoffs.contains_key(&agent_key) {
                             session.staged_handoffs.remove(&agent_key);
                         }
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                 }
                 cx.notify();

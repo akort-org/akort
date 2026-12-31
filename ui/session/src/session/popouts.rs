@@ -2,7 +2,7 @@
 
 use gpui::{Context, Window};
 
-use super::{DesktopSession, PopoutSurface, WindowKey, WindowSlot, agent};
+use super::{DesktopSession, PopoutSurface, WindowKey, WindowSlot, agent, failures::Failure};
 
 /// Opens the window of a key whose registry slot is `Opening`.
 pub type OpenPopout = fn(&mut DesktopSession, WindowKey, &mut Window, &mut Context<DesktopSession>);
@@ -54,7 +54,10 @@ impl DesktopSession {
         }
         let Some(open) = self.popout_opener else {
             tracing::error!(?key, "no window installed a pop-out opener");
-            return self.fail("This window cannot open pop-outs", cx);
+            return self.report_failure(
+                Failure::action("This window cannot open pop-outs", None),
+                cx,
+            );
         };
         self.window_registry
             .insert(key.clone(), WindowSlot::Opening);

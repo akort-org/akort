@@ -8,7 +8,9 @@ use akort_client::SendOptions;
 use gpui::{App, Context, Global};
 use tokio::task::JoinError;
 
-use super::super::{AgentTarget, DesktopSession, ReceiptOutcome, StagedHandoff, classify_receipt};
+use super::super::{
+    AgentTarget, DesktopSession, ReceiptOutcome, StagedHandoff, classify_receipt, failures::Failure,
+};
 use super::follow::Retry;
 use super::outgoing::OutgoingExtras;
 use super::request::{Delivery, MessageRequest, RouteSwitch};
@@ -235,10 +237,11 @@ impl DesktopSession {
     }
 
     fn refuse_steer(&mut self, reason: &'static str, cx: &mut Context<Self>) {
-        self.fail(reason, cx);
-        self.push_info_toast(
-            reason,
-            Some("Your message is still in the composer".into()),
+        self.report_failure(
+            Failure::action(
+                reason,
+                Some("Your message is still in the composer".to_owned()),
+            ),
             cx,
         );
     }
@@ -518,8 +521,7 @@ impl DesktopSession {
     }
 
     fn report_unsent(&mut self, message: String, detail: Option<String>, cx: &mut Context<Self>) {
-        self.fail(message.clone(), cx);
-        self.push_error_toast(message, detail.map(Into::into), cx);
+        self.report_failure(Failure::action(message, detail), cx);
     }
 
     fn accept_submission(

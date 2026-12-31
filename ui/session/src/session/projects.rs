@@ -3,7 +3,7 @@
 use gpui::Context;
 
 use crate::favicon_cache::FaviconCache;
-use crate::session::{DesktopSession, SettingsPage};
+use crate::session::{DesktopSession, SettingsPage, failures::Failure};
 use crate::v1;
 
 /// The project's own revision after the command, read from the entity the receipt names.
@@ -114,19 +114,25 @@ impl DesktopSession {
             tracked_folders,
             expected_revision.filter(|&rev| rev > 0),
         );
-        self.run_receipt_with_result("update project", rpc, cx, move |session, result, cx| {
-            let outcome = match result {
-                Ok(receipt) => {
-                    let committed = committed_revision(&receipt, &project_id);
-                    cx.default_global::<FaviconCache>().invalidate(&project_id);
-                    session.apply_store_snapshot(session.store.snapshot(), cx);
-                    session.refresh_projects(cx);
-                    Ok(committed)
-                }
-                Err(err) => Err(err),
-            };
-            on_done(session, outcome, cx);
-        });
+        self.run_receipt_with_result(
+            "update project",
+            rpc,
+            |message| Failure::action(message, None),
+            cx,
+            move |session, result, cx| {
+                let outcome = match result {
+                    Ok(receipt) => {
+                        let committed = committed_revision(&receipt, &project_id);
+                        cx.default_global::<FaviconCache>().invalidate(&project_id);
+                        session.apply_store_snapshot(session.store.snapshot(), cx);
+                        session.refresh_projects(cx);
+                        Ok(committed)
+                    }
+                    Err(err) => Err(err),
+                };
+                on_done(session, outcome, cx);
+            },
+        );
     }
 
     pub fn toggle_project_archived(

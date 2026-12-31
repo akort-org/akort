@@ -6,7 +6,7 @@ use akort_client::{ClientError, Rpc};
 use gpui::{Context, FutureExt as _};
 use tokio::task::JoinError;
 
-use super::{DesktopSession, ReceiptOutcome, classify_receipt};
+use super::{DesktopSession, ReceiptOutcome, classify_receipt, failures::Failure};
 use crate::v1;
 
 /// Longest one background read may take; a large T3 Code import is legitimately slow.
@@ -62,12 +62,10 @@ impl DesktopSession {
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(format!("{label}: {error}"));
+                        session.report_failure(Failure::read(format!("{label}: {error}")), cx);
                     }
                     Err(join) => {
-                        session.status_notice = None;
-                        session.last_error = Some(format!("{label}: {join}"));
+                        session.report_failure(Failure::read(format!("{label}: {join}")), cx);
                     }
                 }
                 cx.notify();
@@ -187,6 +185,7 @@ impl DesktopSession {
         &mut self,
         label: &'static str,
         rpc: Rpc<v1::Receipt>,
+        make_failure: impl FnOnce(String) -> Failure + 'static,
         cx: &mut Context<Self>,
         on_done: impl FnOnce(&mut Self, Result<v1::Receipt, String>, &mut Context<Self>) + 'static,
     ) {
@@ -202,22 +201,19 @@ impl DesktopSession {
                         }
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
+                            session.report_failure(make_failure(message.clone()), cx);
                             Err(message)
                         }
                     },
                     Ok(Err(error)) => {
                         let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
+                        session.report_failure(make_failure(message.clone()), cx);
                         Err(message)
                     }
                     Err(join) => {
                         let message = format!("{label}: {join}");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
+                        session.report_failure(make_failure(message.clone()), cx);
                         Err(message)
                     }
                 };
@@ -237,17 +233,21 @@ impl DesktopSession {
         cx: &mut Context<Self>,
         on_ok: impl FnOnce(&mut Self, v1::Receipt, &mut Context<Self>) + 'static,
     ) {
-        self.run_receipt_with_result(label, rpc, cx, move |session, result, cx| {
-            if let Ok(receipt) = result {
-                on_ok(session, receipt, cx);
-            }
-        });
+        self.run_receipt_with_result(
+            label,
+            rpc,
+            |message| Failure::action(message, None),
+            cx,
+            move |session, result, cx| {
+                if let Ok(receipt) = result {
+                    on_ok(session, receipt, cx);
+                }
+            },
+        );
     }
 
     pub(super) fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.status_notice = None;
-        self.last_error = Some(message.into());
-        cx.notify();
+        self.report_failure(Failure::action(message, None), cx);
     }
 
     pub(super) fn run_receipt_with_toast(
@@ -273,23 +273,17 @@ impl DesktopSession {
                         }
                         ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
                             tracing::warn!(reason = %message, action = label, "receipt rejected");
-                            session.status_notice = None;
-                            session.last_error = Some(message.clone());
-                            session.push_error_toast(message, None, cx);
+                            session.report_failure(Failure::action(message, None), cx);
                         }
                     },
                     Ok(Err(error)) => {
                         let message = format!("{label}: {error}");
                         tracing::warn!(%error, action = label, "mutation failed");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                     Err(join) => {
                         let message = format!("{label}: {join}");
-                        session.status_notice = None;
-                        session.last_error = Some(message.clone());
-                        session.push_error_toast(message, None, cx);
+                        session.report_failure(Failure::action(message, None), cx);
                     }
                 }
                 cx.notify();

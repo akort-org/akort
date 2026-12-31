@@ -3,7 +3,7 @@
 use akort_client::{Command, Rpc};
 use gpui::Context;
 
-use super::{AgentTarget, DesktopSession, agent};
+use super::{AgentTarget, DesktopSession, agent, failures::Failure};
 use crate::v1;
 
 impl DesktopSession {
@@ -14,8 +14,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let Some(turn) = self.current_turn(&target.thread_id) else {
-            self.fail("steer: no active turn", cx);
-            self.push_error_toast("steer: no active turn", None, cx);
+            self.report_failure(Failure::action("steer: no active turn", None), cx);
             return;
         };
         let method = if self.composer_steer_native {

@@ -13,9 +13,9 @@ use std::sync::Arc;
 use akort_client::{ClientError, QueueEdit, Rpc, StoreSnapshot};
 use gpui::{App, Context};
 
-use super::DesktopSession;
 #[cfg(any(test, feature = "test-support"))]
 use super::interests::COORDINATOR_QUEUE;
+use super::{DesktopSession, failures::Failure};
 use crate::composer::delivery::{self, ActiveTurn, TurnState};
 use crate::v1;
 use akort_ui_kit::theme::AgentState;
@@ -249,12 +249,15 @@ impl DesktopSession {
                 .edit_queue_at(&base.item_id, base.revision, QueueEdit::Replace(text))
                 .await
         });
-        self.run_receipt_with_result("edit queue", rpc, cx, move |session, result, cx| {
-            if let Err(message) = &result {
-                session.push_error_toast(message.clone(), None, cx);
-            }
-            on_done(session, result.ok(), cx);
-        });
+        self.run_receipt_with_result(
+            "edit queue",
+            rpc,
+            |message| Failure::action(message, None),
+            cx,
+            move |session, result, cx| {
+                on_done(session, result.ok(), cx);
+            },
+        );
     }
 
     /// Final: the client holds only a preview of the prompt, so views confirm first and offer no Undo.
@@ -279,8 +282,10 @@ impl DesktopSession {
     pub fn rename_mission(&mut self, mission_id: String, title: String, cx: &mut Context<Self>) {
         let trimmed = title.trim().to_owned();
         if trimmed.is_empty() {
-            self.fail("rename thread: title cannot be empty", cx);
-            self.push_error_toast("Thread title cannot be empty", None, cx);
+            self.report_failure(
+                Failure::input("Thread title cannot be empty").with_toast(),
+                cx,
+            );
             return;
         }
         let expected_rev = self
