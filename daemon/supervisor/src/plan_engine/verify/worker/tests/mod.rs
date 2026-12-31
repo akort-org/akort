@@ -124,8 +124,16 @@ async fn verify_daemon(
     repo: &Path,
     exclusive_resource: Option<&str>,
 ) -> Arc<AkortDaemon> {
-    let daemon = crate::daemon::test_support::template::open(DaemonConfig::new(root.join("state")))
-        .expect("open daemon");
+    let config = DaemonConfig::new(root.join("state"));
+    verify_daemon_with(config, repo, exclusive_resource).await
+}
+
+async fn verify_daemon_with(
+    config: DaemonConfig,
+    repo: &Path,
+    exclusive_resource: Option<&str>,
+) -> Arc<AkortDaemon> {
+    let daemon = crate::daemon::test_support::template::open(config).expect("open daemon");
     let (repo, resource) = (
         repo.display().to_string(),
         exclusive_resource.map(str::to_owned),
@@ -444,3 +452,5 @@ async fn attempts_bind_the_tuple_and_settle_strictly_by_attempt_id() {
 
 mod attempts;
 mod lifecycle;
+#[cfg(unix)]
+mod placed;

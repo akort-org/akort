@@ -2,6 +2,7 @@
 
 mod evaluate;
 mod recover;
+mod run_command;
 mod snapshot;
 mod spool;
 

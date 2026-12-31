@@ -1,11 +1,12 @@
+use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use akort_proto::v1;
 use serde_json::json;
 
 use super::git::TempHome;
+use super::run_command::{CommandLine, CommandRunner, Direct, Ran};
 use super::snapshot::{Snapshot, resolve_commit};
 use super::spool::{Spool, journal_path, publish_manifest, write_durable};
 use super::worker::{
@@ -14,15 +15,14 @@ use super::worker::{
     SNAPSHOT_MUTATED, SNAPSHOT_UNAVAILABLE, out_of_scope,
 };
 use super::{
-    DiffCounts, DiffSink, ManifestRecord, RawEntry, VerifyAbort, VerifyCommand, VerifyConfig,
-    entry_status, git,
+    DiffCounts, DiffSink, ManifestRecord, RawEntry, VerifyAbort, VerifyConfig, entry_status, git,
 };
 use crate::state::FailedEntry;
 
-/// Runs one attempt to a journaled, published manifest without touching the database; `Err` is manifest I/O only.
+/// Runs one attempt to a journaled, published manifest without touching the database; its commands run beside the caller, in no scope.
 pub fn run_attempt(spec: &AttemptSpec, config: &VerifyConfig) -> io::Result<AttemptOutcome> {
     persist_attempt(spec, config, true, |snapshot_root, spool| {
-        evaluate(spec, config, snapshot_root, spool)
+        evaluate(spec, config, &Direct, snapshot_root, spool)
     })
 }
 
@@ -103,9 +103,11 @@ impl Verdict {
     }
 }
 
+/// `Err` leaves the attempt without a verdict and, once a command was started, keeps its snapshot.
 pub(super) fn evaluate(
     spec: &AttemptSpec,
     config: &VerifyConfig,
+    runner: &dyn CommandRunner,
     snapshot_root: &Path,
     spool: &mut Spool,
 ) -> io::Result<Verdict> {
@@ -161,6 +163,7 @@ pub(super) fn evaluate(
         repo,
         home: home.path(),
         dir: snapshot_root.join(&spec.attempt_id),
+        kept: Cell::new(false),
     };
     if snapshot.add(&head).is_err() {
         verdict.fail(SNAPSHOT_UNAVAILABLE);
@@ -171,11 +174,21 @@ pub(super) fn evaluate(
         return Ok(verdict);
     }
     let target_dir = cargo_target_dir(snapshot_root);
-    for (index, command) in spec.commands.iter().enumerate() {
-        if !run_command(command, &snapshot.dir, &target_dir) {
-            verdict.fail(format!("COMMAND_FAILED:{index}"));
-            break;
+    for (index, command) in (0u32..).zip(&spec.commands) {
+        let line = CommandLine {
+            command,
+            dir: &snapshot.dir,
+            target_dir: &target_dir,
+        };
+        snapshot.kept.set(true);
+        let ran = runner.run(index, line)?;
+        snapshot.kept.set(false);
+        match ran {
+            Ran::Passed => continue,
+            Ran::Failed => verdict.fail(format!("COMMAND_FAILED:{index}")),
+            Ran::Refused(reason) => verdict.fail(reason),
         }
+        break;
     }
     if !snapshot.pristine(&head) {
         verdict.reason = Some(SNAPSHOT_MUTATED.to_owned());
@@ -197,22 +210,6 @@ fn abort_reason(abort: &VerifyAbort) -> String {
 fn cargo_target_dir(snapshot_root: &Path) -> PathBuf {
     let parent = snapshot_root.parent().unwrap_or(snapshot_root);
     parent.join("target")
-}
-
-fn run_command(command: &VerifyCommand, dir: &Path, target_dir: &Path) -> bool {
-    let Some((program, args)) = command.argv.split_first() else {
-        return false;
-    };
-    Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .envs(command.env.iter().map(|(key, value)| (key, value)))
-        .env("CARGO_TARGET_DIR", target_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 struct ManifestSink<'a> {

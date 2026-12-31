@@ -3,8 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use akort_daemon_containment::resources::scopes::AttemptEnd;
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use tonic::Status;
 
 use super::evaluate::roots;
@@ -30,7 +31,7 @@ struct Stranded {
     repo_root: Option<String>,
 }
 
-/// Re-attaches journaled outcomes of stranded claims (no rerun), cleans and re-queues the rest, then sweeps orphans.
+/// Ends what stranded claims still run, re-attaches their journaled outcomes (no rerun), cleans and re-queues the rest, then sweeps orphans.
 pub(crate) async fn recover(
     daemon: &AkortDaemon,
     config: &VerifyConfig,
@@ -42,6 +43,10 @@ pub(crate) async fn recover(
     let _single_flight = RECOVERY.lock().await;
     let stranded = daemon.host(stranded_claims).await?.map_err(issue_status)?;
     for claim in stranded {
+        if let Err(error) = end_scopes(daemon, &claim.attempt_id).await {
+            tracing::warn!(code = "verify_scopes_left", attempt_id = %claim.attempt_id, %error, "a verify command could not be ended; claim kept for the next pass");
+            continue;
+        }
         let journaled = {
             let (config, attempt_id) = (config.clone(), claim.attempt_id.clone());
             tokio::task::spawn_blocking(move || read_journal(&config, &attempt_id))
@@ -90,6 +95,11 @@ pub(crate) async fn recover(
         }
         wake();
     }
+    for attempt_id in abandoned_attempts(daemon).await? {
+        if let Err(error) = end_scopes(daemon, &attempt_id).await {
+            tracing::warn!(code = "verify_scopes_left", %attempt_id, %error, "a verify command could not be ended; its snapshot is kept for the next pass");
+        }
+    }
     let referenced: BTreeSet<String> = daemon.read(|state| {
         state
             .rows::<v1::Artifact>()
@@ -106,7 +116,7 @@ pub(crate) async fn recover(
         Ok(roots)
     })
     .await?;
-    let claimed: BTreeSet<String> = crate::internal::read_sql(daemon, |sql| {
+    let mut held: BTreeSet<String> = crate::internal::read_sql(daemon, |sql| {
         let mut statement =
             sql.prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'claimed'")?;
         let keys = statement
@@ -119,12 +129,75 @@ pub(crate) async fn recover(
             .collect())
     })
     .await?;
+    held.extend(open_attempts(daemon).await?);
     tokio::task::spawn_blocking(move || {
-        sweep_files(&config, &referenced, &claimed, &repos, now, &mut || {})
+        sweep_files(&config, &referenced, &held, &repos, now, &mut || {})
     })
     .await
     .map_err(|error| Status::internal(format!("verify sweep failed: {error}")))?;
     Ok(())
+}
+
+/// Ends every scope of the attempt, of all generations; `Ok` only once nothing of it runs any more.
+async fn end_scopes(daemon: &AkortDaemon, attempt_id: &str) -> Result<(), String> {
+    let Some(resources) = daemon.resources() else {
+        let open = open_attempts(daemon)
+            .await
+            .map_err(|status| status.to_string())?;
+        return if open.contains(attempt_id) {
+            Err("this daemon was opened without memory groups and cannot end them".to_owned())
+        } else {
+            Ok(())
+        };
+    };
+    if let AttemptEnd::Unproven = resources.end_attempt(attempt_id).await? {
+        tracing::warn!(
+            code = "verify_scope_unproven",
+            %attempt_id,
+            "a verify command ran outside a memory group; nothing proves that it ended"
+        );
+    }
+    Ok(())
+}
+
+/// Attempts with a scope that was not seen gone.
+async fn open_attempts(daemon: &AkortDaemon) -> Result<BTreeSet<String>, Status> {
+    let open = crate::internal::read_sql(daemon, |sql| {
+        let mut statement = sql.prepare(
+            "SELECT DISTINCT attempt_id FROM resource_scopes WHERE attempt_id IS NOT NULL AND ended_at IS NULL",
+        )?;
+        let attempts = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<BTreeSet<String>, _>>()?;
+        Ok(attempts)
+    })
+    .await?;
+    Ok(open)
+}
+
+/// Open attempts whose intent is retired: no claim leads to them, and none can start them again.
+async fn abandoned_attempts(daemon: &AkortDaemon) -> Result<Vec<String>, Status> {
+    let open = open_attempts(daemon).await?;
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut abandoned = crate::internal::read_sql(daemon, move |sql| {
+        let mut statement = sql.prepare("SELECT state FROM outbox WHERE intent_key = ?1")?;
+        let mut abandoned = Vec::new();
+        for attempt_id in open {
+            let state: Option<String> = statement
+                .query_row(params![intent_key(&attempt_id)], |row| row.get(0))
+                .optional()?;
+            if state.is_none_or(|state| state == "done") {
+                abandoned.push(attempt_id);
+            }
+        }
+        Ok(abandoned)
+    })
+    .await?;
+    let flying = in_flight();
+    abandoned.retain(|attempt_id| !flying.contains(attempt_id));
+    Ok(abandoned)
 }
 
 fn stranded_claims(tx: &mut Tx) -> Result<Vec<Stranded>, Rejection> {
@@ -181,13 +254,13 @@ fn clean_attempt(config: &VerifyConfig, attempt_id: &str, repo_root: Option<Stri
 /// The sweep's referenced set, held under the `IN_FLIGHT` lock every claim registers under, so nothing live is declared orphaned.
 struct Live<'a> {
     flying: std::sync::MutexGuard<'static, BTreeSet<String>>,
-    claimed: &'a BTreeSet<String>,
+    held: &'a BTreeSet<String>,
 }
 
 impl Live<'_> {
-    /// Executing here or claimed in the ledger: its spool, snapshot and journal stay.
+    /// Executing here, claimed in the ledger or with a scope that may still run: its spool, snapshot and journal stay.
     fn holds(&self, attempt_id: &str) -> bool {
-        self.flying.contains(attempt_id) || self.claimed.contains(attempt_id)
+        self.flying.contains(attempt_id) || self.held.contains(attempt_id)
     }
 
     /// Settled manifests plus every digest a surviving (unsettled) journal names; `None` skips GC when a journal is unreadable.
@@ -211,7 +284,7 @@ impl Live<'_> {
 pub(super) fn sweep_files(
     config: &VerifyConfig,
     referenced: &BTreeSet<String>,
-    claimed: &BTreeSet<String>,
+    held: &BTreeSet<String>,
     repos: &[String],
     now: DateTime<Utc>,
     after_listing: &mut dyn FnMut(),
@@ -238,7 +311,7 @@ pub(super) fn sweep_files(
     {
         let live = Live {
             flying: in_flight(),
-            claimed,
+            held,
         };
         for path in spools {
             let attempt_id = stem(&path);

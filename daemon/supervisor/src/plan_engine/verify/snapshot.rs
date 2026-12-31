@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
@@ -27,11 +28,13 @@ pub(super) fn resolve_commit(repo: &Path, home: &Path, rev: &str) -> Option<Stri
     (output.status.success() && git::is_sha_pair(&sha, &sha)).then_some(sha)
 }
 
-/// A detached worktree at the attested head; removed (and pruned) on drop, whatever happened.
+/// A detached worktree at the attested head; removed (and pruned) on drop unless `kept`.
 pub(super) struct Snapshot<'a> {
     pub(super) repo: &'a Path,
     pub(super) home: &'a Path,
     pub(super) dir: PathBuf,
+    /// Set while a command may still write to it; recovery removes it once nothing does.
+    pub(super) kept: Cell<bool>,
 }
 
 impl Snapshot<'_> {
@@ -64,7 +67,9 @@ impl Snapshot<'_> {
 
 impl Drop for Snapshot<'_> {
     fn drop(&mut self) {
-        remove_worktree(self.repo, self.home, &self.dir);
+        if !self.kept.get() {
+            remove_worktree(self.repo, self.home, &self.dir);
+        }
     }
 }
 

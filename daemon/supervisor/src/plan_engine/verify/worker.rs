@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 use super::evaluate::{Verdict, evaluate, persist_attempt};
+use super::run_command::{CommandRunner, Direct, Placed};
 use super::spool::journal_path;
 use super::{
     DiffBudget, LEASE_REQUIRED, ManifestRecord, Settlement, VERIFY_KIND, VerifyCommand,
@@ -46,6 +47,10 @@ pub const SNAPSHOT_UNAVAILABLE: &str = "SNAPSHOT_UNAVAILABLE";
 pub const DIFF_UNAVAILABLE: &str = "DIFF_UNAVAILABLE";
 pub const DIFF_MEMORY_LIMIT_EXCEEDED: &str = "DIFF_MEMORY_LIMIT_EXCEEDED";
 pub const REPO_UNBOUND: &str = "REPO_UNBOUND";
+/// The lane belongs to no project, so its commands have no slice to run in.
+pub const PROJECT_UNKNOWN: &str = "PROJECT_UNKNOWN";
+/// `MEMORY_LIMIT_UNAVAILABLE:<why>`: the project has a memory limit this computer cannot apply.
+pub const MEMORY_LIMIT_UNAVAILABLE: &str = "MEMORY_LIMIT_UNAVAILABLE";
 pub const FAILED_ENTRIES: &str = "FAILED_ENTRIES";
 pub const BUDGET_EXCEEDED: &str = "BUDGET_EXCEEDED";
 /// A submitted id that names a tag (or other object) peeling to a different commit: settled as a failed verdict, because decide cannot inspect objects.
@@ -148,7 +153,7 @@ pub(crate) async fn run(daemon: Arc<AkortDaemon>, config: VerifyConfig) {
                 if *shutdown.borrow() {
                     break;
                 }
-                tracing::warn!(%status, "verify attempt failed; the claim is left for recovery");
+                tracing::warn!(code = "verify_attempt_error", %status, "verify attempt failed; the claim is left for recovery");
             }
         }
         tokio::select! {
@@ -172,23 +177,9 @@ pub async fn run_one(
     let Some(claim) = daemon.host(claim_next).await?.map_err(issue_status)? else {
         return Ok(None);
     };
-    let _flight = FlightGuard(claim.spec.attempt_id.clone());
-    let (spec, attempt_config, blocked) = (claim.spec.clone(), config.clone(), claim.blocked);
+    let flight = Arc::new(FlightGuard(claim.spec.attempt_id.clone()));
     let publish = stop != StopAt::Journaled;
-    let outcome = tokio::task::spawn_blocking(move || {
-        if let Some(reason) = blocked {
-            persist_attempt(&spec, &attempt_config, publish, |_, _| {
-                Ok(Verdict::failed(reason))
-            })
-        } else {
-            persist_attempt(&spec, &attempt_config, publish, |snapshot_root, spool| {
-                evaluate(&spec, &attempt_config, snapshot_root, spool)
-            })
-        }
-    })
-    .await
-    .map_err(|error| Status::internal(format!("verify task failed: {error}")))?
-    .map_err(|error| Status::internal(format!("verify manifest write failed: {error}")))?;
+    let outcome = run_claim(daemon, &config, &claim, publish, flight.clone()).await?;
     if stop == StopAt::Settled {
         settle_outcome(
             daemon,
@@ -202,11 +193,55 @@ pub async fn run_one(
     Ok(Some(outcome))
 }
 
+/// Runs a claimed attempt to its journaled outcome; its thread holds `flight`, so recovery waits for it even if the caller goes away.
+async fn run_claim(
+    daemon: &AkortDaemon,
+    config: &VerifyConfig,
+    claim: &Claim,
+    publish: bool,
+    flight: Arc<FlightGuard>,
+) -> Result<AttemptOutcome, Status> {
+    let runner = command_runner(daemon, claim);
+    let (spec, config, blocked) = (claim.spec.clone(), config.clone(), claim.blocked.clone());
+    tokio::task::spawn_blocking(move || {
+        let _flight = flight;
+        persist_attempt(
+            &spec,
+            &config,
+            publish,
+            |snapshot_root, spool| match blocked {
+                Some(reason) => Ok(Verdict::failed(reason)),
+                None => evaluate(&spec, &config, &*runner, snapshot_root, spool),
+            },
+        )
+    })
+    .await
+    .map_err(|error| Status::internal(format!("verify task failed: {error}")))?
+    .map_err(|error| Status::internal(format!("verify attempt got no verdict: {error}")))
+}
+
+/// Commands run in their project's slice wherever the daemon has [`Resources`](akort_daemon_containment::resources::Resources).
+fn command_runner(daemon: &AkortDaemon, claim: &Claim) -> Box<dyn CommandRunner + Send> {
+    match daemon.resources() {
+        None => Box::new(Direct),
+        Some(resources) => Box::new(Placed {
+            runtime: tokio::runtime::Handle::current(),
+            core: daemon.core().clone(),
+            resources: resources.clone(),
+            project_id: claim.project_id.clone(),
+            attempt_id: claim.spec.attempt_id.clone(),
+            generation: claim.claim_generation,
+        }),
+    }
+}
+
 struct Claim {
     lane_id: String,
     claim_generation: u64,
+    /// Read lane → mission → project in the claiming transaction; empty only when `blocked`.
+    project_id: String,
     spec: AttemptSpec,
-    /// Why the attempt fails without running: a missing VERIFY lease, or a baseline conflict path the lane does not hold.
+    /// Why the attempt fails without running: no project, a missing VERIFY lease, or a baseline conflict path the lane does not hold.
     blocked: Option<String>,
 }
 
@@ -279,7 +314,11 @@ fn claim_next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
         let lease_missing = tx
             .get::<v1::PlanNode>(&lane_id)
             .is_some_and(|node| require_verify_lease(tx.state(), tx.env, node).is_err());
-        let blocked = if lease_missing {
+        // `current_attempt` compared this binding with the current rows in this transaction.
+        let project_id = bound.binding.project_id;
+        let blocked = if project_id.is_empty() {
+            Some(PROJECT_UNKNOWN.to_owned())
+        } else if lease_missing {
             Some(LEASE_REQUIRED.to_owned())
         } else {
             unheld_conflict(tx.state(), &lane_id, &held).map(out_of_scope)
@@ -288,6 +327,7 @@ fn claim_next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
         return Ok(Some(Claim {
             lane_id,
             claim_generation,
+            project_id,
             spec,
             blocked,
         }));
