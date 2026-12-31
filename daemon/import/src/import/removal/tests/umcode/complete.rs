@@ -228,3 +228,25 @@ fn transcript_rows_are_found_by_index() {
         assert!(!steps.contains("SCAN transcript_items"), "{steps}");
     });
 }
+
+#[test]
+fn ended_resource_scopes_are_removed_with_their_project_and_agent() {
+    imported(|tx, created| {
+        tx.sql()
+            .execute(
+                "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, started_at, ended_at)
+                 VALUES ('l-a', 'session', ?1, ?2, 'akort-a.scope', '2027-01-01T00:00:00Z', '2027-01-01T00:01:00Z')",
+                [PROJECT, AGENT],
+            )
+            .expect("agent scope");
+        tx.sql()
+            .execute(
+                "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, command_index, unit, started_at, ended_at)
+                 VALUES ('l-v', 'verify', ?1, 'att-1', 1, 0, 'akort-v.scope', '2027-01-01T00:00:00Z', '2027-01-01T00:01:00Z')",
+                [PROJECT],
+            )
+            .expect("verify scope");
+        remove(tx, named(MISSIONS, MISSION)).expect("removed");
+        assert_eq!(places_naming(tx, &footprint_ids(created)), BTreeSet::new());
+    });
+}

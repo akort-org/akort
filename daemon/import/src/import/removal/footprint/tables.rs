@@ -129,6 +129,10 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
         "remote_dispatches",
         any(&["mission_id", "lane_id", "agent_id", "repo_id"]),
     ),
+    (
+        "resource_scopes",
+        live(&["project_id", "agent_id"], "ended_at IS NULL"),
+    ),
     ("review_telemetry", History),
     ("rotation_attempts", any(&["agent_id"])),
     ("schema_migrations", Unrelated),

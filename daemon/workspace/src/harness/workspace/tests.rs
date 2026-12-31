@@ -148,7 +148,7 @@ fn a_mission_may_target_the_configured_folder_only_while_it_is_there() {
     let sql = rusqlite::Connection::open_in_memory().unwrap();
     sql.execute_batch(
         "CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
-         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived);
+         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived, memory_max_mib INTEGER NOT NULL DEFAULT 0, memory_high_mib INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);",
     )
     .unwrap();
@@ -205,7 +205,7 @@ fn a_vanished_configured_folder_does_not_vouch_for_its_unspaced_sibling() {
     let sql = rusqlite::Connection::open_in_memory().unwrap();
     sql.execute_batch(
         "CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
-         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived);
+         CREATE TABLE project_settings (project_id TEXT, icon_kind, icon_value, icon_color, favicon_path, archived, memory_max_mib INTEGER NOT NULL DEFAULT 0, memory_high_mib INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);",
     )
     .unwrap();

@@ -52,6 +52,7 @@ async fn a_fresh_db_has_every_ledger_table_and_index() {
         "remote_command_logs",
         "dispatch_tombstones",
         "credential_accounts",
+        "resource_scopes",
     ] {
         assert!(has_object(&conn, "table", table), "missing table {table}");
     }
@@ -70,6 +71,8 @@ async fn a_fresh_db_has_every_ledger_table_and_index() {
         "peer_snapshot_cache_device_idx",
         "remote_dispatches_reserved_idx",
         "dispatch_worktrees_state_idx",
+        "resource_scopes_agent_idx",
+        "resource_scopes_attempt_idx",
     ] {
         assert!(has_object(&conn, "index", index), "missing index {index}");
     }

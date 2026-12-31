@@ -13,7 +13,10 @@ use crate::error::DaemonError;
 use crate::fsutil::strip_windows_verbatim;
 
 /// Append-only migrations: never rewrite a shipped entry, add a new numbered file instead.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../../migrations/0001_init.sql")),
+    (2, include_str!("../../migrations/0002_resource_limits.sql")),
+];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
 pub const LATEST_SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
@@ -337,5 +340,63 @@ mod tests {
         assert_eq!(tables, 0);
         apply(&mut conn, &[FIRST, SECOND]).expect("a corrected version 2");
         assert_eq!(rows(&conn), 1);
+    }
+
+    #[test]
+    fn resource_scopes_and_memory_limit_checks_are_enforced() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        migrate_schema(&mut conn).expect("migrate");
+
+        for valid in [
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, boot_id, started_at)
+             VALUES ('l-sess', 'session', 'proj-1', 'agent-1', 'akort-a1.scope', 'boot-1', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, command_index, unit, started_at)
+             VALUES ('l-ver', 'verify', 'proj-1', 'att-1', 1, 0, 'akort-v1.scope', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, started_at)
+             VALUES ('l-inproc', 'in_process', '', 'agent-1', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, started_at, ended_at)
+             VALUES ('l-unp', 'unplaced', '', 'agent-2', '2027-01-01T00:00:00Z', '2027-01-01T00:01:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, command_index, boot_id, started_at)
+             VALUES ('l-unp-ver', 'unplaced', 'proj-1', 'att-2', 2, 1, 'boot-2', '2027-01-01T00:00:00Z')",
+        ] {
+            conn.execute(valid, []).unwrap_or_else(|e| panic!("{valid}: {e}"));
+        }
+
+        for invalid in [
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, started_at)
+             VALUES ('b-kind', 'other', 'proj-1', 'agent-1', 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, started_at)
+             VALUES ('b-sess-no-unit', 'session', 'proj-1', 'agent-1', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, started_at)
+             VALUES ('b-sess-empty-proj', 'session', '', 'agent-1', 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, command_index, unit, started_at)
+             VALUES ('b-ver-empty-proj', 'verify', '', 'att-1', 1, 0, 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, unit, started_at)
+             VALUES ('b-ver-no-idx', 'verify', 'proj-1', 'att-1', 1, 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, attempt_id, generation, command_index, unit, started_at)
+             VALUES ('b-ver-with-agent', 'verify', 'proj-1', 'a1', 'att-1', 1, 0, 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, command_index, started_at)
+             VALUES ('b-ver-no-unit', 'verify', 'proj-1', 'att-1', 1, 0, '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, started_at)
+             VALUES ('b-unp-with-unit', 'unplaced', '', 'agent-1', 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, started_at)
+             VALUES ('b-inproc-with-unit', 'in_process', '', 'agent-1', 'u', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, started_at)
+             VALUES ('b-unp-no-agent', 'unplaced', '', '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, attempt_id, generation, command_index, started_at)
+             VALUES ('b-unp-both', 'unplaced', 'proj-1', 'a1', 'att-1', 1, 0, '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, started_at)
+             VALUES ('b-unp-partial-ver', 'unplaced', 'proj-1', 'att-1', 1, '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, attempt_id, generation, command_index, started_at)
+             VALUES ('b-inproc-ver', 'in_process', 'proj-1', 'att-1', 1, 0, '2027-01-01T00:00:00Z')",
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, unit, boot_id, started_at)
+             VALUES ('b-empty-boot', 'session', 'proj-1', 'agent-1', 'u', '', '2027-01-01T00:00:00Z')",
+            "INSERT INTO project_settings (project_id, memory_max_mib, updated_at) VALUES ('p-neg', -1, 'now')",
+            "INSERT INTO project_settings (project_id, memory_max_mib, updated_at) VALUES ('p-big', 4294967296, 'now')",
+            "INSERT INTO project_settings (project_id, memory_high_mib, updated_at) VALUES ('p-hneg', -1, 'now')",
+            "INSERT INTO project_settings (project_id, memory_high_mib, updated_at) VALUES ('p-hbig', 4294967296, 'now')",
+        ] {
+            assert!(conn.execute(invalid, []).is_err(), "expected failure: {invalid}");
+        }
     }
 }

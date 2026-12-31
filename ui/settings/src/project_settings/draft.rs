@@ -207,6 +207,7 @@ pub(super) fn load(session: &DesktopSession, project_id: &str, cx: &mut App) {
             favicon_path: saved.favicon_path,
             archived: saved.archived,
             tracked_folders: saved.tracked_folders,
+            ..Default::default()
         };
         hydrate_draft(
             &mut entry.draft,

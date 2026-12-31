@@ -95,6 +95,7 @@ async fn store_sync_live_deltas_and_archive_partition() {
         favicon_path: "favicon.svg".into(),
         archived: false,
         tracked_folders: vec![folder(format!("{}/", fa.path_str()), "")],
+        ..Default::default()
     };
     let r1 = store
         .upsert_project(Some("proj-z"), "alpha", None, sz, None)

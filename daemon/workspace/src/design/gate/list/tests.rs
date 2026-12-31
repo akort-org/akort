@@ -34,7 +34,7 @@ impl Host {
         sql.execute_batch(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
-             CREATE TABLE project_settings (project_id TEXT PRIMARY KEY, icon_kind, icon_value, icon_color, favicon_path, archived);
+             CREATE TABLE project_settings (project_id TEXT PRIMARY KEY, icon_kind, icon_value, icon_color, favicon_path, archived, memory_max_mib INTEGER NOT NULL DEFAULT 0, memory_high_mib INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);
              CREATE TABLE design_approvals (plan_id TEXT, node_id TEXT, revision INTEGER, artifact_kind TEXT, artifact_ref TEXT,
                content_digest TEXT, gate_state TEXT, approver TEXT, decided_at_ms INTEGER, waiver_reason TEXT,

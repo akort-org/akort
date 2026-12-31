@@ -102,6 +102,12 @@ fn remove_agents(tx: &mut Tx, created: &[v1::Ref]) -> Result<(), Rejection> {
         tx.remove::<v1::Agent>(id);
         tx.internal().agents.remove(id);
         delete_migrated_thread_meta(tx.sql(), id).map_err(|_| unsupported())?;
+        tx.sql()
+            .execute(
+                "DELETE FROM resource_scopes WHERE agent_id = ?1 AND ended_at IS NOT NULL",
+                [id],
+            )
+            .map_err(|_| unsupported())?;
     }
     Ok(())
 }
@@ -111,6 +117,12 @@ fn remove_projects(tx: &mut Tx, created: &[v1::Ref]) -> Result<(), Rejection> {
     for id in ids_of(created, PROJECTS) {
         unbind_repo(tx, id)?;
         crate::projects::delete_project_settings(tx.sql(), id).map_err(|_| unsupported())?;
+        tx.sql()
+            .execute(
+                "DELETE FROM resource_scopes WHERE project_id = ?1 AND ended_at IS NOT NULL",
+                [id],
+            )
+            .map_err(|_| unsupported())?;
         tx.remove::<v1::Project>(id);
     }
     Ok(())

@@ -70,7 +70,11 @@ commands! {
         }
     }, admit crate::bound::projects::admit_upsert_project => akort_daemon_workspace::projects::upsert_project_admitted;
     UpdateProjectRequest => requires_admission, auth |r, _id| {
-        if r.set_tracked_folders || !r.tracked_folders.is_empty() {
+        if r.set_tracked_folders
+            || !r.tracked_folders.is_empty()
+            || r.memory_max_mib.is_some()
+            || r.memory_high_mib.is_some()
+        {
             CommandAction::OwnerOnly("UpdateProjectRequest")
         } else {
             CommandAction::OwnerOrDeviceOnly("UpdateProjectRequest")
@@ -381,5 +385,46 @@ impl Command for v1::SetAccountStatusRequest {
             .as_ref()
             .and_then(|admitted| admitted.evidence.clone());
         scheduler::set_account_status(tx, request, evidence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_project_memory_limits_require_owner() {
+        let id = CommandIdentity {
+            request_id: "req-1".into(),
+            target: v1::Target::default(),
+            device: None,
+        };
+        let plain = v1::UpdateProjectRequest {
+            archived: Some(true),
+            ..Default::default()
+        };
+        assert!(matches!(
+            plain.auth_action(&id),
+            CommandAction::OwnerOrDeviceOnly("UpdateProjectRequest")
+        ));
+        for req in [
+            v1::UpdateProjectRequest {
+                memory_max_mib: Some(2048),
+                ..Default::default()
+            },
+            v1::UpdateProjectRequest {
+                memory_high_mib: Some(1024),
+                ..Default::default()
+            },
+            v1::UpdateProjectRequest {
+                memory_max_mib: Some(0),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                req.auth_action(&id),
+                CommandAction::OwnerOnly("UpdateProjectRequest")
+            ));
+        }
     }
 }

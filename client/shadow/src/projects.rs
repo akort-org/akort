@@ -12,6 +12,8 @@ use crate::v1::event::Change;
 use crate::{ClientError, v1};
 
 mod seed;
+#[cfg(test)]
+mod tests;
 pub(super) use seed::seed_tracked_folders;
 
 type R<T> = Result<T, ClientError>;
@@ -834,6 +836,11 @@ impl Shared {
             if let Some(folders) = admitted_folders {
                 settings.tracked_folders = folders;
             }
+            akort_proto::apply_memory_limit_update(
+                &mut settings,
+                req.memory_max_mib,
+                req.memory_high_mib,
+            );
             akort_proto::validate_project_settings(&settings)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let project_ref = w.r(PROJECTS_KIND, &project_id, next_rev);
@@ -852,7 +859,11 @@ impl Shared {
     }
 
     pub(crate) fn update_project(&self, req: v1::UpdateProjectRequest) -> R<v1::Receipt> {
-        if req.set_tracked_folders || !req.tracked_folders.is_empty() {
+        if req.set_tracked_folders
+            || !req.tracked_folders.is_empty()
+            || req.memory_max_mib.is_some()
+            || req.memory_high_mib.is_some()
+        {
             self.require_owner("UpdateProjectRequest")?;
         }
         let admitted_folders = req
@@ -906,6 +917,11 @@ impl Shared {
             if let Some(folders) = admitted_folders {
                 settings.tracked_folders = folders;
             }
+            akort_proto::apply_memory_limit_update(
+                &mut settings,
+                req.memory_max_mib,
+                req.memory_high_mib,
+            );
             akort_proto::validate_project_settings(&settings)
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             project.settings = Some(settings);

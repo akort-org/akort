@@ -5,6 +5,8 @@ use crate::ClientError;
 use crate::client::{AkortClient, Rpc};
 use crate::v1;
 
+mod resources;
+
 macro_rules! define_commands {
     (
         meta { $( $variant:ident ( $req:ident ) => $method:ident , )* }
@@ -1104,6 +1106,7 @@ impl Command {
             favicon_path,
             set_tracked_folders,
             tracked_folders,
+            ..Default::default()
         }))
     }
 

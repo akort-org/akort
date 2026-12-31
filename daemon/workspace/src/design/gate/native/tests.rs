@@ -93,7 +93,7 @@ impl World {
         sql.execute_batch(
             "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE project_repo_bindings (project_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL);
-             CREATE TABLE project_settings (project_id TEXT PRIMARY KEY, icon_kind, icon_value, icon_color, favicon_path, archived);
+             CREATE TABLE project_settings (project_id TEXT PRIMARY KEY, icon_kind, icon_value, icon_color, favicon_path, archived, memory_max_mib INTEGER NOT NULL DEFAULT 0, memory_high_mib INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE project_tracked_folders (project_id TEXT, ordinal INTEGER, folder_path TEXT, folder_name TEXT);",
         )
         .expect("tables");

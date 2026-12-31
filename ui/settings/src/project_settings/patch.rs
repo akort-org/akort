@@ -100,5 +100,6 @@ pub fn validate_draft(draft: &ProjectSettingsDraft) -> Result<v1::ProjectSetting
         icon: draft_icon(draft, None),
         favicon_path: draft.favicon_path.trim().to_owned(),
         tracked_folders: draft.tracked_folders.clone(),
+        ..Default::default()
     })
 }

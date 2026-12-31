@@ -19,6 +19,7 @@ pub const MAX_TRACKED_FOLDER_NAME_BYTES: usize = 128;
 pub const MAX_TRACKED_FOLDER_PATH_BYTES: usize = 1024;
 pub const MAX_REPO_ROOT_BYTES: usize = 4096;
 pub const MAX_MISSION_TARGET_FOLDERS: usize = MAX_TRACKED_FOLDERS;
+pub const MIN_MEMORY_LIMIT_MIB: u32 = 1024;
 
 const FAVICON_EXTENSIONS: [&str; 6] = [".svg", ".png", ".ico", ".webp", ".jpg", ".jpeg"];
 
@@ -290,12 +291,60 @@ pub fn validate_tracked_folders(folders: &[v1::TrackedFolder]) -> Result<(), Con
     Ok(())
 }
 
+pub fn validate_memory_limits(
+    memory_max_mib: u32,
+    memory_high_mib: u32,
+) -> Result<(), ConversionError> {
+    if memory_max_mib == 0 {
+        if memory_high_mib != 0 {
+            return Err(invalid(
+                "memory_high_mib",
+                "requires memory_max_mib to be set",
+            ));
+        }
+        return Ok(());
+    }
+    if memory_max_mib < MIN_MEMORY_LIMIT_MIB {
+        return Err(ConversionError::BelowMinimum {
+            field: "memory_max_mib",
+            value: u64::from(memory_max_mib),
+            min: u64::from(MIN_MEMORY_LIMIT_MIB),
+        });
+    }
+    if memory_high_mib > memory_max_mib {
+        return Err(ConversionError::AboveMaximum {
+            field: "memory_high_mib",
+            value: u64::from(memory_high_mib),
+            max: u64::from(memory_max_mib),
+        });
+    }
+    Ok(())
+}
+
+/// Applies optional memory-limit updates; clearing max also clears high unless high is sent too.
+pub fn apply_memory_limit_update(
+    settings: &mut v1::ProjectSettings,
+    memory_max_mib: Option<u32>,
+    memory_high_mib: Option<u32>,
+) {
+    if let Some(max_mib) = memory_max_mib {
+        settings.memory_max_mib = max_mib;
+        if max_mib == 0 && memory_high_mib.is_none() {
+            settings.memory_high_mib = 0;
+        }
+    }
+    if let Some(high_mib) = memory_high_mib {
+        settings.memory_high_mib = high_mib;
+    }
+}
+
 pub fn validate_project_settings(settings: &v1::ProjectSettings) -> Result<(), ConversionError> {
     if let Some(icon) = settings.icon.as_ref() {
         validate_project_icon(icon)?;
     }
     validate_favicon_path(&settings.favicon_path)?;
-    validate_tracked_folders(&settings.tracked_folders)
+    validate_tracked_folders(&settings.tracked_folders)?;
+    validate_memory_limits(settings.memory_max_mib, settings.memory_high_mib)
 }
 
 pub fn validate_target_folders(folders: &[String]) -> Result<(), ConversionError> {

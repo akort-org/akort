@@ -339,6 +339,11 @@ fn every_blocking_column_counts_only_while_it_names_the_import() {
             ),
             ("outbox", "target_id", ("state", "'done'")),
             ("recovery_leads", "lead_id", ("unresolved", "0")),
+            (
+                "resource_scopes",
+                "agent_id",
+                ("ended_at", "'2027-01-01T00:00:00Z'"),
+            ),
             ("session_handles", "agent_id", ("state", "'closed'")),
             (
                 "thread_read_grants",

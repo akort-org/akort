@@ -4,8 +4,9 @@ use akort_proto::{
     ConversionError, MAX_FAVICON_BYTES, MAX_FAVICON_PATH_BYTES, MAX_ICON_EMOJI_BYTES,
     MAX_ICON_MONOGRAM_CHARS, MAX_ICON_NAME_BYTES, MAX_MISSION_TARGET_FOLDERS,
     MAX_TRACKED_FOLDER_NAME_BYTES, MAX_TRACKED_FOLDER_PATH_BYTES, MAX_TRACKED_FOLDERS,
-    PROJECT_COLORS, is_absolute_folder_path, is_valid_secret_path, normalize_folder_path,
-    normalize_tracked_folder_name, strip_windows_verbatim_drive, v1, validate_favicon_path,
+    MIN_MEMORY_LIMIT_MIB, PROJECT_COLORS, apply_memory_limit_update, is_absolute_folder_path,
+    is_valid_secret_path, normalize_folder_path, normalize_tracked_folder_name,
+    strip_windows_verbatim_drive, v1, validate_favicon_path, validate_memory_limits,
     validate_project_color, validate_project_icon, validate_project_settings,
     validate_target_folders, validate_tracked_folder, validate_tracked_folders,
 };
@@ -486,6 +487,7 @@ fn project_settings_validation_and_prost_round_trip() {
             tracked_folder("/work/frontend", "Frontend"),
             tracked_folder("/work/backend", ""),
         ],
+        ..Default::default()
     };
     assert_eq!(validate_project_settings(&settings), Ok(()));
     assert_eq!(
@@ -588,4 +590,54 @@ fn only_verbatim_drive_paths_lose_their_prefix() {
     ] {
         assert_eq!(strip_windows_verbatim_drive(path), plain);
     }
+}
+
+#[test]
+fn memory_limits_validation_and_update_rules() {
+    assert_eq!(validate_memory_limits(0, 0), Ok(()));
+    assert_eq!(validate_memory_limits(MIN_MEMORY_LIMIT_MIB, 0), Ok(()));
+    assert_eq!(
+        validate_memory_limits(MIN_MEMORY_LIMIT_MIB, MIN_MEMORY_LIMIT_MIB),
+        Ok(())
+    );
+    assert_eq!(validate_memory_limits(4096, 2048), Ok(()));
+
+    assert_eq!(
+        validate_memory_limits(0, 1),
+        Err(ConversionError::Invalid {
+            field: "memory_high_mib",
+            reason: "requires memory_max_mib to be set",
+        })
+    );
+    assert_eq!(
+        validate_memory_limits(1023, 0),
+        Err(ConversionError::BelowMinimum {
+            field: "memory_max_mib",
+            value: 1023,
+            min: 1024,
+        })
+    );
+    assert_eq!(
+        validate_memory_limits(2048, 2049),
+        Err(ConversionError::AboveMaximum {
+            field: "memory_high_mib",
+            value: 2049,
+            max: 2048,
+        })
+    );
+
+    let mut s = v1::ProjectSettings {
+        memory_max_mib: 4096,
+        memory_high_mib: 3072,
+        ..Default::default()
+    };
+    assert_eq!(validate_project_settings(&s), Ok(()));
+    apply_memory_limit_update(&mut s, Some(0), None);
+    assert_eq!((s.memory_max_mib, s.memory_high_mib), (0, 0));
+
+    s.memory_max_mib = 4096;
+    s.memory_high_mib = 3072;
+    apply_memory_limit_update(&mut s, Some(0), Some(1024));
+    assert_eq!((s.memory_max_mib, s.memory_high_mib), (0, 1024));
+    assert!(validate_project_settings(&s).is_err());
 }

@@ -134,11 +134,13 @@ pub fn write_project_settings(
 ) -> Result<(), rusqlite::Error> {
     let (icon_kind, icon_value, icon_color) = icon_columns(settings.icon.as_ref());
     sql.execute(
-        "INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, favicon_path, archived, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO project_settings (project_id, icon_kind, icon_value, icon_color, favicon_path, archived, memory_max_mib, memory_high_mib, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (project_id) DO UPDATE SET
            icon_kind = excluded.icon_kind, icon_value = excluded.icon_value, icon_color = excluded.icon_color,
-           favicon_path = excluded.favicon_path, archived = excluded.archived, updated_at = excluded.updated_at",
+           favicon_path = excluded.favicon_path, archived = excluded.archived,
+           memory_max_mib = excluded.memory_max_mib, memory_high_mib = excluded.memory_high_mib,
+           updated_at = excluded.updated_at",
         params![
             project_id,
             icon_kind,
@@ -146,6 +148,8 @@ pub fn write_project_settings(
             icon_color,
             settings.favicon_path,
             i64::from(settings.archived),
+            i64::from(settings.memory_max_mib),
+            i64::from(settings.memory_high_mib),
             now.to_rfc3339(),
         ],
     )?;
@@ -163,7 +167,15 @@ pub fn write_project_settings(
     Ok(())
 }
 
-type ProjectSettingsRow = (Option<String>, Option<String>, Option<String>, String, i64);
+type ProjectSettingsRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    u32,
+    u32,
+);
 
 pub fn read_project_settings(
     sql: &Connection,
@@ -171,9 +183,20 @@ pub fn read_project_settings(
 ) -> Result<Option<v1::ProjectSettings>, rusqlite::Error> {
     let row: Option<ProjectSettingsRow> = sql
         .query_row(
-            "SELECT icon_kind, icon_value, icon_color, favicon_path, archived FROM project_settings WHERE project_id = ?1",
+            "SELECT icon_kind, icon_value, icon_color, favicon_path, archived, memory_max_mib, memory_high_mib
+             FROM project_settings WHERE project_id = ?1",
             params![project_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()?;
     let mut stmt = sql.prepare(
@@ -193,13 +216,34 @@ pub fn read_project_settings(
             tracked_folders,
             ..Default::default()
         })),
-        Some((kind, value, color, favicon_path, archived)) => Ok(Some(v1::ProjectSettings {
+        Some((
+            kind,
+            value,
+            color,
+            favicon_path,
+            archived,
+            memory_max_mib,
+            memory_high_mib,
+        )) => Ok(Some(v1::ProjectSettings {
             icon: icon_from_columns(kind, value, color),
             favicon_path,
             archived: archived != 0,
             tracked_folders,
+            memory_max_mib,
+            memory_high_mib,
         })),
     }
+}
+
+pub fn memory_wishes(sql: &Connection) -> rusqlite::Result<Vec<(String, u32, u32)>> {
+    let mut stmt = sql.prepare(
+        "SELECT project_id, memory_max_mib, memory_high_mib
+         FROM project_settings
+         WHERE memory_max_mib > 0
+         ORDER BY project_id ASC",
+    )?;
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect()
 }
 
 pub fn delete_project_settings(sql: &Connection, project_id: &str) -> Result<(), rusqlite::Error> {
@@ -313,12 +357,12 @@ pub fn upsert_project(
             project.workspace_ref = Some(ws.clone());
         }
         project.name = name;
-        let mut settings = req
-            .settings
-            .clone()
-            .or_else(|| project.settings.clone())
-            .or_else(|| read_project_settings(tx.sql(), project_id).ok().flatten())
-            .unwrap_or_default();
+        let mut settings = match req.settings.clone().or_else(|| project.settings.clone()) {
+            Some(existing) => existing,
+            None => read_project_settings(tx.sql(), project_id)
+                .map_err(sql_failed)?
+                .unwrap_or_default(),
+        };
         if let Some(folders) = admitted_folders {
             settings.tracked_folders = folders;
         }
@@ -369,11 +413,12 @@ pub fn update_project(
     if let Some(raw_name) = req.name.as_deref() {
         project.name = validate_bounded_text(raw_name, MAX_PROJECT_NAME_BYTES, true)?;
     }
-    let mut settings = project
-        .settings
-        .clone()
-        .or_else(|| read_project_settings(tx.sql(), &project_id).ok().flatten())
-        .unwrap_or_default();
+    let mut settings = match project.settings.clone() {
+        Some(existing) => existing,
+        None => read_project_settings(tx.sql(), &project_id)
+            .map_err(sql_failed)?
+            .unwrap_or_default(),
+    };
     if let Some(archived) = req.archived {
         settings.archived = archived;
     }
@@ -386,6 +431,7 @@ pub fn update_project(
     if req.set_tracked_folders {
         settings.tracked_folders = admitted_folders.unwrap_or_else(|| req.tracked_folders.clone());
     }
+    akort_proto::apply_memory_limit_update(&mut settings, req.memory_max_mib, req.memory_high_mib);
     let rev = bump(&mut project.r#ref);
     persist_project(tx, &project_id, project, settings, rev)
 }
@@ -511,6 +557,8 @@ mod tests {
                     name: "API".into(),
                 },
             ],
+            memory_max_mib: 4096,
+            memory_high_mib: 3072,
         };
         write_project_settings(&conn, "proj-1", &settings, Utc::now()).unwrap();
         let loaded = read_project_settings(&conn, "proj-1").unwrap().unwrap();
@@ -518,6 +566,13 @@ mod tests {
         assert_eq!(loaded.icon, settings.icon);
         assert_eq!(loaded.tracked_folders[0].name, "frontend");
         assert_eq!(loaded.tracked_folders[1].name, "API");
+        assert_eq!((loaded.memory_max_mib, loaded.memory_high_mib), (4096, 3072));
+        write_project_settings(&conn, "proj-0", &v1::ProjectSettings::default(), Utc::now())
+            .unwrap();
+        assert_eq!(
+            memory_wishes(&conn).unwrap(),
+            vec![("proj-1".to_owned(), 4096, 3072)]
+        );
 
         // Partial icon columns and out-of-range ordinals must be rejected by SQLite CHECKs.
         assert!(
@@ -630,5 +685,106 @@ mod tests {
             filter_projects_by_archive(all, Some(v1::ProjectArchiveFilter::ArchivedOnly));
         assert_eq!(archived.len(), 1);
         assert_eq!(archived[0].name, "c");
+    }
+
+    #[test]
+    fn update_project_memory_limits_round_trip_clear_and_refusals() {
+        let mut state = DaemonState::default();
+        let now = Utc::now();
+        let req_meta = |rev: u64| {
+            Some(v1::CommandMeta {
+                client_request_id: "req-mem".into(),
+                target: Some(v1::Target {
+                    project_id: Some("proj-mem".into()),
+                    ..Default::default()
+                }),
+                expected_revision: rev,
+                device_id: "desktop-local".into(),
+            })
+        };
+        crate::storage::run_detached(&mut state, "env", now, |tx| {
+            upsert_project(
+                tx,
+                &v1::UpsertProjectRequest {
+                    meta: req_meta(0),
+                    name: "Mem".into(),
+                    workspace_ref: None,
+                    settings: Some(v1::ProjectSettings {
+                        memory_max_mib: 4096,
+                        memory_high_mib: 3072,
+                        ..Default::default()
+                    }),
+                },
+                None,
+            )?;
+            assert_eq!(
+                memory_wishes(tx.sql()).unwrap(),
+                vec![("proj-mem".to_owned(), 4096, 3072)]
+            );
+            assert!(
+                update_project(
+                    tx,
+                    &v1::UpdateProjectRequest {
+                        meta: req_meta(1),
+                        memory_max_mib: Some(512),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_err()
+            );
+            assert!(
+                update_project(
+                    tx,
+                    &v1::UpdateProjectRequest {
+                        meta: req_meta(1),
+                        memory_high_mib: Some(5000),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_err()
+            );
+            assert!(
+                update_project(
+                    tx,
+                    &v1::UpdateProjectRequest {
+                        meta: req_meta(1),
+                        memory_max_mib: Some(0),
+                        memory_high_mib: Some(1024),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_err()
+            );
+            update_project(
+                tx,
+                &v1::UpdateProjectRequest {
+                    meta: req_meta(1),
+                    memory_max_mib: Some(0),
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let cleared = read_project_settings(tx.sql(), "proj-mem").unwrap().unwrap();
+            assert_eq!((cleared.memory_max_mib, cleared.memory_high_mib), (0, 0));
+            assert!(memory_wishes(tx.sql()).unwrap().is_empty());
+            assert!(
+                update_project(
+                    tx,
+                    &v1::UpdateProjectRequest {
+                        meta: req_meta(2),
+                        memory_high_mib: Some(1024),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .is_err()
+            );
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
     }
 }

@@ -53,6 +53,8 @@ message ProjectSettings {
   string favicon_path = 2;
   bool archived = 3;
   repeated TrackedFolder tracked_folders = 4;
+  uint32 memory_max_mib = 5;
+  uint32 memory_high_mib = 6;
 }
 
 message Project {
@@ -99,6 +101,8 @@ message UpdateProjectRequest {
   optional string favicon_path = 6;
   bool set_tracked_folders = 7;
   repeated TrackedFolder tracked_folders = 8;
+  optional uint32 memory_max_mib = 9;
+  optional uint32 memory_high_mib = 10;
 }
 
 message GetProjectFaviconRequest {
