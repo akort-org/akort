@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
 use prost::Message;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -63,6 +63,10 @@ pub(super) struct State {
     pub(super) subscribed_after: Vec<Option<u64>>,
     /// Changes the next answer.
     pub(super) tamper: Option<fn(&mut v1::ActivityJournal)>,
+    /// The next answer waits for this after it was read.
+    pub(super) hold: Option<oneshot::Receiver<()>>,
+    /// Whether `Ready` carries the epoch.
+    pub(super) names_epoch: bool,
     unique: u64,
     log: Vec<(u64, v1::Event)>,
     sessions: BTreeMap<u64, FrameTx>,
@@ -126,6 +130,11 @@ impl State {
         for id in evicted {
             self.remove(&id);
         }
+    }
+
+    /// Sends a row that the table does not have.
+    pub(super) fn send_forged(&mut self, row: v1::ActivityEvent) {
+        self.emit(Change::Activity(row));
     }
 
     /// Lets the host do other things, so that the row lands `cursors` further on.
@@ -212,7 +221,10 @@ impl State {
             interest_id: to.interest_id.clone(),
             generation: to.generation,
             snapshot_cursor: resumed.unwrap_or(self.head),
-            stream_epoch: self.epoch.clone(),
+            stream_epoch: self
+                .names_epoch
+                .then(|| self.epoch.clone())
+                .unwrap_or_default(),
         };
         self.send(session, Frame::Ready(ready));
         if let Some(after) = resumed.filter(|_| is_journal) {
@@ -277,6 +289,8 @@ impl Host {
             reads: 0,
             subscribed_after: Vec::new(),
             tamper: None,
+            hold: None,
+            names_epoch: true,
             unique: 0,
             log: Vec::new(),
             sessions: BTreeMap::new(),
@@ -309,7 +323,13 @@ impl Host {
     async fn answer(self) -> v1::ActivityJournal {
         self.reach(Moment::BeforeRead);
         settle().await;
-        let journal = self.state().read();
+        let (journal, hold) = {
+            let mut state = self.state();
+            (state.read(), state.hold.take())
+        };
+        if let Some(released) = hold {
+            released.await.expect("the test releases the answer");
+        }
         self.reach(Moment::AfterRead);
         settle().await;
         self.reach(Moment::Installing);

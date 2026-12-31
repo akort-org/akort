@@ -6,8 +6,8 @@ use std::sync::Arc;
 use akort_proto::{MAX_ACTIVITY_ROW_BYTES, MAX_ACTIVITY_ROWS};
 use prost::Message;
 
+use super::StoreSnapshot;
 use super::bounded::{BoundedRow, check_row, rid, rrev};
-use super::{State, StoreSnapshot};
 use crate::{ClientError, v1};
 
 #[cfg(test)]
@@ -71,6 +71,69 @@ impl BoundedRow for v1::ActivityEvent {
     }
 }
 
+fn refusal(reason: String) -> ClientError {
+    ClientError::InvalidArgument(reason)
+}
+
+/// Checks a row of an answer: its cursor lies between the floor and the head, and it claims no later floor.
+fn check_listed(row: &v1::ActivityEvent, floor: u64, head: u64) -> Result<(), ClientError> {
+    check_row(row)?;
+    let own = activity_cursor(rid(&row.r#ref)).unwrap_or(0);
+    if own <= floor || own > head || row.evicted_through > floor {
+        return Err(refusal(format!(
+            "activity row at cursor {own} with floor {} in an answer from {floor} to {head}",
+            row.evicted_through
+        )));
+    }
+    Ok(())
+}
+
+/// Checks a row that arrived in the delta at cursor `at`, which is the row's own.
+fn check_live(row: &v1::ActivityEvent, at: u64) -> Result<(), ClientError> {
+    check_row(row)?;
+    match activity_cursor(rid(&row.r#ref)) {
+        Some(own) if own == at => Ok(()),
+        own => Err(refusal(format!(
+            "activity row names cursor {own:?} in the delta at {at}"
+        ))),
+    }
+}
+
+/// Whether a load may install `journal`: read by the run of the host that accepted the subscription, at `cut` or later.
+pub(super) fn check_answer(
+    journal: &v1::ActivityJournal,
+    subscribed_epoch: Option<&str>,
+    cut: u64,
+) -> Result<(), ClientError> {
+    let Some(subscribed_epoch) = subscribed_epoch else {
+        return Err(ClientError::IncompatibleProtocol(
+            "the host named no stream epoch when it accepted the subscription".into(),
+        ));
+    };
+    let Some(at) = &journal.at else {
+        return Err(refusal("activity journal without a cursor".into()));
+    };
+    if at.stream_epoch != subscribed_epoch {
+        return Err(ClientError::InvalidPageCut(format!(
+            "activity journal is from stream epoch {:?}, the subscription from {subscribed_epoch:?}",
+            at.stream_epoch
+        )));
+    }
+    if at.cursor < cut {
+        return Err(ClientError::InvalidPageCut(format!(
+            "activity journal is from cursor {}, before the cut at {cut}",
+            at.cursor
+        )));
+    }
+    if journal.evicted_through > at.cursor {
+        return Err(refusal(format!(
+            "activity journal evicted through {}, after its head {}",
+            journal.evicted_through, at.cursor
+        )));
+    }
+    Ok(())
+}
+
 impl ActivityFeed {
     fn insert(&mut self, row: v1::ActivityEvent) {
         self.evicted_through = self.evicted_through.max(row.evicted_through);
@@ -111,7 +174,7 @@ impl StoreSnapshot {
         };
         let mut first_error = None;
         for row in journal.rows {
-            match check_row(&row) {
+            match check_listed(&row, feed.evicted_through, head) {
                 Ok(()) => feed.insert(row),
                 Err(error) => {
                     feed.refused += 1;
@@ -128,22 +191,30 @@ impl StoreSnapshot {
         self.activity = Arc::new(feed);
     }
 
-    /// Applies a row that arrived as an event; the last load already covers every row up to its head.
-    pub(super) fn apply_activity(&mut self, row: v1::ActivityEvent) -> Result<(), ClientError> {
-        let cursor = activity_cursor(rid(&row.r#ref));
-        if cursor.is_some_and(|cursor| cursor <= self.activity.head) {
-            return Ok(());
+    /// Applies the row of the delta at cursor `at`; the last load already covers every row up to its head.
+    pub(super) fn apply_activity(&mut self, row: v1::ActivityEvent, at: u64) {
+        if at <= self.activity.head {
+            return;
         }
-        let checked = check_row(&row);
+        if let Err(error) = check_live(&row, at) {
+            let _ = self.refuse_activity(&row, error);
+            return;
+        }
         let feed = Arc::make_mut(&mut self.activity);
-        if let Err(error) = &checked {
-            tracing::warn!(id = %rid(&row.r#ref), %error, "malformed activity row refused");
-            feed.refused = feed.refused.saturating_add(1);
-        } else {
-            feed.insert(row);
-            feed.drop_evicted();
-        }
-        self.note_rejection(checked)
+        feed.insert(row);
+        feed.drop_evicted();
+    }
+
+    /// Counts and logs a refused row, and hands its error back.
+    pub(super) fn refuse_activity(
+        &mut self,
+        row: &v1::ActivityEvent,
+        error: ClientError,
+    ) -> Result<(), ClientError> {
+        tracing::warn!(id = %rid(&row.r#ref), %error, "malformed activity row refused");
+        let feed = Arc::make_mut(&mut self.activity);
+        feed.refused = feed.refused.saturating_add(1);
+        self.note_rejection(Err(error))
     }
 
     /// Removes exactly the row with this id; a restored host can have another row at the same cursor.
@@ -160,54 +231,5 @@ impl StoreSnapshot {
             Arc::make_mut(&mut self.activity).load_failed = true;
         }
         is_new
-    }
-}
-
-/// What the answer to a journal load says about the host's run that gave it.
-pub(super) enum JournalAnswer {
-    Current,
-    /// From another run of the host; `new_epoch` is set when nobody has named that epoch yet.
-    Foreign {
-        error: ClientError,
-        new_epoch: Option<String>,
-    },
-}
-
-impl State {
-    /// Compares an answer with the cut the load subscribed at and the epoch that was known when it started.
-    pub(super) fn judge_journal(
-        &self,
-        at: Option<&v1::Cursor>,
-        asked_epoch: Option<&str>,
-        cut: u64,
-    ) -> JournalAnswer {
-        let Some(at) = at.filter(|at| !at.stream_epoch.is_empty()) else {
-            return JournalAnswer::Foreign {
-                error: ClientError::InvalidArgument("activity journal without a cursor".into()),
-                new_epoch: None,
-            };
-        };
-        let current_epoch = self.table.epoch();
-        let matches = |known: Option<&str>| known.is_none_or(|known| known == at.stream_epoch);
-        if !matches(asked_epoch) || !matches(current_epoch) {
-            return JournalAnswer::Foreign {
-                error: ClientError::InvalidPageCut(format!(
-                    "activity journal is from stream epoch {}",
-                    at.stream_epoch
-                )),
-                // The next load can only match an epoch that is recorded.
-                new_epoch: (asked_epoch == current_epoch).then(|| at.stream_epoch.clone()),
-            };
-        }
-        if at.cursor < cut {
-            return JournalAnswer::Foreign {
-                error: ClientError::InvalidPageCut(format!(
-                    "activity journal is from cursor {}, before the cut at {cut}",
-                    at.cursor
-                )),
-                new_epoch: None,
-            };
-        }
-        JournalAnswer::Current
     }
 }

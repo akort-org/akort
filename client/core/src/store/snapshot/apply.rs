@@ -158,7 +158,10 @@ impl StoreSnapshot {
                 }
                 upsert_admitted(&mut self.scheduled_tasks, task);
             }
-            Change::Activity(row) => self.apply_activity(row)?,
+            Change::Activity(row) => {
+                let error = "an activity row is checked against its delta, which is missing here";
+                return self.refuse_activity(&row, ClientError::InvalidArgument(error.into()));
+            }
             Change::Deleted(r) if r.kind == ACTIVITY_KIND => self.delete_activity(&r.id),
             Change::Deleted(r) => self.delete(&r),
             // Not `stale`: no read removes a kind from there.

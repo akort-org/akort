@@ -162,15 +162,15 @@ impl Inner {
         interest_id: &str,
         generation: u64,
         cursor: u64,
-        events: Vec<v1::Event>,
+        events: Vec<(u64, v1::Event)>,
     ) {
         let scheduled_scope = state
             .table
             .spec(interest_id)
             .and_then(covers_scheduled_tasks)
             .map(|scope| scope.map(str::to_owned));
-        for event in events {
-            state.apply_event_at(event, cursor);
+        for (at, event) in events {
+            state.apply_delta(event, at, cursor);
         }
         if let Some(scope) = scheduled_scope {
             state

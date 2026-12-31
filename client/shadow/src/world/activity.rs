@@ -1,6 +1,6 @@
 //! The host's activity journal. The Shadow's caller is the owner, who sees rows of every audience.
 
-use akort_proto::MAX_ACTIVITY_ROWS;
+use akort_proto::{MAX_ACTIVITY_ROW_BYTES, MAX_ACTIVITY_ROWS};
 use uuid::Uuid;
 
 use super::*;
@@ -48,15 +48,21 @@ pub(super) fn is_in_target(target: [&Option<String>; 3], scope: &EventScope) -> 
 
 impl World {
     /// Writes one row like the daemon: the floor first, then the row, then the deletions down to `keep` rows.
+    ///
+    /// Panics on a row or a journal over the limits of the host, which no fixture may exceed.
     fn record_activity(&mut self, mut row: v1::ActivityEvent, keep: usize) -> String {
+        assert!(
+            (1..=MAX_ACTIVITY_ROWS).contains(&keep),
+            "a journal keeps 1 to {MAX_ACTIVITY_ROWS} rows, not {keep}"
+        );
         self.seq += 1;
         let id = format!("{:020}-{}", self.head + 1, Uuid::from_u128(self.seq.into()));
-        let excess = (self.journal.rows.len() + 1).saturating_sub(keep.max(1));
-        let evicted: Vec<v1::ActivityEvent> =
-            self.journal.rows.values().take(excess).cloned().collect();
+        let excess = (self.journal.rows.len() + 1).saturating_sub(keep);
+        let evicted: Vec<String> = self.journal.rows.keys().take(excess).cloned().collect();
         if let Some(newest) = evicted.last() {
-            let cursor = ref_id(&newest.r#ref).split('-').next();
-            self.journal.evicted_through = cursor
+            self.journal.evicted_through = newest
+                .split('-')
+                .next()
                 .and_then(|cursor| cursor.parse().ok())
                 .expect("the journal writes every id itself");
         }
@@ -64,10 +70,15 @@ impl World {
         row.occurred_at = row.occurred_at.or_else(|| ts(self.now));
         row.count = row.count.max(1);
         row.evicted_through = self.journal.evicted_through;
+        let bytes = row.encoded_len();
+        assert!(
+            bytes <= MAX_ACTIVITY_ROW_BYTES,
+            "an activity row has at most {MAX_ACTIVITY_ROW_BYTES} bytes, not {bytes}"
+        );
         self.journal.rows.insert(id.clone(), row.clone());
         self.emit(Change::Activity(row));
         for old in evicted {
-            self.delete_activity(ref_id(&old.r#ref));
+            self.delete_activity(&old);
         }
         id
     }
@@ -117,6 +128,7 @@ impl ShadowControls {
     }
 
     /// Adds a row to a journal that has room for only `keep` rows, so the oldest ones are evicted with this write.
+    /// Panics above the host's own limit of rows or bytes.
     pub fn record_activity_keeping(&self, row: v1::ActivityEvent, keep: usize) -> String {
         self.shared.world.lock().record_activity(row, keep)
     }
@@ -212,16 +224,52 @@ mod tests {
 
         let second = controls.record_activity(failure());
         let backup = controls.backup_activity();
-        let third = controls.record_activity_keeping(failure(), 2);
-        let snapshot = until_shown(&store, &[&second, &third], 1).await;
-        assert!(snapshot.activity.evicted_through > 0);
-        assert!(controls.delete_activity(&second));
-        until_shown(&store, &[&third], 1).await;
+        let third = controls.record_activity(failure());
+        let fourth = controls.record_activity(failure());
+        let fifth = controls.record_activity_keeping(failure(), 3);
+        let snapshot = until_shown(&store, &[&third, &fourth, &fifth], 1).await;
+        assert_eq!(snapshot.activity.evicted_through, cursor(&second));
+        assert!(controls.delete_activity(&third));
+        until_shown(&store, &[&fourth, &fifth], 1).await;
 
-        let after = controls.restore_activity(&backup, vec![failure()]);
-        assert_eq!(after[0][..20], third[..20], "the cursor is used again");
-        assert_ne!(after[0], third);
-        let snapshot = until_shown(&store, &[&first, &second, &after[0]], 2).await;
+        let restored = controls.restore_activity(&backup, vec![failure()]);
+        assert_eq!(cursor(&restored[0]), cursor(&third), "used again");
+        assert_ne!(restored[0], third);
+        let snapshot = until_shown(&store, &[&first, &second, &restored[0]], 2).await;
         assert_eq!(snapshot.activity.evicted_through, 0);
+
+        let live = controls.record_activity(failure());
+        assert_eq!(cursor(&live), cursor(&fourth), "used again");
+        assert_ne!(live, fourth);
+        until_shown(&store, &[&first, &second, &restored[0], &live], 2).await;
+    }
+
+    fn cursor(id: &str) -> u64 {
+        id[..20].parse().unwrap()
+    }
+
+    #[test]
+    fn a_full_journal_evicts_its_oldest_row() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let ids: Vec<String> = (0..=MAX_ACTIVITY_ROWS)
+            .map(|_| controls.record_activity(failure()))
+            .collect();
+        let journal = backend
+            .shared
+            .get_activity(v1::GetActivityRequest::default());
+        let journal = journal.unwrap();
+        assert_eq!(journal.rows.len(), MAX_ACTIVITY_ROWS);
+        assert_eq!(ref_id(&journal.rows[0].r#ref), ids[1]);
+        assert_eq!(journal.evicted_through, cursor(&ids[0]));
+    }
+
+    #[test]
+    #[should_panic(expected = "at most 1024 bytes")]
+    fn a_row_over_the_limit_is_no_fixture() {
+        let (_, controls) = ShadowBackend::atlas();
+        controls.record_activity(v1::ActivityEvent {
+            detail: "x".repeat(MAX_ACTIVITY_ROW_BYTES),
+            ..failure()
+        });
     }
 }

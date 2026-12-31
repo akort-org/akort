@@ -1,13 +1,12 @@
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use super::activity::JournalAnswer;
+use super::activity::check_answer;
 use super::bounded::{admit_rows, rid, rrev, upsert};
 use super::listing::{ListReport, ListSource};
 use super::page_reads::PageRead;
 use super::reduce::ProjectReadGuard;
 use super::scheduled::{ScheduledTasksFilter, covers_scheduled_tasks};
-use super::state_cell::StateGuard;
 use super::stream::backoff;
 use super::transcript_tail::{TranscriptTail, whole_thread};
 use super::{Inner, PagedList, ProviderListing, State};
@@ -96,15 +95,6 @@ async fn load_again(weak: Weak<Inner>, interest_id: String, generation: u64, del
     }
 }
 
-impl StateGuard<'_> {
-    /// Takes over the stream epoch a read names, wherever cursors are kept.
-    fn observe_epoch(&mut self, epoch: &str) {
-        self.table.observe_epoch(epoch);
-        self.scheduled_tasks_watermark.observe_epoch(epoch);
-        self.project_sync.observe_epoch(epoch);
-    }
-}
-
 impl Inner {
     /// Publishes a permanent failure, and starts any other load over after a growing delay.
     fn end_failed_load(
@@ -186,20 +176,22 @@ impl Inner {
                 }
                 return;
             }
-            if spec.collection == Collection::Activity
-                && let JournalAnswer::Foreign { error, new_epoch } =
-                    state.judge_journal(at.as_ref(), epoch.as_deref(), cut)
-            {
-                if let Some(new_epoch) = new_epoch {
-                    state.observe_epoch(&new_epoch);
-                    state.follow_epoch();
+            let refused = rows.iter().find_map(|row| match row {
+                Loaded::Activity(journal) => {
+                    let subscribed = state.table.subscribed_epoch(&interest_id);
+                    check_answer(journal, subscribed, cut).err()
                 }
+                _ => None,
+            });
+            if let Some(error) = refused {
                 drop(state);
                 self.end_failed_load(interest_id, generation, &error);
                 return;
             }
-            if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.as_str()) {
-                state.observe_epoch(ep);
+            if let Some(ep) = at.as_ref().map(|c| c.stream_epoch.clone()) {
+                state.table.observe_epoch(&ep);
+                state.scheduled_tasks_watermark.observe_epoch(&ep);
+                state.project_sync.observe_epoch(&ep);
             }
             state.follow_epoch();
             let Some(SyncAction::Apply { cursor, events, .. }) =
@@ -460,8 +452,8 @@ impl Inner {
                     }
                 }
             }
-            for event in events {
-                state.apply_event_at(event, cursor);
+            for (at, event) in events {
+                state.apply_delta(event, at, cursor);
             }
             if let Some(read) = page_read {
                 read.finish(&mut state);

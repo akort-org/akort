@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use super::activity::ACTIVITY_KIND;
 use super::bounded::{guide_pr_id, rid};
 use super::load::ScopedRows;
 use super::request_rows::request_row;
@@ -170,6 +171,16 @@ impl State {
     #[cfg(test)]
     pub(super) fn apply_event(&mut self, event: v1::Event) {
         self.apply_event_at(event, 0);
+    }
+
+    /// Applies the event of the delta at cursor `at`; `applied` is where the interest stands after its whole batch.
+    pub(super) fn apply_delta(&mut self, event: v1::Event, at: u64, applied: u64) {
+        match event.change {
+            // The journal reports what a command did elsewhere, so it never settles the command.
+            Some(Change::Activity(row)) => self.view.apply_activity(row, at),
+            Some(Change::Deleted(r)) if r.kind == ACTIVITY_KIND => self.view.delete_activity(&r.id),
+            _ => self.apply_event_at(event, applied),
+        }
     }
 
     pub(super) fn apply_event_at(&mut self, event: v1::Event, fallback_cursor: u64) {

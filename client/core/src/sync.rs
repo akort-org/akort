@@ -253,7 +253,8 @@ pub enum SyncAction {
         interest_id: String,
         generation: u64,
         cursor: u64,
-        events: Vec<v1::Event>,
+        /// Each event with the cursor of its own delta.
+        events: Vec<(u64, v1::Event)>,
     },
     /// Send this frame on the environment stream.
     Send(Box<v1::ClientFrame>),
@@ -281,7 +282,7 @@ struct Interest {
     spec: InterestSpec,
     generation: u64,
     phase: Phase,
-    /// The epoch this generation's cursors count in; unknown until the host names one.
+    /// The epoch this generation's cursors count in: what `Ready` named, then that of the installed snapshot.
     epoch: Option<String>,
     applied: Option<u64>,
     acknowledged: Option<u64>,
@@ -383,6 +384,11 @@ impl InterestTable {
 
     pub fn generation(&self, interest_id: &str) -> Option<u64> {
         self.interests.get(interest_id).map(|i| i.generation)
+    }
+
+    /// The epoch the host named when it accepted this subscription; `None` when it named none.
+    pub(crate) fn subscribed_epoch(&self, interest_id: &str) -> Option<&str> {
+        self.interests.get(interest_id)?.epoch.as_deref()
     }
 
     pub fn statuses(&self) -> Vec<InterestStatus> {
@@ -555,6 +561,7 @@ impl InterestTable {
             return Vec::new();
         }
         interest.applied = None;
+        interest.epoch = Some(ready.stream_epoch).filter(|epoch| !epoch.is_empty());
         interest.phase = Phase::Loading {
             cut: ready.snapshot_cursor,
             buffer: BTreeMap::new(),
@@ -602,7 +609,7 @@ impl InterestTable {
                     interest_id: delta.interest_id,
                     generation: delta.generation,
                     cursor: delta.cursor,
-                    events: delta.event.into_iter().collect(),
+                    events: delta.event.map(|e| (delta.cursor, e)).into_iter().collect(),
                 }]
             }
         }
@@ -712,7 +719,10 @@ impl InterestTable {
             interest_id: interest_id.to_owned(),
             generation,
             cursor,
-            events: buffer.into_values().filter_map(|d| d.event).collect(),
+            events: buffer
+                .into_iter()
+                .filter_map(|(at, delta)| Some((at, delta.event?)))
+                .collect(),
         })
     }
 

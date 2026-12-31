@@ -1,13 +1,15 @@
 //! The feed equals the host's table, whatever the host does while the journal loads.
 
 mod host;
+mod rows;
 
 use std::sync::Arc;
 
 use host::{Host, LIMIT, Moment, event, open, quiet, settle};
+use tokio::sync::oneshot;
 
 use super::ACTIVITY_KIND;
-use crate::store::{AkortStore, StoreSnapshot};
+use crate::store::{AkortStore, PendingCommand, PendingPhase, PendingPreview, StoreSnapshot};
 use crate::sync::InterestPhase;
 use crate::v1;
 use crate::v1::event::Change;
@@ -238,104 +240,144 @@ async fn the_environment_interest_does_not_read_the_journal() {
     assert_eq!(host.state().reads, 0);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_cold_load_refuses_an_answer_from_another_epoch_with_a_later_head() {
+    let host = Host::with_rows(3);
+    host.state().tamper = Some(|journal| {
+        journal.rows.clear();
+        let at = journal.at.as_mut().unwrap();
+        at.stream_epoch = "another".into();
+        at.cursor += 5;
+    });
+    let store = open(&host);
+    quiet().await;
+    assert_eq!(host.state().reads, 2, "starts over");
+    assert_eq!(store.snapshot().activity.loads, 1);
+    assert_same(&store, &host, "after the second answer");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_answer_changes_nothing_outside_the_journal() {
+    let host = Host::with_rows(3);
+    let store = open(&host);
+    store.open_environment_interest();
+    quiet().await;
+    let before = store.snapshot().interest("environment").unwrap().clone();
+    assert!(before.applied_cursor.is_some());
+    host.state().tamper = Some(|journal| journal.at.as_mut().unwrap().stream_epoch = "x".into());
+    store.open_interest(host::journal_interest());
+    quiet().await;
+    assert_eq!(host.state().reads, 3, "the second load starts over");
+    assert_same(&store, &host, "loaded again");
+    assert_eq!(store.snapshot().interest("environment"), Some(&before));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_subscription_without_an_epoch_fails_the_load() {
+    let host = Host::with_rows(3);
+    host.state().names_epoch = false;
+    let store = open(&host);
+    quiet().await;
+    let failed = phase(&store, ACTIVITY_KIND);
+    assert!(matches!(failed, InterestPhase::Failed(_)), "{failed:?}");
+    let feed = store.snapshot().activity.clone();
+    assert_eq!((feed.loads, feed.rows.len()), (0, 0));
+    assert!(feed.load_failed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_held_across_a_reconnect_does_not_change_the_feed() {
+    let host = Host::with_rows(3);
+    let (release, held) = oneshot::channel();
+    host.state().hold = Some(held);
+    let store = open(&host);
+    settle().await;
+    settle().await;
+    assert_eq!(host.state().reads, 1, "the old answer is on its way");
+    host.state().write(2);
+    store.reconnect_now();
+    quiet().await;
+    assert_same(&store, &host, "the new load");
+    let installed = store.snapshot().activity.clone();
+    assert_eq!(installed.loads, 1);
+    release.send(()).unwrap();
+    quiet().await;
+    assert!(Arc::ptr_eq(&installed, &store.snapshot().activity));
+    assert_eq!(phase(&store, ACTIVITY_KIND), InterestPhase::Live);
+    assert_eq!(host.state().reads, 2);
+}
+
+/// A row whose id and floor would evict every real one.
+fn forged() -> v1::ActivityEvent {
+    event(u64::MAX, 1, u64::MAX - 1)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_that_names_another_cursor_than_its_delta_evicts_nothing() {
+    for moment in [Some(Moment::AfterRead), Some(Moment::Installing), None] {
+        let host = Host::with_rows(3);
+        let step = |state: &mut host::State| {
+            state.send_forged(forged());
+            state.write(usize::MAX);
+        };
+        if let Some(moment) = moment {
+            host.at(moment, step);
+        }
+        let store = open(&host);
+        quiet().await;
+        if moment.is_none() {
+            step(&mut host.state());
+            quiet().await;
+        }
+        let snapshot = store.snapshot();
+        let state = host.state();
+        let shown: Vec<_> = snapshot.activity.rows.values().collect();
+        assert_eq!(shown, state.rows.values().collect::<Vec<_>>(), "{moment:?}");
+        assert_eq!(snapshot.activity.evicted_through, 0, "{moment:?}");
+        assert_eq!(snapshot.activity.refused, 1, "{moment:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn journal_events_never_settle_a_command() {
+    let store = open(&Host::with_rows(3));
+    quiet().await;
+    let mut state = store.inner.state.lock();
+    let id = "request-1";
+    let command = PendingCommand {
+        client_request_id: id.into(),
+        method: "send",
+        target: None,
+        phase: PendingPhase::Sending,
+        preview: PendingPreview::None,
+    };
+    Arc::make_mut(&mut state.view.pending).insert(id.into(), command.clone());
+    let row = |cursor| event(cursor, 9, 0);
+    let known = row(100).r#ref.unwrap().id;
+    for (case, at, change) in [
+        ("accepted", 100, Change::Activity(row(100))),
+        ("ignored", 1, Change::Activity(row(1))),
+        ("refused", 101, Change::Activity(row(500))),
+        ("deleted", 102, deleted(&known)),
+    ] {
+        let event = v1::Event {
+            event_id: String::new(),
+            client_request_id: Some(id.into()),
+            change: Some(change),
+        };
+        state.apply_delta(event, at, at);
+        assert_eq!(state.view.pending.get(id), Some(&command), "{case}");
+        assert!(!state.seen.contains(id), "{case}");
+        let has_row = state.view.activity.rows.contains_key(&known);
+        assert_eq!(has_row, case != "deleted", "{case}");
+    }
+    assert_eq!(state.view.activity.refused, 1);
+}
+
 fn deleted(id: &str) -> Change {
     Change::Deleted(v1::Ref {
         kind: ACTIVITY_KIND.into(),
         id: id.into(),
         ..Default::default()
     })
-}
-
-#[test]
-fn a_deletion_of_a_lost_row_keeps_the_new_row_at_its_cursor() {
-    let mut snapshot = StoreSnapshot::default();
-    let kept = event(105, 2, 0);
-    snapshot.apply_change(Change::Activity(kept.clone()));
-    let lost = event(105, 1, 0).r#ref.unwrap().id;
-    snapshot.apply_change(deleted(&lost));
-    assert_eq!(snapshot.activity.rows.values().collect::<Vec<_>>(), [&kept]);
-    snapshot.apply_change(deleted(&kept.r#ref.unwrap().id));
-    assert!(snapshot.activity.rows.is_empty());
-    assert!(snapshot.stale.is_empty());
-}
-
-#[test]
-fn malformed_rows_are_refused_and_counted() {
-    let spoil: [fn(&mut v1::ActivityEvent); 8] = [
-        |row| row.kind = None,
-        |row| row.kind = Some(999),
-        |row| row.severity = None,
-        |row| row.severity = Some(999),
-        |row| row.audience = Some(999),
-        |row| row.detail = "x".repeat(akort_proto::MAX_ACTIVITY_ROW_BYTES),
-        |row| row.r#ref.as_mut().unwrap().id = "9-short".into(),
-        |row| row.evicted_through = u64::MAX,
-    ];
-    let sound = event(1, 1, 0);
-    let mut journal = v1::ActivityJournal {
-        rows: vec![sound.clone()],
-        ..Default::default()
-    };
-    let mut live = StoreSnapshot::default();
-    live.apply_change(Change::Activity(sound.clone()));
-    for (at, spoil) in spoil.into_iter().enumerate() {
-        let mut row = event(at as u64 + 2, 1, 0);
-        spoil(&mut row);
-        journal.rows.push(row.clone());
-        assert!(
-            live.try_apply_change(Change::Activity(row)).is_err(),
-            "{at}"
-        );
-    }
-    let mut loaded = StoreSnapshot::default();
-    loaded.install_activity(journal, 20);
-    for snapshot in [&live, &loaded] {
-        assert_eq!(
-            snapshot.activity.rows.values().collect::<Vec<_>>(),
-            [&sound]
-        );
-        assert_eq!(snapshot.activity.refused, 8);
-        assert_eq!(snapshot.rejected_malformed_events, 8);
-    }
-    loaded.install_activity(v1::ActivityJournal::default(), 20);
-    assert_eq!(loaded.activity.refused, 0, "counted since the last load");
-}
-
-#[test]
-fn an_event_without_an_audience_is_kept() {
-    let mut row = event(1, 1, 0);
-    row.audience = None;
-    let mut snapshot = StoreSnapshot::default();
-    assert!(snapshot.try_apply_change(Change::Activity(row)).is_ok());
-    assert_eq!(snapshot.activity.rows.len(), 1);
-}
-
-#[test]
-fn the_feed_is_copied_once_per_publish_and_never_grows_past_its_limit() {
-    let mut view = StoreSnapshot::default();
-    view.apply_change(Change::Activity(event(1, 1, 0)));
-    let published = view.clone();
-    view.apply_change(Change::Activity(event(2, 1, 0)));
-    let copy = Arc::as_ptr(&view.activity);
-    assert_ne!(copy, Arc::as_ptr(&published.activity));
-    for cursor in 3..=akort_proto::MAX_ACTIVITY_ROWS as u64 + 5 {
-        view.apply_change(Change::Activity(event(cursor, 1, 0)));
-    }
-    view.apply_change(deleted("unknown"));
-    assert_eq!(copy, Arc::as_ptr(&view.activity));
-    assert_eq!(published.activity.rows.len(), 1);
-    assert_eq!(view.activity.rows.len(), akort_proto::MAX_ACTIVITY_ROWS);
-}
-
-#[test]
-fn each_signal_about_the_update_status_is_counted() {
-    let mut snapshot = StoreSnapshot::default();
-    for _ in 0..2 {
-        snapshot.apply_change(Change::Invalidated(v1::Ref {
-            kind: "update_status".into(),
-            ..Default::default()
-        }));
-    }
-    assert_eq!(snapshot.update_status_invalidations, 2);
-    assert!(snapshot.stale.is_empty());
 }
