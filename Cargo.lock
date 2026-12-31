@@ -417,6 +417,7 @@ dependencies = [
  "hyper-util",
  "nix 0.29.0",
  "parking_lot",
+ "prost",
  "rusqlite",
  "rustix",
  "serde",
