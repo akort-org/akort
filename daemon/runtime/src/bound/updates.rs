@@ -18,7 +18,9 @@ use akort_daemon_updater::updater::stage::{
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 
-use crate::bound::update_status::{is_replayed_request, prepare_post_commit_dispatcher};
+use crate::bound::update_status::{
+    is_replayed_request, prepare_post_commit_dispatcher, settle_finished_handoff,
+};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::{invalid, issue, not_found};
 
@@ -190,6 +192,12 @@ pub(crate) async fn admit_stage_update(
     let state_dir = daemon.state_dir().to_path_buf();
     wait_for_post_commit(&state_dir).await;
 
+    // A desktop that has finished must not refuse the download until somebody reads the status.
+    if let Ok(state) = daemon.store.read_sql(read_persisted_state).await
+        && state.pending_desktop_handoff.is_some()
+    {
+        settle_finished_handoff(daemon, &state).await;
+    }
     let (persisted, schema_version) = match daemon
         .store
         .read_sql(|sql| {
@@ -309,7 +317,7 @@ pub(crate) async fn admit_stage_update(
     // In the writer, so an Install either committed first and is seen here, or finds the slot taken.
     let install_check = daemon.host(|tx| {
         let state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
-        refuse_download_during_install(&state)
+        refuse_download_during_install(tx.sql, &state)
     });
     let refusal = match install_check.await {
         Ok(checked) => checked.err(),
@@ -439,10 +447,11 @@ pub(crate) async fn admit_apply_update(
         )));
     }
 
-    let stage_mark = match refuse_install_during_download(&state_dir, None) {
-        Ok(mark) => mark,
-        Err(rej) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej)),
-    };
+    let stage_mark =
+        match refuse_install_during_download(&state_dir, &staged_candidate.version, None) {
+            Ok(mark) => mark,
+            Err(rej) => return AdmittedUpdateOp(AdmittedUpdateOpKind::Rejected(rej)),
+        };
     // Re-verify both the signed manifest and the on-disk staged binary before committing intent.
     let verified_staged: StagedUpdate = match verify_staged_update(
         &state_dir,

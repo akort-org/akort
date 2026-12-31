@@ -47,13 +47,16 @@ pub struct CompletedBackgroundStage {
 #[doc(hidden)]
 pub struct RuntimeInner {
     next_stage_id: u64,
+    /// How many downloads of each version have begun.
+    stages_begun: HashMap<String, u64>,
     next_dispatch_id: u64,
     #[doc(hidden)]
     pub active_stage: Option<ActiveStageHandle>,
     #[doc(hidden)]
     pub completed_background: Option<CompletedBackgroundStage>,
+    /// Each with the candidate it is about to download, if it is a download.
     #[doc(hidden)]
-    pub pending_dispatches: HashMap<u64, watch::Receiver<bool>>,
+    pub pending_dispatches: HashMap<u64, (Option<CandidateIdentity>, watch::Receiver<bool>)>,
     pub(super) dispatched_activations: HashSet<String>,
     pub(super) auto_check_requests: HashSet<String>,
     #[doc(hidden)]
@@ -267,6 +270,8 @@ pub fn try_begin_stage(
     }
     guard.next_stage_id += 1;
     let id = guard.next_stage_id;
+    let begun = guard.stages_begun.entry(identity.version.clone());
+    *begun.or_default() += 1;
     let (progress_tx, progress_rx) = watch::channel(StageProgress {
         downloaded_bytes: 0,
         total_bytes: identity.size_bytes,
@@ -293,12 +298,17 @@ pub fn try_begin_stage(
     ))
 }
 
-/// The number of downloads begun so far, or `None` while one runs or post-commit work may still touch staged files.
-pub(super) fn idle_stage_mark(state_dir: &Path) -> Option<u64> {
+/// How many downloads of `version` have begun, or `None` while one runs or is about to.
+pub(super) fn idle_stage_mark(state_dir: &Path, version: &str) -> Option<u64> {
     let rt = runtime_for(state_dir);
     let guard = rt.inner.lock();
-    let is_idle = guard.active_stage.is_none() && guard.pending_dispatches.is_empty();
-    is_idle.then_some(guard.next_stage_id)
+    let active = guard.active_stage.as_ref().map(|stage| &stage.identity);
+    let starting = guard.pending_dispatches.values();
+    let is_idle = starting
+        .filter_map(|(stage, _)| stage.as_ref())
+        .chain(active)
+        .all(|identity| identity.version != version);
+    is_idle.then(|| guard.stages_begun.get(version).copied().unwrap_or_default())
 }
 
 #[doc(hidden)]
@@ -365,11 +375,15 @@ impl PostCommitArm {
     pub(super) fn arm(self, job: PostCommitJob) {
         let rt = runtime_for(&self.state_dir);
         let (done_tx, done_rx) = watch::channel(false);
+        let stage = match &job {
+            PostCommitJob::StartBackgroundStage { candidate, .. } => Some(candidate.identity()),
+            _ => None,
+        };
         let id = {
             let mut guard = rt.inner.lock();
             guard.next_dispatch_id += 1;
             let id = guard.next_dispatch_id;
-            guard.pending_dispatches.insert(id, done_rx);
+            guard.pending_dispatches.insert(id, (stage, done_rx));
             id
         };
         let dispatch_guard = PendingDispatchGuard {
@@ -421,7 +435,7 @@ pub enum AdmittedUpdateOpKind {
         state_dir: PathBuf,
         candidate: PersistedCandidate,
         artifact_path: PathBuf,
-        /// How many downloads had begun before the files were verified.
+        /// How many downloads of this version had begun before the files were verified.
         stage_mark: u64,
         post_commit: PostCommitArm,
     },
@@ -430,7 +444,7 @@ pub enum AdmittedUpdateOpKind {
         candidate: PersistedCandidate,
         drain_mode: i32,
         grace_secs: u32,
-        /// How many downloads had begun before the files were verified.
+        /// How many downloads of this version had begun before the files were verified.
         stage_mark: u64,
     },
     CancelReady {

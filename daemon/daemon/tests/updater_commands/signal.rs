@@ -2,14 +2,15 @@
 
 use std::sync::Arc;
 
+use akort_daemon_kernel::error::issue;
 use akort_daemon_kernel::identity::Actor;
 use akort_daemon_kernel::storage::CommitBatch;
 use akort_daemon_runtime::bound::update_status::{
     settle_desktop_handoff, settle_desktop_handoff_failed,
 };
 use akort_daemon_runtime::internal;
-use akort_daemon_updater::updater::control::DaemonActivationOutcome;
-use akort_proto::v1::{ActivityAudience, UpdateApplyTarget, UpdatePhase};
+use akort_daemon_updater::updater::control::{DaemonActivationOutcome, store_update_state};
+use akort_proto::v1::{ActivityAudience, IssueCode, UpdateApplyTarget, UpdatePhase};
 use tokio::sync::{broadcast, watch};
 
 use super::updater_host::*;
@@ -81,6 +82,19 @@ async fn each_write_of_the_state_signals_once() {
     )
     .await;
     assert_signals(&mut commits, 0, "a refused command");
+
+    let state = host.state().await;
+    let rolled_back = host.daemon.host(move |tx| {
+        store_update_state(tx, &state)?;
+        Err::<(), _>(issue(IssueCode::GateBlocked))
+    });
+    let rolled_back = within("a rollback", rolled_back).await;
+    rolled_back.expect("host").expect_err("rolled back");
+    assert_signals(
+        &mut commits,
+        0,
+        "a transaction that rolls back after the signal",
+    );
 }
 
 #[tokio::test]

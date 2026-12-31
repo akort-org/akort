@@ -458,6 +458,7 @@ pub fn signals(commits: &mut broadcast::Receiver<Arc<CommitBatch>>) -> Vec<Event
             if let Some(Change::Invalidated(changed)) = &event.change
                 && changed.kind == UPDATE_STATUS_KIND
             {
+                assert_eq!(changed.id, "current");
                 scopes.push(scope.clone());
             }
         }

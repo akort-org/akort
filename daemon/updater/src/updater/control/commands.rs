@@ -145,8 +145,8 @@ pub fn stage_update(
 ) -> Decision {
     let mut state = read_persisted_state(tx.sql).map_err(|_| issue(IssueCode::GateBlocked))?;
     // Before the revision check, which would hide the reason: an Install moves the revision too.
-    if matches!(admitted.0, AdmittedUpdateOpKind::StageCompleted { .. }) {
-        refuse_download_during_install(&state)?;
+    if !matches!(admitted.0, AdmittedUpdateOpKind::Replay) {
+        refuse_download_during_install(tx.sql, &state)?;
     }
     check_expected_revision(request.meta.as_ref(), state.revision)?;
 
@@ -223,7 +223,7 @@ pub fn apply_update(
                 return Err(not_found());
             }
             refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
-            refuse_install_during_download(&state_dir, Some(stage_mark))?;
+            refuse_install_during_download(&state_dir, &candidate.version, Some(stage_mark))?;
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let record = DesktopHandoffRecord {
                 schema_version: DESKTOP_HANDOFF_SCHEMA_VERSION,
@@ -281,7 +281,7 @@ pub fn apply_update(
                 return Err(not_found());
             }
             refuse_if_daemon_activation_in_progress(&state_dir, &state)?;
-            refuse_install_during_download(&state_dir, Some(stage_mark))?;
+            refuse_install_during_download(&state_dir, &candidate.version, Some(stage_mark))?;
             let update_id = format!("upd-{}", uuid::Uuid::now_v7());
             let pending = PendingDaemonActivation {
                 update_id: update_id.clone(),

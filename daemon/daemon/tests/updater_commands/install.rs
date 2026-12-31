@@ -1,10 +1,12 @@
-//! An Install and a manual download that meet: whichever comes second is refused, and the Install keeps its files.
+//! An Install and a download that meet: the Install keeps its files and its phase, and nothing else is refused.
 
 use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::storage;
 use akort_daemon_runtime::bound::update_status::settle_desktop_handoff_failed;
 use akort_daemon_updater::updater::control::{
     AdmittedUpdateOp, AdmittedUpdateOpKind, DaemonActivationOutcome, PersistedUpdateState,
-    PostCommitArm, apply_update, refuse_install_during_download, stage_update,
+    PostCommitArm, apply_update, claim_desktop_handoff, refuse_install_during_download,
+    stage_update,
 };
 use akort_proto::v1::{Issue, IssueCode, UpdateApplyTarget, UpdateDrainMode, UpdatePhase};
 use tokio::sync::{oneshot, watch};
@@ -136,27 +138,106 @@ async fn a_manual_download_is_refused_from_the_commit_of_an_install_until_its_en
 }
 
 #[tokio::test]
-async fn an_install_is_refused_while_a_manual_download_writes() {
-    let [a, rebuilt, newer] = releases();
+async fn an_install_is_refused_while_a_download_writes_the_same_version() {
+    let [a, rebuilt, _] = releases();
     for target in TARGETS {
-        for wanted in [&rebuilt, &newer] {
-            let host = staged("download-first", &a).await;
+        let host = staged("download-first", &a).await;
+        let (open, held) = watch::channel(false);
+        offer(&host, &rebuilt, Serve::HalfUntil(held)).await;
+        let download = host.spawn_stage(VERSION);
+        host.server.downloads_reach(rebuilt.name, 1).await;
+
+        let request = host.apply_request(VERSION, target);
+        let issue = refused(host.daemon.submit(&Actor::owner(), request)).await;
+        assert_reason(issue, "download");
+        assert_no_install(&host).await;
+
+        open.send_replace(true);
+        accepted(async { download.await.expect("no panic") }).await;
+        host.assert_files_of(&rebuilt).await;
+        assert_eq!(host.phase().await, UpdatePhase::Staged);
+        host.apply(VERSION, target).await;
+    }
+}
+
+#[tokio::test]
+async fn an_install_runs_beside_a_download_of_another_version_and_keeps_its_phase() {
+    let [a, _, newer] = releases();
+    for target in TARGETS {
+        for is_background in [true, false] {
+            let host = staged("download-beside", &a).await;
             let (open, held) = watch::channel(false);
-            offer(&host, wanted, Serve::HalfUntil(held)).await;
-            let download = host.spawn_stage(wanted.version);
-            host.server.downloads_reach(wanted.name, 1).await;
+            host.set_auto_stage(is_background).await;
+            offer(&host, &newer, Serve::HalfUntil(held)).await;
+            let manual = (!is_background).then(|| host.spawn_stage(newer.version));
+            host.server.downloads_reach(newer.name, 1).await;
 
-            let request = host.apply_request(VERSION, target);
-            let issue = refused(host.daemon.submit(&Actor::owner(), request)).await;
-            assert_reason(issue, "download");
-            assert_no_install(&host).await;
-
+            let update_id = install(&host, target).await;
+            let before = saved(&host).await;
             open.send_replace(true);
-            accepted(async { download.await.expect("no panic") }).await;
-            host.assert_files_of(wanted).await;
-            assert_eq!(host.phase().await, UpdatePhase::Staged);
-            host.apply(wanted.version, target).await;
+            if let Some(manual) = manual {
+                let issue = refused(async { manual.await.expect("no panic") }).await;
+                assert_reason(issue, "being installed");
+            }
+            host.settled().await;
+            assert_eq!(saved(&host).await, before);
+            host.assert_files_of(&a).await;
+            end_install(&host, target, &update_id).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_install_stops_refusing_downloads_at_its_commit() {
+    let [a, _, newer] = releases();
+    let host = staged("committed", &a).await;
+    offer(&host, &newer, Serve::Full).await;
+    let update_id = install(&host, UpdateApplyTarget::Daemon).await;
+    let download = async || {
+        let request = host.stage_request(newer.version);
+        host.daemon.submit(&Actor::owner(), request).await
+    };
+    assert_reason(refused(download()).await, "being installed");
+
+    // The new version runs, but an agent cannot be resumed, so the outcome is never recorded.
+    let committed = host.daemon.host(move |tx| {
+        storage::ensure_update_activation_committed(tx.sql, &update_id, 1).expect("commit");
+        Ok(())
+    });
+    let committed = within("the commit", committed).await;
+    committed.expect("host").expect("accepted");
+    assert!(host.state().await.pending_daemon_activation.is_some());
+    accepted(download()).await;
+    host.assert_files_of(&newer).await;
+}
+
+#[tokio::test]
+async fn a_finished_desktop_install_refuses_no_download_before_the_status_is_read() {
+    let [a, _, newer] = releases();
+    let host = staged("desktop-finished", &a).await;
+    offer(&host, &newer, Serve::Full).await;
+    install(&host, UpdateApplyTarget::DesktopOnly).await;
+    let claim = within("a claim", claim_desktop_handoff(&host.dir.0)).await;
+    let claim = claim.expect("verified").expect("a handoff");
+    let swapped = within("the swap", claim.complete()).await;
+    swapped.expect("completed");
+    assert!(host.state().await.pending_desktop_handoff.is_some());
+
+    host.stage(newer.version).await;
+    host.assert_files_of(&newer).await;
+}
+
+#[tokio::test]
+async fn a_download_that_has_not_seen_an_install_hears_its_reason_and_no_revision_conflict() {
+    let [a, _, newer] = releases();
+    for target in TARGETS {
+        let host = staged("stale-revision", &a).await;
+        offer(&host, &newer, Serve::Full).await;
+        let mut request = host.stage_request(newer.version);
+        request.meta.as_mut().expect("meta").expected_revision = host.state().await.revision;
+        install(&host, target).await;
+        let issue = refused(host.daemon.submit(&Actor::owner(), request)).await;
+        assert_reason(issue, "being installed");
     }
 }
 
@@ -169,7 +250,7 @@ async fn an_install_is_refused_if_a_download_ran_after_its_files_were_verified()
         offer(&host, &rebuilt, Serve::HalfUntil(held)).await;
         let verified = host.state().await;
         let before = saved(&host).await;
-        let mark = refuse_install_during_download(&host.dir.0, None).expect("no download");
+        let mark = refuse_install_during_download(&host.dir.0, VERSION, None).expect("no download");
         let install = verified_install(&host, &verified, target, mark);
 
         // The download removes the verified files, then breaks off and leaves the saved state as it was.

@@ -111,23 +111,3 @@ fn a_handoff_for_another_update_is_rejected() {
         "upd-other"
     );
 }
-
-#[test]
-fn an_install_is_pending_by_its_phase_or_by_either_saved_field() {
-    let by_phase = |phase: v1::UpdatePhase| PersistedUpdateState {
-        phase: phase as i32,
-        ..Default::default()
-    };
-    assert!(is_install_pending(&by_phase(v1::UpdatePhase::Applying)));
-    assert!(is_install_pending(&by_phase(v1::UpdatePhase::Draining)));
-    assert!(!is_install_pending(&by_phase(v1::UpdatePhase::Staging)));
-    assert!(!is_install_pending(&by_phase(v1::UpdatePhase::Staged)));
-    assert!(is_install_pending(&PersistedUpdateState {
-        pending_desktop_handoff: Some(handoff_record("upd-1")),
-        ..Default::default()
-    }));
-    assert!(is_install_pending(&PersistedUpdateState {
-        phase: v1::UpdatePhase::Staged as i32,
-        ..draining_state("upd-1")
-    }));
-}

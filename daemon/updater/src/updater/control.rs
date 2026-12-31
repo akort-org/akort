@@ -137,7 +137,8 @@ pub async fn wait_for_post_commit(state_dir: &Path) {
         let waiters: Vec<watch::Receiver<bool>> = {
             let rt = runtime_for(state_dir);
             let guard = rt.inner.lock();
-            guard.pending_dispatches.values().cloned().collect()
+            let pending = guard.pending_dispatches.values();
+            pending.map(|(_, done_rx)| done_rx.clone()).collect()
         };
         if waiters.is_empty() {
             return;
@@ -303,21 +304,37 @@ pub fn should_run_auto_check(
 
 /// A staging, applying or draining update owns `phase`; a check must not overwrite it.
 fn update_in_flight(state: &PersistedUpdateState) -> bool {
-    state.phase == v1::UpdatePhase::Staging as i32 || is_install_pending(state)
+    [
+        v1::UpdatePhase::Staging,
+        v1::UpdatePhase::Applying,
+        v1::UpdatePhase::Draining,
+    ]
+    .iter()
+    .any(|phase| *phase as i32 == state.phase)
 }
 
-/// Whether an Install owns the state and its files, from its commit until its outcome is saved.
-fn is_install_pending(state: &PersistedUpdateState) -> bool {
-    let phases = [v1::UpdatePhase::Applying, v1::UpdatePhase::Draining];
-    phases.iter().any(|phase| *phase as i32 == state.phase)
-        || state.pending_desktop_handoff.is_some()
-        || state.pending_daemon_activation.is_some()
+/// Whether an Install still needs its staged files: a daemon activation reads them only before its commit, and never rolls back after it.
+fn install_needs_files(
+    sql: &Connection,
+    state: &PersistedUpdateState,
+) -> Result<bool, DaemonError> {
+    if state.pending_desktop_handoff.is_some() {
+        return Ok(true);
+    }
+    let Some(pending) = &state.pending_daemon_activation else {
+        return Ok(false);
+    };
+    let activation = storage::get_update_activation(sql, &pending.update_id)?;
+    Ok(activation.is_none_or(|activation| activation.activation_committed_at_ms.is_none()))
 }
 
-/// Refuses a manual download while an Install is pending; before touching files, ask in a writer transaction with the slot taken.
+/// Refuses a manual download while an Install needs its files; before touching files, ask in a writer transaction with the slot taken.
 #[doc(hidden)]
-pub fn refuse_download_during_install(state: &PersistedUpdateState) -> Result<(), Rejection> {
-    if is_install_pending(state) {
+pub fn refuse_download_during_install(
+    sql: &Connection,
+    state: &PersistedUpdateState,
+) -> Result<(), Rejection> {
+    if install_needs_files(sql, state).map_err(|_| issue(IssueCode::GateBlocked))? {
         return Err(issue(IssueCode::GateBlocked).with_reason(
             "Another update is being installed. Try this download again once that has finished.",
         ));
@@ -325,13 +342,14 @@ pub fn refuse_download_during_install(state: &PersistedUpdateState) -> Result<()
     Ok(())
 }
 
-/// Refuses an Install while staged files may change, or if a download began since `verified_at`; returns the current mark.
+/// Refuses an Install while a download of `version` runs, or if one began since `verified_at`; returns the current mark.
 #[doc(hidden)]
 pub fn refuse_install_during_download(
     state_dir: &Path,
+    version: &str,
     verified_at: Option<u64>,
 ) -> Result<u64, Rejection> {
-    idle_stage_mark(state_dir)
+    idle_stage_mark(state_dir, version)
         .filter(|mark| verified_at.is_none_or(|seen| seen == *mark))
         .ok_or_else(|| {
             issue(IssueCode::GateBlocked).with_reason(
