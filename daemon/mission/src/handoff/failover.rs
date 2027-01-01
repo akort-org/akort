@@ -8,7 +8,6 @@ use super::{
     Route, Source, gate, holds_stale_bearer, in_paused_mission, restart_open, unsupported,
 };
 use crate::error::{Rejection, issue};
-use crate::harness::session_store::turn_open_on;
 use crate::storage::Tx;
 
 /// Whether the failover `from → to` lands on another warm session that only its bearer makes unusable.
@@ -25,8 +24,8 @@ pub(super) fn relaunches_target(
         && holds_stale_bearer(tx, &key)?)
 }
 
-/// [`gate`] for a failover from the pin `from`. A target the next delivery relaunches may have messages waiting for it;
-/// an open restart, a pause, or a turn that may still run on that session refuses it.
+/// [`gate`] for a failover from the pin `from`, whose agent is proven unbound from it. A target the next delivery
+/// relaunches may have messages waiting for it; only a pause refuses it.
 pub fn failover_gate(
     tx: &Tx,
     from: &v1::Pin,
@@ -39,13 +38,6 @@ pub fn failover_gate(
     if !relaunches_target(tx, agent_id, Route::of_pin(from), to, policy)? {
         let source = Some(Source::Installed(from));
         return gate(tx, agent_id, source, route, account_key, policy, false);
-    }
-    let busy = turn_open_on(tx, &to.session_key(agent_id)).map_err(|error| {
-        tracing::error!(%agent_id, account_id = %account_key, %error, "a failover target's open turn cannot be read");
-        unsupported()
-    })?;
-    if busy || restart_open(tx, agent_id)? {
-        return Err(issue(IssueCode::OwnershipUncertain));
     }
     match in_paused_mission(tx, agent_id) {
         true => Err(issue(IssueCode::GateBlocked)),

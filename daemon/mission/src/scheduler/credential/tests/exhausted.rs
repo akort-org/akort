@@ -8,7 +8,7 @@ use crate::mission::{IntentClaim, claim_intent, waves};
 use crate::outbox::OUTBOX_KIND_CANCEL_TURN;
 use crate::scheduler::install_pin;
 use crate::scheduler::outage::cool_account;
-use crate::scheduler::requeue_off_exhausted_in_tx;
+use crate::scheduler::{requeue_off_exhausted_in_tx, unbound_from_pin};
 use crate::session::{Prepared, SessionBinding, SessionLaunch};
 
 const THIRD: &str = "acct-3";
@@ -221,7 +221,7 @@ fn a_send_refused_on_an_earlier_pin_moves_nothing() {
 }
 
 /// A session of [`AGENT`] on `account`, left warm when the agent was switched away; its provider seals the bearer.
-fn left_warm(tx: &mut Tx, account: &str) {
+pub fn left_warm(tx: &mut Tx, account: &str) {
     let launch = SessionLaunch {
         pid: None,
         start_identity: None,
@@ -299,7 +299,8 @@ fn a_warm_session_is_not_taken_from_other_work() {
             let pin = tx.get::<v1::Pin>(AGENT).cloned().expect("pin");
             let keep = v1::ContextPolicy::Keep;
             let gate = crate::handoff::failover_gate(tx, &pin, &route(), SECOND, keep);
-            assert_eq!(gate.is_ok(), admits, "{name}");
+            let unbound = unbound_from_pin(tx, AGENT).expect("outbox");
+            assert_eq!(gate.is_ok() && unbound.is_ok(), admits, "{name}");
         });
     }
 }

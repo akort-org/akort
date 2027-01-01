@@ -2,8 +2,7 @@
 
 use akort_daemon_routing::families;
 use akort_proto::v1;
-use akort_proto::v1::{AgentState, ErrorClass, IssueCode, RouteEventKind};
-use rusqlite::params;
+use akort_proto::v1::{AgentState, ErrorClass, RouteEventKind};
 
 use super::accounts::route_accounts;
 use super::credential;
@@ -14,16 +13,15 @@ use super::pin::install_pin;
 use super::policy::{policy_id, policy_routes, refuse_remote_inference, validate_route};
 use super::provider_report::outage_threshold_secs;
 use super::review_family::{cross_family_ok, cross_family_wait, reviewer_author};
+use super::unbound::{Unbound, unbound_from_pin};
 use super::waiting::account_label;
 use crate::capacity::InFlight;
-use crate::error::{Rejection, issue, not_found};
+use crate::error::{Rejection, not_found};
 use crate::harness::session_store::turn_fence;
-use crate::mission::{
-    AgentOutboxPayload, OUTBOX_KIND_STEER, continue_pending_sends, set_agent_state, waves,
-};
+use crate::mission::{continue_pending_sends, set_agent_state, waves};
 use crate::routing::governance;
 use crate::state::HoldReason;
-use crate::storage::{Tx, blob_payload};
+use crate::storage::Tx;
 
 /// The first of the ranked `accounts` whose switch from `pin` to `route` the handoff gate admits: a gated warm account
 /// never hides a lower-ranked eligible one.
@@ -42,6 +40,7 @@ pub(super) fn admitted_account(
 }
 
 /// Tier 1 (another healthy account in the same pool) then Tier 2 (the policy chain in order); queues the agent when neither admits.
+/// An agent still bound to its pin is left as it is.
 #[doc(hidden)]
 pub fn rollover(
     tx: &mut Tx,
@@ -49,7 +48,14 @@ pub fn rollover(
     cause: Option<ErrorClass>,
     reason: &str,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
-    if let Some(next) = try_rollover(tx, agent_id, cause, reason)? {
+    let unbound = match unbound_from_pin(tx, agent_id)? {
+        Ok(unbound) => unbound,
+        Err(bound) => {
+            tracing::info!(%agent_id, ?bound, %reason, "no rollover: the agent's work belongs to its current pin");
+            return Ok(None);
+        }
+    };
+    if let Some(next) = try_rollover(tx, agent_id, cause, reason, &unbound)? {
         return Ok(Some(next));
     }
     set_agent_state(tx, agent_id, AgentState::Queued)?;
@@ -74,6 +80,7 @@ fn try_rollover(
     agent_id: &str,
     cause: Option<ErrorClass>,
     reason: &str,
+    unbound: &Unbound,
 ) -> Result<Option<v1::Pin>, Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
     let from = Departure {
@@ -81,7 +88,7 @@ fn try_rollover(
         pin,
     };
     let leaving = from.pin.account_key.clone();
-    match find_failover(tx, agent_id, &from, &leaving, cause)? {
+    match find_failover(tx, agent_id, &from, &leaving, cause, unbound)? {
         Some(found) => install_failover(tx, agent_id, found, cause, reason).map(Some),
         None => Ok(None),
     }
@@ -131,6 +138,7 @@ fn find_failover(
     from: &Departure,
     leaving: &str,
     cause: Option<ErrorClass>,
+    unbound: &Unbound,
 ) -> Result<Option<Failover>, Rejection> {
     let author = reviewer_author(tx.state(), agent_id);
     let in_flight = InFlight::read(tx, agent_id)?;
@@ -147,7 +155,7 @@ fn find_failover(
         }
         let ranked = route_accounts(tx, &in_flight, route, Some(leaving), Some(agent_id))?;
         let others = ranked.into_iter().filter(|account| account != leaving);
-        admitted_failover_account(tx, &in_flight, &from.pin, route, others)
+        admitted_failover_account(tx, &in_flight, &from.pin, route, others, unbound)
     };
     for route in &from.routes {
         if same_family(route) {
@@ -258,15 +266,18 @@ pub(super) fn move_with_sends(
     cause: ErrorClass,
     reason: &str,
 ) -> Result<bool, Rejection> {
-    if restart_pending(tx, agent_id)? {
-        tracing::info!(%agent_id, account_id = %leaving, "no failover: an open restart belongs to the pin it was made for");
-        return Ok(false);
-    }
+    let unbound = match unbound_from_pin(tx, agent_id)? {
+        Ok(unbound) => unbound,
+        Err(bound) => {
+            tracing::info!(%agent_id, account_id = %leaving, ?bound, "no failover: the agent's work belongs to its current pin");
+            return Ok(false);
+        }
+    };
     let Some(from) = departure(tx, agent_id, leaving) else {
         tracing::info!(%agent_id, account_id = %leaving, "no failover: the agent never had a route");
         return Ok(false);
     };
-    let Some(found) = find_failover(tx, agent_id, &from, leaving, Some(cause))? else {
+    let Some(found) = find_failover(tx, agent_id, &from, leaving, Some(cause), &unbound)? else {
         return Ok(false);
     };
     let fence = turn_fence(tx, agent_id);
@@ -278,37 +289,6 @@ pub(super) fn move_with_sends(
     install_failover(tx, agent_id, found, Some(cause), reason)?;
     continue_pending_sends(tx, agent_id, fence)?;
     Ok(true)
-}
-
-/// An open restart, or a Steer that restarts the turn: each is bound to its pin and would be lost on another one.
-fn restart_pending(tx: &Tx, agent_id: &str) -> Result<bool, Rejection> {
-    if crate::handoff::restart_open(tx, agent_id)? {
-        return Ok(true);
-    }
-    let unreadable = |error: rusqlite::Error| {
-        tracing::error!(%agent_id, %error, "the agent's open steers cannot be read");
-        issue(IssueCode::Unsupported)
-    };
-    let mut open = tx
-        .sql
-        .prepare_cached(
-            "SELECT payload FROM outbox
-             WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'",
-        )
-        .map_err(unreadable)?;
-    let payloads: Vec<Option<Vec<u8>>> = open
-        .query_map(params![OUTBOX_KIND_STEER, agent_id], |row| {
-            blob_payload(row, 0)
-        })
-        .and_then(Iterator::collect)
-        .map_err(unreadable)?;
-    Ok(payloads.into_iter().flatten().any(|payload| {
-        matches!(
-            serde_json::from_slice::<AgentOutboxPayload>(&payload),
-            Ok(AgentOutboxPayload::Steer { method, .. })
-                if method == v1::SteerMethod::SafeRestart as i32
-        )
-    }))
 }
 
 /// The one wake of an agent whose accepted turn was cut off and which may go on now; `why` says what changed.

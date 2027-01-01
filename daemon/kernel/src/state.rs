@@ -501,6 +501,7 @@ pub struct AccountMeta {
     pub aimd_capacity: u32,
     pub retry_after_until_ms: Option<i64>,
     pub outage_since_ms: Option<i64>,
+    /// A forced drain that still waits for agents bound to this account; the reason its moves are recorded under.
     pub drain_request: Option<String>,
     pub in_flight_reservations: u32,
     /// The one resolved Local /v1 endpoint: an enabled source's `--route-endpoint` flag, else its own keyless address; written only by the account sync and the boot reconcile.

@@ -13,6 +13,7 @@ use super::pending_route::{
 use super::pin::turn_reconciled;
 use super::policy::{refuse_remote_inference, resolve_policy, validate_route};
 use super::review_family::{cross_family_ok, reviewer_author};
+use super::unbound::restart_pending;
 use crate::error::{issue, not_found};
 use crate::mission::{blockers, mission_of_agent, refresh_mission};
 use crate::routing::governance::{self, ChainEntry, DispatchKind, GovernanceDecision};
@@ -310,8 +311,8 @@ fn settle_turn_boundary(
             return Ok(None);
         }
     };
-    if plan.gate(tx).is_err() {
-        // The restart cannot be enqueued now; `failback_pending` stays for the next settlement.
+    if plan.gate(tx).is_err() || restart_pending(tx, agent_id)? {
+        // The restart cannot be enqueued now, or a Steer restarts the agent on this pin; `failback_pending` stays for the next settlement.
         return Ok(None);
     }
     move_to_primary(tx, agent_id, plan, "failback_next_turn").map(Some)

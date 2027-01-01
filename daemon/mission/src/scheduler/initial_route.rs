@@ -3,6 +3,7 @@
 use akort_proto::v1::{self, RouteEventKind};
 
 use super::policy::{REMOTE_INFERENCE_REASON, refuse_remote_inference};
+use super::unbound::Unbound;
 use super::{
     InFlight, admitted_account, cross_family_ok, dispatch_endpoint_fingerprint,
     governance_rejection, install_pin, policy_id, resolve_policy, resolve_route_account,
@@ -104,7 +105,8 @@ impl<'a> Candidate<'a> {
 }
 
 /// The first of the ranked `accounts` that both the handoff gate and model governance let `pin` fail over to on
-/// `route`. Asks the owner nothing: an account that needs an approval is passed over like any other refused one.
+/// `route`. Asks the owner nothing: an account that needs an approval is passed over like any other refused one. Every
+/// automatic rollover searches here, and `_unbound` proves that its agent may leave the pin.
 #[doc(hidden)]
 pub fn admitted_failover_account(
     tx: &Tx,
@@ -112,6 +114,7 @@ pub fn admitted_failover_account(
     pin: &v1::Pin,
     route: &v1::RouteTarget,
     accounts: impl IntoIterator<Item = String>,
+    _unbound: &Unbound,
 ) -> Result<Option<String>, Rejection> {
     let failover = ChainEntry::FallbackOnly {
         failover_eligible: true,

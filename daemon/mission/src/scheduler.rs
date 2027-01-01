@@ -36,6 +36,7 @@ pub mod credential;
 mod dispatch_governance;
 mod exhausted;
 mod failback;
+mod forced_drain;
 pub(crate) mod initial_route;
 mod outage;
 mod overlay;
@@ -53,6 +54,7 @@ mod set_route;
 pub(crate) mod spawn;
 mod spawn_task;
 mod turn_boundary;
+mod unbound;
 mod waiting;
 #[doc(hidden)]
 pub use account_status::set_account_status;
@@ -72,6 +74,8 @@ pub use exhausted::{refused_for_quota, requeue_off_exhausted_in_tx};
 #[doc(hidden)]
 pub use failback::failback;
 pub(crate) use failback::policy_primary;
+#[doc(hidden)]
+pub use forced_drain::continue_forced_drains;
 #[doc(hidden)]
 pub use initial_route::admitted_failover_account;
 pub(crate) use initial_route::pin_initial_route;
@@ -131,6 +135,8 @@ pub use spawn::{MAX_ACTIVE_AGENTS_PER_MISSION, implement_slice_fits};
 pub use spawn_task::MAX_SPAWN_TASK_TEXT;
 #[doc(hidden)]
 pub use turn_boundary::turn_boundary;
+#[doc(hidden)]
+pub use unbound::{Bound, Unbound, unbound_from_pin};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use waiting::held_route_fits;
 pub(crate) use waiting::{ExhaustedSources, parked_decision, waiting_on_account};

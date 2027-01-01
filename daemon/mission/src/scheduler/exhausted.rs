@@ -2,14 +2,13 @@
 
 use akort_proto::v1;
 use akort_proto::v1::{AccountLifecycleStatus as Status, ErrorClass, IssueCode};
-use rusqlite::params;
 
 use super::accounts::used_fraction;
 use super::overlay::clear_overlay;
 use super::rollover::move_with_sends;
 use crate::error::{DaemonError, Rejection, issue};
 use crate::harness::session_store::{OutboxClaim, resume_fence};
-use crate::mission::{OUTBOX_KIND_SEND, requeue_claim};
+use crate::mission::requeue_claim;
 use crate::restart_keys::release_attempt_in_tx;
 use crate::routing::governance::RejectReason;
 use crate::state::{DaemonState, account_status};
@@ -18,7 +17,8 @@ use crate::storage::Tx;
 /// Why the savepoint of a move unwound: the agent, its Send and its attempt are as they were.
 enum Unmoved {
     ClaimMoved,
-    NobodyAdmits,
+    /// Nobody else admits the agent, or other work binds it to its pin; `move_with_sends` logged which.
+    Stays,
     Failed(DaemonError),
 }
 
@@ -105,10 +105,6 @@ fn leave(
     if !out_of_quota(tx.state(), &account) || resume_fence(tx, agent_id).is_some() {
         return Ok(false);
     }
-    if other_delivery_open(tx, agent_id, intent_key)? {
-        tracing::info!(%agent_id, account_id = %account, "no failover: another delivery belongs to the current pin");
-        return Ok(false);
-    }
     let outcome = tx.savepoint(|tx| -> Result<(), Unmoved> {
         if let Some(refused) = &refused
             && !requeue_claim(tx, intent_key, refused.claim_generation)
@@ -121,7 +117,7 @@ fn leave(
         let moved = move_with_sends(tx, agent_id, &account, cause, "account_exhausted")
             .map_err(DaemonError::from)?;
         if !moved {
-            return Err(Unmoved::NobodyAdmits);
+            return Err(Unmoved::Stays);
         }
         clear_overlay(tx, agent_id);
         Ok(())
@@ -136,8 +132,8 @@ fn leave(
             Ok(true)
         }
         Err(Unmoved::ClaimMoved) => Ok(false),
-        Err(Unmoved::NobodyAdmits) => {
-            tracing::warn!(code = "exhausted_account_kept", %agent_id, account_id = %account, "no other account admits the agent; dispatch refuses its message");
+        Err(Unmoved::Stays) => {
+            tracing::warn!(code = "exhausted_account_kept", %agent_id, account_id = %account, "the agent stays on its exhausted account; dispatch refuses its message");
             Ok(false)
         }
         // One agent's refusal must not stop the drain for all others.
@@ -147,24 +143,4 @@ fn leave(
         }
         Err(Unmoved::Failed(error)) => Err(failed(error)),
     }
-}
-
-/// Another attempt or claimed Send of the agent is bound to the current pin and would be lost on a new one.
-fn other_delivery_open(tx: &Tx, agent_id: &str, intent_key: &str) -> Result<bool, Rejection> {
-    let meta = tx.internal_ref().agents.get(agent_id);
-    let attempt = meta.and_then(|meta| meta.active_attempt.as_ref());
-    if attempt.is_some_and(|attempt| attempt.intent_key != intent_key) {
-        return Ok(true);
-    }
-    tx.sql
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2
-             AND state = 'claimed' AND intent_key != ?3)",
-            params![OUTBOX_KIND_SEND, agent_id, intent_key],
-            |row| row.get(0),
-        )
-        .map_err(|error| {
-            tracing::error!(%agent_id, %error, "the agent's claimed Sends cannot be read");
-            issue(IssueCode::Unsupported)
-        })
 }

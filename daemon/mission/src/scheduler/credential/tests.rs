@@ -251,6 +251,7 @@ fn a_resume_nobody_admits_keeps_the_hold_and_names_the_account() {
 
 mod accepted;
 mod exhausted;
+mod forced_drain;
 mod moves;
 mod refused;
 mod released;

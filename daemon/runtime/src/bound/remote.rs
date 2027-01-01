@@ -395,6 +395,8 @@ impl AkortDaemon {
                 {
                     return Err(issue(IssueCode::GateBlocked).with_reason(why));
                 }
+                let unbound =
+                    scheduler::unbound_from_pin(tx, &agent)?.map_err(|bound| bound.refusal())?;
                 let in_flight = scheduler::InFlight::read(tx, &agent)?;
                 let ranked =
                     scheduler::sourced_ranked_accounts(tx, &in_flight, &candidate.route.pool_key)?;
@@ -404,6 +406,7 @@ impl AkortDaemon {
                     &pin,
                     &candidate.route,
                     ranked,
+                    &unbound,
                 )?
                 .ok_or_else(|| issue(IssueCode::GateBlocked))?;
                 let next = scheduler::install_pin(
