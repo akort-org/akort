@@ -475,3 +475,80 @@ fn settled_kin_does_not_query_thread_row() {
         "settled thread rows should not have been queried: {log}"
     );
 }
+
+#[test]
+fn settled_kin_skips_read_subs_while_superseded_runs_still_resolve_latest() {
+    let long_sub = "s".repeat(513);
+    let settled_payload = child(r#""worktreePath":"/settled","modelSelection":{"model":"haiku"}"#);
+    let live_payload = child(r#""worktreePath":"/live","modelSelection":{"model":"opus"}"#);
+    let conn = umcode_db(&[
+        ("r", "1", &lineage("r", None, "", "")),
+        ("k-done", "2", &lineage("r", Some("r"), "subagent", "")),
+        ("k-super", "2", &lineage("r", Some("r"), "subagent", "")),
+        ("k-live", "2", &lineage("r", Some("r"), "subagent", "")),
+        (
+            "leaf-done",
+            "7",
+            &lineage("r", Some("k-super"), "subagent", ""),
+        ),
+        ("leaf-live", "9", &live_payload),
+        ("leaf-super", "7", &settled_payload),
+    ]);
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id,
+           provider, child_thread_id, origin, status, started_at, updated_at, payload_json)
+         VALUES (?1, 'k-done', 'n', 'claude', NULL, 'app', 'completed', '2026-01-01', '2026-01-02', '{}')",
+        [&long_sub],
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id,
+           provider, child_thread_id, origin, status, started_at, updated_at, payload_json)
+         VALUES
+           ('s-kdone', 'r', 'n', 'claude', 'k-done', 'app', 'completed', '2026-01-01', '2026-01-02', '{}'),
+           ('s-ksuper', 'r', 'n', 'claude', 'k-super', 'app', 'completed', '2026-01-01', '2026-01-02', '{}'),
+           ('s-klive', 'r', 'n', 'claude', 'k-live', 'app', 'completed', '2026-01-01', '2026-01-02', '{}'),
+           ('s-old-run', 'k-super', 'n', 'claude', 'leaf-done', 'app', 'running', '2026-01-01', '2026-09-09', '{}'),
+           ('s-new-done', 'k-super', 'n', 'claude', 'leaf-done', 'app', 'completed', '2026-02-01', '2026-02-01', '{}'),
+           ('s-live-run', 'k-live', 'n', 'claude', 'leaf-live', 'app', 'running', '2026-01-01', '2026-01-02', '{}'),
+           ('s-ls-old', 'k-live', 'n', 'claude', 'leaf-super', 'app', 'running', '2026-01-01', '2026-09-09', '{}'),
+           ('s-ls-new', 'k-live', 'n', 'claude', 'leaf-super', 'app', 'completed', '2026-02-01', '2026-02-01', '{}');",
+    )
+    .unwrap();
+    let (group, log) = logged(|| read(&conn, "r"));
+    assert!(
+        !log.contains("umcode_id_too_long"),
+        "k-done has no live subagents, so read_subs should have been skipped: {log}"
+    );
+    for id in ["leaf-done", "leaf-super"] {
+        let row = find(group.clone(), id);
+        assert_eq!(
+            (row.updated_at.as_str(), row.worktree),
+            ("", None),
+            "{id} should resolve to completed (newer row) and stay bare"
+        );
+    }
+    let live = find(group, "leaf-live");
+    assert_eq!(live.updated_at, "9");
+    assert_eq!(live.worktree.as_deref(), Some("/live"));
+}
+
+#[test]
+fn missing_subagent_status_column_falls_back_with_warning() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT);
+         CREATE TABLE orchestration_v2_projection_subagents (subagent_id TEXT PRIMARY KEY, thread_id TEXT, child_thread_id TEXT);
+         CREATE INDEX sub_by_thread ON orchestration_v2_projection_subagents(thread_id);
+         INSERT INTO orchestration_v2_projection_threads VALUES ('r', '{}');
+         INSERT INTO orchestration_v2_projection_subagents VALUES ('s1', 'r', NULL);",
+    )
+    .unwrap();
+    let (group, log) = logged(|| read(&conn, "r"));
+    assert!(!group.unread);
+    assert_eq!(sub_ids(&group), ["s1"]);
+    assert!(
+        log.contains("reason=\"umcode_live_subagent_parents_fallback\" cause=\"missing_column\""),
+        "{log}"
+    );
+}

@@ -43,6 +43,7 @@ pub(super) struct Kin {
 enum TopState {
     Listed,
     ArchivedOrDeleted,
+    Settled,
     /// It has only messages, in a database that lists its threads from thread rows.
     Unlisted,
 }
@@ -67,6 +68,8 @@ pub(super) struct Family {
     uncertain: usize,
     /// Links that put a child into another tree than its own.
     foreign_links: usize,
+    /// Living top-level threads marked settled in V2 and skipped from import.
+    settled_tops: usize,
     /// Some evidence was left unread, so an id that is not `settled` may be a child.
     blind: bool,
     partial: bool,
@@ -118,6 +121,13 @@ impl Family {
             (!kin.is_empty()).then_some((top, Tree { state, kin }))
         });
         let trees = trees.collect();
+        let settled_tops = evidence
+            .threads
+            .iter()
+            .filter(|(id, thread)| {
+                thread.settled && !thread.deleted && !thread.archived && !evidence.is_child(id)
+            })
+            .count();
         let mut settled = evidence.absent;
         settled.extend(evidence.threads.into_keys());
         Self {
@@ -128,6 +138,7 @@ impl Family {
             homeless,
             uncertain,
             foreign_links: placed.foreign_links,
+            settled_tops,
             blind: evidence.blind,
             partial: evidence.partial,
         }
@@ -159,6 +170,11 @@ impl Family {
         !self.partial
     }
 
+    /// Count of non-deleted, non-archived top-level V2 threads marked settled.
+    pub(super) fn settled_tops(&self) -> usize {
+        self.settled_tops
+    }
+
     /// Warns about the living agents that no imported tree holds, once per reason.
     pub(super) fn report_unplaced(&self, imported_tops: &HashSet<&str>) {
         let mut counts = BTreeMap::from([
@@ -171,6 +187,7 @@ impl Family {
             }
             let reason = match tree.state {
                 TopState::ArchivedOrDeleted => "umcode_child_root_archived_or_deleted",
+                TopState::Settled => continue,
                 TopState::Unlisted => "umcode_child_root_without_row",
                 TopState::Listed if self.is_ambiguous(top) => "umcode_child_root_ambiguous",
                 TopState::Listed => "umcode_child_root_over_limit",

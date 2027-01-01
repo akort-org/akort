@@ -349,3 +349,41 @@ fn agents_of_a_root_that_is_not_imported_are_counted_with_a_reason() {
         assert_eq!(log.matches(&told).count(), 1, "{told}: {log}");
     }
 }
+
+#[test]
+fn settled_top_level_threads_are_skipped_in_preview_and_commit() {
+    let source = Umcode::new("settled-top");
+    source.root("live");
+    source.message("live", "m-live", "user", "still active");
+    source.root("by-override");
+    source.message("by-override", "m-ovr", "user", "done override");
+    source.agent("by-override", "by-override", "sub-under-settled", "running");
+    source.root("by-at");
+    source.message("by-at", "m-at", "user", "done at");
+    source
+        .main
+        .execute_batch(
+            r#"UPDATE orchestration_v2_projection_threads
+                 SET payload_json = '{"lineage":{"rootThreadId":"by-override"},"settledOverride":"settled"}'
+                 WHERE thread_id = 'by-override';
+               UPDATE orchestration_v2_projection_threads
+                 SET payload_json = '{"lineage":{"rootThreadId":"by-at"},"settledAt":"2026-06-01T00:00:00Z"}'
+                 WHERE thread_id = 'by-at';"#,
+        )
+        .unwrap();
+    let ((ids, live_loaded, settled_loaded), log) = logged(|| {
+        (
+            listed(&source),
+            source.load("live"),
+            source.load("by-override"),
+        )
+    });
+    assert_eq!(ids, ["live"]);
+    assert_eq!(live_loaded.turns.len(), 1);
+    assert!(settled_loaded.turns.is_empty());
+    assert!(
+        log.contains("reason=\"umcode_settled_threads_skipped\" count=2"),
+        "{log}"
+    );
+    assert!(!log.contains("umcode_child_root_over_limit"), "{log}");
+}

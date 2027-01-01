@@ -261,3 +261,36 @@ fn the_message_only_walk_is_bounded_too() {
         assert_eq!(log.contains("umcode_thread_walk_capped"), more, "{log}");
     }
 }
+
+#[test]
+fn settled_top_level_v2_threads_are_skipped_and_logged() {
+    let conn = umcode_db(&[
+        ("live", "1", &top("live")),
+        (
+            "unsettled",
+            "1",
+            r#"{"settledOverride":"unsettled","settledAt":null}"#,
+        ),
+        ("blank_at", "1", r#"{"settledAt":"   "}"#),
+        ("broken", "1", "not json"),
+        ("by_override", "2", r#"{"settledOverride":"settled"}"#),
+        ("by_at", "2", r#"{"settledAt":"2026-06-01T00:00:00Z"}"#),
+        (
+            "by_both",
+            "2",
+            r#"{"settledOverride":"settled","settledAt":"2026-06-01T00:00:00Z"}"#,
+        ),
+        ("archived_settled", "2", r#"{"settledOverride":"settled"}"#),
+    ]);
+    conn.execute_batch(
+        "UPDATE orchestration_v2_projection_threads SET archived_at = '9' WHERE thread_id = 'archived_settled';",
+    )
+    .unwrap();
+    let (found, log) = read(&conn, None);
+    assert_eq!(ids(&found), ["blank_at", "broken", "live", "unsettled"]);
+    assert_eq!(found.left, 0);
+    assert!(
+        log.contains("reason=\"umcode_settled_threads_skipped\" count=3"),
+        "{log}"
+    );
+}

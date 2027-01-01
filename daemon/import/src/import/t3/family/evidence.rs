@@ -64,6 +64,7 @@ pub(super) struct Thread {
     pub root: Option<String>,
     pub deleted: bool,
     pub archived: bool,
+    pub settled: bool,
 }
 
 pub(super) struct Member {
@@ -150,6 +151,7 @@ impl Evidence {
     pub(super) fn top_state(&self, id: &str) -> TopState {
         match self.threads.get(id) {
             Some(top) if top.deleted || top.archived => TopState::ArchivedOrDeleted,
+            Some(top) if top.settled => TopState::Settled,
             Some(top) if top.row == RowSource::Messages && !self.message_only => TopState::Unlisted,
             _ => TopState::Listed,
         }
@@ -221,7 +223,8 @@ impl Evidence {
     /// True for a thread that is listed now but would not be with more evidence.
     pub(super) fn could_be_listed(&self, id: &str) -> bool {
         let thread = self.threads.get(id);
-        thread.is_some_and(|thread| !thread.deleted && !thread.archived) && self.could_be_child(id)
+        thread.is_some_and(|thread| !thread.deleted && !thread.archived && !thread.settled)
+            && self.could_be_child(id)
     }
 
     /// True for a top-level thread that more evidence could make a child.
@@ -427,6 +430,7 @@ impl Thread {
             root: None,
             deleted: false,
             archived: false,
+            settled: false,
         }
     }
 }

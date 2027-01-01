@@ -10,7 +10,7 @@ use crate::import::t3::reader::{Query, ReadError, Reader, id_too_long_sql};
 use crate::import::t3::schema::Schema;
 use crate::import::t3::threads::bounds::whole_sql;
 use crate::import::t3::threads::sql::{
-    V2_THREADS, column, id_columns, payload_text, relation_sql, unset_sql, warn_capped,
+    V2_THREADS, column, id_columns, payload_text, relation_sql, settled_sql, unset_sql, warn_capped,
 };
 
 pub(super) const V1_THREADS: &str = "projection_threads";
@@ -53,8 +53,9 @@ pub(super) fn thread_sql(schema: &Schema, source: RowSource) -> Option<ThreadSql
         lineage("$.lineage.rootThreadId"),
     ]);
     let is_set = |name: &str| format!("NOT {}", unset_sql(&column(schema, table, name)));
+    let settled = if has_lineage { settled_sql() } else { "0" };
     let sql = format!(
-        "SELECT {id}, {parent}, {root}, {relation}, {}, {}, {too_long} FROM \"{table}\"",
+        "SELECT {id}, {parent}, {root}, {relation}, {}, {}, {settled}, {too_long} FROM \"{table}\"",
         is_set("deleted_at"),
         is_set("archived_at")
     );
@@ -80,8 +81,9 @@ pub(super) fn thread_row(
         root: row.get(2)?,
         deleted: row.get(4)?,
         archived: row.get(5)?,
+        settled: row.get(6)?,
     };
-    Ok((row.get(0)?, thread, row.get(6)?))
+    Ok((row.get(0)?, thread, row.get(7)?))
 }
 
 pub(super) fn member_columns() -> String {

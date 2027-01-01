@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::Row;
 
@@ -14,7 +14,7 @@ use super::graph::latest_subs;
 use super::provider::name;
 use super::prs::V1_PRS;
 use super::raw::{RawGroup, RawSub, RawThread, Relation, SourceStatus};
-use super::reader::{Query, ReadError};
+use super::reader::{MAX_ID_BYTES, Query, ReadError};
 use super::schema::Schema;
 use super::threads::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
 use super::threads::sql::{
@@ -32,6 +32,7 @@ const THREAD_TABLES: [&str; 4] = [
 ];
 const MAX_GROUP_THREADS: usize = 5_000;
 const MAX_THREAD_SUBS: usize = 2_000;
+const MAX_LIVE_SUB_PARENTS: usize = 10_000;
 const WORKTREE_BYTES: usize = 1_024;
 const TIME_BYTES: usize = 64;
 
@@ -42,16 +43,21 @@ pub(super) struct Groups<'c> {
     v1_thread: String,
     /// None when the source has no subagent table.
     subs: Option<String>,
+    /// Parent thread ids that have at least one live subagent row; None queries every kin.
+    live_parents: Option<HashSet<String>>,
 }
 
 impl<'c> Groups<'c> {
     pub(super) fn new(cx: &'c Source<'c>) -> Self {
         let schema = cx.schema;
+        let subs = schema.has_table(SUBAGENTS).then(|| subs_sql(schema));
+        let live_parents = subs.as_ref().and_then(|_| read_live_subagent_parents(cx));
         Self {
             cx,
             v2_thread: v2_thread_sql(schema),
             v1_thread: v1_thread_sql(schema),
-            subs: schema.has_table(SUBAGENTS).then(|| subs_sql(schema)),
+            subs,
+            live_parents,
         }
     }
 
@@ -121,7 +127,14 @@ impl<'g> Walk<'g> {
         let kept = &all[..all.len().min(MAX_GROUP_THREADS)];
         self.read_subs(self.top)?;
         for kin in kept {
-            self.read_subs(&kin.id)?;
+            if self
+                .groups
+                .live_parents
+                .as_ref()
+                .is_none_or(|live| live.contains(&kin.id))
+            {
+                self.read_subs(&kin.id)?;
+            }
         }
         let live: Vec<bool> = {
             let latest = latest_subs(&self.group.subs);
@@ -360,6 +373,43 @@ fn thread_sql(
         worktree = window_sql(worktree, WORKTREE_BYTES),
         names = names.join(", "),
     )
+}
+
+/// Queries the distinct parent thread ids that have any live subagent row, or None to fall back.
+fn read_live_subagent_parents(cx: &Source<'_>) -> Option<HashSet<String>> {
+    if !cx.schema.has(SUBAGENTS, "status") || !cx.schema.has(SUBAGENTS, "thread_id") {
+        tracing::warn!(
+            reason = "umcode_live_subagent_parents_fallback",
+            cause = "missing_column",
+            "Subagent status or thread_id column missing; falling back to per-kin subagent queries"
+        );
+        return None;
+    }
+    let sql = format!(
+        "SELECT DISTINCT thread_id FROM {SUBAGENTS} \
+         WHERE thread_id >= '' AND length(CAST(thread_id AS BLOB)) <= {MAX_ID_BYTES} \
+           AND status IN ('pending', 'running', 'waiting') \
+         ORDER BY thread_id LIMIT {}",
+        MAX_LIVE_SUB_PARENTS + 1
+    );
+    let query = Query {
+        name: "live_subagent_parents",
+        sql: &sql,
+    };
+    let rows = match cx.main.rows(query, &[], |row| row.get::<_, String>(0)) {
+        Ok(rows) => rows,
+        Err(_) => return None,
+    };
+    if rows.len() > MAX_LIVE_SUB_PARENTS {
+        tracing::warn!(
+            reason = "umcode_live_subagent_parents_fallback",
+            cause = "capped",
+            cap = MAX_LIVE_SUB_PARENTS,
+            "Live subagent parents exceeded cap; falling back to per-kin subagent queries"
+        );
+        return None;
+    }
+    Some(rows.into_iter().collect())
 }
 
 /// The select of the subagent rows of one thread for `sub_row`.

@@ -70,6 +70,15 @@ pub(in super::super) fn unset_sql(column: &str) -> String {
     format!("({column} IS NULL OR trim(CAST({column} AS TEXT)) = '')")
 }
 
+/// 1 when a V2 payload marks the thread as settled, else 0.
+pub(in super::super) fn settled_sql() -> &'static str {
+    "CASE WHEN json_valid(payload_json) THEN \
+       COALESCE(json_extract(payload_json, '$.settledOverride') = 'settled', 0) \
+       OR (json_extract(payload_json, '$.settledAt') IS NOT NULL \
+           AND trim(CAST(json_extract(payload_json, '$.settledAt') AS TEXT)) <> '') \
+     ELSE 0 END"
+}
+
 /// Rows are read one past `cap`, so the real number may be higher than `found_at_least`.
 pub(in super::super) fn warn_capped(
     reason: &'static str,

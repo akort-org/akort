@@ -11,7 +11,7 @@ use super::super::schema::Schema;
 use super::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
 use super::sql::{
     V2_THREADS, column, id_columns, is_object_sql, json_text, payload_text, relation_sql,
-    unset_sql, warn_capped,
+    settled_sql, unset_sql, warn_capped,
 };
 use super::{MAX_CANDIDATES, MAX_WALKED, V1_THREADS, report_ambiguous, warn_walk_capped};
 use crate::error::{Rejection, invalid};
@@ -79,6 +79,9 @@ fn live_filters(schema: &Schema, table: &str) -> Vec<String> {
         if schema.has(table, column) {
             filters.push(unset_sql(column));
         }
+    }
+    if table == V2_THREADS && schema.has(table, "payload_json") {
+        filters.push(format!("NOT ({})", settled_sql()));
     }
     filters
 }
@@ -259,7 +262,7 @@ pub(super) fn list_v2(cx: &Source<'_>) -> Result<Listing, Rejection> {
         name: "threads_v2",
         sql: &sql,
     };
-    list(cx, query, |row, losses| {
+    let listing = list(cx, query, |row, losses| {
         losses.names(row, 14)?;
         let relation: Option<String> = row.get(12)?;
         Ok(Listed {
@@ -277,7 +280,16 @@ pub(super) fn list_v2(cx: &Source<'_>) -> Result<Listing, Rejection> {
             workflow_step: row.get(13)?,
         })
     })
-    .map_err(|_| invalid())
+    .map_err(|_| invalid())?;
+    let settled = cx.family.settled_tops();
+    if settled > 0 {
+        tracing::info!(
+            reason = "umcode_settled_threads_skipped",
+            count = settled,
+            "Skipped settled top-level Umcode threads during import"
+        );
+    }
+    Ok(listing)
 }
 
 pub(super) fn list_v1(cx: &Source<'_>) -> Result<Listing, Rejection> {
