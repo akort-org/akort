@@ -3,6 +3,7 @@
 
 mod certainty;
 mod evidence;
+mod now;
 mod place;
 mod recover;
 mod rows;
@@ -12,6 +13,7 @@ mod tests;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use self::evidence::{Caps, Evidence, has_delegated_id};
+pub(super) use self::now::is_named_child;
 use self::place::place;
 use super::assemble::Fork;
 use super::raw::Relation;

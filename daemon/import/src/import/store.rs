@@ -227,6 +227,18 @@ pub fn source_of(
     Ok(row)
 }
 
+/// True while an import of `actor` from the source at `path` is neither settled nor cancelled.
+#[doc(hidden)]
+pub fn has_open_import(sql: &Connection, actor: &str, path: &str) -> Result<bool, DaemonError> {
+    let open = sql.query_row(
+        "SELECT EXISTS (SELECT 1 FROM import_sessions
+         WHERE actor = ?1 AND source_path = ?2 AND state IN ('previewed', 'staged'))",
+        [actor, path],
+        |row| row.get(0),
+    )?;
+    Ok(open)
+}
+
 /// Another actor's committed import is indistinguishable from a missing one.
 pub(super) fn load_committed(
     sql: &Connection,

@@ -170,16 +170,20 @@ fn check_commit(
         let selected = |index: usize, _: &v1::ImportItem| eligible[index];
         check_preview(items, selected, plan, loads.turns)?;
     }
+    // Also the loads without content, which `scope` leaves out: an emptied file is no longer what was shown.
+    let batch: Option<HashSet<&str>> = loads
+        .loaded
+        .map(|paths| paths.iter().map(String::as_str).collect());
+    let is_loaded = |path: &str| batch.as_ref().is_some_and(|batch| batch.contains(path));
     let is_checked = |item: &&v1::ImportItem| {
-        is_pending(item) && (loads.checks_all || covers(loads.scope, &item.source_path))
+        let path = item.source_path.as_str();
+        let is_due = loads.checks_all || covers(loads.scope, path) || is_loaded(path);
+        is_due && is_pending(item)
     };
     let selected = || items.iter().filter(is_checked);
     let paths: HashSet<&str> = selected().map(|item| item.source_path.as_str()).collect();
-    let loaded: HashSet<&str> = match loads.loaded {
-        Some(loaded) => {
-            let loaded = loaded.iter().map(String::as_str);
-            loaded.filter(|path| paths.contains(path)).collect()
-        }
+    let loaded: HashSet<&str> = match &batch {
+        Some(batch) => paths.intersection(batch).copied().collect(),
         None => paths.clone(),
     };
     if has_drifted(selected(), plan)

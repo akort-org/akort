@@ -11,21 +11,25 @@ use crate::import::store::ImportRecord;
 use crate::import::worktree_tests::{cmd_meta, commit_req};
 use crate::import::{Admitted, BatchedCommit, MANIFESTS, cancel_import, commit_import};
 
-const KIND: SourceKind = SourceKind::T3Code;
-
 /// A source whose root passes the fence; its threads are hand-built.
 struct Source {
+    kind: SourceKind,
     _dir: TempDir,
     path: String,
 }
 
 impl Source {
     fn new(label: &str) -> Self {
+        Self::of(SourceKind::T3Code, label)
+    }
+
+    fn of(kind: SourceKind, label: &str) -> Self {
         let dir = TempDir::new(label);
         std::fs::write(dir.0.join(T3_DB), "").expect("database file");
         let path = std::fs::canonicalize(&dir.0).expect("canonical");
         let path = akort_daemon_kernel::fsutil::strip_windows_verbatim(&path);
         Self {
+            kind,
             path: path.to_str().expect("utf-8").to_owned(),
             _dir: dir,
         }
@@ -65,7 +69,7 @@ impl Source {
             turns: Vec::new(),
             items: items.collect(),
             migration: Some(MigrationPlan {
-                flavor: KIND,
+                flavor: self.kind,
                 projects: vec![project],
                 threads: ids.iter().map(|id| thread(id)).collect(),
                 mcp_servers: Vec::new(),
@@ -95,7 +99,7 @@ impl Source {
         let mut row = ImportRow {
             id: id.to_owned(),
             actor: tx.actor.to_owned(),
-            kind: KIND,
+            kind: self.kind,
             path: self.path.clone(),
             state: State::Previewed,
             record: ImportRecord {
@@ -388,4 +392,26 @@ fn a_second_commit_adds_nothing_for_the_same_or_another_manifest() {
         assert_eq!((missions(tx), projects(tx)), (2, 1));
         assert!(row(tx, &other).record.created.is_empty());
     });
+}
+
+#[test]
+fn an_emptied_session_file_refuses_its_batch_before_anything_of_it_is_written() {
+    for kind in [SourceKind::ClaudeCode, SourceKind::Codex] {
+        let source = Source::of(kind, "batches-emptied");
+        let ids = ["a", "b", "c"];
+        let session = |id: &str| LoadedThreadTurns {
+            session: Some(thread(id).into()),
+            ..talk()
+        };
+        with_tx(|tx| {
+            let manifest = source.stage(tx, "import-1", &ids, v1::DuplicatePolicy::Skip);
+            let mut run = source.run(tx, &manifest, &ids);
+            run.write(tx, batch([("a", session("a"))])).expect("first");
+            let emptied = LoadedThreadTurns::default();
+            let refused = run.write(tx, batch([("b", session("b")), ("c", emptied)]));
+            assert!(refused.is_err(), "{kind:?}");
+            assert_eq!(missions(tx), 1, "{kind:?}");
+            assert_eq!(row(tx, &manifest).state, State::Staged);
+        });
+    }
 }

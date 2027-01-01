@@ -7,8 +7,10 @@ use super::Source;
 use super::budget::Share;
 use super::survey::Mission;
 use crate::error::Rejection;
+use crate::import::consistency::unread;
 use crate::import::snapshots::LoadedThreadTurns;
 use crate::import::t3::agents::{AgentTotals, load_agents};
+use crate::import::t3::group::reread_subs;
 use crate::import::t3::plan_graph::shape_plan;
 use crate::import::t3::raw::TurnShare;
 use crate::import::t3::roles::{RoleSource, Roles};
@@ -21,6 +23,8 @@ pub(super) struct Loader<'c> {
     turns: TurnShare,
     root: TurnShare,
     totals: AgentTotals,
+    /// The survey is older than this read, so the state of its agents is read again.
+    pub(super) rereads_agents: bool,
 }
 
 impl<'c> Loader<'c> {
@@ -35,6 +39,7 @@ impl<'c> Loader<'c> {
             turns,
             root,
             totals: AgentTotals::default(),
+            rereads_agents: false,
         }
     }
 
@@ -42,18 +47,19 @@ impl<'c> Loader<'c> {
         self.totals.warn();
     }
 
+    /// None when the tree of an earlier survey no longer fits its agents.
     pub(super) fn load(
         &mut self,
         mission: &Mission,
         share: &Share,
-    ) -> Result<LoadedThreadTurns, Rejection> {
+    ) -> Result<Option<LoadedThreadTurns>, Rejection> {
         let (main, schema) = (self.cx.main, self.cx.schema);
         let top = &mission.thread.thread_id;
         let mut loaded = load_one_thread(main, schema, top, &self.root)?;
         if mission.thread.outline.is_empty() {
             // Without a tree there is no root note to tell this.
             loaded.turns.extend(earlier_note(loaded.truncated_earlier));
-            return Ok(loaded);
+            return Ok(Some(loaded));
         }
 
         let mut tree = LoadedTree {
@@ -62,11 +68,18 @@ impl<'c> Loader<'c> {
             prs: share.prs(mission),
             ..LoadedTree::default()
         };
+        let mut reread = None;
+        if self.rereads_agents {
+            reread = reread_subs(self.cx, &mission.group, &share.agents).map_err(|_| unread())?;
+            if reread.is_none() {
+                return Ok(None);
+            }
+        }
         tree.agents = load_agents(
             main,
             schema,
             &self.roles,
-            &mission.group,
+            reread.as_ref().unwrap_or(&mission.group),
             &share.agents,
             &self.turns,
             &mut self.totals,
@@ -88,6 +101,6 @@ impl<'c> Loader<'c> {
             tree.root_system.extend(shaped.record);
         }
         loaded.tree = Some(Box::new(tree));
-        Ok(loaded)
+        Ok(Some(loaded))
     }
 }

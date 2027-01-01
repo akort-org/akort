@@ -37,6 +37,7 @@ mod reads;
 mod receipts;
 /// Remediation v1 commands: push token registry and local account login launch.
 mod remediation;
+mod request_turns;
 mod state_lock;
 mod submit;
 #[cfg(any(test, feature = "test-support"))]
@@ -59,6 +60,7 @@ pub use config::{DaemonConfig, PeerTransport};
 pub(crate) use draining::{DRAINING_FOR_UPDATE, admitted_while_draining};
 pub use instance::{DaemonInstance, instance_gone};
 use ledger::LedgerRedact;
+pub(crate) use request_turns::{RequestKey, RequestTurn, RequestTurns};
 pub use state_lock::acquire_preflight_state_lock;
 use state_lock::{acquire_state_lock, lock_state_dir_for_open, record_store_owner};
 pub use update_resume::UpdateResumeCandidates;
@@ -108,6 +110,10 @@ pub struct AkortDaemon {
     desktop: Arc<crate::desktop::DesktopHub>,
     /// Set once an activation closes admission; external work is refused until the process restarts or rolls back.
     draining_for_update: Arc<AtomicBool>,
+    /// The last T3 Code scans, for the stage and commit that follow a preview.
+    pub(crate) import_scans: Arc<akort_daemon_import::import::KeptScans>,
+    /// A commit of an import writes before its receipt, so equal request ids must not overlap.
+    pub(crate) import_turns: RequestTurns,
     #[cfg(test)]
     enqueue_probe: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Last on purpose: it owns the state lock, which must outlive this struct's own handle on `store`.

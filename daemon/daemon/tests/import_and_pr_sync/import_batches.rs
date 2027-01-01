@@ -124,6 +124,20 @@ async fn stage(daemon: &AkortDaemon, kind: &str, root: &Path) -> String {
     id
 }
 
+/// Renames every thread; a commit that reuses the scan of the preview still writes the old titles.
+fn rename_threads(root: &Path) {
+    let database = rusqlite::Connection::open(root.join("statev2.sqlite")).expect("source");
+    let renamed = database.execute("UPDATE projection_threads SET title = 'Renamed'", []);
+    assert_eq!(renamed.expect("rename"), THREADS);
+}
+
+fn has_renamed(daemon: &AkortDaemon) -> bool {
+    daemon.read(|state| {
+        let mut missions = state.rows::<v1::Mission>().values();
+        missions.any(|mission| mission.title == "Renamed")
+    })
+}
+
 fn missions(daemon: &AkortDaemon) -> usize {
     daemon.read(|state| state.rows::<v1::Mission>().len())
 }
@@ -182,6 +196,9 @@ async fn every_source_lands_newest_first_in_several_commits_and_is_removed_as_on
         write_source(kind, source.path());
         let before = missions(&daemon);
         let id = stage(&daemon, kind, source.path()).await;
+        if kind == "t3_code" {
+            rename_threads(source.path());
+        }
 
         let mut commits = akort_daemon_runtime::internal::commits(&daemon);
         let committed = daemon.submit(&owner(), commit_request(&id)).await;
@@ -192,6 +209,7 @@ async fn every_source_lands_newest_first_in_several_commits_and_is_removed_as_on
         assert_eq!(written(&daemon, &id), newest_first, "{kind}");
         assert_eq!(committed.result.expect("mission").kind, "missions");
         assert_eq!(import_rows(&daemon, &id), 1, "{kind}: one activity row");
+        assert!(!has_renamed(&daemon), "the scan of the preview is reused");
 
         let remove = v1::RemoveImportRequest {
             meta: meta(3),
@@ -238,5 +256,96 @@ async fn concurrent_and_repeated_commits_add_nothing() {
     }
     assert_eq!(missions(&daemon), before + THREADS);
     assert_eq!(import_rows(&daemon, &id), 1);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn one_request_id_writes_only_one_of_two_imports() {
+    let dir = TestDir::new("batches-shared-id");
+    let daemon = open_seeded(&dir, clock());
+    let sources = [TestDir::new("batches-id-a"), TestDir::new("batches-id-b")];
+    let mut ids = Vec::new();
+    for (kind, source) in ["claude_code", "codex"].into_iter().zip(&sources) {
+        write_source(kind, source.path());
+        ids.push(stage(&daemon, kind, source.path()).await);
+    }
+    let before = missions(&daemon);
+
+    let one = commit_request(&ids[0]);
+    let two = v1::CommitImportRequest {
+        meta: one.meta.clone(),
+        ..commit_request(&ids[1])
+    };
+    let who = owner();
+    let (first, second) = tokio::join!(daemon.submit(&who, one), daemon.submit(&who, two));
+    let receipts = [first.expect("first"), second.expect("second")];
+    let won = receipts.iter().position(|receipt| receipt.issue.is_none());
+    let won = won.unwrap_or_else(|| panic!("no import is accepted: {receipts:?}"));
+    assert_rejected(&receipts[1 - won], IssueCode::IdempotencyConflict);
+    assert_eq!(missions(&daemon), before + THREADS);
+    assert_eq!(written(&daemon, &ids[won]).len(), THREADS);
+    assert!(written(&daemon, &ids[1 - won]).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_device_grant_revoked_between_two_batches_stops_the_commit() {
+    let (dir, source) = (
+        TestDir::new("batches-revoked"),
+        TestDir::new("batches-revoked-src"),
+    );
+    let daemon = open_seeded(&dir, clock());
+    write_source("codex", source.path());
+    let before = missions(&daemon);
+    let id = stage(&daemon, "codex", source.path()).await;
+    let device = owner().device;
+    let prepared = daemon.host(move |tx| {
+        let grant = "INSERT INTO device_keys (device_id, principal_id, ed25519_pub, x25519_pub, cert, scopes_json, issued_at, revoked)
+                     VALUES (?1, 'owner', zeroblob(32), zeroblob(32), x'00', '[]', 1, 0)";
+        tx.sql().execute(grant, [device]).expect("grant");
+        // The first batch stores the staged row, so the revocation lands right behind it.
+        let revoke = "CREATE TRIGGER revoke_after_a_batch AFTER UPDATE ON import_sessions
+                      BEGIN UPDATE device_keys SET revoked = 1; END";
+        tx.sql().execute_batch(revoke).expect("trigger");
+        Ok(())
+    });
+    prepared.await.expect("host").expect("prepared");
+
+    let refused = daemon.submit(&owner(), commit_request(&id)).await;
+    let refused = refused.expect_err("the device has no grant");
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    assert_eq!(missions(&daemon), before + 1, "the first batch stays");
+    let newest = question(THREADS - 1);
+    assert_eq!(written(&daemon, &id), [newest]);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn cancelling_an_old_import_keeps_the_scan_of_a_newer_preview() {
+    let (dir, source) = (
+        TestDir::new("batches-freed"),
+        TestDir::new("batches-freed-src"),
+    );
+    let daemon = open_seeded(&dir, clock());
+    write_source("t3_code", source.path());
+    let cancel = async |id: &str| {
+        let request = v1::CancelImportRequest {
+            meta: meta(2),
+            manifest_ref: manifest(id),
+        };
+        let cancelled = daemon.submit(&owner(), request).await.expect("cancel");
+        assert_accepted(&cancelled);
+    };
+    let commit = async |id: &str| {
+        let committed = daemon.submit(&owner(), commit_request(id)).await;
+        assert_accepted(&committed.expect("commit"));
+    };
+
+    let old = stage(&daemon, "t3_code", source.path()).await;
+    let new = stage(&daemon, "t3_code", source.path()).await;
+    rename_threads(source.path());
+    cancel(&old).await;
+    commit(&new).await;
+    assert!(!has_renamed(&daemon), "the newer scan is still there");
     shutdown(daemon);
 }

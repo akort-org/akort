@@ -44,7 +44,7 @@ pub(super) fn check_preview(
     Ok(())
 }
 
-fn unread() -> Rejection {
+pub(super) fn unread() -> Rejection {
     preview_again("A part of Umcode could not be read.")
 }
 

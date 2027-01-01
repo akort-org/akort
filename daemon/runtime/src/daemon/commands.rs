@@ -82,8 +82,8 @@ commands! {
     }, admit crate::bound::projects::admit_update_project => akort_daemon_workspace::projects::update_project_admitted;
     PreviewImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("PreviewImportRequest"), admit crate::bound::import::admit_preview => akort_daemon_import::import::preview_import;
     StageImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageImportRequest"), admit crate::bound::import::admit_stage => akort_daemon_import::import::stage_import;
-    CommitImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CommitImportRequest"), admit crate::bound::import::admit_commit => akort_daemon_import::import::commit_import;
-    CancelImportRequest => akort_daemon_import::import::cancel_import, auth |_r, _id| CommandAction::OwnerOnly("CancelImportRequest");
+    CommitImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CommitImportRequest"), admit crate::bound::import::admit_commit => crate::bound::import::commit_import;
+    CancelImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CancelImportRequest"), admit crate::bound::import::admit_cancel => crate::bound::import::cancel_import;
     RemoveImportRequest => akort_daemon_import::import::remove_import, auth |_r, _id| CommandAction::OwnerOnly("RemoveImportRequest");
     CreateMissionRequest => mission::create_mission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("CreateMissionRequest"), admit crate::bound::mission::admit_create_mission => mission::create_mission_admitted;
     ArchiveMissionRequest => mission::archive_mission, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("ArchiveMissionRequest");

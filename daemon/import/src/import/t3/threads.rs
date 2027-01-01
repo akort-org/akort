@@ -10,8 +10,8 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 
 use self::bounds::{MAX_COUNTED_ROWS, count_rows, shown};
-pub(super) use self::list::ranked_ids_sql;
 use self::list::{Listed, Listing, list_v1, list_v2, merge};
+pub(super) use self::list::{live_filters, ranked_ids_sql};
 use self::sql::{V2_THREADS, warn_capped};
 use super::assemble::Source;
 use super::provider::resolve_provider_info;
@@ -155,11 +155,13 @@ fn describe(
         .filter(|title| *title != thread_id)
         .and_then(thread_title)
         .unwrap_or_else(|| UNTITLED.to_owned());
-    let mut detail = thread_detail(provider.as_deref(), model.as_deref(), message_count);
     let worktree = dropped_ws.map(|ws| shown(&ws, MAX_DETAIL_BYTES));
-    if let Some(ws) = worktree.as_deref() {
-        append_workspace_provenance(&mut detail, ws);
-    }
+    let detail = root_detail(
+        provider.as_deref(),
+        model.as_deref(),
+        message_count,
+        worktree.as_deref(),
+    );
     let thread = MigrationThread {
         source_path: format!("thread:{thread_id}"),
         thread_id,
@@ -298,6 +300,20 @@ fn message_thread_ids(
     report_ambiguous(reader, name, ambiguous);
     reader.ids_too_long(name, skipped);
     Ok((ids, more))
+}
+
+/// The item detail of a thread without a tree.
+pub(super) fn root_detail(
+    provider: Option<&str>,
+    model: Option<&str>,
+    message_count: u32,
+    worktree: Option<&str>,
+) -> String {
+    let mut detail = thread_detail(provider, model, message_count);
+    if let Some(worktree) = worktree {
+        append_workspace_provenance(&mut detail, worktree);
+    }
+    detail
 }
 
 fn thread_detail(provider: Option<&str>, model: Option<&str>, message_count: u32) -> String {

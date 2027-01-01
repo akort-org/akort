@@ -13,8 +13,8 @@ use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
 use super::{
-    AkortDaemon, DaemonConfig, DaemonInstance, SESSION_TOKEN_FILE, acquire_state_lock,
-    lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
+    AkortDaemon, DaemonConfig, DaemonInstance, RequestTurns, SESSION_TOKEN_FILE,
+    acquire_state_lock, lock_state_dir_for_open, reconcile_bridge_files_at, record_store_owner,
 };
 use crate::bound::account_fence::RoutingAccountFence;
 use crate::bound::title;
@@ -225,6 +225,8 @@ impl AkortDaemon {
             schedule_notify: Arc::new(Notify::new()),
             desktop: Arc::default(),
             draining_for_update: Arc::new(AtomicBool::new(false)),
+            import_scans: Arc::default(),
+            import_turns: RequestTurns::default(),
             #[cfg(test)]
             enqueue_probe: parking_lot::Mutex::new(None),
             core: Arc::new(mesh::DaemonCore::new(mesh::CoreParts {

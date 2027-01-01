@@ -11,7 +11,7 @@ use rusqlite::{Row, ToSql};
 
 use super::assemble::Source;
 use super::provider::name;
-use super::reader::{MAX_ID_BYTES, Query, Reader};
+use super::reader::{MAX_ID_BYTES, Query, ReadError, Reader};
 use super::schema::Schema;
 use super::threads::sql::{id_columns, json_text, warn_capped};
 use crate::import::snapshots::{OwnedSession, ProviderFamily};
@@ -27,6 +27,8 @@ const UMCODE_IDS: [&str; 5] = [
 
 const PROVIDER_COLUMNS: usize = 3;
 const ID_COLUMNS: usize = 3;
+/// Rows per table that one thread may have.
+const MAX_THREAD_SESSIONS: usize = 1_000;
 
 #[derive(Clone, Copy)]
 struct Caps {
@@ -56,6 +58,45 @@ struct Table {
 /// One entry per native id, sorted; a table that cannot be read to its end keeps what was read.
 pub(super) fn owned_sessions(cx: &Source<'_>) -> Vec<OwnedSession> {
     collect(cx, Caps::DEFAULT)
+}
+
+/// `known` with the sessions of the threads `ids` as they are now; a table that cannot be read by thread is an error.
+pub(super) fn with_sessions_of(
+    cx: &Source<'_>,
+    ids: &[&str],
+    known: Vec<OwnedSession>,
+) -> Result<Vec<OwnedSession>, ReadError> {
+    let known = known.into_iter();
+    let mut found = Found(known.map(|s| (s.native_id.clone(), s)).collect());
+    let mut lost = Lost::default();
+    for table in tables(cx.schema) {
+        if !cx.schema.has(table.name, "thread_id") {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {} FROM \"{}\" WHERE thread_id = ?1 LIMIT {MAX_THREAD_SESSIONS}",
+            session_columns(&table),
+            table.name
+        );
+        for id in ids {
+            let query = Query {
+                name: table.query,
+                sql: &sql,
+            };
+            let rows = cx
+                .main
+                .family_rows(query, &[id], |row| add_row(row, 0, &mut found, &mut lost))?;
+            if rows.len() == MAX_THREAD_SESSIONS {
+                warn_capped(
+                    "umcode_owned_sessions_capped",
+                    table.query,
+                    rows.len(),
+                    rows.len(),
+                );
+            }
+        }
+    }
+    Ok(found.0.into_values().collect())
 }
 
 fn collect(cx: &Source<'_>, caps: Caps) -> Vec<OwnedSession> {
@@ -234,6 +275,17 @@ fn read(reader: &Reader<'_>, table: &Table, caps: Caps, found: &mut Found) {
     report.lost("umcode_id_not_text", Some(table.query), lost.not_text);
 }
 
+/// The providers, the ids and whether one of these is too long, as `add_row` reads them.
+fn session_columns(table: &Table) -> String {
+    let (providers, long_provider) = id_columns(table.providers.clone());
+    let (ids, long_id) = id_columns(table.ids.clone());
+    format!(
+        "{}, {}, {long_provider} OR {long_id}",
+        providers.join(", "),
+        ids.join(", ")
+    )
+}
+
 /// Selects the key, the providers, the ids and whether one of these is too long.
 fn page_sql(table: &Table) -> String {
     let keys = table.keys.iter().map(|key| {
@@ -242,16 +294,13 @@ fn page_sql(table: &Table) -> String {
         )
     });
     let keys: Vec<String> = keys.collect();
-    let (providers, long_provider) = id_columns(table.providers.clone());
-    let (ids, long_id) = id_columns(table.ids.clone());
     let order = table.keys.join(", ");
     let marks: Vec<String> = (1..=table.keys.len()).map(|at| format!("?{at}")).collect();
     format!(
-        "SELECT {}, {}, {}, {long_provider} OR {long_id} FROM \"{}\"
+        "SELECT {}, {} FROM \"{}\"
          WHERE ({order}) > ({}) ORDER BY {order} LIMIT ?{} OFFSET ?{}",
         keys.join(", "),
-        providers.join(", "),
-        ids.join(", "),
+        session_columns(table),
         table.name,
         marks.join(", "),
         table.keys.len() + 1,

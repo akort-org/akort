@@ -6,6 +6,7 @@ mod codex;
 mod codex_toml;
 mod dir;
 mod header;
+mod kept;
 mod mcp;
 mod nest;
 mod plan;
@@ -20,7 +21,7 @@ mod types;
 use std::collections::BTreeMap;
 use std::fs;
 use std::ops::ControlFlow;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use super::source::{
     Fingerprint, Scan, SourceKind, contained_path, rejected, strip_windows_verbatim,
@@ -31,6 +32,7 @@ use nest::ChildMap;
 use stream::SessionRoot;
 
 pub(super) use dir::{Dir, Entry, Loaded, load_bounded, same_file, split};
+pub use kept::{Keeper, KeptScans, scan_keeping};
 pub(super) use mcp::parse_mcp_server;
 pub(super) use plan::{canonical_or_trimmed_cwd, project_key_from_cwd};
 pub(super) use session::{non_empty_str, scrubbed_turn};
@@ -111,7 +113,7 @@ pub fn scan_and_load_snapshot(
     };
     let mut scan = None;
     let mut loaded = BTreeMap::new();
-    stream_snapshot(kind, raw, state_dir, &request, &mut |part| {
+    stream_snapshot(kind, raw, state_dir, &request, None, &mut |part| {
         match part {
             Streamed::Scan(found) => scan = Some(*found),
             Streamed::Threads(batch) => loaded.extend(batch.turns),
@@ -121,42 +123,87 @@ pub fn scan_and_load_snapshot(
     Ok((scan.ok_or_else(invalid)?, loaded))
 }
 
-/// Gives `emit` the scan and then the selected threads in batches; T3 Code databases are read once for both.
+/// A contained source root that is no link, with what identifies it.
+struct Root {
+    dir: PathBuf,
+    is_dir: bool,
+    identity: (u64, u64),
+    path: String,
+}
+
+impl Root {
+    fn open(raw: &str, state_dir: &Path) -> Result<Self, Rejection> {
+        let given = Path::new(raw);
+        if is_denylisted_path(given) {
+            return Err(invalid());
+        }
+        let dir = contained_path(given, state_dir).map_err(rejected)?;
+        let meta = fs::symlink_metadata(&dir).map_err(|_| invalid())?;
+        if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
+            return Err(invalid());
+        }
+        Ok(Self {
+            is_dir: meta.is_dir(),
+            identity: root_identity(&dir, meta.is_dir())?,
+            path: path_string(&dir)?,
+            dir,
+        })
+    }
+}
+
+/// Gives `emit` the scan and then the selected threads in batches; a T3 Code scan of `keeper` is used instead of a new one.
 pub fn stream_snapshot(
     kind: SourceKind,
     raw: &str,
     state_dir: &Path,
     request: &StreamRequest<'_>,
+    keeper: Option<Keeper<'_>>,
     emit: &mut dyn FnMut(Streamed) -> ControlFlow<()>,
 ) -> Result<(), Rejection> {
-    #[cfg(any(test, feature = "test-support"))]
-    super::source::hooks::record_scan(raw);
-    let given = Path::new(raw);
-    if is_denylisted_path(given) {
-        return Err(invalid());
-    }
-    let root = contained_path(given, state_dir).map_err(rejected)?;
-    let meta = fs::symlink_metadata(&root).map_err(|_| invalid())?;
-    if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
-        return Err(invalid());
-    }
+    let root = Root::open(raw, state_dir)?;
     let mut feed = Feed {
-        identity: root_identity(&root, meta.is_dir())?,
-        path: path_string(&root)?,
+        identity: root.identity,
+        path: root.path.clone(),
         request,
         emit,
     };
+    if kind == SourceKind::T3Code
+        && let Some(keeper) = keeper
+        && let Some(found) = keeper.find(&root)
+    {
+        let sessions = found.scan.migration.iter();
+        let sessions = sessions.flat_map(|plan| &plan.owned_sessions);
+        let sessions = sessions.cloned().collect();
+        let (dir, source) = (&root.dir, &found.source);
+        match t3::load_kept(dir, root.is_dir, state_dir, source, sessions, &mut feed) {
+            Ok(t3::Reuse::Done) => return Ok(()),
+            Ok(t3::Reuse::Mismatch(cause)) => {
+                keeper.forget(&root.path);
+                kept::log_full_scan(cause);
+            }
+            Err(rejection) => {
+                // The next commit reads everything again instead of failing the same way.
+                keeper.forget(&root.path);
+                return Err(rejection);
+            }
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    super::source::hooks::record_scan(raw);
     let mut budget = MAX_ENTRIES;
     let scanned = match kind {
-        SourceKind::T3Code => return t3::scan(&root, meta.is_dir(), state_dir, &mut feed),
-        SourceKind::ClaudeCode => claude::scan(&root, meta.is_dir(), state_dir, &mut budget)?,
-        SourceKind::Codex => codex::scan(&root, meta.is_dir(), &mut budget)?,
+        SourceKind::T3Code => {
+            return t3::scan(&root.dir, root.is_dir, state_dir, &mut feed, false).map(drop);
+        }
+        SourceKind::ClaudeCode => claude::scan(&root.dir, root.is_dir, state_dir, &mut budget)?,
+        SourceKind::Codex => codex::scan(&root.dir, root.is_dir, &mut budget)?,
         SourceKind::Repo | SourceKind::Dir | SourceKind::Session => return Err(invalid()),
     };
     let paths = feed.scanned(scanned.plan, &scanned.version)?;
     #[cfg(any(test, feature = "test-support"))]
     super::source::hooks::before_open();
-    feed_sessions(kind, &root, state_dir, &scanned.children, &paths, &mut feed)
+    let children = &scanned.children;
+    feed_sessions(kind, &root.dir, state_dir, children, &paths, &mut feed)
 }
 
 /// Live-safe root check: verifies canonical containment and root inode without rejecting WAL sidecars.

@@ -42,7 +42,9 @@ use preview::{
 };
 #[doc(hidden)]
 pub use removal::remove_import;
-pub use snapshots::{LoadedBatch, StreamRequest, Streamed, stream_snapshot};
+pub use snapshots::{
+    Keeper, KeptScans, LoadedBatch, StreamRequest, Streamed, scan_keeping, stream_snapshot,
+};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use source::hooks;

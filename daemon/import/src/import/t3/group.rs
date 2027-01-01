@@ -13,7 +13,7 @@ use super::family::{Kin, RowSource};
 use super::graph::latest_subs;
 use super::provider::name;
 use super::prs::V1_PRS;
-use super::raw::{RawGroup, RawSub, RawThread, Relation, SourceStatus};
+use super::raw::{AgentSource, KeptAgent, RawGroup, RawSub, RawThread, Relation, SourceStatus};
 use super::reader::{MAX_ID_BYTES, Query, ReadError};
 use super::schema::Schema;
 use super::threads::bounds::{Losses, TITLE_BYTES, whole_sql, window_sql};
@@ -412,19 +412,69 @@ fn read_live_subagent_parents(cx: &Source<'_>) -> Option<HashSet<String>> {
     Some(rows.into_iter().collect())
 }
 
-/// The select of the subagent rows of one thread for `sub_row`.
-fn subs_sql(schema: &Schema) -> String {
+/// The group with the rows of its `kept` agents read again, or None when one names other threads now; a row that is gone stays as it was.
+pub(super) fn reread_subs(
+    cx: &Source<'_>,
+    group: &RawGroup,
+    kept: &[KeptAgent],
+) -> Result<Option<RawGroup>, ReadError> {
+    let mut group = group.clone();
+    let sql = format!(
+        "SELECT {}, CAST(thread_id AS TEXT) IS ?2 FROM {SUBAGENTS} WHERE subagent_id = ?1",
+        sub_columns(cx.schema)
+    );
+    for agent in kept {
+        let (AgentSource::Thread { sub: Some(at), .. } | AgentSource::SubOnly { sub: at }) =
+            agent.source
+        else {
+            continue;
+        };
+        let Some(sub) = group.subs.get_mut(at) else {
+            continue;
+        };
+        let query = Query {
+            name: "kept_subagent",
+            sql: &sql,
+        };
+        let parent = &sub.parent_thread;
+        let row = cx.main.one(query, &[&sub.id, parent], |row| {
+            let has_same_parent: bool = row.get(6)?;
+            Ok(sub_row(row, parent)?.filter(|_| has_same_parent))
+        })?;
+        match row {
+            None => {}
+            Some(Some(now)) if now.child_thread == sub.child_thread => {
+                sub.status = now.status;
+                sub.started_at = now.started_at;
+                sub.updated_at = now.updated_at;
+            }
+            Some(_) => return Ok(None),
+        }
+    }
+    Ok(Some(group))
+}
+
+/// What `sub_row` reads.
+fn sub_columns(schema: &Schema) -> String {
     let ([id, child], too_long) = id_columns([
         "subagent_id".to_owned(),
         column(schema, SUBAGENTS, "child_thread_id"),
     ]);
     let time = |name: &str| whole_sql(&column(schema, SUBAGENTS, name), TIME_BYTES);
     format!(
-        "SELECT {too_long}, {id}, {child}, {status}, {started}, {updated}
-         FROM {SUBAGENTS} WHERE thread_id = ?1 ORDER BY {order}subagent_id LIMIT {limit}",
+        "{too_long}, {id}, {child}, {status}, {started}, {updated}",
         status = clip_sql(&schema.text(SUBAGENTS, "status"), 64),
         started = time("started_at"),
         updated = time("updated_at"),
+    )
+}
+
+/// The select of the subagent rows of one thread for `sub_row`.
+fn subs_sql(schema: &Schema) -> String {
+    format!(
+        "SELECT {columns} FROM {SUBAGENTS} WHERE thread_id = ?1
+         ORDER BY {order}subagent_id LIMIT {limit}",
+        columns = sub_columns(schema),
         order = if schema.has(SUBAGENTS, "started_at") {
             "started_at, "
         } else {

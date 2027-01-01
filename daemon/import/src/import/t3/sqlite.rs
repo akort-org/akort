@@ -16,6 +16,7 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags, StatementStatus, ffi};
 
 use self::private_copy::{PrivateWalCopy, Stamp};
+use super::databases::FileId;
 use super::reader::meter;
 use crate::error::{Rejection, invalid, unsupported};
 use crate::import::snapshots::{Dir, Entry, T3_DB, same_file, split};
@@ -106,6 +107,24 @@ impl OpenedSqlite {
             return Err(invalid());
         }
         Ok(())
+    }
+
+    /// The source file itself, also when a private copy is read.
+    pub(super) fn file_id(&self) -> Option<FileId> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = self.file.metadata().ok()?;
+            Some((meta.dev(), meta.ino()))
+        }
+        #[cfg(windows)]
+        {
+            super::super::source::file_identity(&self.file)
+        }
+        #[cfg(all(not(unix), not(windows)))]
+        {
+            Some((0, 0))
+        }
     }
 
     /// What other threads need to open the same file; None for a private copy.

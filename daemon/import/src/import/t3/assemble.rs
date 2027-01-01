@@ -84,8 +84,11 @@ pub(super) fn list_and_load(
 ) -> Result<(Listing, Vec<LoadedThreadTurns>), Rejection> {
     let surveyed = Surveyed::read(cx, candidates)?;
     let mut loader = surveyed.loader(cx, selection);
-    let loaded = selection.ids.iter().map(|id| loader.load(id));
-    let loaded = loaded.collect::<Result<_, _>>();
+    let loaded = selection.ids.iter().map(|id| {
+        let turns = loader.load(id)?;
+        Ok(turns.expect("a survey of the same read fits"))
+    });
+    let loaded = loaded.collect::<Result<_, Rejection>>();
     loader.warn();
     Ok((surveyed.listing(), loaded?))
 }
@@ -135,6 +138,11 @@ impl Surveyed {
         }
     }
 
+    pub(super) fn thread_ids(&self) -> impl Iterator<Item = &str> {
+        let missions = self.survey.missions.iter();
+        missions.map(|mission| mission.thread.thread_id.as_str())
+    }
+
     pub(super) fn listing(&self) -> Listing {
         let threads = self.survey.missions.iter().map(|mission| {
             let mut thread = mission.thread.clone();
@@ -152,10 +160,15 @@ impl Surveyed {
 }
 
 impl SelectedLoader<'_> {
-    /// Empty for a thread that is not listed.
-    pub(super) fn load(&mut self, id: &str) -> Result<LoadedThreadTurns, Rejection> {
+    /// For a survey of an earlier scan.
+    pub(super) fn reread_agents(&mut self) {
+        self.loader.rereads_agents = true;
+    }
+
+    /// Empty for a thread that is not listed, None for one that is not what the survey found.
+    pub(super) fn load(&mut self, id: &str) -> Result<Option<LoadedThreadTurns>, Rejection> {
         let Some(&at) = self.index.get(id) else {
-            return Ok(LoadedThreadTurns::default());
+            return Ok(Some(LoadedThreadTurns::default()));
         };
         let surveyed = self.surveyed;
         let (mission, share) = (&surveyed.survey.missions[at], &surveyed.shares.missions[at]);

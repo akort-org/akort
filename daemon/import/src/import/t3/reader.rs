@@ -134,6 +134,13 @@ impl Reader<'_> {
             .any(|(reason, _)| *reason != "umcode_reader_unmetered")
     }
 
+    /// Like `failed_any`, without the reads that only a budget stopped.
+    pub(super) fn is_unreadable(&self) -> bool {
+        const BROKEN: [&str; 2] = ["umcode_query_failed", "umcode_query_refused"];
+        let reported = self.reported.borrow();
+        reported.iter().any(|(reason, _)| BROKEN.contains(reason))
+    }
+
     /// Indexed rows, charged to the outline budget of this reader.
     pub(super) fn rows<T>(
         &self,

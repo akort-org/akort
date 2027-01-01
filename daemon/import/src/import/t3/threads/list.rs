@@ -73,7 +73,8 @@ pub(super) fn merge(listings: [Listing; 2]) -> (Vec<Listed>, usize) {
     (conversations, left)
 }
 
-fn live_filters(schema: &Schema, table: &str) -> Vec<String> {
+/// What makes a listed thread neither deleted, archived nor settled; no filter is ever NULL.
+pub(in super::super) fn live_filters(schema: &Schema, table: &str) -> Vec<String> {
     let mut filters = vec!["thread_id IS NOT NULL".to_owned()];
     for column in ["deleted_at", "archived_at"] {
         if schema.has(table, column) {

@@ -341,21 +341,28 @@ fn real_umcode_timing_probe() {
             let mut last_batch_ms = None;
             let mut batches = 0usize;
             let mut threads = 0usize;
-            stream_snapshot(SourceKind::T3Code, root, &state.0, &req, &mut |part| {
-                let elapsed = t0.elapsed().as_millis();
-                match part {
-                    Streamed::Scan(_) => scan_ready_ms = Some(elapsed),
-                    Streamed::Threads(batch) => {
-                        if first_batch_ms.is_none() {
-                            first_batch_ms = Some(elapsed);
+            stream_snapshot(
+                SourceKind::T3Code,
+                root,
+                &state.0,
+                &req,
+                None,
+                &mut |part| {
+                    let elapsed = t0.elapsed().as_millis();
+                    match part {
+                        Streamed::Scan(_) => scan_ready_ms = Some(elapsed),
+                        Streamed::Threads(batch) => {
+                            if first_batch_ms.is_none() {
+                                first_batch_ms = Some(elapsed);
+                            }
+                            last_batch_ms = Some(elapsed);
+                            batches += 1;
+                            threads += batch.paths.len();
                         }
-                        last_batch_ms = Some(elapsed);
-                        batches += 1;
-                        threads += batch.paths.len();
                     }
-                }
-                ControlFlow::Continue(())
-            })
+                    ControlFlow::Continue(())
+                },
+            )
             .expect("stream_snapshot");
             let total_ms = t0.elapsed().as_millis();
             println!(

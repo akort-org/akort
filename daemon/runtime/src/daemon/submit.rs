@@ -6,7 +6,7 @@ use akort_proto::v1;
 use tonic::Status;
 
 use super::{
-    AGENT_NOT_ADMITTING, Actor, Admission, AkortDaemon, AuthorizeCheck, Command,
+    AGENT_NOT_ADMITTING, Actor, Admission, AkortDaemon, AuthorizeCheck, Command, CommandIdentity,
     DRAINING_FOR_UPDATE, PeerTransport, admitted_while_draining,
 };
 use crate::error::DaemonError;
@@ -63,26 +63,71 @@ impl AkortDaemon {
                 "meta.device_id does not match the authenticated device",
             ));
         }
-        let action = request.auth_action(&identity);
-        let replay_request_id = identity.request_id.clone();
-        let replay_request_bytes = request.idempotency_bytes();
         let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
-        let fresh_peer_command = peer_command.clone();
+        let authorize = self.command_guard(actor, peer_command.clone(), &request, &identity);
         let drain_admitted = admitted_while_draining(C::METHOD, actor);
         let draining = self.draining_for_update.clone();
-        let actor_for_guard = actor.clone();
-        let target_for_guard = identity.target.clone();
-        let clock = self.clock.clone();
         let envelope = CommandEnvelope {
             method: C::METHOD,
             actor: actor.principal.clone(),
             device: actor.device.clone(),
             request_id: identity.request_id,
             target: Some(identity.target),
-            request: replay_request_bytes.clone(),
+            request: request.idempotency_bytes(),
             redacted_request: request.ledger_bytes(),
         };
-        let authorize: Arc<AuthorizeCheck> = Arc::new(move |sql, state| {
+        let admission = self
+            .admit_authorized(&request, actor, authorize.clone())
+            .await?;
+        let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
+        let settled = request.settled_hook(self, actor);
+        #[cfg(test)]
+        if let Some(probe) = self.enqueue_probe.lock().take() {
+            let _ = probe.send(());
+        }
+        let (result, after) = self
+            .store
+            .run(move |writer| {
+                let commit_fence = admission.as_ref().and_then(commit_fence);
+                let result = writer.command_checked(
+                    &envelope,
+                    Some(guard),
+                    |sql, state| {
+                        // Re-checked under the writer: a command admitted before the drain began must not commit after it.
+                        if !drain_admitted && draining.load(Ordering::Acquire) {
+                            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
+                        }
+                        request.validate()?;
+                        mesh::policy::fresh_peer(sql, state, peer_command.as_ref())
+                    },
+                    |tx| C::decide_admitted(tx, &request, admission),
+                );
+                drop(commit_fence);
+                if let (Some(settled), Ok(Ok(receipt))) = (settled, &result) {
+                    settled(receipt);
+                }
+                (result, after_commit())
+            })
+            .await?;
+        after?;
+        result?
+    }
+
+    /// What the writer checks before it runs or replays `request`, for every transaction written on its behalf.
+    pub(crate) fn command_guard<C: Command>(
+        &self,
+        actor: &Actor,
+        peer_command: Option<mesh::policy::PeerCommand>,
+        request: &C,
+        identity: &CommandIdentity,
+    ) -> Arc<AuthorizeCheck> {
+        let action = request.auth_action(identity);
+        let replay_request_id = identity.request_id.clone();
+        let replay_request_bytes = request.idempotency_bytes();
+        let actor_for_guard = actor.clone();
+        let target_for_guard = identity.target.clone();
+        let clock = self.clock.clone();
+        Arc::new(move |sql, state| {
             if mesh::policy::pre_replay(sql, &actor_for_guard, peer_command.as_ref())?
                 == mesh::policy::PreReplay::Settled
             {
@@ -114,45 +159,7 @@ impl AkortDaemon {
                 return Err(Status::unavailable(AGENT_NOT_ADMITTING));
             }
             Ok(())
-        });
-        let admission = self
-            .admit_authorized(&request, actor, authorize.clone())
-            .await?;
-        let guard: storage::PreReplayGuard = Box::new(move |sql, state| authorize(sql, state));
-        let settled = request.settled_hook(self, actor);
-        #[cfg(test)]
-        if let Some(probe) = self.enqueue_probe.lock().take() {
-            let _ = probe.send(());
-        }
-        let (result, after) = self
-            .store
-            .run(move |writer| {
-                let commit_fence = admission
-                    .as_ref()
-                    .and_then(|a| a.downcast_ref::<crate::design::gate::AdmittedAdopt>())
-                    .and_then(crate::design::gate::AdmittedAdopt::commit_fence);
-                let result = writer.command_checked(
-                    &envelope,
-                    Some(guard),
-                    |sql, state| {
-                        // Re-checked under the writer: a command admitted before the drain began must not commit after it.
-                        if !drain_admitted && draining.load(Ordering::Acquire) {
-                            return Err(Status::unavailable(DRAINING_FOR_UPDATE));
-                        }
-                        request.validate()?;
-                        mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
-                    },
-                    |tx| C::decide_admitted(tx, &request, admission),
-                );
-                drop(commit_fence);
-                if let (Some(settled), Ok(Ok(receipt))) = (settled, &result) {
-                    settled(receipt);
-                }
-                (result, after_commit())
-            })
-            .await?;
-        after?;
-        result?
+        })
     }
 
     /// Runs `request`'s admission IO only once `authorize` passes on the ledger reader; the writer re-runs it.
@@ -188,4 +195,13 @@ impl AkortDaemon {
             })
             .await??)
     }
+}
+
+/// What an admission holds strictly past the COMMIT of its command.
+fn commit_fence(admission: &Admission) -> Option<Arc<dyn Send + Sync>> {
+    if let Some(adopt) = admission.downcast_ref::<crate::design::gate::AdmittedAdopt>() {
+        return adopt.commit_fence();
+    }
+    let commit = admission.downcast_ref::<crate::bound::import::AdmittedCommit>()?;
+    Some(commit.turn())
 }

@@ -111,6 +111,7 @@ pub struct ScannedItem {
     pub skipped: bool,
 }
 
+#[derive(Clone)]
 pub struct Scan {
     pub path: String,
     pub resolved_workspace_root: Option<String>,
@@ -1593,6 +1594,23 @@ pub mod hooks {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .any(|seen| seen == raw)
+    }
+
+    static T3_READS: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+
+    /// One whole read of a T3 Code source: its `family` or its `survey`.
+    pub(crate) fn record_t3_read(root: &Path, what: &'static str) {
+        let mut reads = T3_READS.lock().unwrap_or_else(|p| p.into_inner());
+        reads.push((root.to_string_lossy().into_owned(), what));
+    }
+
+    #[doc(hidden)]
+    pub fn t3_reads(root: &str, what: &str) -> usize {
+        let reads = T3_READS.lock().unwrap_or_else(|p| p.into_inner());
+        let reads = reads
+            .iter()
+            .filter(|(path, read)| path == root && *read == what);
+        reads.count()
     }
 
     /// Runs `swap` on this thread once a scan has checked its source and before it opens it.

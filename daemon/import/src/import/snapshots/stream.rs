@@ -22,6 +22,18 @@ pub struct StreamRequest<'a> {
     pub later_batches: usize,
 }
 
+impl StreamRequest<'_> {
+    /// Loads no thread.
+    pub(super) fn scan_only() -> Self {
+        Self {
+            thread_source_paths: &[],
+            max_messages_per_thread: 0,
+            first_batch: 1,
+            later_batches: 1,
+        }
+    }
+}
+
 pub enum Streamed {
     Scan(Box<Scan>),
     Threads(LoadedBatch),

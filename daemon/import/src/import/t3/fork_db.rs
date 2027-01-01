@@ -14,8 +14,8 @@ use super::sqlite::{OpenError, OpenedSqlite, open_sqlite_in};
 use crate::error::Rejection;
 use crate::import::snapshots::Dir;
 
-const FORK_DIR: &str = "fork";
-const FORK_DB: &str = "orchestration.sqlite";
+pub(super) const FORK_DIR: &str = "fork";
+pub(super) const FORK_DB: &str = "orchestration.sqlite";
 const KNOWN_USER_VERSION: i64 = 25;
 
 type Required = (&'static str, &'static [&'static str]);
