@@ -1542,7 +1542,8 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .expect("create mission")
         .into_inner();
     assert_eq!(phase(&created), v1::ReceiptPhase::Completed);
-    assert_eq!(created.revision, 1);
+    // Created at 1, then stamped as a person's work, which a later Stop is checked against.
+    assert_eq!(created.revision, 2);
     let mission_id = created.result.as_ref().expect("mission ref").id.clone();
     let stored_mission = daemon
         .read(|s| s.get::<v1::Mission>(&mission_id).cloned())

@@ -847,6 +847,7 @@ async fn t6b_next_turn_route_commit_in_settle_arms_nothing() {
         .expect("spawn");
     assert_accepted(&receipt);
     let agent = receipt.result.expect("agent").id;
+    common::open_turn(&daemon, &agent).await;
     let pin = daemon.read(|s| s.get::<v1::Pin>(&agent).cloned().unwrap());
     let route = pin.route.clone().unwrap();
     let account = pin.account_key.clone();

@@ -552,6 +552,7 @@ async fn deferred_switch_into_a_same_family_route_settles_with_the_typed_wait() 
     let daemon = open_seeded(&dir, clock());
     let spawned = spawn(&daemon, review_spawn(None)).await;
     let reviewer = spawned.result.expect("reviewer").id;
+    open_turn(&daemon, &reviewer).await;
     let generation = daemon.read(|s| s.get::<v1::Pin>(&reviewer).map_or(0, |p| p.generation));
     // Cross-family when requested: the author runs on codex and the target is neon.
     let queued = daemon

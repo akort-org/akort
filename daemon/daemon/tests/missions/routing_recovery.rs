@@ -662,6 +662,7 @@ async fn manual_failback_and_force_drain_require_reconciled_turn_boundary() {
     set_failback(&daemon, v1::FailbackPolicy::FailbackManual).await;
 
     let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    open_turn(&daemon, &agent).await;
     cool(&daemon, &clock, &agent).await;
     cool(&daemon, &clock, &agent).await;
     let fallback_pin = pin(&daemon, &agent);
@@ -843,6 +844,7 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
     set_failback(&daemon, v1::FailbackPolicy::FailbackManual).await;
 
     let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    open_turn(&daemon, &agent).await;
     let (first_turn, first_pin_generation) = daemon.active_turn(&agent).expect("turn 1");
     let first_turn_generation = daemon
         .active_turn_generation(&agent)
@@ -1012,6 +1014,7 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
     let daemon = open_seeded(&dir, clock);
     install_probe_policy(&daemon).await;
     let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    open_turn(&daemon, &agent).await;
     let initial = pin(&daemon, &agent);
     assert_eq!(initial.generation, 1);
 
@@ -1459,6 +1462,7 @@ async fn turn_boundary_settles_independently_and_draining_force_migrate_and_boun
     let daemon = open_seeded(&dir, clock);
     install_probe_policy(&daemon).await;
     let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    open_turn(&daemon, &agent).await;
     assert_eq!(pin(&daemon, &agent).generation, 1);
 
     let claude = v1::RouteTarget {
@@ -1545,6 +1549,7 @@ async fn turn_boundary_settles_independently_and_draining_force_migrate_and_boun
 
     // Stale generation discard (rollover before turn_boundary) settles original command_id with RevisionConflict.
     let agent_stale = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    open_turn(&daemon, &agent_stale).await;
     let stale_queued = daemon
         .submit(
             &owner(),
@@ -2414,6 +2419,7 @@ mod handoff_synthesis {
         let daemon = open_seeded(&dir, clock());
         install_probe_policy(&daemon).await;
         let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        open_turn(&daemon, &agent).await;
         let account = pin(&daemon, &agent).account_key;
         seed_transcript(&daemon, &agent, 6).await;
 
@@ -2470,6 +2476,7 @@ mod handoff_synthesis {
         let daemon = open_seeded(&dir, clock());
         install_probe_policy(&daemon).await;
         let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        open_turn(&daemon, &agent).await;
         seed_transcript(&daemon, &agent, 7).await;
 
         let queued = switch(
@@ -2749,6 +2756,7 @@ mod handoff_synthesis {
         let daemon = open_seeded(&dir, clock());
         install_probe_policy(&daemon).await;
         let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        open_turn(&daemon, &agent).await;
         seed_transcript(&daemon, &agent, 2).await;
         let account = pin(&daemon, &agent).account_key;
         let queued = switch(
@@ -2813,6 +2821,7 @@ mod handoff_synthesis {
         let daemon = open_seeded(&dir, clock());
         install_probe_policy(&daemon).await;
         let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        open_turn(&daemon, &agent).await;
         seed_transcript(&daemon, &agent, 2).await;
         let account = pin(&daemon, &agent).account_key;
         let queued = switch(
@@ -3003,6 +3012,7 @@ mod handoff_synthesis {
         let daemon = open_seeded(&dir, clock());
         install_probe_policy(&daemon).await;
         let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        open_turn(&daemon, &agent).await;
         let before = pin(&daemon, &agent);
         let mut route = before.route.clone().expect("route");
         route.effort_key = Some("high".into());

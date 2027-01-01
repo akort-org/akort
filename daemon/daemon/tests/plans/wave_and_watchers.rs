@@ -1556,19 +1556,7 @@ async fn mid_turn_probe(daemon: &AkortDaemon) -> String {
         .expect("spawn");
     assert_accepted(&spawned);
     let agent = spawned.result.expect("agent").id;
-    let running = agent.clone();
-    daemon
-        .host(move |tx| {
-            tx.internal()
-                .agents
-                .get_mut(&running)
-                .expect("meta")
-                .turn_settled = false;
-            Ok(())
-        })
-        .await
-        .expect("host")
-        .expect("mid-turn");
+    open_turn(daemon, &agent).await;
     agent
 }
 

@@ -620,12 +620,12 @@ async fn a_host_that_never_gets_ready_is_stopped_not_orphaned() {
 }
 
 const SANDBOX_PROBE: &str = r#"    home = os.environ["FAKE_HOME_OC"]
-log({
-    "sandbox_probe": True,
-    "oc_files": sorted(os.path.relpath(os.path.join(d, f), home) for d, _, fs in os.walk(home) for f in fs),
-    "private_visible": os.path.exists(os.environ["FAKE_PRIVATE_DIR"]),
-    "fd9_open": os.path.exists("/proc/self/fd/9"),
-})
+    log({
+        "sandbox_probe": True,
+        "oc_files": sorted(os.path.relpath(os.path.join(d, f), home) for d, _, fs in os.walk(home) for f in fs),
+        "private_visible": os.path.exists(os.environ["FAKE_PRIVATE_DIR"]),
+        "fd9_open": os.path.exists("/proc/self/fd/9"),
+    })
 "#;
 
 #[tokio::test]

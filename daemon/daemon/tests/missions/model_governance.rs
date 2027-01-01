@@ -3714,6 +3714,7 @@ async fn f558_deferred_next_turn_route_switch_parks_after_first_turn_settles() {
     let dir = common::TestDir::new("gov-f558-next-turn");
     let daemon = common::open_seeded(&dir, common::clock());
     let child = spawn_claude_agent(&daemon, ids::MODEL_CLAUDE_OPUS, false).await;
+    common::open_turn(&daemon, &child).await;
     let (turn, pin_generation) = daemon.active_turn(&child).expect("active turn");
     let turn_generation = daemon.active_turn_generation(&child).expect("turn gen");
     let (state, settled) = daemon.read(|s| {

@@ -50,8 +50,11 @@ async fn submit(d: &AkortDaemon, request: &v1::CreateMissionRequest) -> v1::Rece
 fn thread_of(d: &AkortDaemon, created: &v1::Receipt) -> Thread {
     assert_eq!(phase(created), v1::ReceiptPhase::Completed);
     let result = created.result.as_ref().unwrap();
-    assert_eq!((result.kind.as_str(), result.revision), ("missions", 1));
+    // Created at 1, then stamped as a person's work, which a later Stop is checked against.
+    assert_eq!((result.kind.as_str(), result.revision), ("missions", 2));
     let mission = result.id.clone();
+    let stored = d.read(|s| s.get::<v1::Mission>(&mission).unwrap().r#ref.clone());
+    assert_eq!(stored.as_ref(), Some(result));
     let (agent, thread) = d.read(|s| {
         let agent = s.get::<v1::Mission>(&mission).unwrap().root_id.clone();
         let thread = s.get::<v1::Agent>(&agent).unwrap().thread_id.clone();

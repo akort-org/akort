@@ -27,6 +27,7 @@ use akort_daemon_mission::harness::session_store as store;
 use akort_daemon_mission::mission::{
     AgentOutboxPayload, OWNER_RECOVERED_COLD, OutboxRetry, send_intent_key,
 };
+use akort_daemon_routing::capacity::DEFAULT_ACCOUNT_CAPACITY;
 use akort_daemon_routing::routing::accounts::{SourceBinding, register_source};
 use akort_daemon_runtime::bound;
 use akort_daemon_runtime::daemon::AkortDaemon;
@@ -401,11 +402,11 @@ fn seed_running(tx: &mut akort_daemon_kernel::storage::Tx, n: usize) {
         .entry(MISSION.into())
         .or_default()
         .owner_epoch = 1;
-    tx.internal()
-        .accounts
-        .entry(ACCOUNT.into())
-        .or_default()
-        .pool_key = POOL.into();
+    let account = tx.internal().accounts.entry(ACCOUNT.into()).or_default();
+    account.pool_key = POOL.into();
+    // As a registered account has; with one slot, the lead's notice of a stop would keep the agent from its re-pin.
+    account.aimd_window = DEFAULT_ACCOUNT_CAPACITY;
+    account.aimd_capacity = DEFAULT_ACCOUNT_CAPACITY;
     let mut pin = tx.get::<v1::Pin>(&agent).cloned().expect("pin");
     let route = pin.route.get_or_insert_with(Default::default);
     route.pool_key = POOL.into();
@@ -2372,7 +2373,11 @@ async fn owner_resume_of_a_stopped_pinned_agent_continues_through_settlement() {
     rig.stop().await;
     rig.hold_session().await;
     rig.resume().await;
-    assert!(rig.pins() > 0, "the resume re-pinned the agent");
+    assert_eq!(
+        rig.pins(),
+        2,
+        "the resume re-pinned the agent beside its lead"
+    );
     rig.drain_gated().await;
     rig.hibernator.join_resumes().await;
     rig.drain_gated().await;

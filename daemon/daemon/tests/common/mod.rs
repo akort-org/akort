@@ -437,6 +437,30 @@ impl akort_daemon_mission::mission::AgentRunner for AckRunner {
     }
 }
 
+/// Opens a turn of `agent` with an owner message, claimed and acknowledged as a runtime's turn is.
+pub async fn open_turn(daemon: &AkortDaemon, agent: &str) {
+    let thread_id = daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").thread_id.clone());
+    let thread = v1::Target {
+        thread_id: Some(thread_id),
+        ..entity(agent)
+    };
+    let message = staged_message(daemon, &owner(), thread.clone(), "Start the work.").await;
+    let request = v1::SendRequest {
+        meta: meta(thread, 0),
+        message_ref: Some(message),
+        ..Default::default()
+    };
+    let sent = daemon.submit(&owner(), request).await.expect("send");
+    assert_accepted(&sent);
+    let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
+    let (state, settled) = daemon.read(|s| {
+        let state = s.get::<v1::Agent>(agent).expect("agent").state;
+        (state, s.internal.agents[agent].turn_settled)
+    });
+    let running = Some(v1::AgentState::Running as i32);
+    assert_eq!((state, settled), (running, false), "{report:?}");
+}
+
 /// Starts the turn that a mission's goal left in the outbox.
 pub async fn start_goal_turn(daemon: &AkortDaemon, agent: &str) {
     let state = || daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").state);
