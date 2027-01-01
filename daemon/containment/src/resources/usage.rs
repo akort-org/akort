@@ -22,10 +22,15 @@ fn proto_limit_state(state: LimitState) -> v1::LimitState {
     }
 }
 
-/// A failed project may live in either slice; its home is the one with the limit that was read back.
-fn failed_limit(state: Option<&ProjectState>) -> Option<(Option<u64>, Option<u64>)> {
+/// A failed or waiting-for-agents project may live in either slice; its home is the one with the limit that was read back.
+fn ambiguous_limit(state: Option<&ProjectState>) -> Option<(Option<u64>, Option<u64>)> {
     state
-        .filter(|state| state.limit == LimitState::Failed)
+        .filter(|state| {
+            matches!(
+                state.limit,
+                LimitState::Failed | LimitState::WaitingForAgents
+            )
+        })
         .map(|state| (state.max_bytes, state.high_bytes))
         .filter(|limit| *limit != (None, None))
 }
@@ -45,7 +50,8 @@ fn read_project_slice(
     };
     match slices.read(&primary) {
         Ok(Some(usage)) => {
-            let Some(limit) = failed_limit(state).filter(|limit| *limit != (usage.max, usage.high))
+            let Some(limit) =
+                ambiguous_limit(state).filter(|limit| *limit != (usage.max, usage.high))
             else {
                 return Ok(Some(usage));
             };

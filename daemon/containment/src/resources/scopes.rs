@@ -235,6 +235,7 @@ impl Resources {
             return Ok(AttemptEnd::Proven);
         }
         mark_ended(&host, launch_ids(&unplaced)).await?;
+        self.ended();
         Ok(AttemptEnd::Unproven)
     }
 

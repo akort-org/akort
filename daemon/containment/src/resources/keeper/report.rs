@@ -8,10 +8,34 @@ use crate::resources::ProjectLimit;
 use crate::resources::limits::{Home, Slice, gb};
 
 /// Something may still change without a new wish, so the keeper looks again.
-pub(super) fn waits(states: &BTreeMap<String, ProjectState>) -> bool {
-    states
-        .values()
-        .any(|state| !matches!(state.limit, LimitState::None | LimitState::Applied))
+pub(super) fn waits(world: &World, states: &BTreeMap<String, ProjectState>) -> bool {
+    world.unplaced.is_none()
+        || world.unplaced_unread.is_some()
+        || states
+            .values()
+            .any(|state| !matches!(state.limit, LimitState::None | LimitState::Applied))
+}
+
+fn unplaced_unread_detail(error: Option<&str>) -> String {
+    match error {
+        Some(error) => {
+            format!("Older sessions outside the memory limit could not be checked: {error}")
+        }
+        None => "Older sessions outside the memory limit could not be checked yet.".to_owned(),
+    }
+}
+
+fn unplaced_detail(max: u64, unplaced: usize) -> String {
+    match unplaced {
+        1 => format!(
+            "Limited to {}, but 1 older session still runs outside the limit. The limit holds for it once it has stopped.",
+            gb(max)
+        ),
+        count => format!(
+            "Limited to {}, but {count} older sessions still run outside the limit. The limit holds for them once they have stopped.",
+            gb(max)
+        ),
+    }
 }
 
 pub(super) fn states(
@@ -87,6 +111,10 @@ fn state(world: &World, project: &str, wish: ProjectLimit) -> ProjectState {
     let short = slices.iter().find_map(|slice| world.short.get(slice));
     let reached =
         now.home == Home::Own && seen.max == wish.max_bytes && seen.high == wish.high_bytes;
+    let unplaced = world
+        .unplaced
+        .as_ref()
+        .map(|counts| counts.get(project).copied().unwrap_or(0));
     let (limit, mut detail) = match wish.max_bytes {
         _ if unread.is_some() => (
             LimitState::Failed,
@@ -96,6 +124,14 @@ fn state(world: &World, project: &str, wish: ProjectLimit) -> ProjectState {
             ),
         ),
         None if now.home == Home::Shared && seen.max.is_none() => (LimitState::None, String::new()),
+        Some(_) if reached && unplaced.is_none() => (
+            LimitState::Failed,
+            unplaced_unread_detail(world.unplaced_unread.as_deref()),
+        ),
+        Some(max) if reached && unplaced.is_some_and(|count| count > 0) => (
+            LimitState::WaitingForAgents,
+            unplaced_detail(max, unplaced.unwrap_or(0)),
+        ),
         Some(max) if reached => (
             LimitState::Applied,
             format!("Limited to {} and protected from other projects.", gb(max)),
@@ -126,6 +162,19 @@ fn state(world: &World, project: &str, wish: ProjectLimit) -> ProjectState {
                     gb(short.target)
                 ),
             ),
+            None if now.home == Home::Shared && seen.max == Some(max) && unplaced.is_none() => (
+                LimitState::Failed,
+                unplaced_unread_detail(world.unplaced_unread.as_deref()),
+            ),
+            None if now.home == Home::Shared
+                && seen.max == Some(max)
+                && unplaced.is_some_and(|count| count > 0) =>
+            {
+                (
+                    LimitState::WaitingForAgents,
+                    unplaced_detail(max, unplaced.unwrap_or(0)),
+                )
+            }
             None if now.home == Home::Shared && seen.max == Some(max) => (
                 LimitState::Capped,
                 format!(

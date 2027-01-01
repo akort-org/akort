@@ -14,6 +14,8 @@ use crate::clock::from_ts;
 const BACKFILLED: &str = "resource_scopes_backfilled";
 /// Runs inside akortd, so none of its sessions outlives a restart.
 const IN_PROCESS_HARNESS: &str = "local-v1";
+/// A `session_handles` row whose runtime may still be alive.
+const LIVE_SESSION_HANDLE: &str = "(state NOT IN ('hibernated', 'closed') OR launch_marker_state <> 'idle' OR control_channel_uri IS NOT NULL)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -184,6 +186,30 @@ pub fn open(sql: &Connection) -> rusqlite::Result<Vec<ScopeRow>> {
     select(sql, "ended_at IS NULL", [])
 }
 
+/// Open unplaced verify runs, plus open unplaced sessions whose handle is still live and not replaced by a placed session.
+pub fn live_unplaced(sql: &Connection) -> rusqlite::Result<Vec<ScopeRow>> {
+    let filter = format!(
+        "kind = 'unplaced' AND ended_at IS NULL AND (
+            agent_id IS NULL
+            OR (
+                EXISTS (
+                    SELECT 1 FROM session_handles AS handle
+                    WHERE handle.agent_id = resource_scopes.agent_id
+                      AND handle.harness_key <> ?1
+                      AND {LIVE_SESSION_HANDLE}
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM resource_scopes AS later
+                    WHERE later.agent_id = resource_scopes.agent_id
+                      AND later.kind = 'session'
+                      AND later.started_at > resource_scopes.started_at
+                )
+            )
+        )"
+    );
+    select(sql, &filter, params![IN_PROCESS_HARNESS])
+}
+
 /// Every row of the agent that is open or ended at or after `since`, whenever it started.
 pub fn of_agent(
     sql: &Connection,
@@ -254,11 +280,13 @@ pub fn backfill(
         return Ok(());
     }
     let added = sql.execute(
-        "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, boot_id, started_at)
-         SELECT DISTINCT 'unplaced:' || agent_id, 'unplaced', '', agent_id, ?1, ?2 FROM session_handles AS handle
-         WHERE harness_key <> ?3
-           AND (state NOT IN ('hibernated', 'closed') OR launch_marker_state <> 'idle' OR control_channel_uri IS NOT NULL)
-           AND NOT EXISTS (SELECT 1 FROM resource_scopes AS row WHERE row.agent_id = handle.agent_id)",
+        &format!(
+            "INSERT INTO resource_scopes (launch_id, kind, project_id, agent_id, boot_id, started_at)
+             SELECT DISTINCT 'unplaced:' || agent_id, 'unplaced', '', agent_id, ?1, ?2 FROM session_handles AS handle
+             WHERE harness_key <> ?3
+               AND {LIVE_SESSION_HANDLE}
+               AND NOT EXISTS (SELECT 1 FROM resource_scopes AS row WHERE row.agent_id = handle.agent_id)"
+        ),
         params![boot_id, text(at), IN_PROCESS_HARNESS],
     )?;
     sql.execute(

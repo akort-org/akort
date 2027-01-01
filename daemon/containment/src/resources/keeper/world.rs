@@ -61,6 +61,9 @@ pub(super) struct World {
     pub shared_unread: Option<String>,
     pub failed: BTreeMap<Slice, String>,
     pub short: BTreeMap<Slice, Short>,
+    /// `None` until the first read of live unplaced rows succeeds.
+    pub unplaced: Option<BTreeMap<String, usize>>,
+    pub unplaced_unread: Option<String>,
     watches: BTreeMap<Slice, Watch>,
 }
 
@@ -90,6 +93,8 @@ impl World {
             shared_unread: None,
             failed: BTreeMap::new(),
             short: BTreeMap::new(),
+            unplaced: None,
+            unplaced_unread: None,
             watches: BTreeMap::new(),
         }
     }

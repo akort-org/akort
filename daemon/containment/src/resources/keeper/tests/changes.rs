@@ -306,3 +306,259 @@ async fn a_scope_that_comes_late_keeps_its_home() {
     let second = rig.launch("p-2").await;
     assert_eq!(rig.home_of(&second), child);
 }
+
+#[tokio::test(start_paused = true)]
+async fn another_unreadable_project_refuses_only_unapplied_limited_projects() {
+    let rig = Rig::started(&[("r", 10)]).await;
+    rig.launch("o-1").await;
+    rig.launch("q-1").await;
+    rig.quiet().await;
+
+    rig.slices
+        .0
+        .lock()
+        .unread_slices
+        .insert(rig.names.shared_child("o"));
+    rig.wish(&[("r", 10), ("p", 26)]);
+    rig.quiet().await;
+
+    let PermitError::Refused(reason) = rig.permit("p-1").await.unwrap_err() else {
+        panic!("the project is known");
+    };
+    assert!(
+        reason.contains("project o's memory groups cannot be read")
+            && reason.contains("the slice cannot be read"),
+        "{reason}"
+    );
+    let capped = rig.launch("r-1").await;
+    assert_eq!(rig.home_of(&capped), rig.names.own("r"));
+    let unlimited = rig.launch("q-2").await;
+    assert_eq!(rig.home_of(&unlimited), rig.names.shared_child("q"));
+
+    rig.slices.0.lock().unread_slices.clear();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    rig.quiet().await;
+    let unit = rig.launch("p-1").await;
+    assert_eq!(rig.home_of(&unit), rig.names.own("p"));
+}
+
+fn unplaced_row(id: &str, project_id: &str, agent_id: &str) -> ScopeRow {
+    ScopeRow {
+        launch_id: id.to_owned(),
+        kind: ScopeKind::Unplaced,
+        project_id: project_id.to_owned(),
+        agent_id: Some(agent_id.to_owned()),
+        attempt_id: None,
+        generation: None,
+        index: None,
+        unit: None,
+        boot_id: ProcfsHost::boot_id(),
+        started_at: Utc::now() - chrono::Duration::seconds(10),
+        ended_at: None,
+    }
+}
+
+fn set_handle_state(host: &FakeHost, agent_id: &str, state: &str) {
+    host.sql
+        .lock()
+        .execute(
+            "INSERT INTO session_handles (agent_id, harness_key, provider_key, account_key, state)
+             VALUES (?1, 'claude', 'anthropic', 'acct', ?2)
+             ON CONFLICT (agent_id, harness_key, provider_key, account_key)
+             DO UPDATE SET state = excluded.state",
+            rusqlite::params![agent_id, state],
+        )
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_unplaced_session_holds_the_limit_at_waiting_for_agents_until_its_handle_stops() {
+    let host = FakeHost::new();
+    {
+        let sql = host.sql.lock();
+        rows::insert(&sql, &unplaced_row("old-1", "p", "p-old1")).unwrap();
+        rows::insert(&sql, &unplaced_row("old-2", "", "p-old2")).unwrap();
+    }
+    set_handle_state(&host, "p-old1", "warm");
+    set_handle_state(&host, "p-old2", "warm");
+
+    let rig = Rig::over(Arc::default(), host);
+    rig.wish(&[("p", 26)]);
+    rig.start().await.unwrap();
+
+    let state = rig.state("p");
+    assert_eq!(state.limit, LimitState::WaitingForAgents);
+    assert!(
+        state.detail.contains("2 older sessions") && state.detail.contains("outside the limit"),
+        "{}",
+        state.detail
+    );
+
+    // Closing the handle stops counting the open unplaced row while keeping it open for session proof.
+    set_handle_state(&rig.host, "p-old1", "closed");
+    rig.resources.ended();
+    rig.quiet().await;
+    let state = rig.state("p");
+    assert_eq!(state.limit, LimitState::WaitingForAgents);
+    assert!(
+        state.detail.contains("1 older session") && state.detail.contains("outside the limit"),
+        "{}",
+        state.detail
+    );
+
+    set_handle_state(&rig.host, "p-old2", "hibernated");
+    rig.resources.ended();
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+
+    let proof = rig.resources.sessions().end_all("p-old1", Utc::now()).await;
+    assert!(
+        matches!(
+            proof,
+            crate::process::session_proof::ScopeEnd::Unprovable(_)
+        ),
+        "{proof:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_placed_session_does_not_count_as_an_older_unplaced_session() {
+    let host = FakeHost::new();
+    rows::insert(&host.sql.lock(), &unplaced_row("old-1", "p", "p-1")).unwrap();
+    set_handle_state(&host, "p-1", "warm");
+
+    let rig = Rig::over(Arc::default(), host);
+    rig.wish(&[("p", 26)]);
+    rig.start().await.unwrap();
+    assert_eq!(rig.state("p").limit, LimitState::WaitingForAgents);
+
+    rig.launch("p-1").await;
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+
+    let proof = rig.resources.sessions().end_all("p-1", Utc::now()).await;
+    assert!(
+        matches!(
+            proof,
+            crate::process::session_proof::ScopeEnd::Unprovable(_)
+        ),
+        "{proof:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_unplaced_session_prevents_capped_state_until_it_ends() {
+    let host = FakeHost::new();
+    rows::insert(&host.sql.lock(), &unplaced_row("old-1", "p", "p-old")).unwrap();
+    set_handle_state(&host, "p-old", "warm");
+    let rig = Rig::over(Arc::default(), host);
+    rig.start().await.unwrap();
+    let unit = rig.launch("p-1").await;
+    rig.wish(&[("p", 26)]);
+    rig.quiet().await;
+
+    assert_eq!(rig.state("p").limit, LimitState::WaitingForAgents);
+    set_handle_state(&rig.host, "p-old", "closed");
+    rig.resources.ended();
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Capped);
+
+    rig.exit(&unit);
+    emptied(&rig).await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_open_unplaced_verify_row_holds_the_limit_until_the_attempt_ends() {
+    let attempt_id = "0198c0de-0000-7000-8000-000000000001";
+    let host = FakeHost::new();
+    rows::insert(
+        &host.sql.lock(),
+        &ScopeRow {
+            launch_id: "verify-1".to_owned(),
+            kind: ScopeKind::Unplaced,
+            project_id: "p".to_owned(),
+            agent_id: None,
+            attempt_id: Some(attempt_id.to_owned()),
+            generation: Some(1),
+            index: Some(0),
+            unit: None,
+            boot_id: ProcfsHost::boot_id(),
+            started_at: Utc::now() - chrono::Duration::seconds(10),
+            ended_at: None,
+        },
+    )
+    .unwrap();
+    let rig = Rig::over(Arc::default(), host);
+    rig.wish(&[("p", 26)]);
+    rig.start().await.unwrap();
+    assert_eq!(rig.state("p").limit, LimitState::WaitingForAgents);
+
+    assert_eq!(
+        rig.resources.end_attempt(attempt_id).await.unwrap(),
+        crate::resources::scopes::AttemptEnd::Unproven
+    );
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_first_unplaced_read_is_failed_until_a_retry_succeeds() {
+    let host = FakeHost::new();
+    *host.reads_fail.lock() = true;
+    let rig = Rig::over(Arc::default(), host);
+    rig.wish(&[("p", 26)]);
+    rig.start().await.unwrap();
+
+    let state = rig.state("p");
+    assert_eq!(state.limit, LimitState::Failed);
+    assert!(
+        state.detail.contains("Older sessions")
+            && state.detail.contains("the store cannot be read"),
+        "{}",
+        state.detail
+    );
+
+    *rig.host.reads_fail.lock() = false;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_unplaced_read_failure_keeps_last_counts_and_retries() {
+    let host = FakeHost::new();
+    rows::insert(&host.sql.lock(), &unplaced_row("old-1", "p", "p-old")).unwrap();
+    set_handle_state(&host, "p-old", "warm");
+    let rig = Rig::over(Arc::default(), host);
+    rig.wish(&[("p", 26)]);
+    rig.start().await.unwrap();
+    assert_eq!(rig.state("p").limit, LimitState::WaitingForAgents);
+
+    set_handle_state(&rig.host, "p-old", "closed");
+    *rig.host.reads_fail.lock() = true;
+    rig.resources.ended();
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    rig.quiet().await;
+    let state = rig.state("p");
+    assert_eq!(state.limit, LimitState::WaitingForAgents);
+    assert!(state.detail.contains("1 older session"), "{}", state.detail);
+
+    *rig.host.reads_fail.lock() = false;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+
+    // Even when every state is Applied, a failed later read still schedules a retry.
+    set_handle_state(&rig.host, "p-old", "warm");
+    *rig.host.reads_fail.lock() = true;
+    rig.resources.ended();
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::Applied);
+
+    *rig.host.reads_fail.lock() = false;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    rig.quiet().await;
+    assert_eq!(rig.state("p").limit, LimitState::WaitingForAgents);
+}

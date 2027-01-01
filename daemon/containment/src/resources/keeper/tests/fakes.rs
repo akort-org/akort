@@ -41,6 +41,7 @@ pub(in crate::resources) struct Kernel {
     /// How many more changes work; `None`: all.
     pub sets_left: Option<usize>,
     pub reads_fail: bool,
+    pub unread_slices: BTreeSet<String>,
     /// Each change also ends one process in its slice.
     pub kills: bool,
 }
@@ -55,7 +56,7 @@ fn broken(what: &str) -> io::Error {
 impl SliceFs for FakeSlices {
     fn read(&self, slice: &str) -> io::Result<Option<SliceUsage>> {
         let kernel = self.0.lock();
-        if kernel.reads_fail {
+        if kernel.reads_fail || kernel.unread_slices.contains(slice) {
             return Err(broken("the slice cannot be read"));
         }
         Ok(kernel.slices.get(slice).copied())
@@ -79,7 +80,7 @@ impl SliceFs for FakeSlices {
 
     fn populated(&self, slice: &str) -> io::Result<bool> {
         let kernel = self.0.lock();
-        if kernel.reads_fail {
+        if kernel.reads_fail || kernel.unread_slices.contains(slice) {
             return Err(broken("the slice cannot be read"));
         }
         Ok(kernel.scopes.values().any(|home| home == slice))
@@ -112,6 +113,7 @@ pub(in crate::resources) struct FakeHost {
     pub without_project: Mutex<BTreeSet<String>>,
     /// Writes wait for a permit here while a test holds them back.
     pub gate: Semaphore,
+    pub reads_fail: Mutex<bool>,
     pub writes_fail: Mutex<bool>,
     /// The next question about an agent's project panics, inside the keeper's own task.
     pub projects_panic: Mutex<bool>,
@@ -128,6 +130,7 @@ impl FakeHost {
             wishes: Mutex::default(),
             without_project: Mutex::default(),
             gate: Semaphore::new(OPEN),
+            reads_fail: Mutex::new(false),
             writes_fail: Mutex::new(false),
             projects_panic: Mutex::new(false),
         })
@@ -186,7 +189,12 @@ impl ResourceHost for FakeHost {
     }
 
     fn scopes<'a>(&'a self, read: HostRead) -> HostFuture<'a, Vec<ScopeRow>> {
-        Box::pin(async move { read(&self.sql.lock()).map_err(|error| error.to_string()) })
+        Box::pin(async move {
+            if *self.reads_fail.lock() {
+                return Err("the store cannot be read".to_owned());
+            }
+            read(&self.sql.lock()).map_err(|error| error.to_string())
+        })
     }
 }
 

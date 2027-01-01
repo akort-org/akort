@@ -127,12 +127,16 @@ impl Task {
     async fn first_look(&mut self) {
         self.wishes = self.host.wishes();
         let known = match self.host.scopes(Box::new(rows::open)).await {
-            Ok(rows) => rows.into_iter().map(|row| row.project_id).collect(),
+            Ok(rows) => rows
+                .iter()
+                .filter_map(|row| self.row_project(row))
+                .collect(),
             Err(error) => {
                 tracing::error!(code = "resource_scopes_unreadable", %error, "projects without a limit are looked up at their next launch");
                 Vec::new()
             }
         };
+        self.refresh_unplaced().await;
         self.refresh(known).await;
         if self
             .world
@@ -145,6 +149,44 @@ impl Task {
             );
         }
         self.check_rows();
+    }
+
+    fn row_project(&self, row: &ScopeRow) -> Option<String> {
+        if !row.project_id.is_empty() {
+            return Some(row.project_id.clone());
+        }
+        row.agent_id
+            .as_deref()
+            .and_then(|agent| self.host.agent_project(agent))
+            .filter(|project| !project.is_empty())
+    }
+
+    fn record_unplaced(&mut self, open: &[ScopeRow]) {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for row in open.iter().filter(|row| row.kind == ScopeKind::Unplaced) {
+            if let Some(project) = self.row_project(row) {
+                *counts.entry(project).or_default() += 1;
+            }
+        }
+        if let Some(world) = &mut self.world {
+            world.unplaced = Some(counts);
+            world.unplaced_unread = None;
+        }
+    }
+
+    async fn refresh_unplaced(&mut self) {
+        if self.world.is_none() {
+            return;
+        }
+        match self.host.scopes(Box::new(rows::live_unplaced)).await {
+            Ok(rows) => self.record_unplaced(&rows),
+            Err(error) => {
+                tracing::warn!(code = "resource_scopes_unreadable", %error, "open unplaced launches stay as last read");
+                if let Some(world) = &mut self.world {
+                    world.unplaced_unread = Some(error);
+                }
+            }
+        }
     }
 
     async fn refresh(&mut self, more: Vec<String>) {
@@ -196,6 +238,7 @@ impl Task {
             }
         }
         self.wishes = wishes;
+        self.refresh_unplaced().await;
         self.refresh(Vec::new()).await;
     }
 
@@ -203,6 +246,7 @@ impl Task {
         if let Some(world) = &mut self.world {
             world.retry();
         }
+        self.refresh_unplaced().await;
         self.refresh(Vec::new()).await;
         self.check_rows();
     }
@@ -238,7 +282,7 @@ impl Task {
             return;
         };
         let states = report::states(world, &self.wishes);
-        match report::waits(&states) {
+        match report::waits(world, &states) {
             true => {
                 self.retry_at.get_or_insert_with(|| Instant::now() + RETRY);
             }
@@ -353,6 +397,16 @@ impl Task {
             }
             // It started no process, so nothing is left once the step is over.
             (true, ScopeKind::InProcess) => self.end_row(launch_id),
+            (true, ScopeKind::Session)
+                if self.world.as_ref().is_some_and(|world| {
+                    world
+                        .unplaced
+                        .as_ref()
+                        .is_none_or(|counts| !counts.is_empty())
+                }) =>
+            {
+                self.refresh_unplaced().await;
+            }
             (true, _) => {}
         }
         let Some(agent) = session_of else {
@@ -522,19 +576,29 @@ impl Task {
             Home::Own => Slice::Own(project.to_owned()),
             Home::Shared => Slice::Child(project.to_owned()),
         };
-        // No limit holds there yet, and the last try to set one failed.
+        // No limit holds there yet, and the last try to set one failed or another project blocks observation.
         let error = world
             .unread
             .get(project)
             .or(world.shared_unread.as_ref())
             .or(world.failed.get(&slice));
-        if limited
-            && max.is_none()
-            && let Some(error) = error
-        {
-            return refused(format!(
-                "This project has a memory limit that cannot be applied, so nothing is started: {error}"
-            ));
+        if limited && max.is_none() {
+            if let Some(error) = error {
+                return refused(format!(
+                    "This project has a memory limit that cannot be applied, so nothing is started: {error}"
+                ));
+            }
+            if world.observed().is_none() {
+                let reason = match world.unread.iter().next() {
+                    Some((other, error)) => {
+                        format!("project {other}'s memory groups cannot be read: {error}")
+                    }
+                    None => "memory groups cannot be read".to_owned(),
+                };
+                return refused(format!(
+                    "This project has a memory limit that cannot be applied, so nothing is started: {reason}"
+                ));
+            }
         }
         let unit = match who {
             Launch::Verify {

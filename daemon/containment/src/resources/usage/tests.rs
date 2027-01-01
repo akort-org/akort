@@ -220,6 +220,27 @@ fn a_failed_project_shows_the_slice_whose_limit_was_read_back() {
 }
 
 #[test]
+fn waiting_for_agents_shows_the_slice_whose_limit_was_read_back() {
+    let names = Names::new(Path::new("/tmp/akort-usage-test"));
+    let mut slices = FakeSlices::default();
+    slices.set_usage(names.own("p"), usage(0, None));
+    slices.set_usage(names.shared_child("p"), usage(4, Some(8)));
+    let states = BTreeMap::from([(
+        "p".to_owned(),
+        ProjectState {
+            limit: LimitState::WaitingForAgents,
+            detail: "Limited to 8 GB, but 1 older session still runs outside the limit.".into(),
+            max_bytes: Some(8 << 30),
+            high_bytes: None,
+        },
+    )]);
+    let response = read_blocking(&slices, &names, 54 << 30, &states, Vec::new());
+    let row = &response.rows[0];
+    assert_eq!((row.used_bytes, row.max_bytes), (4 << 30, Some(8 << 30)));
+    assert_eq!(row.state, Some(v1::LimitState::WaitingForAgents as i32));
+}
+
+#[test]
 fn an_unreadable_shared_slice_is_an_error_and_a_missing_or_unlimited_one_is_not() {
     let names = Names::new(Path::new("/tmp/akort-usage-test"));
     let read =
