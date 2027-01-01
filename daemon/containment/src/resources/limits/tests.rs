@@ -315,8 +315,8 @@ impl Dice {
 #[test]
 fn t11_random_changes_over_five_projects_keep_the_rules_and_end() {
     const PROJECTS: [&str; 5] = ["a", "b", "c", "d", "e"];
-    for seed in 1..=300 {
-        let mut dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+    for seed in 1_u64..=300 {
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut seen = Observed::default();
         for project in PROJECTS {
             seen.projects.insert(project.to_owned(), idle(Home::Shared));

@@ -82,9 +82,11 @@ pub fn is_repo_root_path(path: &str) -> bool {
     path.len() <= MAX_REPO_ROOT_BYTES && !path.contains('\0') && is_absolute_folder_path(path)
 }
 
-/// An absolute secret-file path without control characters.
+/// An absolute secret-file path without control characters or `.`/`..` segments.
 pub fn is_valid_secret_path(path: &str) -> bool {
-    is_absolute_folder_path(path) && !path.chars().any(char::is_control)
+    is_absolute_folder_path(path)
+        && !path.chars().any(char::is_control)
+        && !path.split(['/', '\\']).any(|seg| matches!(seg, "." | ".."))
 }
 
 fn validate_folder_path(field: &'static str, path: &str) -> Result<(), ConversionError> {

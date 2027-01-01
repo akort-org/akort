@@ -144,8 +144,14 @@ fn hung_login_shell_is_killed_and_reaped_at_timeout() {
         && let Ok(pid_num) = raw.trim().parse::<i32>()
         && let Some(pid) = rustix::process::Pid::from_raw(pid_num)
     {
-        let alive = rustix::process::test_kill_process(pid).is_ok();
-        assert!(!alive, "descendant process {pid_num} survived kill_group");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rustix::process::test_kill_process(pid).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "descendant process {pid_num} survived kill_group"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
