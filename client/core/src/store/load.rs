@@ -458,6 +458,7 @@ impl Inner {
                     nodes: &listed_nodes,
                 };
                 state.install_file_locks(listing, listed_locks);
+                state.view.raise_design_gate_epoch();
             }
             for (at, event) in events {
                 state.apply_delta(event, at, cursor);

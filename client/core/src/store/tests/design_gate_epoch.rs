@@ -171,33 +171,37 @@ fn streamed_text_and_unrelated_events_leave_the_epoch_alone() {
     assert_eq!(state.view.design_gate_epoch, 0);
 }
 
-fn plan_interest() -> InterestSpec {
+fn interest(id: &str, collection: Collection) -> InterestSpec {
     InterestSpec {
-        interest_id: PLAN.into(),
-        collection: Collection::Plan,
+        interest_id: id.into(),
+        collection,
         target: v1::Target::default(),
         filter: String::new(),
         page_size: 0,
     }
 }
 
-/// Loads the plan anew, as after a time offline that the host cannot replay.
-async fn load_plan(store: &AkortStore) -> Arc<StoreSnapshot> {
+/// Loads `collection` anew, as after a time offline that the host cannot replay.
+async fn load_collection(
+    store: &AkortStore,
+    id: &str,
+    collection: Collection,
+) -> Arc<StoreSnapshot> {
     let known = store.snapshot();
     let generations = known.interests.iter().map(|interest| interest.generation);
     let before = generations.max().unwrap_or(0);
-    store.open_interest(plan_interest());
+    store.open_interest(interest(id, collection));
     let loaded = store.wait_for(move |view| {
         view.interests
             .iter()
             .any(|interest| interest.generation > before && interest.phase == InterestPhase::Live)
     });
     let in_time = tokio::time::timeout(Duration::from_secs(5), loaded).await;
-    in_time.expect("the plan loads in time").unwrap()
+    in_time.expect("the collection loads in time").unwrap()
 }
 
 #[tokio::test]
-async fn a_lock_released_while_offline_raises_the_epoch_and_an_equal_load_does_not() {
+async fn a_plan_reload_raises_the_epoch_even_when_locks_are_unchanged() {
     let held = Arc::new(Mutex::new(vec![lock("ui/a.rs"), lock("ui/b.rs")]));
     let listed = held.clone();
     let client = ScriptedClient(move |method: &str, _: Vec<u8>| {
@@ -212,17 +216,40 @@ async fn a_lock_released_while_offline_raises_the_epoch_and_an_equal_load_does_n
     });
     let store = AkortStore::new(Arc::new(client), scope());
     store.start();
-    let first = load_plan(&store).await;
+    let first = load_collection(&store, PLAN, Collection::Plan).await;
     assert_eq!(first.file_locks.len(), 2);
-    assert!(first.design_gate_epoch > 0);
+    assert_eq!(first.design_gate_epoch, 1);
 
-    let same = load_plan(&store).await;
-    assert_eq!(same.design_gate_epoch, first.design_gate_epoch);
+    let same = load_collection(&store, PLAN, Collection::Plan).await;
+    assert_eq!(same.design_gate_epoch, first.design_gate_epoch + 1);
 
     held.lock().pop();
-    let released = load_plan(&store).await;
-    assert!(released.design_gate_epoch > same.design_gate_epoch);
+    let released = load_collection(&store, PLAN, Collection::Plan).await;
+    assert_eq!(released.design_gate_epoch, same.design_gate_epoch + 1);
     let ids: Vec<&String> = released.file_locks.keys().collect();
     assert_eq!(ids, ["ui/a.rs"]);
+    store.close();
+}
+
+#[tokio::test]
+async fn an_all_reload_raises_the_epoch_even_when_nothing_changed() {
+    let client = ScriptedClient(|method: &str, _: Vec<u8>| {
+        if method == "list_account_sources" {
+            let page = v1::ListAccountSourcesResponse {
+                providers: vec![v1::ProviderDescriptor::default()],
+                ..Default::default()
+            };
+            return Ok(page.encode_to_vec());
+        }
+        Ok(Vec::new())
+    });
+    let store = AkortStore::new(Arc::new(client), scope());
+    store.start();
+
+    let first = load_collection(&store, "all", Collection::All).await;
+    assert_eq!(first.design_gate_epoch, 1);
+
+    let same = load_collection(&store, "all", Collection::All).await;
+    assert_eq!(same.design_gate_epoch, first.design_gate_epoch + 1);
     store.close();
 }

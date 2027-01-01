@@ -165,8 +165,8 @@ impl State {
                 (id, lock)
             })
             .collect();
-        let before = Arc::clone(&self.view.file_locks);
         if is_whole {
+            let before = Arc::clone(&self.view.file_locks);
             let is_covered = |lock: &v1::FileLock| unscoped || nodes.contains(&lock.holder_lane_id);
             for (id, lock) in before.iter() {
                 if !listed.contains_key(id) && is_covered(lock) {
@@ -179,9 +179,6 @@ impl State {
             upsert(&mut self.view.file_locks, &id, revision, lock, |x| {
                 rrev(&x.r#ref)
             });
-        }
-        if !Arc::ptr_eq(&before, &self.view.file_locks) {
-            self.view.raise_design_gate_epoch();
         }
     }
 
