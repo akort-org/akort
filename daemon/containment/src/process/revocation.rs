@@ -1,5 +1,5 @@
 //! Process-effects worker: sole consumer of `lease_revocation`, `kill_process` and `lease_scope`, woken by
-//! `process_effects_notify`. It makes lease scopes, removes a revoked lease's scope (`cgroup.kill` → unpopulated →
+//! the commits that enqueue them. It makes lease scopes, removes a revoked lease's scope (`cgroup.kill` → unpopulated →
 //! `rmdir`), observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead. A fence
 //! auto-releases only by a proof (`attempt`); any other whose local identities are all proven gone parks in REVOKING
 //! for the Owner's `ForceRelease{confirm_quiesced}`. A lease that moved to another owner is only observed, never ended.
@@ -18,7 +18,7 @@ use super::{
     ProcessHost, SignalOutcome, drop_lease, fenced_lease, is_revoking, ownership_revision,
 };
 use crate::error::{Rejection, issue, not_found};
-pub use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION, is_process_effect_kind};
+pub use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION};
 use crate::state::{DaemonState, ref_id};
 use crate::storage::{Tx, blob_payload};
 

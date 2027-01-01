@@ -363,6 +363,11 @@ impl<'a> Tx<'a> {
         self.wake_outbox = true;
     }
 
+    /// Wakes the workers registered for `key` after this tx commits; only needed where no outbox row of that kind is enqueued.
+    pub fn wake(&mut self, key: &'static str) {
+        self.flushed.wake_keys.push(key);
+    }
+
     /// True when an intent of one of `kinds` for `target` is staged in this tx and not yet written to `outbox`.
     pub fn has_staged_outbox_for(&self, target: (&str, &str), kinds: &[&str]) -> bool {
         self.outbox.iter().any(|intent| {

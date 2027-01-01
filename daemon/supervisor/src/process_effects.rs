@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::params;
+use rusqlite::params_from_iter;
 use tokio::time::Instant;
 use tonic::Status;
 
@@ -18,7 +18,7 @@ use akort_daemon_containment::process::{Liveness, ProcessHost, ProcfsHost, Signa
 
 use crate::daemon::AkortDaemon;
 use crate::error::Rejection;
-use crate::outbox::{KIND_KILL_PROCESS, KIND_LEASE_REVOCATION};
+use crate::outbox::{KIND_KILL_PROCESS, PROCESS_EFFECT_KINDS};
 use crate::storage::{Tx, blob_payload};
 
 /// Starts the process-effects worker; it exits on daemon shutdown.
@@ -44,7 +44,7 @@ pub fn spawn_scoped_effects_worker(
 ) -> tokio::task::JoinHandle<()> {
     let mut shutdown = daemon.shutdown_receiver();
     tokio::spawn(async move {
-        let notify = daemon.process_effects_notify().clone();
+        let wake = daemon.wakes().on(&PROCESS_EFFECT_KINDS);
         let mut include_retries = true;
         let mut delay: Option<Duration> = None;
         // Absolute: a notification-driven pass never pushes a due retry back.
@@ -53,9 +53,6 @@ pub fn spawn_scoped_effects_worker(
             if *shutdown.borrow() {
                 break;
             }
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let effects = Effects {
                 host: host.as_ref(),
                 signaler: signaler.as_ref(),
@@ -78,6 +75,8 @@ pub fn spawn_scoped_effects_worker(
             }
             include_retries = false;
             let deadline = retry_at.unwrap_or_else(Instant::now);
+            let notified = wake.notified();
+            tokio::pin!(notified);
             if retry_at.is_none() && !notified.as_mut().enable() {
                 host.worker_idle();
             }
@@ -123,17 +122,14 @@ pub async fn drain_effects(
                  ORDER BY created_cursor, intent_key",
             )?;
             let rows = stmt
-                .query_map(
-                    params![KIND_LEASE_REVOCATION, KIND_KILL_PROCESS, KIND_LEASE_SCOPE],
-                    |row| {
-                        Ok(PendingEffect {
-                            key: row.get(0)?,
-                            kind: row.get(1)?,
-                            target_id: row.get(2)?,
-                            payload: blob_payload(row, 3)?,
-                        })
-                    },
-                )?
+                .query_map(params_from_iter(PROCESS_EFFECT_KINDS), |row| {
+                    Ok(PendingEffect {
+                        key: row.get(0)?,
+                        kind: row.get(1)?,
+                        target_id: row.get(2)?,
+                        payload: blob_payload(row, 3)?,
+                    })
+                })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -343,5 +339,72 @@ async fn end_sessions(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::daemon::DaemonConfig;
+    use crate::test_support::TempDir;
+
+    struct IdleHost(mpsc::UnboundedSender<()>);
+
+    impl ProcessHost for IdleHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Unknown
+        }
+
+        fn worker_idle(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    async fn idle(passes: &mut mpsc::UnboundedReceiver<()>) {
+        tokio::time::timeout(Duration::from_secs(10), passes.recv())
+            .await
+            .expect("the worker drained and went idle")
+            .expect("the worker runs");
+    }
+
+    #[tokio::test]
+    async fn a_commit_of_each_kind_wakes_the_idle_worker() {
+        let dir = TempDir::new("process-effects-wake");
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir.0)).expect("open daemon");
+        let (sender, mut passes) = mpsc::unbounded_channel();
+        let worker = spawn_process_effects_worker(
+            daemon.clone(),
+            Arc::new(IdleHost(sender)),
+            Arc::new(PidfdKill),
+        );
+        idle(&mut passes).await;
+        for kind in PROCESS_EFFECT_KINDS {
+            // An undecodable intent is settled without touching any process.
+            host_tx(&daemon, move |tx| {
+                tx.enqueue(kind, kind, ("processes", "p1"), b"{".to_vec());
+                Ok(())
+            })
+            .await
+            .expect("commit");
+            idle(&mut passes).await;
+            let state: String = daemon
+                .query_ledger(move |sql| {
+                    Ok(sql.query_row(
+                        "SELECT state FROM outbox WHERE intent_key = ?1",
+                        [kind],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .expect("read");
+            assert_eq!(state, "done", "{kind}");
+        }
+        daemon.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .expect("the worker exits on shutdown")
+            .expect("join");
     }
 }

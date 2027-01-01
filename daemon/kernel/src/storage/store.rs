@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, oneshot, watch};
 
 use super::events::log_bounds;
 use super::flush::CommitBatch;
@@ -21,6 +21,7 @@ use super::projection::Projection;
 use super::readers::Readers;
 use super::staged::Flushed;
 use super::tx::{RollbackHooks, Tx};
+use super::wake::Wakes;
 use super::writer::{CommitMark, Job, Writer};
 use super::writer_failure::{
     FailureReport, WriterContext, WriterFailure, WriterFailureHook, panic_text,
@@ -116,7 +117,7 @@ pub struct Store {
     pub path: PathBuf,
     pub state: Arc<Projection>,
     pub events: broadcast::Sender<Arc<CommitBatch>>,
-    pub process_effects_notify: Arc<Notify>,
+    pub(super) wakes: Arc<Wakes>,
     pub(super) head: Arc<AtomicU64>,
     pub(super) permits: Arc<Semaphore>,
     pub(super) mailbox: Arc<WriterMailbox>,
@@ -202,7 +203,7 @@ impl Store {
         let state = Arc::new(Projection::new(state));
         let head_shared = Arc::new(AtomicU64::new(head));
         let (events, _) = broadcast::channel(EVENT_FANOUT_DEPTH);
-        let process_effects_notify = Arc::new(Notify::new());
+        let wakes = Arc::new(Wakes::default());
         let mut writer = Writer {
             conn,
             state: state.clone(),
@@ -212,7 +213,7 @@ impl Store {
             head_shared: head_shared.clone(),
             events: events.clone(),
             outbox_notify: options.outbox_notify,
-            process_effects_notify: process_effects_notify.clone(),
+            wakes: wakes.clone(),
             clock: options.clock,
             mesh: options.mesh,
             commits: CommitMark::default(),
@@ -247,7 +248,7 @@ impl Store {
             path,
             state,
             events,
-            process_effects_notify,
+            wakes,
             head: head_shared,
             permits,
             mailbox,
@@ -268,6 +269,11 @@ impl Store {
     /// `None` until the writer fails, then why.
     pub fn writer_failure(&self) -> watch::Receiver<Option<Arc<WriterFailure>>> {
         self.failure.subscribe()
+    }
+
+    /// Where a worker registers for the commits that hold its work.
+    pub fn wakes(&self) -> &Wakes {
+        &self.wakes
     }
 
     pub fn head(&self) -> u64 {

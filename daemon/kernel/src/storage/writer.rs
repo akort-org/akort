@@ -13,6 +13,7 @@ use super::projection::Projection;
 use super::receipts::{command_digest, replay_receipt, request_owner_epoch};
 use super::staged::{Flushed, Staged};
 use super::tx::{RollbackHooks, Tx};
+use super::wake::Wakes;
 use crate::error::DaemonError;
 use crate::state::DaemonState;
 
@@ -77,7 +78,7 @@ pub struct Writer {
     pub(super) head_shared: Arc<AtomicU64>,
     pub(super) events: broadcast::Sender<Arc<CommitBatch>>,
     pub(super) outbox_notify: Arc<Notify>,
-    pub(super) process_effects_notify: Arc<Notify>,
+    pub(super) wakes: Arc<Wakes>,
     pub(super) clock: Arc<dyn crate::clock::Clock>,
     pub(super) mesh: crate::mesh::MeshRuntime,
     pub(super) commits: CommitMark,
@@ -281,7 +282,7 @@ impl Writer {
                 receipt.issue = Some(rejection.into_issue());
             }
         }
-        let (notify_agent_outbox, notify_process_effects) = staged.notifies();
+        let (notify_agent_outbox, woken) = staged.notifies();
         let flushed = flush(
             &sql,
             &self.env,
@@ -332,9 +333,7 @@ impl Writer {
                 if notify_agent_outbox {
                     self.outbox_notify.notify_one();
                 }
-                if notify_process_effects {
-                    self.process_effects_notify.notify_one();
-                }
+                self.wakes.committed(&woken);
                 #[cfg(any(test, feature = "test-support"))]
                 self.check_commit(envelope.method)?;
                 Ok(Ok(receipt))
@@ -399,7 +398,7 @@ impl Writer {
                 return Ok(Err(rejection));
             }
         };
-        let (notify_agent_outbox, notify_process_effects) = staged.notifies();
+        let (notify_agent_outbox, woken) = staged.notifies();
         let flushed = flush(
             &sql,
             &self.env,
@@ -424,9 +423,7 @@ impl Writer {
                 if notify_agent_outbox {
                     self.outbox_notify.notify_one();
                 }
-                if notify_process_effects {
-                    self.process_effects_notify.notify_one();
-                }
+                self.wakes.committed(&woken);
                 #[cfg(any(test, feature = "test-support"))]
                 self.check_commit(what)?;
                 Ok(Ok(value))

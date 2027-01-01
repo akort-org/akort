@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use akort_daemon_mission::mission;
 use akort_daemon_routing::routing::provider_port::AccountProviders;
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
 use super::{AkortDaemon, DaemonInstance};
 use crate::mesh::DaemonCore;
 use crate::paging::ReadCut;
 use crate::plan_engine;
-use crate::storage::WriterFailure;
+use crate::storage::{Wakes, WriterFailure};
 
 impl AkortDaemon {
     /// The host state this daemon shares with the mesh.
@@ -85,10 +85,10 @@ impl AkortDaemon {
         self.idle_hibernate_secs
     }
 
-    /// Fired after a commit that enqueues a `lease_revocation` or `kill_process` intent.
+    /// Where a worker registers for the commits that hold its work.
     #[doc(hidden)]
-    pub fn process_effects_notify(&self) -> &Arc<Notify> {
-        &self.store.process_effects_notify
+    pub fn wakes(&self) -> &Wakes {
+        self.store.wakes()
     }
 
     /// `None` until the store's writer fails, then why.

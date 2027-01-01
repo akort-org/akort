@@ -25,6 +25,7 @@ mod staged;
 mod store;
 mod tx;
 mod update_resume;
+mod wake;
 mod writer;
 mod writer_failure;
 
@@ -75,6 +76,8 @@ pub use readers::READERS;
 pub use rows::{read_commit_dag_outcome, write_commit_dag_outcome};
 #[doc(hidden)]
 pub use store::{Store, run_detached};
+#[doc(hidden)]
+pub use wake::Wakes;
 #[doc(hidden)]
 pub use writer::PreReplayGuard;
 

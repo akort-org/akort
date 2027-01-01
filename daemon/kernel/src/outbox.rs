@@ -43,9 +43,6 @@ pub const KIND_LEASE_SCOPE: &str = "lease_scope";
 pub const KIND_LEASE_REVOCATION: &str = "lease_revocation";
 pub const KIND_KILL_PROCESS: &str = "kill_process";
 
-pub fn is_process_effect_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        KIND_LEASE_REVOCATION | KIND_KILL_PROCESS | KIND_LEASE_SCOPE
-    )
-}
+/// Every kind the process-effects worker claims, in the order of the `IN (?1, ?2, ?3)` list that reads them.
+pub const PROCESS_EFFECT_KINDS: [&str; 3] =
+    [KIND_LEASE_REVOCATION, KIND_KILL_PROCESS, KIND_LEASE_SCOPE];
