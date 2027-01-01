@@ -1,5 +1,7 @@
 //! Internal state is stored as one row per entry: what a commit writes, and what a reload gives back.
 
+use std::collections::BTreeMap;
+use std::hint::black_box;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -504,22 +506,72 @@ fn heavy() -> InternalState {
     state
 }
 
+/// Reads one byte of every 64, so that each cache line of a long text is loaded.
+fn load(text: &str) -> usize {
+    let bytes = text.as_bytes().iter().step_by(64);
+    bytes.map(|byte| usize::from(*byte)).sum()
+}
+
+fn walk_map<V>(
+    before: &BTreeMap<String, V>,
+    now: &BTreeMap<String, V>,
+    read: fn(&V) -> usize,
+) -> usize {
+    let pairs = before.iter().zip(now);
+    pairs
+        .map(|((a, was), (b, is))| load(a) + load(b) + read(was) + read(is))
+        .sum()
+}
+
+/// Loads the keys and texts of both [`heavy`] states in the order `changed_entries` does, comparing nothing.
+fn plain_walk(before: &InternalState, now: &InternalState) -> usize {
+    let agents = walk_map(&before.agents, &now.agents, |meta| {
+        let files: usize = meta.owned_files.iter().map(|file| load(file)).sum();
+        load(&meta.mission_id) + load(&meta.turn_id) + files
+    });
+    let nodes = walk_map(&before.nodes, &now.nodes, |meta| {
+        let attested = meta.attestation.as_ref().map_or(0, |attestation| {
+            load(&attestation.head_sha)
+                + load(&attestation.baseline_id)
+                + load(&attestation.attempt_id)
+        });
+        load(&meta.mission_id) + load(&meta.repo_id) + attested
+    });
+    let missions = walk_map(&before.missions, &now.missions, |meta| {
+        let folders: usize = meta.target_folders.iter().map(|folder| load(folder)).sum();
+        load(&meta.owner_environment_id) + folders
+    });
+    let specs = walk_map(&before.node_specs, &now.node_specs, |meta| {
+        meta.spec.as_deref().map_or(0, load)
+    });
+    agents + nodes + missions + specs
+}
+
+/// Measured under a load of 40 to 63 on 24 cores: 0.9 to 2.1 walks; 4.0 to 6.1 with three times the work, over 11 when
+/// every entry is serialized.
+const MAX_PLAIN_WALKS: f64 = 3.0;
+
 #[test]
-fn comparing_25000_entries_takes_at_most_5_ms() {
+fn comparing_25000_entries_costs_at_most_a_few_plain_walks() {
     let before = heavy();
     let mut now = before.clone();
     now.nodes.modify(&id("node", 77), |meta| meta.done = true);
     let count = now.agents.len() + now.nodes.len() + now.node_specs.len() + now.missions.len();
     assert_eq!(count, 25_000);
-    // The fastest run: the slower ones measure what else the machine does.
-    let mut fastest = Duration::MAX;
+    // Alternating lets other load slow both alike; the fastest run of each is the least disturbed.
+    let (mut fastest, mut reference) = (Duration::MAX, Duration::MAX);
     for _ in 0..20 {
         let start = Instant::now();
-        let changed = changed_entries(&before, &now);
+        black_box(plain_walk(black_box(&before), black_box(&now)));
+        reference = reference.min(start.elapsed());
+        let start = Instant::now();
+        let changed = black_box(changed_entries(black_box(&before), black_box(&now)));
         fastest = fastest.min(start.elapsed());
         let changed: Vec<String> = changed.iter().map(ToString::to_string).collect();
         assert_eq!(changed, [format!("nodes/{}", id("node", 77))]);
     }
-    println!("compared {count} entries in {fastest:?}");
-    assert!(fastest <= Duration::from_millis(5), "{fastest:?}");
+    let ratio = fastest.as_secs_f64() / reference.as_secs_f64();
+    let measured = format!("{fastest:?}, a plain walk {reference:?}, ratio {ratio:.2}");
+    println!("compared {count} entries in {measured}");
+    assert!(ratio <= MAX_PLAIN_WALKS, "{measured}");
 }
