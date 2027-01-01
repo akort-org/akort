@@ -1,17 +1,14 @@
 //! Project store sync, replay-gap reconciliation, and Shadow <-> live loopback gRPC parity.
 
-use crate::common;
 use crate::common::project_parity::{run_scope_parity_scenario, run_security_parity_scenario};
 use crate::common::{
-    LiveDaemon, TempDir, issue_code, live_env, meta, phase, project_icon as icon,
-    project_id as pid, project_rev as prev, project_row, scope, shadow, target,
-    tracked_folder as folder, until, within,
+    TempDir, issue_code, live_env, meta, phase, project_icon as icon, project_id as pid,
+    project_rev as prev, project_row, scope, shadow, target, tracked_folder as folder, until,
+    within,
 };
 use akort_client::shadow::atlas::{MISSION_USAGE, PROJECT_ATLAS, PROJECT_BEACON};
-use akort_client::{
-    AkortStore, BackendMode, ClientError, GrpcAuth, InterestPhase, StoreSnapshot,
-    connect_with_auth, v1,
-};
+use akort_client::{AkortStore, ClientError, InterestPhase, StoreSnapshot, v1};
+use akort_demo::DemoHost;
 use akort_proto::{MAX_FAVICON_BYTES, PROJECT_COLORS};
 use v1::IssueCode::{InvalidArgument, RevisionConflict};
 use v1::ReceiptPhase::{Completed, Rejected};
@@ -240,19 +237,9 @@ struct ParityReport {
 }
 
 async fn run_parity_scenario(use_grpc: bool) -> ParityReport {
-    let live = if use_grpc {
-        Some(LiveDaemon::start_atlas().await)
-    } else {
-        None
-    };
-    let mode = live.as_ref().map_or(BackendMode::Shadow, |l| {
-        BackendMode::parse(&l.endpoint).unwrap()
-    });
-    let tok = live.as_ref().map_or("", |l| l.daemon.owner_session_token());
-    let conn = connect_with_auth(mode, Some(GrpcAuth::owner(common::DEVICE, tok)))
-        .await
-        .unwrap();
-    let store = AkortStore::new(conn.client.clone(), scope());
+    let live = use_grpc.then(DemoHost::start);
+    let client = live.as_ref().map_or_else(|| shadow().0, DemoHost::client);
+    let store = AkortStore::new(client.clone(), scope());
     store.open_environment_interest();
     store.start();
     until(&store, live_env).await;
@@ -334,7 +321,7 @@ async fn run_parity_scenario(use_grpc: bool) -> ParityReport {
         favicon_path: Some("../secret.svg".into()),
         ..Default::default()
     };
-    let raw_trav = conn.client.update_project(raw_req).await.unwrap();
+    let raw_trav = client.update_project(raw_req).await.unwrap();
 
     #[cfg(unix)]
     let sym_err = {

@@ -8,16 +8,14 @@ use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, ConnectionState, DeviceScope, DeviceSigner,
     GrpcAuth, GrpcTransport, InterestPhase, PairingInput, StoreSnapshot, connect_with_auth, v1,
 };
-use akort_daemon_kernel::error::DaemonError;
+use akort_daemon_kernel::clock::SystemClock;
 use akort_daemon_kernel::identity::{Actor, PeerTransport};
 use akort_daemon_kernel::mesh::ConnCtx;
 use akort_daemon_mesh::pairing;
-use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use akort_daemon_runtime::mesh_rpc;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use akort_demo::DemoHost;
 
-use crate::common::{DEVICE, issue_code, phase, scope, target, until, within};
+use crate::common::{issue_code, phase, scope, target, until, within};
 
 const ROLE: &str = "implementer";
 const MODEL: &str = "gpt-6.3-astra";
@@ -38,129 +36,71 @@ impl Drop for TempDir {
     }
 }
 
-struct Live {
-    daemon: Arc<AkortDaemon>,
-    endpoint: String,
-    stop: Option<oneshot::Sender<()>>,
-    server: Option<JoinHandle<Result<(), DaemonError>>>,
-    _dir: TempDir,
+/// On the system clock, because the paired phone checks the host's TLS pins against the real time.
+fn start_daemon() -> DemoHost {
+    DemoHost::start_with(|config| config.with_clock(Arc::new(SystemClock)))
 }
 
-impl Live {
-    async fn start() -> Self {
-        let dir = TempDir::new("store-live");
-        let daemon = AkortDaemon::open(
-            DaemonConfig::new(&dir.0)
-                .with_account_providers(akort_daemon_harness::test_support::account_port())
-                .with_atlas_seed()
-                .with_trusted_local_device(Some(DEVICE.to_owned())),
-        )
-        .expect("open seeded daemon");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
-        let (stop, stopped) = oneshot::channel::<()>();
-        let server = tokio::spawn(akort_daemon_runtime::server::serve_with_shutdown(
-            listener,
-            daemon.clone(),
-            async {
-                let _ = stopped.await;
-            },
-        ));
-        Self {
-            daemon,
-            endpoint,
-            stop: Some(stop),
-            server: Some(server),
-            _dir: dir,
-        }
-    }
-
-    async fn client(&self, auth: GrpcAuth) -> Arc<dyn AkortClient> {
-        let connected = connect_with_auth(
-            BackendMode::parse(&self.endpoint).expect("grpc endpoint"),
-            Some(auth),
-        )
+/// Pairs a phone over pinned TLS the way the mobile app does; its client proves every subscribe.
+async fn paired_phone(host: &DemoHost) -> (Arc<dyn AkortClient>, DeviceScope) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("connect");
-        assert!(connected.shadow.is_none(), "gRPC never carries Shadow");
-        connected.client
-    }
-
-    /// Pairs a phone over pinned TLS the way the mobile app does; its client proves every subscribe.
-    async fn paired_phone(&self) -> (Arc<dyn AkortClient>, DeviceScope) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind tls");
-        let authority = listener.local_addr().expect("tls addr").to_string();
-        tokio::spawn(mesh_rpc::serve::serve_tls_listener_with_shutdown(
-            self.daemon.clone(),
-            listener,
-            std::future::pending(),
-        ));
-        let offer = pairing::create_offer(
-            &self.daemon,
-            &Actor::owner(),
-            &ConnCtx::from_peer_transport(PeerTransport::UnixSocket),
-            v1::CreatePairingOfferRequest {
-                joiner_kind: Some(v1::PairingJoinerKind::Device as i32),
-                requested_scopes: vec!["read".to_owned(), "write".to_owned()],
-                ..Default::default()
-            },
-        )
+        .expect("bind tls");
+    let authority = listener.local_addr().expect("tls addr").to_string();
+    tokio::spawn(mesh_rpc::serve::serve_tls_listener_with_shutdown(
+        host.daemon.clone(),
+        listener,
+        std::future::pending(),
+    ));
+    let offer = pairing::create_offer(
+        &host.daemon,
+        &Actor::owner(),
+        &ConnCtx::from_peer_transport(PeerTransport::UnixSocket),
+        v1::CreatePairingOfferRequest {
+            joiner_kind: Some(v1::PairingJoinerKind::Device as i32),
+            requested_scopes: vec!["read".to_owned(), "write".to_owned()],
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("pairing offer");
+    let scope = DeviceScope {
+        environment_id: ENV_LOCAL.to_owned(),
+        principal_id: "owner".to_owned(),
+        device_id: "phone-paired".to_owned(),
+    };
+    let signer = DeviceSigner::new(
+        Arc::new(DeviceKeys::generate().expect("device keys")),
+        scope.device_id.clone(),
+        scope.principal_id.clone(),
+        scope.environment_id.clone(),
+    );
+    let input = PairingInput::Qr(offer.qr.expect("qr"));
+    let mut pending = within(GrpcTransport::pair_start_at(
+        &authority,
+        input,
+        signer.clone(),
+    ))
+    .await
+    .expect("PairStart");
+    let paired = within(pending.finish()).await.expect("PairFinish");
+    let bearer = paired.bearer.clone().expect("a direct pairing's bearer");
+    let mode = BackendMode::GrpcTls {
+        authority,
+        pins: Some(MeshPins::from_pairing(&paired).expect("host pins")),
+        device: Some(signer),
+    };
+    let auth = GrpcAuth::new(&scope.principal_id, &scope.device_id, bearer);
+    let connected = within(connect_with_auth(mode, Some(auth)))
         .await
-        .expect("pairing offer");
-        let scope = DeviceScope {
-            environment_id: ENV_LOCAL.to_owned(),
-            principal_id: "owner".to_owned(),
-            device_id: "phone-paired".to_owned(),
-        };
-        let signer = DeviceSigner::new(
-            Arc::new(DeviceKeys::generate().expect("device keys")),
-            scope.device_id.clone(),
-            scope.principal_id.clone(),
-            scope.environment_id.clone(),
-        );
-        let input = PairingInput::Qr(offer.qr.expect("qr"));
-        let mut pending = within(GrpcTransport::pair_start_at(
-            &authority,
-            input,
-            signer.clone(),
-        ))
-        .await
-        .expect("PairStart");
-        let paired = within(pending.finish()).await.expect("PairFinish");
-        let bearer = paired.bearer.clone().expect("a direct pairing's bearer");
-        let mode = BackendMode::GrpcTls {
-            authority,
-            pins: Some(MeshPins::from_pairing(&paired).expect("host pins")),
-            device: Some(signer),
-        };
-        let auth = GrpcAuth::new(&scope.principal_id, &scope.device_id, bearer);
-        let connected = within(connect_with_auth(mode, Some(auth)))
-            .await
-            .expect("connect over TLS");
-        (connected.client, scope)
-    }
-
-    fn node(&self, node_id: &str) -> v1::PlanNode {
-        self.daemon
-            .read(|s| s.get::<v1::PlanNode>(node_id).cloned())
-            .expect("plan node")
-    }
+        .expect("connect over TLS");
+    (connected.client, scope)
 }
 
-impl Drop for Live {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(server) = self.server.take() {
-            server.abort();
-        }
-        self.daemon.shutdown();
-    }
+fn plan_node(host: &DemoHost, node_id: &str) -> v1::PlanNode {
+    host.daemon
+        .read(|s| s.get::<v1::PlanNode>(node_id).cloned())
+        .expect("plan node")
 }
 
 fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
@@ -243,8 +183,8 @@ async fn preview(store: &AkortStore, repo: &str) -> v1::Ref {
 
 #[tokio::test]
 async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
-    let live_daemon = Live::start().await;
-    let (client, phone) = live_daemon.paired_phone().await;
+    let live_daemon = start_daemon();
+    let (client, phone) = paired_phone(&live_daemon).await;
     let window = || {
         Some(v1::Window {
             target: Some(target()),
@@ -279,8 +219,7 @@ async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
     assert!(s.update_status.is_none());
     let paired_generation = s.interest("environment").unwrap().generation;
 
-    let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
-    let control = environment_store(live_daemon.client(owner).await, scope()).await;
+    let control = environment_store(live_daemon.client(), scope()).await;
     assert_eq!(
         paired_generation,
         control
@@ -296,9 +235,8 @@ async fn f707_paired_non_owner_device_reaches_live_against_a_real_daemon() {
 
 #[tokio::test]
 async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
-    let live_daemon = Live::start().await;
-    let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
-    let client = live_daemon.client(owner).await;
+    let live_daemon = start_daemon();
+    let client = live_daemon.client();
     let store = environment_store(client.clone(), scope()).await;
 
     // F710: the store guards `policy.policy_revision` as `meta.expected_revision`.
@@ -348,7 +286,7 @@ async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
     );
 
     // F709: design decisions guard `structural_revision`, never the node's `revision`.
-    let seeded = live_daemon.node(NODE_MAP_VIEW);
+    let seeded = plan_node(&live_daemon, NODE_MAP_VIEW);
     assert_ne!(
         seeded.revision, seeded.structural_revision,
         "the seed separates the node's revisions"
@@ -363,7 +301,7 @@ async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
     let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
     assert_eq!(gate.state, Some(v1::DesignGateState::Pending as i32));
     let artifact_revision = gate.artifact.as_ref().expect("artifact").revision;
-    let node = live_daemon.node(NODE_MAP_VIEW);
+    let node = plan_node(&live_daemon, NODE_MAP_VIEW);
     assert_ne!(node.revision, node.structural_revision);
     let structural = node.structural_revision;
     until(&store, move |s| {
@@ -407,7 +345,7 @@ async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
     let gate = store.design_gate(NODE_MAP_VIEW).await.unwrap();
     let revised_revision = gate.artifact.as_ref().expect("artifact").revision;
     assert!(revised_revision > artifact_revision);
-    let structural = live_daemon.node(NODE_MAP_VIEW).structural_revision;
+    let structural = plan_node(&live_daemon, NODE_MAP_VIEW).structural_revision;
     until(&store, move |s| {
         s.plan_nodes
             .get(NODE_MAP_VIEW)
@@ -507,13 +445,12 @@ async fn f708_f709_f710_owner_cas_transitions_succeed_against_a_real_daemon() {
 
 #[tokio::test]
 async fn f727_f709_pre_attach_waiver_reads_back_and_stale_reviews_conflict_against_a_real_daemon() {
-    let live_daemon = Live::start().await;
-    let owner = GrpcAuth::owner(DEVICE, live_daemon.daemon.owner_session_token());
-    let client = live_daemon.client(owner).await;
+    let live_daemon = start_daemon();
+    let client = live_daemon.client();
     let store = environment_store(client.clone(), scope()).await;
     let node_id = NODE_POSITION_EVENT;
     let waived_state = Some(v1::DesignGateState::Waived as i32);
-    let reviewed = live_daemon.node(node_id).structural_revision;
+    let reviewed = plan_node(&live_daemon, node_id).structural_revision;
 
     // F727: a waiver recorded before any artifact reads back as a sourceless gate.
     let waived = completed(
@@ -549,7 +486,7 @@ async fn f727_f709_pre_attach_waiver_reads_back_and_stale_reviews_conflict_again
     );
 
     // F709: once the node's structure moves, the old reviewed revision conflicts instead of waiving the newer node.
-    let node = live_daemon.node(node_id);
+    let node = plan_node(&live_daemon, node_id);
     completed(
         client
             .edit_node(v1::EditNodeRequest {
@@ -570,7 +507,7 @@ async fn f727_f709_pre_attach_waiver_reads_back_and_stale_reviews_conflict_again
             .await,
         "move the node's structure",
     );
-    let moved = live_daemon.node(node_id).structural_revision;
+    let moved = plan_node(&live_daemon, node_id).structural_revision;
     assert!(moved > reviewed);
     until(&store, move |s| {
         s.plan_nodes

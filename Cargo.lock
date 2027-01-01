@@ -205,6 +205,7 @@ dependencies = [
  "akort-daemon-routing",
  "akort-daemon-runtime",
  "akort-daemon-workspace",
+ "akort-demo",
  "akort-design-host",
  "akort-mesh",
  "akort-proto",
@@ -898,6 +899,22 @@ dependencies = [
 [[package]]
 name = "akort-demo"
 version = "0.1.0"
+dependencies = [
+ "akort-client-core",
+ "akort-client-grpc",
+ "akort-daemon-harness",
+ "akort-daemon-kernel",
+ "akort-daemon-runtime",
+ "akort-demo",
+ "akort-proto",
+ "chrono",
+ "futures-util",
+ "parking_lot",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "akort-design"

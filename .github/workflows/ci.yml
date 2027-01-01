@@ -54,6 +54,19 @@ jobs:
           python3 scripts/check_workspace_deps.py
           python3 scripts/check_doc_tests.py
           python3 -m unittest discover -s scripts -p 'test_check_*.py'
+      - name: No test-only features in a plain workspace build
+        run: |
+          tree="$(cargo tree --locked --workspace --target all -e no-dev,features -f '{p} [{f}]')"
+          if [ -z "$tree" ]; then
+            echo "::error::cargo tree printed nothing, so the features are unchecked" >&2
+            exit 1
+          fi
+          leaked="$(grep -E 'test-support|mesh-test-hooks|dev-insecure-plaintext' <<<"$tree" || [ $? -eq 1 ])"
+          if [ -n "$leaked" ]; then
+            echo "::error::a normal dependency turns on test-only features" >&2
+            printf '%s\n' "$leaked" >&2
+            exit 1
+          fi
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy

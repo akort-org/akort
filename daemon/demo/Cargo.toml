@@ -13,5 +13,42 @@ layer = 0
 [lints]
 workspace = true
 
+[features]
+default = []
+# The host and its program. Off by default: a plain workspace build would otherwise turn on `test-support` in akortd, whose keys would then live in memory only.
+host = ["dep:akort-client-grpc", "dep:akort-daemon-harness", "dep:akort-daemon-kernel", "dep:akort-daemon-runtime", "dep:akort-proto", "dep:chrono", "dep:serde_json", "dep:tracing-subscriber"]
+
 [lib]
 doctest = false
+
+[[bin]]
+name = "akort-demo"
+path = "src/main.rs"
+required-features = ["host"]
+
+[[test]]
+name = "demo"
+required-features = ["host"]
+
+[[test]]
+name = "start_benchmark"
+required-features = ["host"]
+
+[dependencies]
+akort-client-core.workspace = true
+akort-client-grpc = { workspace = true, optional = true }
+akort-daemon-harness = { workspace = true, optional = true, features = ["test-support"] }
+akort-daemon-kernel = { workspace = true, optional = true }
+akort-daemon-runtime = { workspace = true, optional = true, features = ["test-support"] }
+akort-proto = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+futures-util.workspace = true
+parking_lot.workspace = true
+serde_json = { workspace = true, optional = true }
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Turns `host` on for this crate's own tests, so that `-p akort-demo` runs them all.
+akort-demo = { workspace = true, features = ["host"] }

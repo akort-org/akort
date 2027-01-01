@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use akort_client::{
-    AkortClient, AkortStore, BackendMode, ClientError, Collection, GrpcAuth, InterestPhase,
-    InterestSpec, ShadowBackend, connect_with_auth, v1,
+    AkortClient, AkortStore, ClientError, Collection, GrpcAuth, InterestPhase, InterestSpec,
+    ShadowBackend, v1,
 };
-use akort_daemon_runtime::fixture::ids::{DEVICE_PHONE, DEVICE_PHONE_CREDENTIAL};
+use akort_demo::DemoHost;
+use akort_demo::ids::{DEVICE_PHONE, DEVICE_PHONE_CREDENTIAL};
 use tokio_stream::StreamExt;
 
 use super::{
-    DEVICE, LiveDaemon, TempDir, issue_code, meta, phase, project_icon as icon, project_id as pid,
-    scope, target, tracked_folder as folder, until, within,
+    DEVICE, TempDir, issue_code, meta, phase, project_icon as icon, project_id as pid, scope,
+    shadow, target, tracked_folder as folder, until, within,
 };
 #[cfg(not(unix))]
 use v1::IssueCode::InvalidArgument;
@@ -49,19 +50,8 @@ pub struct ScopeParityReport {
 }
 
 pub async fn run_scope_parity_scenario(use_grpc: bool) -> ScopeParityReport {
-    let live = if use_grpc {
-        Some(LiveDaemon::start_atlas().await)
-    } else {
-        None
-    };
-    let mode = live.as_ref().map_or(BackendMode::Shadow, |l| {
-        BackendMode::parse(&l.endpoint).unwrap()
-    });
-    let tok = live.as_ref().map_or("", |l| l.daemon.owner_session_token());
-    let conn = connect_with_auth(mode, Some(GrpcAuth::owner(DEVICE, tok)))
-        .await
-        .unwrap();
-    let client = conn.client.clone();
+    let live = use_grpc.then(DemoHost::start);
+    let client = live.as_ref().map_or_else(|| shadow().0, DemoHost::client);
 
     for (id, name) in [("proj-scope-a", "Scope A"), ("proj-scope-b", "Scope B")] {
         let r = client
@@ -258,29 +248,11 @@ pub struct SecurityParityReport {
 }
 
 pub async fn run_security_parity_scenario(use_grpc: bool) -> SecurityParityReport {
-    let live = if use_grpc {
-        Some(LiveDaemon::start_atlas().await)
-    } else {
-        None
-    };
+    let live = use_grpc.then(DemoHost::start);
     let (owner, phone): (Arc<dyn AkortClient>, Arc<dyn AkortClient>) = match &live {
         Some(live) => {
-            let mode = BackendMode::parse(&live.endpoint).unwrap();
-            let o = connect_with_auth(
-                mode.clone(),
-                Some(GrpcAuth::owner(DEVICE, live.daemon.owner_session_token())),
-            )
-            .await
-            .unwrap()
-            .client;
-            let p = connect_with_auth(
-                mode,
-                Some(GrpcAuth::new("", DEVICE_PHONE, DEVICE_PHONE_CREDENTIAL)),
-            )
-            .await
-            .unwrap()
-            .client;
-            (o, p)
+            let phone = GrpcAuth::new("", DEVICE_PHONE, DEVICE_PHONE_CREDENTIAL);
+            (live.client(), live.client_as(phone))
         }
         None => {
             let (base, _) = ShadowBackend::atlas();

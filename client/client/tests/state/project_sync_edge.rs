@@ -4,15 +4,16 @@ use std::path::{Path, PathBuf};
 
 use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_USAGE, PROJECT_ATLAS, PROJECT_BEACON};
 use akort_client::{
-    AkortStore, BackendMode, ClientError, Collection, ConnectionState, GrpcAuth, InterestPhase,
-    InterestSpec, ScenarioInput, connect_with_auth, v1,
+    AkortStore, ClientError, Collection, ConnectionState, InterestPhase, InterestSpec,
+    ScenarioInput, v1,
 };
+use akort_demo::DemoHost;
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 use crate::common::{
-    DEVICE, HookedClient, LiveDaemon, ProjectListMode, live_env, meta, phase, project_id as pid,
-    project_row, scope, shadow, strip_windows_verbatim, target, until, within,
+    HookedClient, ProjectListMode, live_env, meta, phase, project_id as pid, project_row, scope,
+    shadow, strip_windows_verbatim, target, until, within,
 };
 
 #[tokio::test]
@@ -171,19 +172,9 @@ async fn projects_hydrated_tracks_authoritative_project_service() {
 }
 
 async fn run_wildcard_scope_check(use_grpc: bool) -> (Vec<String>, Vec<String>, bool) {
-    let live = if use_grpc {
-        Some(LiveDaemon::start_atlas().await)
-    } else {
-        None
-    };
-    let mode = live.as_ref().map_or(BackendMode::Shadow, |l| {
-        BackendMode::parse(&l.endpoint).unwrap()
-    });
-    let tok = live.as_ref().map_or("", |l| l.daemon.owner_session_token());
-    let conn = connect_with_auth(mode, Some(GrpcAuth::owner(DEVICE, tok)))
-        .await
-        .unwrap();
-    let store = AkortStore::new(conn.client.clone(), scope());
+    let live = use_grpc.then(DemoHost::start);
+    let client = live.as_ref().map_or_else(|| shadow().0, DemoHost::client);
+    let store = AkortStore::new(client, scope());
     store.open_interest(InterestSpec {
         interest_id: "scoped-beacon".into(),
         collection: Collection::All,
@@ -366,19 +357,8 @@ impl Drop for TempRepoDir {
 async fn run_rebind_parity(use_grpc: bool) -> Vec<(u64, u64)> {
     let r1 = TempRepoDir::new("rebind-r1");
     let r2 = TempRepoDir::new("rebind-r2");
-    let live = if use_grpc {
-        Some(LiveDaemon::start_atlas().await)
-    } else {
-        None
-    };
-    let mode = live.as_ref().map_or(BackendMode::Shadow, |l| {
-        BackendMode::parse(&l.endpoint).unwrap()
-    });
-    let tok = live.as_ref().map_or("", |l| l.daemon.owner_session_token());
-    let conn = connect_with_auth(mode, Some(GrpcAuth::owner(DEVICE, tok)))
-        .await
-        .unwrap();
-    let client = conn.client;
+    let live = use_grpc.then(DemoHost::start);
+    let client = live.as_ref().map_or_else(|| shadow().0, DemoHost::client);
     let project_id = "proj-rebind-parity";
     let pt = v1::Target {
         project_id: Some(project_id.into()),
