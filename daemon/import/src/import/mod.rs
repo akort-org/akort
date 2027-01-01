@@ -800,7 +800,7 @@ fn create_project(
         .unwrap_or(path)
         .to_owned();
     let project_ref = tx.make_ref(PROJECTS, &id, 1);
-    bind_repo(tx, &id, path)?;
+    bind_repo(tx, &id, binding_kind, path, None)?;
     tx.put(v1::Project {
         r#ref: Some(project_ref.clone()),
         name,

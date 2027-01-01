@@ -929,6 +929,12 @@ impl Shared {
         })
     }
 
+    /// The simulated host has no folders to open.
+    pub(crate) fn open_folder(&self, _req: v1::OpenFolderRequest) -> R<v1::Receipt> {
+        self.require_owner("OpenFolderRequest")?;
+        Err(invalid_arg("the simulated host cannot open a folder"))
+    }
+
     pub(crate) fn get_project_favicon(
         &self,
         req: v1::GetProjectFaviconRequest,

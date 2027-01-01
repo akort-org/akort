@@ -3477,8 +3477,9 @@ impl Shared {
                 if let Some(ws) = project
                     .workspace_ref
                     .as_mut()
-                    .filter(|ws| ws.kind == REPO_BINDING_KIND && ws.id != canonical)
+                    .filter(|ws| matches!(ws.kind.as_str(), REPO_BINDING_KIND | DIR_BINDING_KIND))
                 {
+                    ws.kind = REPO_BINDING_KIND.to_owned();
                     ws.id = canonical;
                 }
                 bump(&mut project.r#ref);

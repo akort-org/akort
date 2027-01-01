@@ -19,6 +19,7 @@ use akort_daemon_mcp::mcp::{
 };
 use akort_daemon_mission::mission::control::STAGE_CHECK_UNMET;
 use akort_daemon_plan_engine::plan_engine::scope;
+use akort_daemon_runtime::bound::projects::read_repo_root;
 use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_daemon_runtime::fixture::ids;
 use akort_daemon_workspace::docs;
@@ -458,6 +459,7 @@ fn seed_lead_scope(
 fn seed_project_docs(
     tx: &mut Tx<'_>,
     repo_root: &Path,
+    admitted: Result<docs::RepoRoot, akort_daemon_kernel::error::Rejection>,
 ) -> Result<(), akort_daemon_kernel::error::Rejection> {
     let meta = Some(v1::CommandMeta {
         target: Some(v1::Target {
@@ -473,6 +475,7 @@ fn seed_project_docs(
             project_id: ids::PROJECT_ATLAS.to_owned(),
             repo_root: repo_root.to_string_lossy().into_owned(),
         },
+        admitted,
     )?;
     if !repo_root
         .join(".akort/docs")
@@ -545,6 +548,7 @@ async fn seed_case(
     let repo_root = daemon.state_dir().join("evals-repo");
     std::fs::create_dir_all(repo_root.join(".git"))
         .map_err(|e| format!("create evals repo: {e}"))?;
+    let admitted = read_repo_root(&repo_root.to_string_lossy());
     // Open scope criteria block `mark_done` on the bound lane, so seed them only when a case needs them.
     let seed_open_criterion = case_name.is_none() || case_name == Some("scope_rotation_no_reask");
     let seed_p1_finding = matches!(
@@ -676,7 +680,7 @@ async fn seed_case(
                 _ => {}
             }
             seed_routing_policies(tx);
-            seed_project_docs(tx, &repo_root)?;
+            seed_project_docs(tx, &repo_root, admitted)?;
             seed_lead_scope(tx, CASE_LEAD, true, seed_open_criterion)?;
             if agent_id != CASE_LEAD
                 && matches!(role, CanonicalRole::Root | CanonicalRole::SubCoordinator)

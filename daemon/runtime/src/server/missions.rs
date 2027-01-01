@@ -17,6 +17,7 @@ service! {
     commands {
         upsert_project(UpsertProjectRequest);
         update_project(UpdateProjectRequest);
+        open_folder(OpenFolderRequest);
     }
     lists {}
     owned {}

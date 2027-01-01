@@ -192,6 +192,7 @@ define_commands! {
         RunScheduledTaskNow(RunScheduledTaskNowRequest) => run_scheduled_task_now,
         UpsertProject(UpsertProjectRequest) => upsert_project,
         UpdateProject(UpdateProjectRequest) => update_project,
+        OpenFolder(OpenFolderRequest) => open_folder,
         ReconcileUpstream(ReconcileUpstreamRequest) => reconcile_upstream,
     }
     keyed {
@@ -1059,6 +1060,16 @@ impl Command {
         }))
     }
 
+    pub fn open_folder(
+        meta: Option<v1::CommandMeta>,
+        path: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Ok(Self::OpenFolder(v1::OpenFolderRequest {
+            meta,
+            path: require_nonempty("path", path)?,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_project(
         meta: Option<v1::CommandMeta>,
@@ -1882,6 +1893,7 @@ mod tests {
             Command::docs_mark_verified(meta(), "doc-1", "ABCDEF1").unwrap(),
             Command::docs_rebuild_index(meta()),
             Command::set_project_repo(meta(), "project-1", "/srv/repo").unwrap(),
+            Command::open_folder(meta(), "~/repo").unwrap(),
             send_attached(
                 meta(),
                 import_ref(),
@@ -1943,13 +1955,13 @@ mod tests {
             };
         }
         crate::client::for_each_extended_unary_rpc!(check);
-        assert_eq!(receipts, 15);
+        assert_eq!(receipts, 16);
     }
 
     #[test]
     fn remediation_commands_round_trip_bind_and_are_not_resend_eligible() {
         let commands = remediation_commands();
-        assert_eq!(commands.len(), 9);
+        assert_eq!(commands.len(), 10);
         for command in commands {
             assert!(!command.resend_eligible(), "{}", command.method());
             assert_round_trip(command);
@@ -2022,6 +2034,7 @@ mod tests {
 
         assert!(Command::set_project_repo(meta(), "", "/srv/repo").is_err());
         assert!(Command::set_project_repo(meta(), "project-1", " ").is_err());
+        assert!(Command::open_folder(meta(), " ").is_err());
 
         let message = import_ref();
         assert!(send_attached(meta(), v1::Ref::default(), vec![]).is_err());

@@ -14,7 +14,7 @@ use akort_daemon_workspace::design::gate::{
     AdmittedDesignAttachment, NativeBindingMeta, VerifiedDesign, attach_design_command,
 };
 use akort_daemon_workspace::design::source::RootedFs;
-use akort_daemon_workspace::docs::{bind_repo, bound_root};
+use akort_daemon_workspace::docs::{REPO_BINDING_KIND, bind_repo, bound_root};
 use akort_daemon_workspace::harness::workspace::WorkspaceResolver;
 use akort_design_host::{CapturedDesign, Companions, capture};
 use akort_proto::v1;
@@ -68,7 +68,7 @@ impl Workspace {
     pub(super) async fn bind_repo(&self, root: &Path) {
         let root = root.to_str().expect("utf-8").to_owned();
         host(&self.daemon, move |tx| {
-            bind_repo(tx, ids::PROJECT_ATLAS, &root)
+            bind_repo(tx, ids::PROJECT_ATLAS, REPO_BINDING_KIND, &root, None)
         })
         .await
         .expect("bind repo");

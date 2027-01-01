@@ -1,5 +1,6 @@
 //! Project roots in Windows drive form, as the binding writer stores them and as a real folder binds and imports.
 
+use akort_daemon_runtime::bound::projects::read_repo_root;
 use akort_daemon_workspace::docs::set_project_repo;
 
 use super::*;
@@ -34,7 +35,9 @@ async fn windows_drive_roots_bind_and_other_forms_are_invalid_not_unsupported() 
     let daemon = crate::domain_tests::open(DaemonConfig::new(&state.0)).expect("open");
     seed_project(&daemon, "p-win", REPO_BINDING_KIND, "/old").await;
     for root in ROOTS {
-        let bound = daemon.host(move |tx| bind_repo(tx, "p-win", root)).await;
+        let bound = daemon
+            .host(move |tx| bind_repo(tx, "p-win", REPO_BINDING_KIND, root, None))
+            .await;
         assert_eq!(bound.expect("host"), Ok(()), "{root}");
         assert_eq!(stored_root(&daemon, "p-win").await.as_deref(), Some(root));
         let mirrored = daemon.read(|s| {
@@ -58,7 +61,9 @@ async fn windows_drive_roots_bind_and_other_forms_are_invalid_not_unsupported() 
         "//?/C:/repo",
         "C:\\a\0b",
     ] {
-        let refused = daemon.host(move |tx| bind_repo(tx, "p-win", root)).await;
+        let refused = daemon
+            .host(move |tx| bind_repo(tx, "p-win", REPO_BINDING_KIND, root, None))
+            .await;
         let code = refused.expect("host").expect_err(root).code();
         assert_eq!(code, Some(IssueCode::InvalidArgument), "{root:?}");
     }
@@ -82,8 +87,9 @@ async fn set_project_repo_stores_the_root_without_a_verbatim_prefix() {
             project_id: "p-bind".into(),
             repo_root: requested.clone(),
         };
+        let admitted = read_repo_root(&requested);
         let bound: Decision = daemon
-            .host(move |tx| set_project_repo(tx, &request))
+            .host(move |tx| set_project_repo(tx, &request, admitted))
             .await
             .expect("host");
         assert!(bound.is_ok(), "{requested}: {:?}", bound.err());

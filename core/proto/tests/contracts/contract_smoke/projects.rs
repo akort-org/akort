@@ -264,6 +264,7 @@ fn project_service_and_multirepo_contract() {
         ),
         ("UpsertProject", "UpsertProjectRequest", "Receipt"),
         ("UpdateProject", "UpdateProjectRequest", "Receipt"),
+        ("OpenFolder", "OpenFolderRequest", "Receipt"),
         (
             "GetProjectFavicon",
             "GetProjectFaviconRequest",
@@ -456,6 +457,27 @@ fn project_service_and_multirepo_contract() {
         Some(".akort.v1.TrackedFolder"),
     );
     assert_eq!(field(&update, "tracked_folders").label(), Label::Repeated);
+
+    let open = message("OpenFolderRequest");
+    assert_field(
+        &open,
+        "meta",
+        1,
+        Type::Message,
+        Some(".akort.v1.CommandMeta"),
+    );
+    assert_field(&open, "path", 2, Type::String, None);
+    assert_field(
+        &message("Issue"),
+        "moved_folder",
+        7,
+        Type::Message,
+        Some(".akort.v1.MovedFolder"),
+    );
+    let moved = message("MovedFolder");
+    assert_field(&moved, "project", 1, Type::Message, Some(".akort.v1.Ref"));
+    assert_field(&moved, "project_name", 2, Type::String, None);
+    assert_field(&moved, "old_path", 3, Type::String, None);
 
     let fav_req = message("GetProjectFaviconRequest");
     assert_field(

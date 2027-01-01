@@ -248,6 +248,7 @@ macro_rules! for_each_extended_unary_rpc {
                 list_project_records => list_projects(ListProjectRecordsRequest) -> ListProjectRecordsResponse;
                 upsert_project => upsert_project(UpsertProjectRequest) -> Receipt;
                 update_project => update_project(UpdateProjectRequest) -> Receipt;
+                open_folder => open_folder(OpenFolderRequest) -> Receipt;
                 get_project_favicon => get_project_favicon(GetProjectFaviconRequest) -> GetProjectFaviconResponse;
             }
             activity_service_client::ActivityServiceClient {

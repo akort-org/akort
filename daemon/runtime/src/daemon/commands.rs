@@ -80,6 +80,7 @@ commands! {
             CommandAction::OwnerOrDeviceOnly("UpdateProjectRequest")
         }
     }, admit crate::bound::projects::admit_update_project => akort_daemon_workspace::projects::update_project_admitted;
+    OpenFolderRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("OpenFolderRequest"), admit crate::bound::projects::admit_open_folder => akort_daemon_workspace::projects::open_folder::open_folder;
     PreviewImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("PreviewImportRequest"), admit crate::bound::import::admit_preview => akort_daemon_import::import::preview_import;
     StageImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("StageImportRequest"), admit crate::bound::import::admit_stage => akort_daemon_import::import::stage_import;
     CommitImportRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("CommitImportRequest"), admit crate::bound::import::admit_commit => crate::bound::import::commit_import;
@@ -220,7 +221,7 @@ commands! {
     DocsUpsertRequest => docs::upsert, auth |_r, _id| CommandAction::DocsWrite;
     DocsMarkVerifiedRequest => docs::mark_verified, auth |_r, _id| CommandAction::DocsWrite;
     DocsRebuildIndexRequest => docs::rebuild_index, auth |_r, _id| CommandAction::DocsWrite;
-    SetProjectRepoRequest => docs::set_project_repo, auth |_r, _id| CommandAction::OwnerOnly("SetProjectRepoRequest");
+    SetProjectRepoRequest => requires_admission, auth |_r, _id| CommandAction::OwnerOnly("SetProjectRepoRequest"), admit crate::bound::projects::admit_set_project_repo => docs::set_project_repo;
 
     LinkPrRequest => pr_links::link_pr, auth |_r, _id| CommandAction::OwnerOrDeviceOnly("LinkPrRequest");
     UnlinkPrRequest => pr_links::unlink_pr, auth |r, _id| CommandAction::PrMutate {

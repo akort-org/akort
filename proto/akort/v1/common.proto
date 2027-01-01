@@ -95,6 +95,14 @@ message Issue {
   Ref blockers = 4;
   optional uint64 blocker_count = 5;
   ProviderError provider = 6;
+  // Set only when OpenFolder is refused because the folder has left the path its project is bound to.
+  MovedFolder moved_folder = 7;
+}
+
+message MovedFolder {
+  Ref project = 1;
+  string project_name = 2;
+  string old_path = 3;
 }
 
 message Ref {

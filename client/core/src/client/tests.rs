@@ -120,6 +120,7 @@ fn extended_grpc_paths_name_their_services() {
         ),
         ("upsert_project", "/akort.v1.ProjectService/UpsertProject"),
         ("update_project", "/akort.v1.ProjectService/UpdateProject"),
+        ("open_folder", "/akort.v1.ProjectService/OpenFolder"),
         (
             "get_project_favicon",
             "/akort.v1.ProjectService/GetProjectFavicon",

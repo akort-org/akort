@@ -11,6 +11,8 @@ service ProjectService {
   rpc ListProjects(ListProjectRecordsRequest) returns (ListProjectRecordsResponse);
   rpc UpsertProject(UpsertProjectRequest) returns (Receipt);
   rpc UpdateProject(UpdateProjectRequest) returns (Receipt);
+  // Owner only. Returns the project this folder already is, out of the archive if need be, or makes one.
+  rpc OpenFolder(OpenFolderRequest) returns (Receipt);
   rpc GetProjectFavicon(GetProjectFaviconRequest) returns (GetProjectFaviconResponse);
 }
 
@@ -103,6 +105,12 @@ message UpdateProjectRequest {
   repeated TrackedFolder tracked_folders = 8;
   optional uint32 memory_max_mib = 9;
   optional uint32 memory_high_mib = 10;
+}
+
+message OpenFolderRequest {
+  CommandMeta meta = 1;
+  // On the host: absolute, or under the home folder as ~ or ~/...
+  string path = 2;
 }
 
 message GetProjectFaviconRequest {

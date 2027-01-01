@@ -763,6 +763,7 @@ dependencies = [
  "akort-daemon-workspace",
  "akort-design",
  "akort-design-host",
+ "akort-host-fs",
  "akort-mesh",
  "akort-proto",
  "akort-rpc",
@@ -1048,6 +1049,7 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "uuid",
+ "winapi-util",
  "windows-sys 0.61.2",
 ]
 

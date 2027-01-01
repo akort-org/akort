@@ -169,6 +169,11 @@ impl Rejection {
         self
     }
 
+    pub fn with_moved_folder(mut self, moved: v1::MovedFolder) -> Self {
+        self.issue.moved_folder = Some(moved);
+        self
+    }
+
     pub fn with_blockers(mut self, blockers: v1::Ref) -> Self {
         self.issue.blockers = Some(blockers);
         self

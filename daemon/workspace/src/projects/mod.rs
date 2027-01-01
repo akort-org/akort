@@ -1,4 +1,5 @@
 pub mod favicon;
+pub mod open_folder;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};

@@ -603,9 +603,10 @@ async fn turn_one_hints_docs_for_the_spawned_owned_files_before_any_lane_lock() 
             expected_revision: 0,
         },
     );
+    let admitted = bound::projects::read_repo_root(&bind.repo_root);
     rig.daemon
         .host(move |tx| {
-            docs::set_project_repo(tx, &bind)?;
+            docs::set_project_repo(tx, &bind, admitted)?;
             docs::upsert(tx, &upsert)
         })
         .await

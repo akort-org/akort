@@ -380,7 +380,7 @@ fn commit_projects(
             };
             let project_ref = tx.make_ref(PROJECTS, &id, 1);
             if let Some(canonical) = bind_target {
-                bind_repo(tx, &id, &canonical)?;
+                bind_repo(tx, &id, &workspace_ref.kind, &canonical, None)?;
             }
             tx.put(v1::Project {
                 r#ref: Some(project_ref.clone()),

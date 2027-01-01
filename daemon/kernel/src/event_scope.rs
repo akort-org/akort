@@ -88,12 +88,18 @@ pub fn receipt_scope(receipt: &v1::Receipt) -> EventScope {
     };
     let mut entities = vec![receipt.client_request_id.clone()];
     entities.extend(field(|t| &t.entity_id));
+    // A paired device cannot always read a project's old path, and only the owner may open folders.
+    let owner_only = receipt
+        .issue
+        .as_ref()
+        .is_some_and(|issue| issue.moved_folder.is_some());
     EventScope {
         mission_id: field(|t| &t.mission_id),
         thread_id: field(|t| &t.thread_id),
         node_id: field(|t| &t.node_id),
         entities,
         project_id: field(|t| &t.project_id),
+        audience: owner_only.then_some(v1::ActivityAudience::Owner as i32),
         ..Default::default()
     }
 }

@@ -158,13 +158,13 @@ async fn dir_binding_resolves_non_git_dir_and_enforces_containment() {
         let project_id = project_id.clone();
         async move {
             akort_daemon_runtime::bound::harness::write(&daemon, move |tx| {
+                if let Some(bound) = store_root {
+                    akort_daemon_workspace::docs::bind_repo(tx, &project_id, kind, &bound, None)
+                        .expect("store bound root");
+                }
                 let mut project = tx.get::<v1::Project>(&project_id).cloned().unwrap();
                 project.workspace_ref = Some(tx.make_ref(kind, &root, 0));
                 tx.put(project);
-                if let Some(bound) = store_root {
-                    akort_daemon_workspace::docs::bind_repo(tx, &project_id, &bound)
-                        .expect("store bound root");
-                }
                 Ok(())
             })
             .await

@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::Digest;
 
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found, revision_conflict};
+use crate::harness::workspace::DIR_BINDING_KIND;
 use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -1098,27 +1099,48 @@ pub fn rebuild_index(tx: &mut Tx, request: &v1::DocsRebuildIndexRequest) -> Deci
     ))
 }
 
-/// `DocsService.SetProjectRepo` (OwnerOnly): resolves the Owner's absolute root once and stores that canonical git root; walks below it never follow symlinks.
-pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Decision {
+/// A project's folder as an admission read it from disk; no `folder_key` if the file system gives no identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRoot {
+    pub root: String,
+    pub folder_key: Option<String>,
+}
+
+/// The canonical git root that the Owner's absolute path names. It reads the disk, so only an admission calls it.
+pub fn canonical_repo_root(given: &str) -> Result<PathBuf, Rejection> {
+    let given = Path::new(given);
+    if !given.is_absolute() {
+        return Err(invalid());
+    }
+    let root = std::fs::canonicalize(given)
+        .map(|root| akort_daemon_kernel::fsutil::strip_windows_verbatim(&root))
+        .map_err(|_| invalid())?;
+    match disk::is_repo(&root) {
+        Ok(true) => Ok(root),
+        Ok(false) | Err(_) => Err(invalid()),
+    }
+}
+
+/// `DocsService.SetProjectRepo` (OwnerOnly): stores the admitted git root; walks below it never follow symlinks.
+pub fn set_project_repo(
+    tx: &mut Tx,
+    request: &v1::SetProjectRepoRequest,
+    admitted: Result<RepoRoot, Rejection>,
+) -> Decision {
     if request.project_id.is_empty() {
         return Err(invalid());
     }
     if tx.get::<v1::Project>(&request.project_id).is_none() {
         return Err(not_found());
     }
-    let requested = Path::new(&request.repo_root);
-    if !requested.is_absolute() {
-        return Err(invalid());
-    }
-    let root = std::fs::canonicalize(requested)
-        .map(|root| akort_daemon_kernel::fsutil::strip_windows_verbatim(&root))
-        .map_err(|_| invalid())?;
-    match disk::is_repo(&root) {
-        Ok(true) => {}
-        Ok(false) | Err(_) => return Err(invalid()),
-    }
-    let canonical = root.to_str().ok_or_else(invalid)?.to_owned();
-    bind_repo(tx, &request.project_id, &canonical)?;
+    let RepoRoot { root, folder_key } = admitted?;
+    bind_repo(
+        tx,
+        &request.project_id,
+        REPO_BINDING_KIND,
+        &root,
+        folder_key.as_deref(),
+    )?;
     Ok(Accepted::completed(
         0,
         Some(tx.make_ref("project_repo_binding", &request.project_id, 0)),
@@ -1131,12 +1153,18 @@ pub use crate::ledger::project_for_target;
 #[doc(hidden)]
 pub use disk::open_root;
 
-/// `workspace_ref.kind` of a project whose workspace is its repo binding; only import creates it.
+/// `workspace_ref.kind` of a project whose workspace is its repo binding.
 pub const REPO_BINDING_KIND: &str = "repo_binding";
 
-/// The one writer of `project_repo_bindings`; bumps `Project` revision (and moves a `repo_binding` mirror) in the same tx.
+/// The one writer of a project's root; bumps `Project` revision and moves a `workspace_ref` that names the bound folder in the same tx.
 #[doc(hidden)]
-pub fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Rejection> {
+pub fn bind_repo(
+    tx: &mut Tx,
+    project_id: &str,
+    binding_kind: &str,
+    root: &str,
+    folder_key: Option<&str>,
+) -> Result<(), Rejection> {
     if !akort_proto::is_repo_root_path(root) {
         tracing::warn!(
             project_id,
@@ -1147,9 +1175,10 @@ pub fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Reject
     }
     tx.sql
         .execute(
-            "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT (project_id) DO UPDATE SET repo_root = excluded.repo_root, updated_at = excluded.updated_at",
-            params![project_id, root, tx.now.to_rfc3339()],
+            "INSERT INTO project_repo_bindings (project_id, repo_root, folder_key, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (project_id) DO UPDATE SET repo_root = excluded.repo_root,
+               folder_key = excluded.folder_key, updated_at = excluded.updated_at",
+            params![project_id, root, folder_key, tx.now.to_rfc3339()],
         )
         .map_err(sql_failed)?;
     let Some(mut project) = tx.get::<v1::Project>(project_id).cloned() else {
@@ -1158,14 +1187,27 @@ pub fn bind_repo(tx: &mut Tx, project_id: &str, root: &str) -> Result<(), Reject
     if let Some(workspace) = project
         .workspace_ref
         .as_mut()
-        .filter(|w| w.kind == REPO_BINDING_KIND && w.id != root)
+        .filter(|w| matches!(w.kind.as_str(), REPO_BINDING_KIND | DIR_BINDING_KIND))
     {
+        workspace.kind = binding_kind.to_owned();
         workspace.id = root.to_owned();
     }
     if let Some(r) = project.r#ref.as_mut() {
         r.revision += 1;
     }
     tx.put(project);
+    Ok(())
+}
+
+/// Keeps the key of the folder that is at `folder.root` now, after a restore or a new clone in the same place.
+pub(crate) fn record_folder_key(tx: &Tx, folder: &RepoRoot) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE project_repo_bindings SET folder_key = ?2, updated_at = ?3
+             WHERE repo_root = ?1 AND folder_key IS NOT ?2",
+            params![folder.root, folder.folder_key, tx.now.to_rfc3339()],
+        )
+        .map_err(sql_failed)?;
     Ok(())
 }
 

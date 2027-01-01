@@ -28,7 +28,7 @@ async fn duplicate_projects_and_mcp_reuse_under_skip_and_disambiguate_under_keep
                     created_at: Some(ts(tx.now)),
                     settings: None,
                 });
-                bind_repo(tx, &id, &repo_root_c)?;
+                bind_repo(tx, &id, REPO_BINDING_KIND, &repo_root_c, None)?;
                 tx.put(v1::McpServer {
                     r#ref: Some(tx.make_ref(MCP_SERVERS, "linear", 1)),
                     server_key: "linear".into(),

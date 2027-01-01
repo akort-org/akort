@@ -3,6 +3,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use akort_daemon_runtime::bound::projects::read_repo_root;
 use akort_daemon_workspace::docs::test_support::{
     IndexedRow, LEAF_TOKEN_CAP, doc_text, docs_for_paths_counted, is_temp_name, refresh_stale,
     row_by_path, sha256_hex, sql_failed, validate_doc, write_index,
@@ -106,7 +107,8 @@ async fn bind(daemon: &AkortDaemon, project: &str, root: &Path) -> Decision {
         project_id: project.into(),
         repo_root: root.to_string_lossy().into_owned(),
     };
-    host(daemon, move |tx| set_project_repo(tx, &request)).await
+    let admitted = read_repo_root(&request.repo_root);
+    host(daemon, move |tx| set_project_repo(tx, &request, admitted)).await
 }
 
 async fn put(

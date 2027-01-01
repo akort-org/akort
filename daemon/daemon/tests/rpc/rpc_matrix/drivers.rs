@@ -100,6 +100,7 @@ async fn drive_projects(live: &Live, m: &mut Matrix) {
         list_projects(v1::ListProjectRecordsRequest { window: win(), archive_filter: None }),
         upsert_project(cmd!(UpsertProjectRequest)),
         update_project(cmd!(UpdateProjectRequest)),
+        open_folder(cmd!(OpenFolderRequest)),
         get_project_favicon(v1::GetProjectFaviconRequest { target: Some(target) }),
     });
 }
@@ -546,7 +547,7 @@ async fn every_public_rpc_is_served() {
         .map(|rpc| rpc.split('/').next().expect("service"))
         .collect();
     assert_eq!(services.len(), 16, "public services: {services:?}");
-    assert_eq!(declared.len(), 209, "public RPC count drifted");
+    assert_eq!(declared.len(), 210, "public RPC count drifted");
     let exercised: BTreeSet<String> = m.0.keys().cloned().collect();
     assert_eq!(
         exercised

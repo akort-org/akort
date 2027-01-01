@@ -16,6 +16,11 @@ impl AkortStore {
         self.submit_built(Command::set_project_repo(meta, project_id, repo_root))
     }
 
+    /// Opens a folder of the host as a project; the receipt names the project it already was, if any.
+    pub fn open_folder(&self, path: &str) -> Rpc<v1::Receipt> {
+        self.submit_built(Command::open_folder(self.meta(self.target(), 0), path))
+    }
+
     pub fn get_project(&self, project_id: &str) -> Rpc<v1::GetProjectResponse> {
         let inner = self.inner.clone();
         let request = get_project_request(self.project_target(project_id));

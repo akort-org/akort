@@ -57,7 +57,7 @@ async fn daemon_with_project(
                 ..Default::default()
             });
             if let Some(root) = bound {
-                docs::bind_repo(tx, &pid, &root)?;
+                docs::bind_repo(tx, &pid, docs::REPO_BINDING_KIND, &root, None)?;
             }
             Ok(())
         })

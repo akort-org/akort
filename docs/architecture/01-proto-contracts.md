@@ -21,7 +21,7 @@ These are **schema outlines**. Within each message, fields take tags 1 onward in
 | `Window` | `target:Target, page:PageRequest, at:Cursor?, direction:Direction, filter:string`. Direction is forward or backward. |
 | `CommandMeta` | `client_request_id:id, target:Target, expected_revision:rev, device_id:id`. Use UUIDv7 request IDs and authenticated actor identity. Zero revision means create on absence only, except where a command says otherwise. On `Send` it means no fence. |
 | `Receipt` | `client_request_id:id, target:Target, phase:ReceiptPhase, revision:rev, committed_at:Cursor, result:Ref?, issue:Issue?` |
-| `Issue` | `code:IssueCode, current_revision:rev?, winner:Ref?, blockers:Ref?, blocker_count:uint64?, provider:ProviderError?` |
+| `Issue` | `code:IssueCode, current_revision:rev?, winner:Ref?, blockers:Ref?, blocker_count:uint64?, provider:ProviderError?, moved_folder:MovedFolder?` |
 | `Ref` | `kind:string, id:id, revision:rev, environment_id:id`. Authorize every dereference. |
 | `Artifact` | `ref:Ref, source_revision:string, digest:string, media_type:string, size_bytes:uint64, author_id:id` |
 | `Stage` | `ref:Ref, parent_stage:Ref?, owner:Ref, ordinal:uint64, name:string, checks:Ref, satisfied:uint64, required:uint64` |
@@ -48,8 +48,9 @@ Bound all command bodies too. For variable input sets `MissionService.StageBatch
 
 ### project.proto · ProjectService
 
-- `ProjectService` is the only project API: `GetProject`, `ListProjects(ListProjectRecordsRequest) → Project` with an optional archive filter, `UpsertProject(name, workspace_ref?, settings?)`, `UpdateProject` for single fields and `GetProjectFavicon`. `Project(ref, name, workspace_ref, created_at, settings)`.
+- `ProjectService` is the only project API: `GetProject`, `ListProjects(ListProjectRecordsRequest) → Project` with an optional archive filter, `UpsertProject(name, workspace_ref?, settings?)`, `UpdateProject` for single fields, `OpenFolder(path)` and `GetProjectFavicon`. `Project(ref, name, workspace_ref, created_at, settings)`.
 - `UpsertProject` creates the project when `meta.target.project_id` is empty or unknown, with expected revision 0. For a known project it needs the current revision.
+- `OpenFolder` is for the owner only and is never forwarded. The daemon reads the folder before the transaction: it resolves `~/` and links on its own host, goes from a linked worktree to the main repository, and refuses agent scratch folders and its own state folder. The transaction then looks the folder up by path or by file system identity. If a project has it, the receipt names that project, which leaves the archive. Otherwise it makes one. So no second project appears for another spelling of the path. If the folder has left the path its project is bound to, nothing changes and the rejection is `GATE_BLOCKED` with `Issue.moved_folder(project, project_name, old_path)`. If that old path cannot be read, nothing changes either and the rejection is `GATE_BLOCKED` with the project as its blocker and a reason, but without `moved_folder`. If a project got the folder while it was being opened, the rejection is `REVISION_CONFLICT`. A folder with control characters in its path is refused. Where the system gives no lasting identity, a folder is found by its path only. Of two mounted copies of one disk, the second cannot be opened while the first is known.
 
 ### tree.proto · TreeService
 

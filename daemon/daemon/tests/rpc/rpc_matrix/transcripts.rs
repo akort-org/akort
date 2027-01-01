@@ -769,6 +769,17 @@ async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
         "phone UpsertProject with empty settings must be denied",
     );
 
+    assert_code(
+        phone_proj
+            .open_folder(v1::OpenFolderRequest {
+                meta: phone_meta(local(), 0),
+                path: "/tmp".into(),
+            })
+            .await,
+        Code::PermissionDenied,
+        "phone OpenFolder",
+    );
+
     // No caller names a folder binding, and a stored one that was never admitted serves no bytes.
     let unadmitted_dir = TestDir::new("rpc-matrix-unadmitted-fav");
     let unadmitted_path = akort_daemon_kernel::fsutil::strip_windows_verbatim(
@@ -834,7 +845,7 @@ async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
         "unadmitted dir_binding must never serve favicon bytes"
     );
 
-    // Agent is denied on all 5 ProjectService RPCs.
+    // Agent is denied on all 6 ProjectService RPCs.
     let agent = Agent::mint(&live.daemon, ids::AGENT_COORDINATOR, "coordinator").await;
     let mut agent_proj = live.projects(&agent.caller);
     assert_code(
@@ -887,6 +898,16 @@ async fn project_service_rpcs_enforce_owner_phone_and_agent_authz() {
             .await,
         Code::PermissionDenied,
         "agent UpdateProject",
+    );
+    assert_code(
+        agent_proj
+            .open_folder(v1::OpenFolderRequest {
+                meta: agent.meta(local()),
+                path: "/tmp".into(),
+            })
+            .await,
+        Code::PermissionDenied,
+        "agent OpenFolder",
     );
     live.shutdown().await;
 }

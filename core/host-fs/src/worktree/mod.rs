@@ -348,6 +348,34 @@ pub fn inspect_git_checkout_direct(path: &Path) -> Result<GitCheckoutKind, Workt
     inspect_git_checkout_inner(path, 0)
 }
 
+/// What a path holds, compared with a folder while both are open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderAt {
+    Same,
+    /// Another folder, something that is no folder, or a link, even one that leads to the same folder.
+    Another,
+    Gone,
+    Unreadable(WorktreeIoError),
+}
+
+/// Compares what is at `path` with `folder`; an error if `folder` itself cannot be opened.
+pub fn folder_at(path: &Path, folder: &Path) -> Result<FolderAt, WorktreeIoError> {
+    let folder = opt_open(DirHandle::open_from_root(folder))?.ok_or(WorktreeIoError::Io)?;
+    let found = match opt_open(DirHandle::open_from_root(path)) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(FolderAt::Gone),
+        Err(WorktreeIoError::UnsafeSymlink | WorktreeIoError::InvalidMetadata) => {
+            return Ok(FolderAt::Another);
+        }
+        Err(error) => return Ok(FolderAt::Unreadable(error)),
+    };
+    Ok(match found.same_dir(&folder) {
+        Ok(true) => FolderAt::Same,
+        Ok(false) => FolderAt::Another,
+        Err(error) => FolderAt::Unreadable(error),
+    })
+}
+
 pub fn is_linked_git_worktree_dir(path: &Path) -> bool {
     matches!(
         inspect_git_checkout_direct(path),

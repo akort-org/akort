@@ -13,6 +13,24 @@ fn a_project_binds_one_repo_root() {
 }
 
 #[test]
+fn a_binding_may_lack_a_folder_key_but_not_hold_an_empty_one() {
+    let mut conn = Connection::open_in_memory().expect("open");
+    migrate_schema(&mut conn).expect("migrate");
+    conn.execute(BIND, params!["p1", "/srv/repo"])
+        .expect("bind");
+    let set = "UPDATE project_repo_bindings SET folder_key = ?1";
+    let stored = || {
+        let key = "SELECT folder_key FROM project_repo_bindings";
+        conn.query_row(key, [], |row| row.get::<_, Option<String>>(0))
+            .expect("read")
+    };
+    assert_eq!(stored(), None);
+    conn.execute(set, ["unix:1:2"]).expect("key");
+    assert!(conn.execute(set, [""]).is_err());
+    assert_eq!(stored().as_deref(), Some("unix:1:2"));
+}
+
+#[test]
 fn the_repo_root_check_agrees_with_the_shared_path_rule() {
     let mut conn = Connection::open_in_memory().expect("open");
     migrate_schema(&mut conn).expect("migrate");

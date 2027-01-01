@@ -1,4 +1,5 @@
 mod lead_scope_and_docs;
+mod open_folder;
 mod plan_gates;
 mod plan_oneshot_dag;
 mod plan_oneshot_dag_hardening;
