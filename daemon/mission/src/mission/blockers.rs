@@ -182,11 +182,6 @@ pub(crate) fn capacity_freed(tx: &mut Tx, agent_id: &str) {
     let pin = tx.get::<v1::Pin>(agent_id);
     if let Some(account_key) = pin.map(|pin| pin.account_key.clone()) {
         account_freed(tx, &account_key, Some(agent_id));
-        // A forced drain may have waited for exactly this end; the worker continues it before it claims anything.
-        let agents_account = tx.internal_ref().accounts.get(&account_key);
-        if agents_account.is_some_and(|meta| meta.drain_request.is_some()) {
-            tx.wake_outbox();
-        }
     }
 }
 

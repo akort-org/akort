@@ -24,16 +24,12 @@ pub enum Bound {
 }
 
 impl Bound {
-    pub fn refusal(self) -> Rejection {
-        let reason = match self {
-            Self::Delivery => {
-                "The agent is taking a message on its current account. Try again after that turn."
-            }
-            Self::Restart => {
-                "The agent is restarting on its current account. Try again after that."
-            }
-        };
-        issue(IssueCode::OwnershipUncertain).with_reason(reason)
+    /// Follows the agent's name.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Delivery => "is taking a message",
+            Self::Restart => "is restarting",
+        }
     }
 }
 

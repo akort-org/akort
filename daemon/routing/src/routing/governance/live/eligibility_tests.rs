@@ -120,28 +120,3 @@ fn pinned_agent_gets_no_further_turn_on_a_marked_account() {
         GovernanceDecision::Reject(RejectReason::AccountIneligible)
     );
 }
-
-#[test]
-fn a_draining_account_takes_turns_only_while_a_forced_drain_waits() {
-    use crate::state::AccountMeta;
-
-    let mut state = state_with_account(None);
-    run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
-        let mut account = tx.get::<v1::Account>("acct").cloned().expect("account");
-        account.status = Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32);
-        tx.put(account);
-        Ok(())
-    })
-    .expect("storage")
-    .expect("commit");
-    for (request, takes) in [(None, false), (Some("force_drain:1".to_owned()), true)] {
-        let meta = AccountMeta {
-            aimd_window: 8,
-            drain_request: request,
-            ..Default::default()
-        };
-        state.internal.accounts.insert("acct".into(), meta);
-        assert_eq!(account_dispatch_eligible(&state, "acct", 1), takes);
-        assert!(!account_admits(&state, &InFlight::default(), "acct", 1));
-    }
-}

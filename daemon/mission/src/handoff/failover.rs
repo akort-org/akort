@@ -4,9 +4,7 @@
 use akort_proto::v1;
 use akort_proto::v1::{ContextPolicy, IssueCode};
 
-use super::{
-    Route, Source, gate, holds_stale_bearer, in_paused_mission, restart_open, unsupported,
-};
+use super::{Route, Source, gate, holds_stale_bearer, in_paused_mission};
 use crate::error::{Rejection, issue};
 use crate::storage::Tx;
 

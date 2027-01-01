@@ -6,7 +6,7 @@ use super::tests::{FixedSpec, Rig, pin_governed, rig};
 use super::*;
 use crate::daemon::test_support::{self as ts, TempDir};
 use crate::mission::{IntentClaim, claim_intent};
-use crate::pool::{FakeCall, TurnObserver, TurnOutcome};
+use crate::pool::FakeCall;
 use crate::state::AccountMeta;
 
 const SPENT: &str = "acct";
@@ -15,22 +15,16 @@ const COMMAND: &str = "cmd-1";
 
 struct World {
     rig: Rig,
-    /// The first Send of `a1`.
+    /// The Send `a1` got while its session on [`SPENT`] was warm.
     send: String,
     _cwd: TempDir,
 }
 
 impl World {
     async fn new(label: &str) -> Self {
-        let world = Self::cold(label).await;
-        world.rig.warm().await;
-        world
-    }
-
-    /// [`Self::new`] before `a1` has any session.
-    async fn cold(label: &str) -> Self {
         let cwd = TempDir::new(&format!("{label}-cwd"));
         let rig = rig(label, FixedSpec(Ok(cwd.0.clone()))).await;
+        rig.warm().await;
         let send = rig.enqueue_command(COMMAND, "hello").await;
         let world = Self {
             rig,
@@ -285,77 +279,4 @@ async fn a_refusal_for_anything_but_quota_moves_nobody() {
     assert_eq!(world.pin(), before);
     assert!(world.rig.open_attempt_cleared());
     assert!(world.rig.adapter.turns().is_empty());
-}
-
-/// A drain commanded while a Send launches its session: the Send runs where it was claimed, then the agent moves.
-#[tokio::test]
-async fn a_forced_drain_waits_for_the_send_in_flight_and_completes_after_its_turn() {
-    let world = World::cold("drain-in-flight").await;
-    world.free_account(FREE).await;
-    world
-        .write(|tx| {
-            let meta = tx.internal().agents.get_mut("a1").expect("meta");
-            meta.turn_settled = true;
-        })
-        .await;
-    let (entered, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    *world.rig.adapter.hold_spawn.lock() = Some((entered.clone(), release.clone()));
-    let before = world.pin();
-    let drain = async {
-        entered.notified().await;
-        let accepted = world
-            .write(|tx| {
-                let request = v1::SetAccountStatusRequest {
-                    account_id: SPENT.into(),
-                    harness_id: "claude".into(),
-                    status: Some(Status::AccountStatusDraining as i32),
-                    drain_policy: Some(v1::AccountDrainPolicy::AccountDrainForceMigratePins as i32),
-                    ..Default::default()
-                };
-                crate::scheduler::set_account_status(tx, &request, None).expect("drained")
-            })
-            .await;
-        release.notify_one();
-        accepted
-    };
-    let both = async { tokio::join!(world.rig.drain(), drain) };
-    let (report, accepted) = tokio::time::timeout(std::time::Duration::from_secs(20), both)
-        .await
-        .expect("the delivery ends");
-
-    let left = accepted.issue.and_then(|issue| issue.blocker_count);
-    assert_eq!(left, Some(1), "the command names the agent it waits for");
-    assert_eq!(report.settled, 1, "{report:?}");
-    assert_eq!(
-        world.pin(),
-        before,
-        "the Send keeps the pin it was claimed on"
-    );
-    assert_eq!(world.launched_on(), [SPENT]);
-    assert_eq!(world.sends().await, world.only_send("done"));
-    assert_eq!(world.rig.drain().await.claimed, 0);
-    assert_eq!(world.pin(), before, "its turn is still open");
-
-    let turns = world.rig.adapter.turns();
-    assert_eq!(turns.len(), 1);
-    let attempt = turns[0].1.attempt.clone();
-    let ticket = world.rig.ledger.ticket(&attempt.intent_key);
-    let bridge = crate::settle::SettlementBridge::new(world.rig.ledger.clone());
-    bridge
-        .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
-        .await;
-    if let Some(ticket) = ticket {
-        ticket.wait().await;
-    }
-    assert!(world.rig.open_attempt_cleared());
-
-    world.rig.drain().await;
-    assert_eq!(world.pin().account_key, FREE, "the next pass completes it");
-    world.rig.enqueue_command("cmd-2", "next").await;
-    assert_eq!(world.rig.drain().await.settled, 1);
-    assert_eq!(world.launched_on(), [SPENT, FREE]);
-    assert_eq!(world.rig.adapter.turns().len(), 2);
 }

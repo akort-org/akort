@@ -7,7 +7,7 @@ use crate::scheduler::account_status::set_account_status;
 use crate::scheduler::failback::failback;
 use crate::scheduler::pending_route::apply_manual_route_switch;
 use crate::scheduler::turn_boundary::turn_boundary;
-use crate::storage::Accepted;
+use crate::storage::Decision;
 
 const PRIMARY: &str = "acct-primary";
 const PRIMARY_POOL: &str = "pool-primary";
@@ -22,12 +22,12 @@ fn pin_generation(tx: &Tx) -> u64 {
 
 /// Drains [`ACCOUNT`] and moves everyone pinned to it.
 fn force_drain(tx: &mut Tx) {
-    let accepted = force_drain_to(tx, v1::AccountLifecycleStatus::AccountStatusDraining);
-    assert_eq!(accepted.issue, None, "nobody is left behind");
+    let draining = v1::AccountLifecycleStatus::AccountStatusDraining;
+    force_status(tx, draining).expect("drained");
 }
 
-/// Asks for `status` of [`ACCOUNT`] with every pin to be moved.
-pub fn force_drain_to(tx: &mut Tx, status: v1::AccountLifecycleStatus) -> Accepted {
+/// Asks for `status` of [`ACCOUNT`] with every pin moved off it.
+pub fn force_status(tx: &mut Tx, status: v1::AccountLifecycleStatus) -> Decision {
     let request = v1::SetAccountStatusRequest {
         account_id: ACCOUNT.into(),
         harness_id: "codex".into(),
@@ -35,7 +35,7 @@ pub fn force_drain_to(tx: &mut Tx, status: v1::AccountLifecycleStatus) -> Accept
         drain_policy: Some(v1::AccountDrainPolicy::AccountDrainForceMigratePins as i32),
         ..Default::default()
     };
-    set_account_status(tx, &request, None).expect("drained")
+    set_account_status(tx, &request, None)
 }
 
 /// The agent's policy names a primary route on another harness, which has an account only if a test adds it.

@@ -36,7 +36,6 @@ pub mod credential;
 mod dispatch_governance;
 mod exhausted;
 mod failback;
-mod forced_drain;
 pub(crate) mod initial_route;
 mod outage;
 mod overlay;
@@ -74,8 +73,6 @@ pub use exhausted::{refused_for_quota, requeue_off_exhausted_in_tx};
 #[doc(hidden)]
 pub use failback::failback;
 pub(crate) use failback::policy_primary;
-#[doc(hidden)]
-pub use forced_drain::continue_forced_drains;
 #[doc(hidden)]
 pub use initial_route::admitted_failover_account;
 pub(crate) use initial_route::pin_initial_route;

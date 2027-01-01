@@ -17,8 +17,6 @@ use akort_daemon_mission::mission::{
     worker_stopped,
 };
 
-use akort_daemon_mission::scheduler::continue_forced_drains;
-
 use crate::daemon::AkortDaemon;
 use crate::error::issue_status;
 use crate::state::ActiveAttempt;
@@ -143,12 +141,6 @@ impl AkortDaemon {
                 tracing::warn!(%agent_id, %reason, "owner resume left the session held; the request stays queued");
                 report.retryable += 1;
             }
-        }
-
-        // Step 1c: a forced drain whose last delivery has ended moves its agents before their next Send is claimed.
-        if let Err(error) = self.settle(continue_forced_drains).await {
-            tracing::error!(%error, "a forced account drain could not go on; the next pass tries again");
-            report.retryable += 1;
         }
 
         // Step 2: claim each intent in its own check_dispatch transaction; cold agents resume off this path.

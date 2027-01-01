@@ -77,12 +77,8 @@ pub use akort_accounts::account_health_admits;
 
 /// Whether `account` is active, healthy enough, and has no sign-in mark.
 pub fn account_open(account: &v1::Account) -> bool {
-    account_status(account) == Some(Status::AccountStatusActive) && account_works(account)
-}
-
-/// Healthy enough and without a sign-in mark, whatever its status.
-fn account_works(account: &v1::Account) -> bool {
-    account_health_admits(account)
+    account_status(account) == Some(Status::AccountStatusActive)
+        && account_health_admits(account)
         && account
             .sign_in_required
             .as_deref()
@@ -114,20 +110,15 @@ pub fn account_admits(
         .is_none_or(|meta| aimd_admits(meta, in_flight.on(account_key), now_ms))
 }
 
-/// An already-pinned account keeps dispatching while open and clear of retry backoff. One under a forced drain finishes
-/// the work its waiting agents are bound to.
+/// An already-pinned account keeps dispatching while open and clear of retry backoff.
 pub fn account_dispatch_eligible(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
     let Some(account) = state.get::<v1::Account>(account_key) else {
         return false;
     };
-    let meta = state.internal.accounts.get(account_key);
-    let finishes_drain = account_status(account) == Some(Status::AccountStatusDraining)
-        && meta.is_some_and(|meta| meta.drain_request.is_some())
-        && account_works(account);
-    if !account_open(account) && !finishes_drain {
+    if !account_open(account) {
         return false;
     }
-    meta.is_none_or(|meta| {
+    state.internal.accounts.get(account_key).is_none_or(|meta| {
         meta.retry_after_until_ms
             .is_none_or(|until| now_ms >= until)
     })
