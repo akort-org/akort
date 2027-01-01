@@ -30,7 +30,7 @@ fn source(name: &str) -> Umcode {
     }
     source.root("r");
     source.message("r", "m1", "user", "hi");
-    source.agent("r", "r", "a", "completed");
+    source.agent("r", "r", "a", "running");
     source.plan("r", &[("n1", "pending", None)]);
     source
 }
@@ -299,7 +299,7 @@ fn a_cut_root_transcript_is_told_with_and_without_a_tree() {
             )
             .unwrap();
     }
-    source.agent("tree", "tree", "a", "completed");
+    source.agent("tree", "tree", "a", "running");
     with_tx(|tx| {
         let (_, log) = logged(|| source.import(tx, &[]));
         for id in ["plain", "tree"] {

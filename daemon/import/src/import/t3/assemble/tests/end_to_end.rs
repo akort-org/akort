@@ -15,14 +15,14 @@ pub(super) fn full(name: &str) -> Umcode {
     source.root("r");
     source.message("r", "m1", "user", "build it");
     source.message("r", "m2", "assistant", "on it");
-    source.agent("r", "r", "a", "completed");
+    source.agent("r", "r", "a", "running");
     source.message("a", "m3", "user", "part a");
-    source.agent("r", "a", "b", "failed");
+    source.agent("r", "a", "b", "waiting");
     source.sub("leaf", "r", None, "running");
     let side = lineage("r", Some("a"), "fork", ",\"sideChat\":true");
     let fork = lineage("r", Some("r"), "fork", "");
     add_threads(&source.main, &[("side", "2", &side), ("f", "3", &fork)]);
-    source.agent("r", "f", "c", "completed");
+    source.agent("r", "f", "c", "pending");
     source.pr("r", 1, "open");
     source.pr("b", 2, "merged");
     source.proposed_plan("r", "The proposal");
@@ -99,14 +99,29 @@ fn check_full(source: &Umcode, tx: &mut Tx) {
                 "researcher",
                 AgentState::Done
             ),
-            ("Agent s-a", "Coordinator", "tester", AgentState::Done),
-            ("Agent s-b", "Agent s-a", "lead", AgentState::Failed),
-            ("Agent s-c", "Coordinator", "speccer", AgentState::Done),
+            (
+                "Agent s-a · was running",
+                "Coordinator",
+                "tester",
+                AgentState::Done
+            ),
+            (
+                "Agent s-b · was waiting",
+                "Agent s-a · was running",
+                "lead",
+                AgentState::Done
+            ),
+            (
+                "Agent s-c · was pending",
+                "Coordinator",
+                "speccer",
+                AgentState::Done
+            ),
         ]
     );
     let named = |title: &str| agents.values().find(|agent| agent.title == title).unwrap();
     let id = |title: &str| named(title).r#ref.as_ref().unwrap().id.as_str();
-    let turns = transcript(tx, named("Agent s-a"));
+    let turns = transcript(tx, named("Agent s-a · was running"));
     assert_eq!(turns[0], "part a");
     assert!(turns[1].contains("Role: tester."), "{turns:?}");
     let turns = transcript(tx, named("Agent leaf · was running"));
@@ -150,9 +165,9 @@ fn check_full(source: &Umcode, tx: &mut Tx) {
         found,
         [
             ("#1 Fix · open", root_id.unwrap(), true),
-            ("#2 Fix · merged", id("Agent s-b"), true),
-            ("Node n1", id("Agent s-a"), true),
-            ("Node n2 · done", "", true),
+            ("#2 Fix · merged", id("Agent s-b · was waiting"), true),
+            ("Node n1", id("Agent s-a · was running"), true),
+            ("Node n2", id("Agent s-b · was waiting"), true),
             ("Node n3", "", false),
             ("Plan-wide findings", "", true),
         ]
@@ -179,7 +194,11 @@ fn check_full(source: &Umcode, tx: &mut Tx) {
         todos,
         [
             ("Todo open", root_id.unwrap(), v1::TodoState::Pending),
-            ("Todo shut", id("Agent s-b"), v1::TodoState::Done),
+            (
+                "Todo shut",
+                id("Agent s-b · was waiting"),
+                v1::TodoState::Done
+            ),
         ]
     );
     let prs = tx.rows::<v1::PullRequest>();

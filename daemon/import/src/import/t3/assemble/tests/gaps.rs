@@ -186,7 +186,7 @@ fn a_tree_keeps_the_worktree_text_a_thread_without_one_shows() {
         source.root(id);
         source.message(id, &format!("m-{id}"), "user", "hi");
     }
-    source.agent("tree", "tree", "a", "completed");
+    source.agent("tree", "tree", "a", "running");
     with_tx(|tx| {
         let imported = source.import(tx, &[]);
         let plain = format!("claude · 1 message · {lost}");
@@ -237,7 +237,7 @@ fn a_skipped_content_notice_is_imported_and_never_counted_as_a_message() {
         .main
         .execute_batch("UPDATE orchestration_v2_projection_messages SET payload_json = 'broken';")
         .unwrap();
-    source.agent("tree", "tree", "a", "completed");
+    source.agent("tree", "tree", "a", "running");
     with_tx(|tx| {
         let imported = source.import(tx, &[]);
         let plain = "claude · 1 message";
@@ -254,7 +254,7 @@ fn a_skipped_content_notice_is_imported_and_never_counted_as_a_message() {
 fn more_messages_than_are_counted_are_never_shown_as_an_exact_number() {
     let source = Umcode::new("many");
     source.root("r");
-    source.agent("r", "r", "a", "completed");
+    source.agent("r", "r", "a", "running");
     source
         .main
         .execute_batch(

@@ -407,6 +407,7 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
         "lineage child 1",
         "2026-04-01T02:01:00Z",
     );
+    t3.subagent_row("sub-v2-1", "v2-root", "v2-lin-1", "running");
 
     t3.v2_thread(
         "v2-sub-2",
@@ -423,7 +424,7 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
         "subagent child 2",
         "2026-04-01T02:02:00Z",
     );
-    t3.subagent_row("sub-v2-2", "v2-lin-1", "v2-sub-2", "completed");
+    t3.subagent_row("sub-v2-2", "v2-lin-1", "v2-sub-2", "running");
 
     t3.v2_thread(
         "v2-mem-3",
@@ -441,6 +442,7 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
         "2026-04-01T02:03:00Z",
     );
     t3.member_row("v2-mem-3", "v2-sub-2", "v2-root");
+    t3.subagent_row("sub-v2-3", "v2-sub-2", "v2-mem-3", "running");
 
     t3.v1_thread("v1-root", "V1 Root", "2026-04-01T03:00:00Z");
     t3.v1_message(
@@ -459,7 +461,7 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
         "v1 subagent child 1",
         "2026-04-01T03:01:00Z",
     );
-    t3.subagent_row("sub-v1-1", "v1-root", "v1-sub-1", "completed");
+    t3.subagent_row("sub-v1-1", "v1-root", "v1-sub-1", "running");
 
     t3.v1_thread("v1-mem-2", "V1 Mem 2", "2026-04-01T03:02:00Z");
     t3.v1_message(
@@ -470,6 +472,7 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
         "2026-04-01T03:02:00Z",
     );
     t3.member_row("v1-mem-2", "v1-sub-1", "v1-root");
+    t3.subagent_row("sub-v1-2", "v1-sub-1", "v1-mem-2", "running");
 
     t3.v2_thread(
         "v1-lin-3",
@@ -486,6 +489,7 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
         "v1 lineage child 3",
         "2026-04-01T03:03:00Z",
     );
+    t3.subagent_row("sub-v1-3", "v1-mem-2", "v1-lin-3", "running");
 
     with_tx(|tx| {
         run_import(tx, SourceKind::T3Code, &t3.path(), &state_dir, false);
@@ -505,7 +509,12 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
 
         for (chain, texts) in [
             (
-                ["Coordinator", "V2 Lin 1", "V2 Sub 2", "V2 Mem 3"],
+                [
+                    "Coordinator",
+                    "V2 Lin 1 · was running",
+                    "V2 Sub 2 · was running",
+                    "V2 Mem 3 · was running",
+                ],
                 [
                     "v2 root task",
                     "lineage child 1",
@@ -514,7 +523,12 @@ fn depth_one_to_three_children_slot_once_under_v2_and_v1_roots() {
                 ],
             ),
             (
-                ["Coordinator", "V1 Sub 1", "V1 Mem 2", "V1 Lin 3"],
+                [
+                    "Coordinator",
+                    "V1 Sub 1 · was running",
+                    "V1 Mem 2 · was running",
+                    "V1 Lin 3 · was running",
+                ],
                 [
                     "v1 root task",
                     "v1 subagent child 1",
@@ -619,6 +633,7 @@ fn native_first_with_ownership_evidence_matches_t3_first_result() {
         "t3 child task",
         "2026-04-01T02:01:00Z",
     );
+    t3.subagent_row("sub-c", "t-root", "t-child", "running");
     t3.thread_session("t-child", "claudeAgent", "umcode-claude");
 
     let claude_root = tmp.path().join("claude");

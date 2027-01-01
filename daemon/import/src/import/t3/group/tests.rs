@@ -232,6 +232,9 @@ fn thread_and_subagent_columns_are_mapped() {
         ),
         ("broken", "1", "not json"),
     ]);
+    add_sub(&conn, "s-t", "r", Some("t"));
+    add_sub(&conn, "s-linked", "r", Some("linked"));
+    add_sub(&conn, "s-empty", "r", Some("empty"));
     add_sub(&conn, "s", "r", Some("broken"));
     conn.execute_batch(
         "UPDATE orchestration_v2_projection_threads
@@ -295,6 +298,9 @@ fn v1_rows_and_threads_with_only_messages_are_read_under_a_v1_root() {
            ('said', 'r', 'old', 3, 'subagent', 'delegate', '1');",
     )
     .unwrap();
+    add_sub(&conn, "s-json", "r", Some("json"));
+    add_sub(&conn, "s-old", "json", Some("old"));
+    add_sub(&conn, "s-said", "old", Some("said"));
     let group = with_source(&conn, Some(&fork), |cx| Groups::new(cx).read("r"));
     assert!(!group.unread);
     assert_eq!(
@@ -334,6 +340,8 @@ fn a_path_or_title_cut_inside_a_word_never_shows_the_start_of_a_token() {
         ("t", "1", &payload(&format!("/w/{token}"))),
         ("s", "1", &payload(&format!("/w/my dir/{token}"))),
     ]);
+    add_sub(&conn, "s-t", "r", Some("t"));
+    add_sub(&conn, "s-s", "r", Some("s"));
     conn.execute(
         "UPDATE orchestration_v2_projection_threads SET title = 'Use ' || ?1",
         [&token],
@@ -362,6 +370,7 @@ fn an_over_long_id_costs_a_subagent_row_but_never_a_placed_agent() {
         ("b", "1", &instance),
     ]);
     add_sub(&conn, "s", "r", Some(&long));
+    add_sub(&conn, "s-b", "r", Some("b"));
     add_sub(&conn, "ok", "r", None);
     let (group, log) = logged(|| read(&conn, "r"));
     assert_eq!(
@@ -371,7 +380,7 @@ fn an_over_long_id_costs_a_subagent_row_but_never_a_placed_agent() {
             ("b", Relation::Subagent, Some("r")),
         ]
     );
-    assert_eq!(sub_ids(&group), ["ok"]);
+    assert_eq!(sub_ids(&group), ["ok", "s-b"]);
     assert_eq!(find(group, "b").instance, None);
     for told in [
         "query=\"group_threads\" count=1",
@@ -417,4 +426,52 @@ fn a_database_without_v2_threads_has_empty_groups() {
     conn.execute_batch("CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY);")
         .unwrap();
     assert_eq!(read(&conn, "t"), RawGroup::default());
+}
+
+#[test]
+fn settled_kin_does_not_query_thread_row() {
+    let token = format!("eyJhbGciOiJIUzI1NiJ9.{}", "eyJzdWIi".repeat(200));
+    let long = "x".repeat(513);
+    let settled_payload = child(&format!(
+        r#""worktreePath":"/w/{token}","modelSelection":{{"instanceId":"{long}"}}"#
+    ));
+    let live_payload = child(r#""worktreePath":"/live","modelSelection":{"model":"opus"}"#);
+    let conn = umcode_db(&[
+        ("r", "1", &lineage("r", None, "", "")),
+        ("settled", "7", &settled_payload),
+        ("superseded", "7", &settled_payload),
+        ("live", "9", &live_payload),
+    ]);
+    conn.execute_batch(
+        "INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id,
+           provider, child_thread_id, origin, status, started_at, updated_at, payload_json)
+         VALUES
+           ('s-done', 'r', 'n', 'claude', 'settled', 'app', 'completed', '2026-01-01', '2026-01-02', '{}'),
+           ('s-old-run', 'r', 'n', 'claude', 'superseded', 'app', 'running', '2026-01-01', '2026-09-09', '{}'),
+           ('s-new-done', 'r', 'n', 'claude', 'superseded', 'app', 'completed', '2026-02-01', '2026-02-01', '{}'),
+           ('s-live', 'settled', 'n', 'claude', 'live', 'app', 'running', '2026-01-01', '2026-01-02', '{}');",
+    )
+    .unwrap();
+    let (group, log) = logged(|| read(&conn, "r"));
+    for id in ["settled", "superseded"] {
+        let row = find(group.clone(), id);
+        assert_eq!(
+            (
+                row.title.as_str(),
+                row.updated_at.as_str(),
+                row.worktree,
+                row.instance
+            ),
+            ("", "", None, None),
+            "{id} should use bare thread without querying SQLite"
+        );
+    }
+    let live = find(group, "live");
+    assert_eq!(live.updated_at, "9");
+    assert_eq!(live.worktree.as_deref(), Some("/live"));
+    assert_eq!(live.model.as_deref(), Some("opus"));
+    assert!(
+        !log.contains("umcode_text_redacted") && !log.contains("umcode_id_too_long"),
+        "settled thread rows should not have been queried: {log}"
+    );
 }

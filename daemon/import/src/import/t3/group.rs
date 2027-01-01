@@ -10,6 +10,7 @@ use rusqlite::Row;
 
 use super::assemble::Source;
 use super::family::{Kin, RowSource};
+use super::graph::latest_subs;
 use super::provider::name;
 use super::prs::V1_PRS;
 use super::raw::{RawGroup, RawSub, RawThread, Relation, SourceStatus};
@@ -118,21 +119,34 @@ impl<'g> Walk<'g> {
     fn run(&mut self) -> Result<(), ReadError> {
         let all = self.kin;
         let kept = &all[..all.len().min(MAX_GROUP_THREADS)];
-        for kin in kept {
-            let thread = self.thread(kin)?;
-            self.group.threads.push(thread);
-        }
         self.read_subs(self.top)?;
         for kin in kept {
             self.read_subs(&kin.id)?;
         }
+        let live: Vec<bool> = {
+            let latest = latest_subs(&self.group.subs);
+            kept.iter()
+                .map(|kin| {
+                    latest
+                        .get(kin.id.as_str())
+                        .is_some_and(|&(best, _)| self.group.subs[best].status.is_live())
+                })
+                .collect()
+        };
+        for (kin, is_live) in kept.iter().zip(live) {
+            let thread = if is_live {
+                self.thread(kin)?
+            } else {
+                self.bare_thread(kin)
+            };
+            self.group.threads.push(thread);
+        }
         Ok(())
     }
 
-    /// The thread as the family index places it; its row only adds what describes it.
-    fn thread(&self, kin: &Kin) -> Result<RawThread, ReadError> {
+    fn bare_thread(&self, kin: &Kin) -> RawThread {
         let cx = self.groups.cx;
-        let bare = RawThread {
+        RawThread {
             id: kin.id.clone(),
             title: String::new(),
             parent: Some(kin.parent.clone()),
@@ -144,7 +158,13 @@ impl<'g> Walk<'g> {
             model: None,
             instance: None,
             has_pr_links: kin.row != RowSource::V2 && cx.schema.has_table(V1_PRS),
-        };
+        }
+    }
+
+    /// The thread as the family index places it; its row only adds what describes it.
+    fn thread(&self, kin: &Kin) -> Result<RawThread, ReadError> {
+        let cx = self.groups.cx;
+        let bare = self.bare_thread(kin);
         let sql = match kin.row {
             RowSource::V2 => &self.groups.v2_thread,
             RowSource::V1 => &self.groups.v1_thread,

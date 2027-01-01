@@ -48,11 +48,11 @@ fn a_partial_selection_writes_exactly_the_previewed_counts() {
     for root in big {
         source.root(root);
         for n in 0..210 {
-            source.sub(&format!("{root}-{n}"), root, None, "completed");
+            source.sub(&format!("{root}-{n}"), root, None, "running");
         }
     }
     source.root("small");
-    source.agent("small", "small", "only", "completed");
+    source.agent("small", "small", "only", "running");
     let expected = |id: &str| match id {
         "small" => "0 messages · 1 agent · claude",
         // 799 places for five trees of 200.
@@ -90,8 +90,8 @@ fn a_partial_selection_writes_exactly_the_previewed_counts() {
 fn todos_and_prs_of_cut_agents_are_counted_and_only_prs_move_to_an_ancestor() {
     let source = Umcode::new("cut");
     source.root("r");
-    source.agent("r", "r", "old", "completed");
-    source.agent("r", "old", "older", "completed");
+    source.agent("r", "r", "old", "running");
+    source.agent("r", "old", "older", "running");
     source
         .main
         .execute_batch(
@@ -150,7 +150,7 @@ fn twenty_thousand_threads_and_three_hundred_subagents_preview_in_time() {
                  '{"lineage":{"rootThreadId":"t1","parentThreadId":"t1","relationshipToParent":"subagent"}}' FROM n;
              INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, parent_node_id,
                  provider, child_thread_id, origin, status, started_at, updated_at, payload_json)
-               SELECT 's' || thread_id, 't1', 'n', 'claude', thread_id, 'app', 'completed', '1', '1', '{}'
+               SELECT 's' || thread_id, 't1', 'n', 'claude', thread_id, 'app', 'running', '1', '1', '{}'
                FROM orchestration_v2_projection_threads WHERE title LIKE 'A%';
              COMMIT;"#,
         )

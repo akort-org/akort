@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 
-use super::raw::{AgentSource, KeptAgent, RawGroup, RawSub, Relation, SourceStatus};
+use super::raw::{AgentSource, KeptAgent, RawGroup, RawSub, Relation};
 use crate::import::umcode::AgentSlot;
 
 #[cfg(test)]
@@ -35,6 +35,8 @@ impl Forest {
 pub(super) struct ForestCounts {
     /// Deleted agents left out; their children moved to the nearest living ancestor.
     pub deleted: u32,
+    /// Settled agents left out; their live children moved to the nearest living ancestor.
+    pub settled: u32,
     /// Agents moved up because they were below a side chat, which is not imported.
     pub from_side_chats: u32,
     /// Older subagent rows ignored in favour of the latest one of the same child thread.
@@ -52,6 +54,7 @@ pub(super) struct ForestCounts {
 enum Fate {
     Agent,
     Deleted,
+    Settled,
     SideChat,
 }
 
@@ -80,27 +83,12 @@ struct Index<'g> {
 
 impl<'g> Index<'g> {
     fn new(group: &'g RawGroup) -> Self {
-        let mut leaves = Vec::new();
-        let mut latest: HashMap<&str, (usize, u32)> = HashMap::new();
-        for (index, sub) in group.subs.iter().enumerate() {
-            let Some(child) = sub.child_thread.as_deref() else {
-                leaves.push((index, 0));
-                continue;
-            };
-            latest
-                .entry(child)
-                .and_modify(|(best, older)| {
-                    *older += 1;
-                    if started(sub) > started(&group.subs[*best]) {
-                        *best = index;
-                    }
-                })
-                .or_insert((index, 0));
-        }
+        let (mut latest, mut leaves) = partition_subs(&group.subs);
 
         let mut rows = Vec::with_capacity(group.threads.len() + group.subs.len());
         for (index, thread) in group.threads.iter().enumerate() {
             let sub = latest.remove(thread.id.as_str());
+            let live = sub.is_some_and(|(best, _)| group.subs[best].status.is_live());
             rows.push(Row {
                 id: &thread.id,
                 parent: thread.parent.as_deref(),
@@ -111,9 +99,10 @@ impl<'g> Index<'g> {
                 fate: match thread.relation {
                     Relation::SideChat => Fate::SideChat,
                     _ if thread.deleted => Fate::Deleted,
+                    _ if !live => Fate::Settled,
                     _ => Fate::Agent,
                 },
-                live: sub.is_some_and(|(best, _)| is_live(group.subs[best].status)),
+                live,
                 updated_at: &thread.updated_at,
                 duplicate_subs: sub.map_or(0, |(_, older)| older),
                 missing_child: false,
@@ -122,12 +111,13 @@ impl<'g> Index<'g> {
         leaves.extend(latest.into_values());
         rows.extend(leaves.into_iter().map(|(index, older)| {
             let sub = &group.subs[index];
+            let live = sub.status.is_live();
             Row {
                 id: &sub.id,
                 parent: Some(&sub.parent_thread),
                 source: AgentSource::SubOnly { sub: index },
-                fate: Fate::Agent,
-                live: is_live(sub.status),
+                fate: if live { Fate::Agent } else { Fate::Settled },
+                live,
                 updated_at: &sub.updated_at,
                 duplicate_subs: older,
                 missing_child: sub.child_thread.is_some(),
@@ -177,6 +167,10 @@ impl Builder<'_> {
                 }
                 Fate::Deleted => {
                     self.counts.deleted += 1;
+                    (step.parent, step.from_side_chat)
+                }
+                Fate::Settled => {
+                    self.counts.settled += 1;
                     (step.parent, step.from_side_chat)
                 }
                 Fate::SideChat => (step.parent, true),
@@ -307,17 +301,38 @@ pub(in crate::import) fn allocate(demand: &[u32], budget: u32) -> Vec<u32> {
     shares
 }
 
+type SubSlot = (usize, u32);
+
+/// Latest subagent row per `child_thread`, plus rows with no `child_thread`.
+pub(super) fn latest_subs(subs: &[RawSub]) -> HashMap<&str, SubSlot> {
+    partition_subs(subs).0
+}
+
+fn partition_subs(subs: &[RawSub]) -> (HashMap<&str, SubSlot>, Vec<SubSlot>) {
+    let mut leaves = Vec::new();
+    let mut latest: HashMap<&str, SubSlot> = HashMap::new();
+    for (index, sub) in subs.iter().enumerate() {
+        let Some(child) = sub.child_thread.as_deref() else {
+            leaves.push((index, 0));
+            continue;
+        };
+        latest
+            .entry(child)
+            .and_modify(|(best, older)| {
+                *older += 1;
+                if started(sub) > started(&subs[*best]) {
+                    *best = index;
+                }
+            })
+            .or_insert((index, 0));
+    }
+    (latest, leaves)
+}
+
 /// Later runs win by start time; delivery updates also touch old rows.
 fn started(sub: &RawSub) -> (&str, &str) {
     let at = sub.started_at.as_deref().unwrap_or(&sub.updated_at);
     (at, &sub.id)
-}
-
-fn is_live(status: SourceStatus) -> bool {
-    matches!(
-        status,
-        SourceStatus::Pending | SourceStatus::Running | SourceStatus::Waiting
-    )
 }
 
 fn count(len: usize) -> u32 {

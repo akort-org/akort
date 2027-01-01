@@ -16,6 +16,12 @@ pub(super) enum SourceStatus {
     Unknown,
 }
 
+impl SourceStatus {
+    pub(super) fn is_live(self) -> bool {
+        matches!(self, Self::Pending | Self::Running | Self::Waiting)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Relation {
     Top,

@@ -109,7 +109,7 @@ fn one_pass_reports_the_cuts_of_the_selected_threads_only() {
     for root in ["x", "y"] {
         source.root(root);
         for at in 0..201 {
-            source.sub(&format!("{root}{at}"), root, None, "completed");
+            source.sub(&format!("{root}{at}"), root, None, "running");
         }
     }
     let cut = |found: usize, kept: usize| {

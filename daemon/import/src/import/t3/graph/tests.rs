@@ -52,7 +52,19 @@ fn group(threads: Vec<RawThread>, subs: Vec<RawSub>) -> RawGroup {
 }
 
 fn root_with(agents: Vec<RawThread>) -> RawGroup {
-    group(agents, Vec::new())
+    let subs = agents
+        .iter()
+        .filter(|row| row.relation == Relation::Subagent)
+        .map(|row| {
+            sub(
+                &format!("sub-{}", row.id),
+                row.parent.as_deref().unwrap_or("R"),
+                Some(&row.id),
+                SourceStatus::Running,
+            )
+        })
+        .collect();
+    group(agents, subs)
 }
 
 fn name(group: &RawGroup, source: AgentSource) -> String {
@@ -155,7 +167,9 @@ fn agents_below_side_chats_move_to_the_nearest_agent_above_them() {
         thread("U", Some("R"), Relation::SideChat),
         agent("u1", "U"),
     ]);
-    group.subs = vec![sub("leaf", "S", None, SourceStatus::Completed)];
+    group
+        .subs
+        .push(sub("leaf", "S", None, SourceStatus::Running));
     let root = build("R", &group);
     assert_eq!(
         shape(&group, &root.agents),
@@ -230,13 +244,13 @@ fn the_latest_started_subagent_row_wins() {
 
 #[test]
 fn rows_without_a_child_thread_become_leaves() {
-    let done = SourceStatus::Completed;
+    let live = SourceStatus::Running;
     let mut group = root_with(vec![agent("a", "R")]);
-    group.subs = vec![
-        sub("inner", "a", None, done),
-        sub("a", "R", None, done),
-        sub("unread", "a", Some("not-read"), done),
-    ];
+    group.subs.extend([
+        sub("inner", "a", None, live),
+        sub("a", "R", None, live),
+        sub("unread", "a", Some("not-read"), live),
+    ]);
     let forest = build("R", &group);
     assert_eq!(
         shape(&group, &forest.agents),
@@ -252,8 +266,8 @@ fn rows_without_a_child_thread_become_leaves() {
 #[test]
 fn a_row_read_twice_appears_once() {
     let mut group = root_with(vec![agent("a", "R"), agent("b", "a"), agent("a", "R")]);
-    let leaf = sub("s", "a", None, SourceStatus::Idle);
-    group.subs = vec![leaf.clone(), leaf];
+    let leaf = sub("s", "a", None, SourceStatus::Running);
+    group.subs.extend([leaf.clone(), leaf]);
     let forest = build("R", &group);
     assert_eq!(shape(&group, &forest.agents), ["a<-", "b<a", "sub:s<a"]);
 }
@@ -281,9 +295,9 @@ fn cap_keeps_live_agents_with_their_ancestors_first() {
         agent("new", "R"),
         agent("newer", "R"),
     ]);
+    group.threads[0].updated_at = "2026-04-01".into();
     group.threads[3].updated_at = "2026-02-01".into();
     group.threads[4].updated_at = "2026-03-01".into();
-    group.subs = vec![sub("s", "mid", Some("deep"), SourceStatus::Pending)];
     let forest = build("R", &group);
     let kept = |limit| shape(&group, &cap(&forest, limit));
     assert!(kept(0).is_empty());
@@ -296,6 +310,113 @@ fn cap_keeps_live_agents_with_their_ancestors_first() {
 }
 
 #[test]
+fn settled_subagents_are_skipped_and_counted() {
+    use SourceStatus::{
+        Cancelled, Completed, Failed, Idle, Interrupted, Pending, Unknown, Waiting,
+    };
+    let settled_statuses = [Completed, Failed, Cancelled, Interrupted, Idle, Unknown];
+    let mut threads = vec![
+        agent("live-p", "R"),
+        agent("live-w", "R"),
+        agent("no-sub", "R"),
+    ];
+    let mut subs = vec![
+        sub("sp", "R", Some("live-p"), Pending),
+        sub("sw", "R", Some("live-w"), Waiting),
+        sub("leaf-live", "R", None, Waiting),
+        sub("leaf-done", "R", None, Completed),
+    ];
+    for (idx, status) in settled_statuses.into_iter().enumerate() {
+        let id = format!("done-{idx}");
+        threads.push(agent(&id, "R"));
+        subs.push(sub(&format!("sd-{idx}"), "R", Some(&id), status));
+    }
+    let group = group(threads, subs);
+    let forest = build("R", &group);
+    assert_eq!(
+        shape(&group, &forest.agents),
+        ["sub:leaf-live<-", "live-p<-", "live-w<-"]
+    );
+    assert_eq!(
+        forest.counts,
+        ForestCounts {
+            settled: 8,
+            ..ForestCounts::default()
+        }
+    );
+}
+
+#[test]
+fn live_descendant_under_settled_parent_is_promoted() {
+    use SourceStatus::{Completed, Running};
+    let group = group(
+        vec![
+            agent("s1", "R"),
+            agent("s2", "s1"),
+            agent("live-under-root", "s2"),
+            agent("live-parent", "R"),
+            agent("s3", "live-parent"),
+            agent("live-grandchild", "s3"),
+            thread("S", Some("live-parent"), Relation::SideChat),
+            agent("s4", "S"),
+            agent("live-after-side", "s4"),
+        ],
+        vec![
+            sub("r1", "R", Some("s1"), Completed),
+            sub("r2", "s1", Some("s2"), Completed),
+            sub("r3", "s2", Some("live-under-root"), Running),
+            sub("r4", "R", Some("live-parent"), Running),
+            sub("r5", "live-parent", Some("s3"), Completed),
+            sub("r6", "s3", Some("live-grandchild"), Running),
+            sub("r7", "S", Some("s4"), Completed),
+            sub("r8", "s4", Some("live-after-side"), Running),
+        ],
+    );
+    let forest = build("R", &group);
+    assert_eq!(
+        shape(&group, &forest.agents),
+        [
+            "live-parent<-",
+            "live-grandchild<live-parent",
+            "live-under-root<-",
+            "live-after-side<live-parent",
+        ]
+    );
+    assert_eq!(
+        forest.counts,
+        ForestCounts {
+            settled: 4,
+            from_side_chats: 1,
+            ..ForestCounts::default()
+        }
+    );
+}
+
+#[test]
+fn older_running_row_superseded_by_newer_completed_row_is_skipped() {
+    use SourceStatus::{Completed, Running};
+    let mut old_run = sub("s1", "R", Some("a"), Running);
+    old_run.started_at = Some("2026-01-01".into());
+    old_run.updated_at = "2026-09-09".into();
+    let mut newer_done = sub("s2", "R", Some("a"), Completed);
+    newer_done.started_at = Some("2026-02-01".into());
+    newer_done.updated_at = "2026-02-01".into();
+    let mut group = group(vec![agent("a", "R")], vec![old_run, newer_done]);
+    for _ in 0..2 {
+        group.subs.rotate_left(1);
+        let forest = build("R", &group);
+        assert!(forest.agents.is_empty());
+        assert_eq!(
+            forest.counts,
+            ForestCounts {
+                settled: 1,
+                ..ForestCounts::default()
+            }
+        );
+    }
+}
+
+#[test]
 fn random_groups_keep_every_invariant() {
     let mut random = Random(7);
     for _ in 0..500 {
@@ -304,13 +425,23 @@ fn random_groups_keep_every_invariant() {
         let before = shape(&group, &tree.agents);
         assert_eq!(tree.counts.unreached, 0);
 
+        let latest = super::latest_subs(&group.subs);
         let placed = tree.agents.iter().map(|agent| name(&group, agent.source));
         let living = group
             .threads
             .iter()
-            .filter(|row| row.relation == Relation::Subagent && !row.deleted)
+            .filter(|row| {
+                row.relation == Relation::Subagent
+                    && !row.deleted
+                    && latest
+                        .get(row.id.as_str())
+                        .is_some_and(|&(best, _)| group.subs[best].status.is_live())
+            })
             .map(|row| row.id.clone());
-        let leaves = group.subs.iter().filter(|row| row.child_thread.is_none());
+        let leaves = group
+            .subs
+            .iter()
+            .filter(|row| row.child_thread.is_none() && row.status.is_live());
         let expected: BTreeSet<String> = living
             .chain(leaves.map(|row| format!("sub:{}", row.id)))
             .collect();
@@ -359,7 +490,7 @@ fn five_thousand_rows_finish_quickly() {
     ]);
     let mut duplicates = root_with(vec![agent("a", "R")]);
     duplicates.subs = (0..ROWS)
-        .map(|n| sub(&id(n), "R", Some("a"), SourceStatus::Idle))
+        .map(|n| sub(&id(n), "R", Some("a"), SourceStatus::Running))
         .collect();
     groups.insert("duplicates", duplicates);
 

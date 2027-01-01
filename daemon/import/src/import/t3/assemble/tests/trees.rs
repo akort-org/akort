@@ -43,37 +43,59 @@ fn children(tx: &crate::storage::Tx) -> Vec<(String, String, AgentState)> {
 #[test]
 fn a_child_known_by_any_single_evidence_is_one_agent_and_no_thread() {
     type Add = fn(&Umcode);
-    let kinds: [(&str, Add); 8] = [
-        ("lineage", |s| {
-            v2(s, TASK, &lineage("r", Some("r"), "subagent", ""))
-        }),
-        ("lineage parent", |s| {
-            v2(s, TASK, r#"{"lineage":{"parentThreadId":"r"}}"#)
-        }),
-        ("lineage root", |s| {
-            v2(s, TASK, r#"{"lineage":{"rootThreadId":"r"}}"#)
-        }),
-        ("member", |s| {
-            v2(s, TASK, "{}");
-            s.member("r", "r", TASK);
-        }),
-        ("subagent row", |s| {
-            v2(s, TASK, "{}");
-            s.sub("s", "r", Some(TASK), "completed");
-        }),
-        ("v1 member", |s| {
-            s.v1_thread(TASK);
-            s.member("r", "r", TASK);
-        }),
-        ("messages and member", |s| s.member("r", "r", TASK)),
-        ("all of them", |s| {
-            v2(s, TASK, &lineage("r", Some("r"), "subagent", ""));
-            s.v1_thread(TASK);
-            s.member("r", "r", TASK);
-            s.sub("s", "r", Some(TASK), "completed");
-        }),
+    let kinds: [(&str, Add, bool); 8] = [
+        (
+            "lineage",
+            |s| v2(s, TASK, &lineage("r", Some("r"), "subagent", "")),
+            false,
+        ),
+        (
+            "lineage parent",
+            |s| v2(s, TASK, r#"{"lineage":{"parentThreadId":"r"}}"#),
+            false,
+        ),
+        (
+            "lineage root",
+            |s| v2(s, TASK, r#"{"lineage":{"rootThreadId":"r"}}"#),
+            false,
+        ),
+        (
+            "member",
+            |s| {
+                v2(s, TASK, "{}");
+                s.member("r", "r", TASK);
+            },
+            false,
+        ),
+        (
+            "subagent row",
+            |s| {
+                v2(s, TASK, "{}");
+                s.sub("s", "r", Some(TASK), "running");
+            },
+            true,
+        ),
+        (
+            "v1 member",
+            |s| {
+                s.v1_thread(TASK);
+                s.member("r", "r", TASK);
+            },
+            false,
+        ),
+        ("messages and member", |s| s.member("r", "r", TASK), false),
+        (
+            "all of them",
+            |s| {
+                v2(s, TASK, &lineage("r", Some("r"), "subagent", ""));
+                s.v1_thread(TASK);
+                s.member("r", "r", TASK);
+                s.sub("s", "r", Some(TASK), "running");
+            },
+            true,
+        ),
     ];
-    for (kind, add) in kinds {
+    for (kind, add, live) in kinds {
         for v1_root in [false, true] {
             let source = Umcode::new("evidence");
             if v1_root {
@@ -86,6 +108,15 @@ fn a_child_known_by_any_single_evidence_is_one_agent_and_no_thread() {
             add(&source);
             assert_eq!(listed(&source), ["r"], "{kind}, v1 root {v1_root}");
             let loaded = source.load("r");
+            if !live {
+                assert!(tree(&loaded).is_empty(), "{kind}");
+                with_tx(|tx| {
+                    source.import(tx, &[]);
+                    assert_eq!(tx.rows::<v1::Mission>().len(), 1, "{kind}");
+                    assert_eq!(tx.rows::<v1::Agent>().len(), 1, "{kind}");
+                });
+                continue;
+            }
             assert_eq!(tree(&loaded), [format!("{TASK}<-")], "{kind}");
             let loaded = loaded.tree.unwrap();
             let agent = &loaded.agents[0];
@@ -109,19 +140,21 @@ fn a_mixed_tree_of_three_levels_keeps_parents_transcripts_plan_and_todos() {
             source.v1_thread("r");
             source.v1_message("r", "m1", "start");
             v2(&source, "a", "{}");
-            source.sub("s-a", "r", Some("a"), "failed");
+            source.sub("s-a", "r", Some("a"), "running");
         } else {
             source.root("r");
             source.message("r", "m1", "user", "start");
-            source.agent("r", "r", "a", "failed");
+            source.agent("r", "r", "a", "running");
         }
         source.message("a", "m2", "user", "level one");
         source.v1_thread("b");
         source.v1_message("b", "m3", "level two");
         source.member("r", "a", "b");
+        source.sub("s-b", "a", Some("b"), "waiting");
         source.v1_message("c", "m4", "level three");
         source.member("r", "b", "c");
-        source.sub("leaf", "b", None, "completed");
+        source.sub("s-c", "b", Some("c"), "pending");
+        source.sub("leaf", "b", None, "running");
         source
             .main
             .execute_batch(
@@ -159,17 +192,29 @@ fn a_mixed_tree_of_three_levels_keeps_parents_transcripts_plan_and_todos() {
             assert_eq!(
                 children(tx),
                 [
-                    row("Agent leaf", "Title b", AgentState::Done),
-                    row("Agent s-a", "Coordinator", AgentState::Failed),
-                    row("Subagent", "Title b", AgentState::Done),
-                    row("Title b", "Agent s-a", AgentState::Done),
+                    row(
+                        "Agent leaf · was running",
+                        "Agent s-b · was waiting",
+                        AgentState::Done
+                    ),
+                    row("Agent s-a · was running", "Coordinator", AgentState::Done),
+                    row(
+                        "Agent s-b · was waiting",
+                        "Agent s-a · was running",
+                        AgentState::Done
+                    ),
+                    row(
+                        "Agent s-c · was pending",
+                        "Agent s-b · was waiting",
+                        AgentState::Done
+                    ),
                 ]
             );
             let agents = tx.rows::<v1::Agent>();
             for (title, text) in [
-                ("Agent s-a", "level one"),
-                ("Title b", "level two"),
-                ("Subagent", "level three"),
+                ("Agent s-a · was running", "level one"),
+                ("Agent s-b · was waiting", "level two"),
+                ("Agent s-c · was pending", "level three"),
             ] {
                 let agent = agents.values().find(|agent| agent.title == title);
                 assert_eq!(transcript(tx, agent.unwrap())[0], text);
@@ -184,6 +229,7 @@ fn a_source_with_only_messages_nests_its_delegated_tasks() {
     source.message("r", "m1", "user", "start");
     source.message(TASK, "m2", "user", "the task");
     source.member("r", "r", TASK);
+    source.sub("s-task", "r", Some(TASK), "running");
     source
         .main
         .execute_batch(
@@ -202,8 +248,9 @@ fn conflicting_evidence_puts_a_child_in_one_mission_only() {
         source.message(id, &format!("m-{id}"), "user", "start");
     }
     v2(&source, "c", &lineage("r1", Some("r1"), "subagent", ""));
+    source.sub("s-c", "r1", Some("c"), "running");
     source.member("r2", "r2", "c");
-    source.sub("s", "r2", Some("c"), "failed");
+    source.sub("s", "r2", Some("c"), "running");
     assert_eq!(tree(&source.load("r1")), ["c<-"]);
     let (loaded, log) = logged(|| source.load("r2"));
     assert_eq!(loaded.tree, None);
@@ -220,12 +267,14 @@ fn conflicting_evidence_puts_a_child_in_one_mission_only() {
 fn children_of_a_deleted_agent_move_up_in_v1_and_v2() {
     let source = Umcode::new("deleted");
     source.root("r");
-    source.agent("r", "r", "a", "completed");
-    source.agent("r", "a", "b", "completed");
+    source.agent("r", "r", "a", "running");
+    source.agent("r", "a", "b", "running");
     source.v1_thread("old");
     source.member("r", "b", "old");
+    source.sub("s-old", "b", Some("old"), "running");
     v2(&source, "last", "{}");
     source.member("r", "old", "last");
+    source.sub("s-last", "old", Some("last"), "running");
     source
         .main
         .execute_batch(
@@ -240,18 +289,36 @@ fn children_of_a_deleted_agent_move_up_in_v1_and_v2() {
 fn agents_below_side_chats_are_imported_and_the_side_chats_stay_counted() {
     let source = Umcode::new("side");
     source.root("r");
-    source.agent("r", "r", "a", "completed");
+    source.agent("r", "r", "a", "running");
     let side = |parent: &str| lineage("r", Some(parent), "fork", ",\"sideChat\":true");
     v2(&source, "side", &side("a"));
     v2(&source, "side2", &side("side"));
-    source.agent("r", "side", "x", "completed");
-    source.agent("r", "side2", "y", "completed");
-    source.sub("leaf", "side", None, "completed");
+    source.agent("r", "side", "x", "running");
+    source.agent("r", "side2", "y", "running");
+    source.sub("leaf", "side", None, "running");
     let (loaded, log) = logged(|| source.load("r"));
     assert_eq!(tree(&loaded), ["a<-", "subagent:leaf<a", "x<a", "y<a"]);
     assert_eq!(loaded.tree.unwrap().outline.side_chats, 2);
     let told = "reason=\"umcode_side_chat_agents_moved\" count=3";
     assert!(log.contains(told), "{log}");
+}
+
+#[test]
+fn settled_subagents_are_skipped_logged_and_never_promoted_to_top_level() {
+    let source = Umcode::new("settled-skip");
+    source.root("r");
+    source.message("r", "m1", "user", "hi");
+    source.agent("r", "r", "done", "completed");
+    source.message("done", "m2", "user", "finished work");
+    source.agent("r", "done", "active", "running");
+    source.message("active", "m3", "user", "still going");
+    let ((ids, loaded), log) = logged(|| (listed(&source), source.load("r")));
+    assert_eq!(ids, ["r"]);
+    assert_eq!(tree(&loaded), ["active<-"]);
+    assert!(
+        log.contains("reason=\"umcode_settled_agents_skipped\" count=1"),
+        "{log}"
+    );
 }
 
 #[test]

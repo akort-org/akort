@@ -211,6 +211,7 @@ impl Surveyor<'_> {
     fn count(&mut self, counts: &ForestCounts) {
         let sums = &mut self.counts;
         sums.deleted += counts.deleted;
+        sums.settled += counts.settled;
         sums.from_side_chats += counts.from_side_chats;
         sums.duplicate_subs += counts.duplicate_subs;
         sums.flattened += counts.flattened;
@@ -233,10 +234,18 @@ impl Surveyor<'_> {
         ] {
             report.lost(reason, None, count as usize);
         }
+        if self.counts.settled > 0 {
+            tracing::info!(
+                reason = "umcode_settled_agents_skipped",
+                count = self.counts.settled,
+                "Skipped settled Umcode subagents during import"
+            );
+        }
         tracing::debug!(
             deleted = self.counts.deleted,
+            settled = self.counts.settled,
             older_rows = self.counts.duplicate_subs,
-            "Umcode agent rows that were replaced or deleted"
+            "Umcode agent rows that were replaced, settled or deleted"
         );
     }
 }
