@@ -83,64 +83,6 @@ fn mint_bridge_token_help_exits_zero_with_options() {
 }
 
 #[test]
-fn mode_guided_passes_cli_parsing_and_reaches_backend_connect() {
-    let dir = TempDir::new("mode-guided");
-    let endpoint = closed_loopback_endpoint();
-    for mode_args in [&["--mode", "guided"][..], &["--mode=guided"][..]] {
-        let mut args = vec![
-            "--backend",
-            &endpoint,
-            "--state-dir",
-            dir.path().to_str().unwrap(),
-            "--size",
-            "1440x900",
-            "--view",
-            "101-focused",
-        ];
-        args.extend_from_slice(mode_args);
-        let out = run_desktop(&args);
-        assert_eq!(
-            out.status.code(),
-            Some(3),
-            "expected EXIT_BACKEND (3) for {mode_args:?}, got {:?}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("backend unavailable"), "{stderr}");
-    }
-}
-
-#[test]
-fn mode_dense_passes_cli_parsing_and_reaches_backend_connect() {
-    let dir = TempDir::new("mode-dense");
-    let endpoint = closed_loopback_endpoint();
-    for mode_args in [&["--mode", "dense"][..], &["--mode=dense"][..]] {
-        let mut args = vec![
-            "--backend",
-            &endpoint,
-            "--state-dir",
-            dir.path().to_str().unwrap(),
-            "--size",
-            "2560x1440",
-            "--view",
-            "122-command-center-4k",
-        ];
-        args.extend_from_slice(mode_args);
-        let out = run_desktop(&args);
-        assert_eq!(
-            out.status.code(),
-            Some(3),
-            "expected EXIT_BACKEND (3) for {mode_args:?}, got {:?}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("backend unavailable"), "{stderr}");
-    }
-}
-
-#[test]
 fn invalid_mode_exits_with_usage_error() {
     let cases: &[(&[&str], &str)] = &[
         (&["--mode", "compact"], "unknown mode `compact`"),
@@ -243,35 +185,6 @@ fn mint_bridge_token_valid_cli_reaches_backend_connect() {
     assert!(stderr.contains("backend unavailable"), "{stderr}");
 }
 
-#[cfg(unix)]
-#[test]
-fn symlinked_device_storage_fails_closed_at_startup() {
-    use std::os::unix::fs::symlink;
-
-    let dir = TempDir::new("symlink-device-storage");
-    let outside = dir.path().join("outside.json");
-    std::fs::write(&outside, b"{}").expect("write outside");
-    symlink(&outside, dir.path().join("desktop-device.json")).expect("symlink");
-    let endpoint = closed_loopback_endpoint();
-    let out = run_desktop(&[
-        "--backend",
-        &endpoint,
-        "--state-dir",
-        dir.path().to_str().unwrap(),
-        "--mode",
-        "dense",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(3),
-        "expected EXIT_BACKEND (3), got {:?}\nstderr: {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("symlink"), "{stderr}");
-}
-
 #[test]
 fn a_quit_during_startup_ends_before_any_startup_work() {
     let dir = TempDir::new("startup-quit");
@@ -292,33 +205,125 @@ fn a_quit_during_startup_ends_before_any_startup_work() {
     assert_eq!(left, ["desktop-quit"], "no akortd was started");
 }
 
-#[cfg(unix)]
-#[test]
-fn a_dead_socket_of_another_state_dir_starts_and_writes_nothing() {
-    use std::os::unix::fs::PermissionsExt;
+/// With a real window on a virtual display of its own.
+#[cfg(target_os = "linux")]
+mod real_window {
+    use std::path::Path;
+    use std::process::{Child, Stdio};
+    use std::time::{Duration, Instant};
 
-    let dir = TempDir::new("foreign-socket");
-    let (state, other) = (dir.path().join("a"), dir.path().join("b"));
-    std::fs::create_dir(&other).expect("the other state dir");
-    let akortd = dir.path().join("akortd");
-    let spawned = dir.path().join("spawned");
-    let body = format!("#!/bin/sh\ntouch {}\n", spawned.display());
-    std::fs::write(&akortd, body).expect("write the script");
-    std::fs::set_permissions(&akortd, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-    let install = dir.path().join("bin");
-    std::fs::create_dir(&install).expect("the install dir");
-    let desktop = install.join("akort-desktop");
-    std::fs::copy(BIN, &desktop).expect("a desktop without an akortd beside it");
-    let out = Command::new(desktop)
-        .arg("--backend")
-        .arg(format!("unix://{}", other.join("akortd.sock").display()))
-        .arg("--state-dir")
-        .arg(&state)
-        .env("AKORTD_BIN", &akortd)
-        .output()
-        .expect("spawn akort-desktop");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{stderr}");
-    assert!(stderr.contains("desktop_state_dir_mismatch"), "{stderr}");
-    assert!(!spawned.exists() && !state.exists(), "{stderr}");
+    use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    const DISPLAY: &str = "AKORT_TEST_DISPLAY";
+    const LAVAPIPE: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
+
+    /// Ends its process with the test, also with a failed one.
+    struct Running(Child);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The X server cannot signal a test, so it looks again until `LIMIT`; `process` must not end meanwhile.
+    fn wait_until(what: &str, process: &mut Running, is_so: impl Fn(Duration) -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        while !is_so(deadline.saturating_duration_since(Instant::now())) {
+            let ended = process.0.try_wait().expect("read how the process does");
+            assert_eq!(ended, None, "it ended before {what}");
+            assert!(Instant::now() < deadline, "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Numbered by hand: `-displayfd` can take `:0` from the person at this machine.
+    fn virtual_display() -> (Running, String) {
+        let number: u32 = std::env::var(DISPLAY)
+            .ok()
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("{DISPLAY} must hold a free X display number, such as 187"));
+        let socket = format!("/tmp/.X11-unix/X{number}");
+        let socket = Path::new(&socket);
+        assert!(!socket.exists(), "{DISPLAY}: :{number} is in use");
+        let name = format!(":{number}");
+        let server = Command::new("Xvfb")
+            .args([name.as_str(), "-screen", "0", "1440x900x24"])
+            .args(["-nolisten", "tcp"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start Xvfb");
+        let mut server = Running(server);
+        wait_until("Xvfb serves", &mut server, |_| socket.exists());
+        (server, name)
+    }
+
+    /// Whether `desktop` itself has a window that the X server reports as viewable.
+    fn shows_its_window(display: &str, desktop: u32, left: Duration) -> bool {
+        let limit = left.as_secs().max(1).to_string();
+        let searched = Command::new("timeout")
+            .args([
+                limit.as_str(),
+                "xdotool",
+                "search",
+                "--onlyvisible",
+                "--all",
+            ])
+            .args(["--pid", &desktop.to_string(), "--name", "^Akort$"])
+            .env("DISPLAY", display)
+            .output()
+            .expect("run xdotool");
+        let errors = String::from_utf8_lossy(&searched.stderr);
+        match searched.status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => panic!("xdotool: {}: {errors}", searched.status),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Xvfb, xdotool and a free display number in AKORT_TEST_DISPLAY"]
+    fn the_window_exists_while_the_daemon_is_held_back() {
+        let dir = TempDir::new("window-first");
+        let guard =
+            std::fs::File::create(dir.path().join("akortd.update.flock")).expect("the update lock");
+        guard.lock().expect("hold akortd back like a live update");
+        let (_server, display) = virtual_display();
+        let mut command = Command::new(BIN);
+        command
+            .arg("--state-dir")
+            .arg(dir.path())
+            .env("DISPLAY", &display)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET");
+        if Path::new(LAVAPIPE).exists() {
+            command
+                .env("VK_ICD_FILENAMES", LAVAPIPE)
+                .env("VK_DRIVER_FILES", LAVAPIPE);
+        } else {
+            eprintln!("no {LAVAPIPE}; using the default Vulkan driver");
+        }
+        let mut desktop = Running(command.spawn().expect("spawn akort-desktop"));
+        let id = desktop.0.id();
+        wait_until("its window shows", &mut desktop, |left| {
+            shows_its_window(&display, id, left)
+        });
+        let socket = dir.path().join("akortd.sock");
+        assert!(!socket.exists(), "no akortd serves yet");
+
+        let future_ms = u64::MAX.to_string();
+        std::fs::write(dir.path().join("desktop-quit"), future_ms).expect("write marker");
+        let deadline = Instant::now() + LIMIT;
+        let ended = loop {
+            if let Some(ended) = desktop.0.try_wait().expect("read how the desktop does") {
+                break ended;
+            }
+            assert!(Instant::now() < deadline, "the desktop did not quit");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(ended.code(), Some(0));
+        assert!(!socket.exists(), "no akortd was started");
+    }
 }

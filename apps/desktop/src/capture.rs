@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use akort_gpui::RootView;
 use akort_gpui::views::onboarding::awaits_account_search;
-use gpui::{App, Context, Task, Window, WindowHandle};
+use gpui::{App, Context, Window, WindowHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// Exit codes: 0 ok, 5 no window, page not ready or no frame in time, 6 capture tool failed, 7 wrong or invalid PNG.
@@ -34,15 +34,15 @@ fn still_loading(root: &RootView, cx: &mut Context<RootView>) -> Option<&'static
         .then_some("the search for accounts in Step 01")
 }
 
-/// Waits for the window, a loaded page, two presented frames and the capture, then quits with the outcome in `exit`.
-pub fn capture_after_open(
-    task: Task<gpui::Result<WindowHandle<RootView>>>,
+/// Waits for a loaded page, two presented frames and the capture, then quits with the outcome in `exit`.
+pub fn capture_after_start(
+    handle: WindowHandle<RootView>,
     path: PathBuf,
     exit: Rc<Cell<u8>>,
     cx: &mut App,
 ) {
     let deadline = cx.background_executor().timer(CAPTURE_DEADLINE);
-    let waiting = Rc::new(Cell::new("the window"));
+    let waiting = Rc::new(Cell::new("the page"));
     let watchdog_waiting = waiting.clone();
     let watchdog_exit = exit.clone();
     cx.spawn(async move |cx| {
@@ -58,13 +58,6 @@ pub fn capture_after_open(
         let finish = |code: u8, cx: &mut gpui::AsyncApp| {
             exit.set(code);
             cx.update(|cx| cx.quit());
-        };
-        let handle = match task.await {
-            Ok(handle) => handle,
-            Err(error) => {
-                eprintln!("capture: window failed to open: {error:#}");
-                return finish(EXIT_NO_FRAME, cx);
-            }
         };
         loop {
             match handle.update(cx, |root, _, cx| still_loading(root, cx)) {

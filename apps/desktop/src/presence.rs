@@ -89,7 +89,7 @@ impl Presence {
 }
 
 pub fn start(
-    rt: &tokio::runtime::Runtime,
+    rt: &tokio::runtime::Handle,
     mode: BackendMode,
     token_file: Option<PathBuf>,
     fence: QuitFence,

@@ -375,7 +375,7 @@ fn a_closed_window_stops_the_presence() {
     let dir = TempDir::new("presence-stop");
     let mode = BackendMode::local_ipc(dir.path()).unwrap();
     let fence = QuitFence::new(dir.path(), &mode, std::time::SystemTime::now());
-    let events = start(&rt, mode, None, fence);
+    let events = start(rt.handle(), mode, None, fence);
     assert_eq!(rt.metrics().num_alive_tasks(), 1);
     drop(events);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
