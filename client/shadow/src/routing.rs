@@ -1285,7 +1285,11 @@ impl Shared {
                 w.supersede_pending_route(&req.agent_id, &pin);
                 return Ok(Committed::completed(pin.r#ref.unwrap_or_default()));
             }
-            let mid_turn = rec.agent.state == Some(v1::AgentState::Running as i32);
+            let mid_turn = match super::commands::state_of(&rec.agent) {
+                Some(v1::AgentState::Running) => true,
+                Some(v1::AgentState::NeedsYou | v1::AgentState::Waiting) => !rec.turn_settled,
+                _ => false,
+            };
             if apply_timing == v1::RouteApplyTiming::NextTurn && mid_turn {
                 let pin_ref = w
                     .pins

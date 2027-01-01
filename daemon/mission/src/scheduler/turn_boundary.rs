@@ -15,7 +15,7 @@ use super::policy::{refuse_remote_inference, resolve_policy, validate_route};
 use super::review_family::{cross_family_ok, reviewer_author};
 use super::unbound::restart_pending;
 use crate::error::{issue, not_found};
-use crate::mission::{blockers, mission_of_agent, refresh_mission};
+use crate::mission::{blockers, mission_of_agent, refresh_mission, start_gate};
 use crate::routing::governance::{self, ChainEntry, DispatchKind, GovernanceDecision};
 use crate::state::{AgentMeta, PendingRouteSwitch};
 use crate::storage::Tx;
@@ -64,6 +64,15 @@ pub(super) fn turn_end_fence(
         return Err(issue(IssueCode::OwnershipUncertain));
     }
     Ok((meta, existing_pin))
+}
+
+/// Whether an open turn can still pass [`turn_end_fence`] on this pin; a question changes the agent's state, not that.
+pub(super) fn turn_ends_on_pin(tx: &Tx, agent_id: &str) -> bool {
+    let meta = tx.internal_ref().agents.get(agent_id);
+    meta.is_some_and(|meta| {
+        !meta.turn_settled && !meta.turn_id.is_empty() && meta.turn_generation != 0
+    }) && tx.get::<v1::Pin>(agent_id).is_some()
+        && !start_gate::has_ended(tx, agent_id)
 }
 
 /// The governance input both requested switches and undecided cards are judged by, as things stand now.

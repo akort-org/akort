@@ -7,6 +7,7 @@ mod queue_effects;
 mod queued_work;
 mod restart_refusals;
 mod returned_work;
+mod route_during_question;
 mod second_blocker;
 mod start_gate;
 mod start_retries;

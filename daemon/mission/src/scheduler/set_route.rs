@@ -10,11 +10,11 @@ use super::pending_route::{
 };
 use super::pin::{install_pin, turn_reconciled};
 use super::policy::{refuse_remote_inference, resolve_policy, validate_route};
+use super::turn_boundary::turn_ends_on_pin;
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{blockers, enum_field, mission_of_agent, refresh_mission, set_agent_state};
 use crate::routing::governance::{ChainEntry, DispatchKind, GovernanceDecision};
 use crate::spawn_admission::reject_reason_rejection;
-use crate::state::agent_state;
 use crate::storage::{Accepted, Decision, Tx};
 
 #[doc(hidden)]
@@ -62,8 +62,7 @@ pub fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decis
         .is_some_and(|meta| meta.turn_settled);
     // An open restart (e.g. enqueued by a deferred model switch) owns the current turn fence until its own turn settles.
     let restart_open = crate::handoff::restart_open(tx, &request.agent_id)?;
-    let mid_turn =
-        (agent_state(&agent) == Some(AgentState::Running) && !turn_settled) || restart_open;
+    let mid_turn = turn_ends_on_pin(tx, &request.agent_id) || restart_open;
     if asks_for_parked_route(tx, &request.agent_id, &target_route, &account_key)
         && blockers::retry_now(tx, &request.agent_id)?
     {

@@ -1,5 +1,7 @@
 //! The shadow client against its own world.
 
+mod next_turn_route;
+
 use super::*;
 use crate::atlas::{
     ACCOUNT_NORTH, AGENT_LOCATION_STREAM, ENV_LOCAL, HARNESS_CODEX, MISSION_LIVE, MODEL_GPT5,

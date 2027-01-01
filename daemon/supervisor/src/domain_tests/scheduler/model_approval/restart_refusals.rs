@@ -9,9 +9,9 @@ use super::start_gate::{host, turn_boundary};
 use super::*;
 use crate::daemon::Actor;
 
-const NEXT_MODEL: &str = "claude-sonnet";
+pub(super) const NEXT_MODEL: &str = "claude-sonnet";
 
-async fn on_opus(daemon: &AkortDaemon, turn_open: bool) -> String {
+pub(super) async fn on_opus(daemon: &AkortDaemon, turn_open: bool) -> String {
     put_implementer_primary(daemon, ids::MODEL_CLAUDE_OPUS).await;
     let agent = spawn_implementer(daemon, None).await;
     let id = agent.clone();
@@ -30,7 +30,11 @@ async fn on_opus(daemon: &AkortDaemon, turn_open: bool) -> String {
 }
 
 /// A model change on the same account, which needs a restart.
-async fn change_model(daemon: &AkortDaemon, agent: &str, timing: RouteApplyTiming) -> v1::Receipt {
+pub(super) async fn change_model(
+    daemon: &AkortDaemon,
+    agent: &str,
+    timing: RouteApplyTiming,
+) -> v1::Receipt {
     let pin = daemon.read(|s| s.get::<v1::Pin>(agent).cloned().expect("pin"));
     let request = v1::SetAgentRouteRequest {
         meta: owner_meta(target_of(daemon, agent), 0),
@@ -45,7 +49,7 @@ async fn change_model(daemon: &AkortDaemon, agent: &str, timing: RouteApplyTimin
     changed.expect("set route")
 }
 
-fn model(daemon: &AkortDaemon, agent: &str) -> String {
+pub(super) fn model(daemon: &AkortDaemon, agent: &str) -> String {
     daemon.read(|s| {
         let pin = s.get::<v1::Pin>(agent).expect("pin");
         pin.route.as_ref().expect("route").model_key.clone()
