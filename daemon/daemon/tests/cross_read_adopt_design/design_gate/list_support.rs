@@ -89,10 +89,25 @@ pub(super) async fn add_step(workspace: &Workspace, id: &str, files: Files) {
             let meta = AgentMeta {
                 mission_id: ids::MISSION_LIVE.into(),
                 owned_files: vec![declared_file(id)],
+                turn_settled: true,
                 ..Default::default()
             };
             let agent_id = owner.clone();
+            // An idle agent with a pin: a launch skips a step whose owner cannot take it.
             host(&workspace.daemon, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", &agent_id, 1)),
+                    role_key: "implementer".into(),
+                    thread_id: format!("thread-{agent_id}"),
+                    state: Some(v1::AgentState::Waiting as i32),
+                    ..Default::default()
+                });
+                tx.put(v1::Pin {
+                    r#ref: Some(tx.make_ref("pins", &agent_id, 1)),
+                    agent_id: agent_id.clone(),
+                    generation: 1,
+                    ..Default::default()
+                });
                 tx.internal().agents.insert(agent_id, meta);
                 Ok(())
             })

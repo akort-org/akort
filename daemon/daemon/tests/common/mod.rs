@@ -461,11 +461,21 @@ pub async fn open_turn(daemon: &AkortDaemon, agent: &str) {
     assert_eq!((state, settled), (running, false), "{report:?}");
 }
 
-/// Starts the turn that a mission's goal or a review request left in the outbox.
+/// Starts the turn that a mission's goal left in the outbox.
 pub async fn start_goal_turn(daemon: &AkortDaemon, agent: &str) {
-    let state = || daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").state);
-    assert_eq!(state(), Some(v1::AgentState::Waiting as i32));
+    let state = daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").state);
+    assert_eq!(state, Some(v1::AgentState::Waiting as i32));
+    start_queued_turn(daemon, agent).await;
+}
+
+/// Starts the turn whose Send is in the outbox already, as a review request's is.
+pub async fn start_queued_turn(daemon: &AkortDaemon, agent: &str) {
     let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
     assert!(report.settled > 0 && report.failed == 0, "{report:?}");
-    assert_eq!(state(), Some(v1::AgentState::Running as i32));
+    let (state, settled) = daemon.read(|s| {
+        let state = s.get::<v1::Agent>(agent).expect("agent").state;
+        (state, s.internal.agents[agent].turn_settled)
+    });
+    let running = Some(v1::AgentState::Running as i32);
+    assert_eq!((state, settled), (running, false));
 }

@@ -77,7 +77,7 @@ fn remove(tx: &mut Tx, copy: v1::Ref) -> Decision {
         meta: Some(v1::CommandMeta::default()),
         copy_ref: Some(copy),
     };
-    remove_import(tx, &request)
+    stored(tx, |tx| remove_import(tx, &request))
 }
 
 /// Runs `body` in a savepoint of its own, which writes the internal entries it changed before the commit does.

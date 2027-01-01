@@ -2237,8 +2237,13 @@ mod tests {
             !launched.cgroup.populated().expect("events"),
             "populated=0 before GC"
         );
+        // A killed process leaves its cgroup a moment before it stops counting as running.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         for (pid, start) in &observed {
-            assert!(!running(*pid, start), "pid {pid} survived");
+            while running(*pid, start) {
+                assert!(std::time::Instant::now() < deadline, "pid {pid} survived");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
         fx.launcher
             .finish(&ledger, &mut launched.identity)
