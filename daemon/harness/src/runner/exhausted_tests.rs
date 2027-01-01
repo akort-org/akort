@@ -162,7 +162,12 @@ impl World {
         let turns = self.rig.adapter.turns();
         assert_eq!(turns.len(), 1);
         assert_eq!(turns[0].1.attempt.intent_key, self.send);
-        let session = ts::get(&self.rig.daemon, &ts::key("a1", "claude", FREE)).await;
+        // Found by the live pin: a launched session names its harness as provider, which `ts::key` does not.
+        let session = self
+            .write(|tx| store::live_session(tx, "a1").expect("one session"))
+            .await
+            .expect("a session of the live pin");
+        assert_eq!(session.key.account_key, FREE);
         assert_eq!(
             session.session_bind_token.as_deref(),
             Some(turns[0].0.session_bind_token.as_str())
