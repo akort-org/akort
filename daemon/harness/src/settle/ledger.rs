@@ -9,8 +9,9 @@ use tokio::sync::{Notify, oneshot};
 use super::dispatched::{OUTPUT_MAY_BE_MISSING, earlier, unwritten};
 use super::{
     ATTEMPT_CAP, AkortDaemon, Cursor, DispatchedGovernance, Entry, Inner, Ledger, OutageTerminal,
-    Output, Phase, ProviderSignal, SettleTicket, TICK, TOTAL_CAP, Tally, TickReport, TurnAttempt,
-    TurnGovernance, TurnOutcome, UsageSample, Watermark, cost, governance, is_due, matching,
+    Output, Phase, ProviderSignal, Scope, SettleTicket, TICK, TOTAL_CAP, Tally, TickReport,
+    TurnAttempt, TurnGovernance, TurnOutcome, UsageSample, Watermark, cost, governance, is_due,
+    matching,
 };
 use crate::pool::{PoolError, RuntimeAdapter, SessionLaunch};
 use crate::session_store as store;
@@ -31,12 +32,15 @@ impl Drop for TurnLedger {
 }
 
 impl TurnLedger {
-    /// A ledger flushed every [`TICK`] by its own task on the current runtime.
+    /// A ledger flushed every [`TICK`], and at once for a turn that ends, by its own task on the current runtime.
     pub fn new(daemon: Arc<AkortDaemon>) -> Self {
         let mut ledger = Self::manual(daemon);
-        let weak = Arc::downgrade(&ledger.inner);
         ledger.flusher = match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => Some(runtime.spawn(flush_every_tick(weak)).abort_handle()),
+            Ok(runtime) => {
+                let mut flusher = ledger.flusher();
+                let run = async move { while flusher.pass().await.is_some() {} };
+                Some(runtime.spawn(run).abort_handle())
+            }
             Err(_) => {
                 tracing::error!("turn ledger created outside a runtime; nothing flushes it");
                 None
@@ -52,10 +56,21 @@ impl TurnLedger {
                 daemon,
                 entries: Mutex::new(Ledger::default()),
                 space: Notify::new(),
-                tick: tokio::sync::Mutex::new(()),
+                wake: Arc::new(Notify::new()),
+                tick: tokio::sync::Mutex::new(false),
                 outage: Mutex::new(None),
             }),
             flusher: None,
+        }
+    }
+
+    pub(super) fn flusher(&self) -> Flusher {
+        let mut ticker = tokio::time::interval(TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Flusher {
+            inner: Arc::downgrade(&self.inner),
+            wake: Arc::clone(&self.inner.wake),
+            ticker,
         }
     }
 
@@ -83,6 +98,7 @@ impl TurnLedger {
                 watermark: None,
                 signal: None,
                 terminal: None,
+                just_ended: false,
                 tickets: Vec::new(),
                 strikes: 0,
                 phase: Phase::Normal,
@@ -192,10 +208,15 @@ impl TurnLedger {
         self.inner.entries.lock().entries.contains_key(intent_key)
     }
 
-    /// The outbox committed the dispatch; buffered output and a held terminal event flush from the next tick. Never waits.
+    /// The outbox committed the dispatch; buffered output flushes from the next tick, a held terminal event at once. Never waits.
     pub async fn started(&self, intent_key: &str) {
-        if let Some(entry) = self.inner.entries.lock().entries.get_mut(intent_key) {
+        let mut ledger = self.inner.entries.lock();
+        if let Some(entry) = ledger.entries.get_mut(intent_key) {
+            let ends = !entry.started && entry.terminal.is_some();
             entry.started = true;
+            if ends {
+                self.inner.mark_ended(entry);
+            }
         }
     }
 
@@ -330,7 +351,7 @@ impl TurnLedger {
         }
     }
 
-    /// Enqueues the terminal event and returns; a tick applies it once the attempt started and drained ([`Self::ticket`] awaits that).
+    /// Enqueues the terminal event and returns; a pass applies it once the attempt started and drained ([`Self::ticket`] awaits that).
     pub fn settled(&self, agent_id: &str, attempt: &TurnAttempt, outcome: TurnOutcome) {
         let mut ledger = self.inner.entries.lock();
         let Some(entry) = matching(&mut ledger, agent_id, attempt) else {
@@ -350,12 +371,16 @@ impl TurnLedger {
             }
             TurnOutcome::Completed | TurnOutcome::Cancelled => {}
         }
+        let ends = entry.started && entry.terminal.is_none();
         entry.terminal = Some(outcome);
+        if ends {
+            self.inner.mark_ended(entry);
+        }
     }
 
     /// One flush, one host tx: every ready attempt in its own savepoint.
     pub async fn tick(&self) -> TickReport {
-        self.inner.tick().await
+        self.inner.pass(Scope::All).await
     }
 
     /// Writes what `agent_id`'s attempts may write now; `true` only if nothing of them is left in memory. It never waits for a held turn, and no other agent's output or failure counts.
@@ -485,14 +510,26 @@ fn holds(entry: &Entry) -> bool {
         && (!entry.pending.is_empty() || entry.truncated.is_some() || entry.terminal.is_some())
 }
 
-async fn flush_every_tick(inner: Weak<Inner>) {
-    let mut ticker = tokio::time::interval(TICK);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        ticker.tick().await;
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        inner.tick().await;
+/// Runs the passes of a ledger: everything each [`TICK`], and in between only turns that just ended.
+pub(super) struct Flusher {
+    inner: Weak<Inner>,
+    pub(super) wake: Arc<Notify>,
+    ticker: tokio::time::Interval,
+}
+
+impl Flusher {
+    /// Waits until a pass is due; cancel safe.
+    pub(super) async fn due(&mut self) -> Scope {
+        tokio::select! {
+            biased;
+            _ = self.ticker.tick() => Scope::All,
+            () = self.wake.notified() => Scope::Ended,
+        }
+    }
+
+    /// Runs the next due pass; `None` once the ledger is gone.
+    pub(super) async fn pass(&mut self) -> Option<TickReport> {
+        let scope = self.due().await;
+        Some(self.inner.upgrade()?.pass(scope).await)
     }
 }

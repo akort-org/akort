@@ -22,6 +22,7 @@ fn entry(pending: Vec<Output>, terminal: bool) -> Entry {
         watermark: None,
         signal: None,
         terminal: terminal.then_some(TurnOutcome::Completed),
+        just_ended: false,
         tickets: Vec::new(),
         strikes: 0,
         phase: Phase::Normal,

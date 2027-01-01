@@ -94,6 +94,8 @@ struct Entry {
     signal: Option<ProviderSignal>,
     /// The terminal event; held until `started` and until the output drains.
     terminal: Option<TurnOutcome>,
+    /// Became both started and ended since the last pass selected its work.
+    just_ended: bool,
     tickets: Vec<oneshot::Sender<Settled>>,
     /// Consecutive committed ticks in which the attempt's own savepoint failed.
     strikes: u32,
@@ -300,12 +302,22 @@ enum HoldOutcome {
     Failed,
 }
 
+/// Which attempts a pass handles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    All,
+    /// Only those that just ended and have no failed write; `All` alone retries.
+    Ended,
+}
+
 struct Inner {
     daemon: Arc<AkortDaemon>,
     entries: Mutex<Ledger>,
     space: Notify,
-    /// Serializes ticks.
-    tick: tokio::sync::Mutex<()>,
+    /// Raised with [`Entry::just_ended`]; shared, so that the flusher waits on it without keeping the ledger alive.
+    wake: Arc<Notify>,
+    /// Serializes passes; true if the last one rolled back whole, which strikes no attempt but still leaves the retry to the tick.
+    tick: tokio::sync::Mutex<bool>,
     outage: Mutex<Option<OutageTerminal>>,
 }
 
@@ -655,14 +667,31 @@ fn run_tick(
 }
 
 impl Inner {
-    async fn tick(&self) -> TickReport {
-        let _serial = self.tick.lock().await;
+    fn mark_ended(&self, entry: &mut Entry) {
+        entry.just_ended = true;
+        self.wake.notify_one();
+    }
+
+    async fn pass(&self, scope: Scope) -> TickReport {
+        let mut rolled_back = self.tick.lock().await;
+        if *rolled_back && scope == Scope::Ended {
+            return TickReport::default();
+        }
+        *rolled_back = false;
         let plans: Vec<Plan> = {
-            let ledger = self.entries.lock();
-            ledger
-                .entries
-                .iter()
-                .filter_map(|(key, entry)| plan(key, entry, ledger.governance.get(key)))
+            let mut ledger = self.entries.lock();
+            let Ledger {
+                entries,
+                governance,
+                ..
+            } = &mut *ledger;
+            entries
+                .iter_mut()
+                .filter_map(|(key, entry)| {
+                    let just_ended = std::mem::take(&mut entry.just_ended);
+                    let selected = scope == Scope::All || (just_ended && entry.strikes == 0);
+                    selected.then(|| plan(key, entry, governance.get(key)))?
+                })
                 .collect()
         };
         let mut report = TickReport::default();
@@ -690,6 +719,7 @@ impl Inner {
             Err(reason) => {
                 tracing::warn!(%reason, "transcript tick rolled back whole; its buffers replay next tick, no attempt struck");
                 report.failed = true;
+                *rolled_back = true;
                 return report;
             }
         };
