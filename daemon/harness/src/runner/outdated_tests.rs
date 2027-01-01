@@ -646,3 +646,75 @@ async fn an_outdated_rotation_target_is_refused_and_left_running() {
     );
     assert_eq!(world.stops(), 0);
 }
+
+/// What a failover back to an account leaves: its idle session is warm, but was started for an earlier pin.
+#[tokio::test]
+async fn a_session_started_for_an_earlier_pin_is_relaunched_with_a_bearer_of_the_live_one() {
+    use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
+
+    let mut world = World::new("outdated-bearer", RuntimeClass::Multiplexed, false).await;
+    world.converse().await;
+    let neighbour = world.neighbour().await;
+    let authority = Arc::new(McpTokenAuthority::from_key([7; 32]));
+    let registry = RuntimeTable::empty().with(world.host.clone());
+    world.rig.hibernator = Arc::new(
+        Hibernator::new(
+            world.rig.daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            ts::clock(),
+            Arc::new(crate::process::ProcfsHost),
+        )
+        .with_registry(&registry)
+        .with_launch_specs(Arc::new(FixedSpec(Ok(world._cwd.0.clone()))))
+        .with_token_authority(authority.clone()),
+    );
+    world.rig.runner = PoolRunner::new(
+        world.rig.daemon.clone(),
+        &registry,
+        world.rig.hibernator.clone(),
+        world.rig.ledger.clone(),
+    );
+    store::write(&world.rig.daemon, move |tx| {
+        let mission = crate::state::MissionMeta {
+            owner_epoch: 1,
+            ..Default::default()
+        };
+        tx.internal().missions.insert("m1".into(), mission);
+        let spec = MintTokenSpec {
+            agent_id: "a1".into(),
+            role_key: "implementer".into(),
+            mission_id: "m1".into(),
+            owner_epoch: 1,
+            pin_generation: store::turn_fence(tx, "a1").pin_gen,
+        };
+        authority.mint_in_tx(tx, &spec).expect("the first bearer");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    pin_governed(&world.rig.daemon, &world.rig.key).await;
+    let live = store::write(&world.rig.daemon, |tx| {
+        let mut agent = tx.get::<v1::Agent>("a1").cloned().unwrap();
+        agent.role_key = "implementer".into();
+        tx.put(agent);
+        Ok(store::turn_fence(tx, "a1").pin_gen)
+    })
+    .await
+    .unwrap();
+
+    let sent = world.deliver().await;
+
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!((world.spawns(&world.rig.key), world.stops()), (2, 1));
+    assert_eq!(world.state_of(&neighbour).await, HandleState::Warm);
+    let accepted: i64 = store::write(&world.rig.daemon, |tx| {
+        let sql = "SELECT pin_generation FROM agent_tokens WHERE agent_id = 'a1' AND revoked = 0";
+        Ok(tx.sql.query_row(sql, [], |row| row.get(0))?)
+    })
+    .await
+    .unwrap();
+    assert_eq!(u64::try_from(accepted).unwrap(), live);
+    let turns = world.host.inner.delivered_turns();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].replay.is_some(), "the conversation comes along");
+}

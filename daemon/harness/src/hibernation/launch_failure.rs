@@ -160,7 +160,12 @@ impl Hibernator {
             .map(drop)
     }
 
-    /// Lets go of a warm session whose login or folder was replaced, so that its next launch replays the thread.
+    /// Whether a launch on `adapter` gets a bearer of its own, bound to the pin it is launched for.
+    pub(crate) fn mints_bearer(&self, adapter: &dyn RuntimeAdapter) -> bool {
+        self.token_authority.is_some() && adapter.seals_agent_bearer()
+    }
+
+    /// Lets go of a warm session whose login, folder or pin was replaced, so that its next launch replays the thread.
     /// The Send's fences are read before anything stops: a Stop, pin or claim that moved leaves the session alone.
     pub(crate) async fn release_outdated(
         &self,
@@ -189,7 +194,7 @@ impl Hibernator {
             account_id = %key.account_key,
             session_gen,
             reason = %why,
-            "relaunching an agent on its account's current login and folder"
+            "relaunching an agent on its current login, folder and pin"
         );
         let reason = format!(
             "this agent has to be restarted because {why}, but its old process could not be proven stopped"

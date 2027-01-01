@@ -33,20 +33,11 @@ pub(super) fn admitted_account(
     route: &v1::RouteTarget,
     accounts: impl IntoIterator<Item = String>,
 ) -> Option<String> {
-    use crate::handoff::{Route, Source, default_policy, gate};
+    use crate::handoff::{Route, default_policy, failover_gate};
     let from = Route::of_pin(pin);
     accounts.into_iter().find(|account| {
         let policy = default_policy(Some(from), Route::new(route, account));
-        gate(
-            tx,
-            &pin.agent_id,
-            Some(Source::Installed(pin)),
-            route,
-            account,
-            policy,
-            false,
-        )
-        .is_ok()
+        failover_gate(tx, pin, route, account, policy).is_ok()
     })
 }
 

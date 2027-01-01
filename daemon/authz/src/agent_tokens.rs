@@ -28,9 +28,8 @@ pub fn revoke_token_in_tx(tx: &mut Tx, token_id: &str) -> Result<bool, Rejection
     Ok(changed > 0)
 }
 
-/// Highest pin generation ever issued to `agent_id`: the live pin, any minted bearer or the persisted mark. The only reader
-/// every mark writer goes through.
-pub fn pin_floor(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
+/// The newest pin generation a bearer of `agent_id` was minted for; 0 when none ever was.
+fn newest_bearer_pin(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
     let minted: i64 = tx
         .sql
         .query_row(
@@ -39,14 +38,26 @@ pub fn pin_floor(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
             |row| row.get(0),
         )
         .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+    u64::try_from(minted).map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))
+}
+
+/// Whether the live pin is newer than every bearer of `agent_id`: no session of it holds one this daemon still accepts.
+pub fn bearers_outdated(tx: &Tx, agent_id: &str) -> Result<bool, Rejection> {
+    let minted = newest_bearer_pin(tx, agent_id)?;
+    let live = tx.get::<v1::Pin>(agent_id).map_or(0, |pin| pin.generation);
+    Ok(minted != 0 && minted < live)
+}
+
+/// Highest pin generation ever issued to `agent_id`: the live pin, any minted bearer or the persisted mark. The only reader
+/// every mark writer goes through.
+pub fn pin_floor(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
+    let minted = newest_bearer_pin(tx, agent_id)?;
     let live = tx.get::<v1::Pin>(agent_id).map_or(0, |pin| pin.generation);
     let marked = tx
         .internal_ref()
         .agents
         .get(agent_id)
         .map_or(0, |meta| meta.pin_high_water);
-    let minted =
-        u64::try_from(minted).map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
     Ok(live.max(minted).max(marked))
 }
 

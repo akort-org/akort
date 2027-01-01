@@ -16,7 +16,9 @@ pub use crate::session::FRESH_CHECKPOINT_PREFIX;
 use crate::storage::Tx;
 use crate::transcript::{saturated_range, unreadable};
 
+mod failover;
 mod restart_gate;
+pub use failover::failover_gate;
 pub(crate) use restart_gate::refuse_open_request;
 
 /// The exact Compact seed a restart delivers, persisted in its outbox payload at enqueue so every retry reads the same one.
@@ -292,13 +294,16 @@ pub fn gate(
     if !needs_restart(tx, agent_id, from, to, policy, source.released())? {
         return Ok(());
     }
-    let paused = mission_of_agent(tx.state(), agent_id)
-        .and_then(|mission_id| tx.get::<v1::Mission>(&mission_id))
-        .is_some_and(|mission| pause_phase(mission) != v1::PausePhase::Live);
-    if paused || queued_work(tx, agent_id)? {
+    if in_paused_mission(tx, agent_id) || queued_work(tx, agent_id)? {
         return Err(issue(IssueCode::GateBlocked));
     }
     refuse_open_request(tx, agent_id)
+}
+
+fn in_paused_mission(tx: &Tx, agent_id: &str) -> bool {
+    mission_of_agent(tx.state(), agent_id)
+        .and_then(|mission_id| tx.get::<v1::Mission>(&mission_id))
+        .is_some_and(|mission| pause_phase(mission) != v1::PausePhase::Live)
 }
 
 /// What a committed switch left behind.
@@ -308,12 +313,23 @@ pub struct Committed {
     pub artifact_ref: Option<v1::Ref>,
 }
 
-/// Commits the handoff of `from → to` under `policy` in the switch's own transaction; any error rejects the whole switch.
+/// [`commit_switch`] of a route somebody chose.
 pub fn commit(
     tx: &mut Tx,
     from: Option<&v1::Pin>,
     to: &v1::Pin,
     policy: ContextPolicy,
+) -> Result<Committed, Rejection> {
+    commit_switch(tx, from, to, policy, false)
+}
+
+/// Commits the handoff of `from → to` under `policy` in the switch's own transaction; any error rejects the whole switch.
+pub(crate) fn commit_switch(
+    tx: &mut Tx,
+    from: Option<&v1::Pin>,
+    to: &v1::Pin,
+    policy: ContextPolicy,
+    failover: bool,
 ) -> Result<Committed, Rejection> {
     let agent_id = to.agent_id.as_str();
     let released = from.is_none();
@@ -323,14 +339,9 @@ pub fn commit(
     else {
         return Ok(Committed::default());
     };
-    let restart = needs_restart(
-        tx,
-        agent_id,
-        Route::of_pin(&from),
-        Route::of_pin(to),
-        policy,
-        released,
-    )?;
+    let (source, landing) = (Route::of_pin(&from), Route::of_pin(to));
+    let relaunch = failover && failover::relaunches_target(tx, agent_id, source, landing, policy)?;
+    let restart = !relaunch && needs_restart(tx, agent_id, source, landing, policy, released)?;
     // Packets follow the triple; a Fresh reinstall discards the reused target even on the same route.
     let route_changed = Route::of_pin(&from) != Route::of_pin(to);
     let fresh_reinstall = released && policy == ContextPolicy::Fresh;
@@ -353,10 +364,10 @@ pub fn commit(
         .and_then(|meta| meta.fresh_context_watermark);
     let floor = i64::try_from(store::effective_replay_floor(tx.sql, agent_id, internal_wm))
         .unwrap_or(i64::MAX);
-    // A delta is valid only while the target keeps its native baseline; a restart retires it, so seed the whole thread.
+    // A delta is valid only while the target keeps its native baseline; a restart or relaunch retires it, so seed the whole thread.
     let last_delivered = target
         .as_ref()
-        .filter(|row| !restart && holds_native_session(row))
+        .filter(|row| !restart && !relaunch && holds_native_session(row))
         .map_or(0, |row| row.last_delivered_ordinal);
     let covered_from = last_delivered.max(floor).saturating_add(1);
     let keep_from = floor.saturating_add(1).max(1);

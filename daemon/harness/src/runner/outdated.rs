@@ -1,6 +1,8 @@
-//! A session started under an older login, or in a folder that was replaced, takes no further turn: it is let go and relaunched once.
+//! A session started under an older login, for an earlier pin, or in a folder that was replaced, takes no further turn: it is let go and relaunched once.
 
 use rusqlite::types::Value;
+
+use akort_daemon_authz::agent_tokens::bearers_outdated;
 
 use super::*;
 use crate::mission::checkout::session_is_stale;
@@ -100,14 +102,19 @@ fn neighbours(tx: &Tx, handle: &SessionHandle) -> Result<Vec<Neighbour>, StoreEr
         .collect()
 }
 
+const EARLIER_PIN: &str =
+    "its session was started for an earlier account choice and can no longer call this daemon";
+
 /// `None` for a session that may take a turn, and for one that is no longer warm at `session_gen`: the delivery fence refuses that one.
 async fn inspect(
     daemon: &AkortDaemon,
+    launcher: &Hibernator,
     adapter: &dyn RuntimeAdapter,
     key: &SessionKey,
     session_gen: i64,
 ) -> Result<Option<Outdated>, DispatchError> {
     let (target, records) = (key.clone(), adapter.records_launched_account());
+    let mints = launcher.mints_bearer(adapter);
     let found = store::write(daemon, move |tx| {
         let warm = store::load(tx.sql, &target)?.filter(|handle| {
             handle.state == HandleState::Warm && handle.session_gen == session_gen
@@ -122,11 +129,14 @@ async fn inspect(
         };
         let replaced = session_is_stale(tx.state(), &target, session_gen);
         let launch = store::launch_of(&handle, store::session_process(tx, &target).as_ref());
-        Ok(Some((handle, launch, current, replaced)))
+        let earlier_pin = mints
+            && bearers_outdated(tx, &target.agent_id)
+                .map_err(|error| StoreError::Corrupt(format!("agent bearers: {error:?}")))?;
+        Ok(Some((handle, launch, current, replaced, earlier_pin)))
     })
     .await
     .map_err(unreadable)?;
-    let Some((handle, launch, current, replaced)) = found else {
+    let Some((handle, launch, current, replaced, earlier_pin)) = found else {
         return Ok(None);
     };
     let why = match (replaced, current) {
@@ -136,13 +146,16 @@ async fn inspect(
         }
         (false, None) => None,
     };
-    let Some(why) = why else {
-        return Ok(None);
-    };
     let source = handle.fence();
-    let neighbours = store::write(daemon, move |tx| neighbours(tx, &handle))
-        .await
-        .map_err(unreadable)?;
+    let (why, neighbours) = match why {
+        Some(why) => {
+            let found = store::write(daemon, move |tx| neighbours(tx, &handle)).await;
+            (why, found.map_err(unreadable)?)
+        }
+        // A bearer belongs to one session, so nobody else has to leave the host.
+        None if earlier_pin => (EARLIER_PIN.to_owned(), Vec::new()),
+        None => return Ok(None),
+    };
     Ok(Some(Outdated {
         why,
         source,
@@ -158,7 +171,7 @@ async fn cleared(
     key: &SessionKey,
     session_gen: i64,
 ) -> Result<Option<Outdated>, DispatchError> {
-    let Some(outdated) = inspect(daemon, adapter, key, session_gen).await? else {
+    let Some(outdated) = inspect(daemon, launcher, adapter, key, session_gen).await? else {
         return Ok(None);
     };
     outdated.neighbours_can_leave()?;
@@ -177,11 +190,12 @@ async fn cleared(
 /// The one relaunch must have reached the current login; a second one would loop.
 async fn relaunched_current(
     daemon: &AkortDaemon,
+    launcher: &Hibernator,
     adapter: &dyn RuntimeAdapter,
     key: &SessionKey,
     session_gen: i64,
 ) -> Result<i64, DispatchError> {
-    let Some(still) = inspect(daemon, adapter, key, session_gen).await? else {
+    let Some(still) = inspect(daemon, launcher, adapter, key, session_gen).await? else {
         return Ok(session_gen);
     };
     still.neighbours_can_leave()?;
@@ -231,7 +245,7 @@ impl PoolRunner {
             })?
             .map_err(block_error)?;
         let relaunched = launched(self.launcher.wake(key).await)?;
-        relaunched_current(daemon, adapter, key, relaunched)
+        relaunched_current(daemon, &self.launcher, adapter, key, relaunched)
             .await
             .map(|session_gen| (session_gen, false))
     }
@@ -252,7 +266,7 @@ pub(crate) async fn seedable(
     let (daemon, launcher, adapter) = (restarter.daemon, restarter.launcher, adapter.as_ref());
     if envelopes.rotation.is_some() {
         // A rotation names the one generation it may seed, and another relaunch would pass it.
-        return match inspect(daemon, adapter, key, session_gen).await? {
+        return match inspect(daemon, launcher, adapter, key, session_gen).await? {
             None => Ok(session_gen),
             Some(outdated) => Err(DispatchError::NotExecuted(format!(
                 "the rotation cannot continue because {}; restart the agent",
@@ -279,5 +293,5 @@ pub(crate) async fn seedable(
             .relaunch_retired(key, claim, envelopes.origin)
             .await,
     )?;
-    relaunched_current(daemon, adapter, key, relaunched).await
+    relaunched_current(daemon, launcher, adapter, key, relaunched).await
 }

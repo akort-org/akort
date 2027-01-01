@@ -55,7 +55,8 @@ pub(crate) fn emit_handoff_transcript(
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(());
     };
-    let committed = crate::handoff::commit(tx, from_pin, to_pin, context_policy)?;
+    let failover = matches!(reason, HandoffReason::Quota | HandoffReason::Outage);
+    let committed = crate::handoff::commit_switch(tx, from_pin, to_pin, context_policy, failover)?;
     let from_route = from_pin.and_then(|pin| pin.route.as_ref());
     let to_route = to_pin.route.as_ref();
     let same_harness_and_model = match (from_route, to_route) {

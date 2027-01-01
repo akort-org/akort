@@ -2,11 +2,14 @@
 
 use super::rig::*;
 use super::*;
-use crate::harness::session_store::DispatchBlock;
+use crate::handoff::Route;
+use crate::harness::session_store::{self as store, DispatchBlock};
 use crate::mission::{IntentClaim, claim_intent, waves};
+use crate::outbox::OUTBOX_KIND_CANCEL_TURN;
 use crate::scheduler::install_pin;
 use crate::scheduler::outage::cool_account;
 use crate::scheduler::requeue_off_exhausted_in_tx;
+use crate::session::{Prepared, SessionBinding, SessionLaunch};
 
 const THIRD: &str = "acct-3";
 
@@ -215,4 +218,88 @@ fn a_send_refused_on_an_earlier_pin_moves_nothing() {
         assert_eq!(tx.get::<v1::Pin>(AGENT), Some(&newer));
         assert_eq!(row_state(tx, &key), "claimed");
     });
+}
+
+/// A session of [`AGENT`] on `account`, left warm when the agent was switched away; its provider seals the bearer.
+fn left_warm(tx: &mut Tx, account: &str) {
+    let launch = SessionLaunch {
+        pid: None,
+        start_identity: None,
+        external_session_id: "native".into(),
+        control_channel_uri: None,
+        session_bind_token: SessionBinding::fresh(Prepared::default()).session_bind_token,
+        process_group_token: None,
+    };
+    let key = Route::new(&route(), account).session_key(AGENT);
+    store::create_warm(tx, &key, &launch, 1).expect("warm");
+}
+
+fn no_restart(tx: &mut Tx) {
+    flush(tx);
+    assert!(!crate::handoff::restart_open(tx, AGENT).expect("outbox"));
+}
+
+#[test]
+fn a_warm_session_on_the_only_free_account_keeps_the_send_that_moves_there() {
+    pinned(|tx| {
+        second_account(tx);
+        left_warm(tx, SECOND);
+        cool(tx, ACCOUNT);
+        let key = send(tx, AGENT, THREAD);
+        claim(tx, &key);
+        assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(SECOND));
+        assert_eq!(open_sends(tx, AGENT), [key]);
+        no_restart(tx);
+    });
+}
+
+#[test]
+fn a_turn_ended_by_quota_goes_on_over_a_warm_session_too() {
+    pinned(|tx| {
+        second_account(tx);
+        left_warm(tx, SECOND);
+        let (key, delivery) = deliver(tx);
+        refuse(tx, &delivery, &quota());
+        assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(SECOND));
+        assert_eq!(hold(tx), None);
+        assert_eq!(open_sends(tx, AGENT), [key]);
+        no_restart(tx);
+    });
+    pinned(|tx| {
+        second_account(tx);
+        left_warm(tx, SECOND);
+        let (key, delivery) = deliver(tx);
+        cut_off(tx, &delivery, &quota());
+        assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(SECOND));
+        assert_eq!(hold(tx), None);
+        assert_eq!(inbox(tx, AGENT), [format!("rollover-resumed:{key}")]);
+        assert_eq!(open_sends(tx, AGENT).len(), 1, "one wake continues it");
+        no_restart(tx);
+    });
+}
+
+#[test]
+fn a_warm_session_is_not_taken_from_other_work() {
+    let others: [(&str, fn(&mut Tx), bool); 4] = [
+        ("nothing", |_| {}, true),
+        ("a pause", |tx| set_pause(tx, v1::PausePhase::Paused), false),
+        (
+            "a restart",
+            |tx| pending(tx, OUTBOX_KIND_RESTART_AGENT),
+            false,
+        ),
+        ("a cancel", |tx| pending(tx, OUTBOX_KIND_CANCEL_TURN), false),
+    ];
+    for (name, other, admits) in others {
+        pinned(|tx| {
+            second_account(tx);
+            left_warm(tx, SECOND);
+            other(tx);
+            flush(tx);
+            let pin = tx.get::<v1::Pin>(AGENT).cloned().expect("pin");
+            let keep = v1::ContextPolicy::Keep;
+            let gate = crate::handoff::failover_gate(tx, &pin, &route(), SECOND, keep);
+            assert_eq!(gate.is_ok(), admits, "{name}");
+        });
+    }
 }
