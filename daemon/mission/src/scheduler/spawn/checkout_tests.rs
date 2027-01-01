@@ -7,7 +7,7 @@ use super::*;
 use crate::mission::checkout::{ClaimGate, claim_gate};
 use crate::outbox::OUTBOX_KIND_SEND;
 use crate::state::{
-    AccountMeta, AgentCheckout, CheckoutOrigin, CheckoutState, MissionMeta, NodeMeta,
+    AccountMeta, AgentCheckout, AgentMeta, CheckoutOrigin, CheckoutState, MissionMeta, NodeMeta,
 };
 use crate::storage::run_detached;
 

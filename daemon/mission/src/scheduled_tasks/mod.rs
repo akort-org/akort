@@ -8,7 +8,7 @@ use std::time::Duration;
 use akort_proto::v1;
 
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
-use crate::state::{AgentMeta, DaemonState, Entity, MissionMeta};
+use crate::state::{DaemonState, Entity, MissionMeta, agents};
 use crate::storage::{Accepted, Decision, Tx};
 
 #[doc(hidden)]
@@ -133,16 +133,7 @@ fn create_mission_in_tx(
         owner_epoch: 1,
         ..Default::default()
     });
-    tx.internal().agents.insert(
-        root_id.clone(),
-        AgentMeta {
-            mission_id: mission_id.clone(),
-            turn_id: format!("turn-{root_id}-1"),
-            turn_settled: true,
-            ..Default::default()
-        },
-    );
-    tx.put(v1::Agent {
+    let root = v1::Agent {
         r#ref: Some(tx.make_ref("agents", &root_id, 1)),
         parent_id: None,
         thread_id: format!("thread-{root_id}"),
@@ -152,7 +143,17 @@ fn create_mission_in_tx(
         stage_ref: Some(stages),
         execution_environment_id: env,
         ..Default::default()
-    });
+    };
+    agents::create(
+        tx,
+        root,
+        agents::NewAgentRun {
+            mission_id: mission_id.clone(),
+            turn_id: format!("turn-{root_id}-1"),
+            settled: true,
+            ..Default::default()
+        },
+    );
     (mission_id, root_id)
 }
 
@@ -675,3 +676,29 @@ pub fn retry_backoff(consecutive_failures: u32) -> Duration {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod create_meta_tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::state::AgentMeta;
+    use crate::storage::run_detached;
+
+    #[test]
+    fn each_caller_stores_the_same_meta_as_before() {
+        run_detached(&mut DaemonState::default(), "env", Utc::now(), |tx| {
+            let (mission_id, root_id) = create_mission_in_tx(tx, "proj-1", "Nightly", false);
+            let expected = AgentMeta {
+                mission_id,
+                turn_id: format!("turn-{root_id}-1"),
+                turn_settled: true,
+                ..Default::default()
+            };
+            assert_eq!(tx.internal_ref().agents.get(&root_id), Some(&expected));
+            Ok(())
+        })
+        .expect("ledger")
+        .expect("accepted");
+    }
+}

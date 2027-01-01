@@ -16,7 +16,7 @@ use crate::clock::ts;
 use crate::routing::accounts::{self, SourceBinding, register_source};
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{
-    AccountMeta, AgentMeta, Attestation, MissionMeta, NodeMeta, QueuedSendMeta, ResourceMeta,
+    AccountMeta, Attestation, MissionMeta, NodeMeta, QueuedSendMeta, ResourceMeta, agents,
 };
 use crate::storage::Tx;
 
@@ -148,17 +148,17 @@ fn agent(tx: &mut Tx, seed: &AgentSeed<'_>) {
         wave_id: None,
         execution_environment_id: seed.env.to_owned(),
     };
-    tx.internal().agents.insert(
-        seed.id.to_owned(),
-        AgentMeta {
+    agents::create(
+        tx,
+        record,
+        agents::NewAgentRun {
             mission_id: seed.mission.to_owned(),
             turn_id: format!("turn-{}-01", short(seed.id)),
+            settled: seed.state != AgentState::Running,
             ordinal: seed.ordinal,
-            turn_settled: seed.state != AgentState::Running,
             ..Default::default()
         },
     );
-    tx.put(record);
 }
 
 fn route(
@@ -2019,5 +2019,67 @@ fn seed_routing(tx: &mut Tx) {
             tool_count: tools,
             config_ref: r(tx, "mcp_config", key),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AgentMeta, DaemonState};
+    use crate::storage::run_detached;
+
+    #[test]
+    fn each_caller_stores_the_same_meta_as_before() {
+        run_detached(&mut DaemonState::default(), "env", epoch_time(), |tx| {
+            agent(
+                tx,
+                &AgentSeed {
+                    id: "agent-events",
+                    parent: Some("agent-coordinator"),
+                    title: "Events",
+                    role: "lead",
+                    state: AgentState::Running,
+                    mission: MISSION_LIVE,
+                    ordinal: 1,
+                    env: ENV_LOCAL,
+                },
+            );
+            agent(
+                tx,
+                &AgentSeed {
+                    id: "agent-client",
+                    parent: Some("agent-coordinator"),
+                    title: "Client",
+                    role: "lead",
+                    state: AgentState::Waiting,
+                    mission: MISSION_LIVE,
+                    ordinal: 2,
+                    env: ENV_LOCAL,
+                },
+            );
+            assert_eq!(
+                tx.internal_ref().agents.get("agent-events"),
+                Some(&AgentMeta {
+                    mission_id: MISSION_LIVE.into(),
+                    turn_id: "turn-events-01".into(),
+                    turn_settled: false,
+                    ordinal: 1,
+                    ..Default::default()
+                })
+            );
+            assert_eq!(
+                tx.internal_ref().agents.get("agent-client"),
+                Some(&AgentMeta {
+                    mission_id: MISSION_LIVE.into(),
+                    turn_id: "turn-client-01".into(),
+                    turn_settled: true,
+                    ordinal: 2,
+                    ..Default::default()
+                })
+            );
+            Ok(())
+        })
+        .expect("ledger")
+        .expect("accepted");
     }
 }

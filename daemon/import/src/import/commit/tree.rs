@@ -15,7 +15,7 @@ use crate::import::umcode::{
     AgentSlot, LoadedAgent, LoadedTree, SYSTEM_ROLE, Tally, TreeOutline, UnreadWork,
 };
 use crate::import::{AGENTS, TRANSCRIPT, UNSCRUBBED_MIGRATION_REDACTED};
-use crate::state::{AgentMeta, MissionMeta, NodeMeta};
+use crate::state::{AgentMeta, MissionMeta, NodeMeta, agents};
 use crate::storage::Tx;
 
 /// Child agents, plan nodes and pull request lanes one import may add to `InternalState`.
@@ -31,6 +31,21 @@ pub(in crate::import) fn initial_mission_meta(env: &str) -> MissionMeta {
     }
 }
 
+fn imported_agent_run(
+    mission_id: &str,
+    agent_id: &str,
+    turns: u64,
+    ordinal: u64,
+) -> agents::NewAgentRun {
+    agents::NewAgentRun {
+        mission_id: mission_id.to_owned(),
+        turn_id: turn_id(agent_id, turns),
+        settled: true,
+        ordinal,
+        ..Default::default()
+    }
+}
+
 /// Agent metadata as commit writes it; `turns` is the agent's `imported_through_ordinal`.
 pub(in crate::import) fn initial_agent_meta(
     mission_id: &str,
@@ -38,13 +53,7 @@ pub(in crate::import) fn initial_agent_meta(
     turns: u64,
     ordinal: u64,
 ) -> AgentMeta {
-    AgentMeta {
-        mission_id: mission_id.to_owned(),
-        turn_id: turn_id(agent_id, turns),
-        turn_settled: true,
-        ordinal,
-        ..Default::default()
-    }
+    imported_agent_run(mission_id, agent_id, turns, ordinal).meta()
 }
 
 /// Plan node metadata as commit writes it, for plan nodes and pull request lanes alike.
@@ -164,10 +173,8 @@ pub(super) fn put_agent(
     let id = agent.id;
     write_migrated_thread_meta(tx.sql(), id, &agent.origin).map_err(|_| unsupported())?;
     let turns = agent.origin.imported_through_ordinal;
-    let meta = initial_agent_meta(mission_id, id, turns, agent.ordinal);
-    tx.internal().agents.insert(id.to_owned(), meta);
     let agent_ref = tx.make_ref(AGENTS, id, 1);
-    tx.put(v1::Agent {
+    let record = v1::Agent {
         r#ref: Some(agent_ref.clone()),
         parent_id: agent.parent_id.map(str::to_owned),
         thread_id: thread_id(id),
@@ -178,7 +185,12 @@ pub(super) fn put_agent(
         child_count: agent.child_count,
         execution_environment_id: tx.env.to_owned(),
         ..Default::default()
-    });
+    };
+    agents::create(
+        tx,
+        record,
+        imported_agent_run(mission_id, id, turns, agent.ordinal),
+    );
     created.push(agent_ref);
     Ok(())
 }
@@ -440,4 +452,96 @@ pub(super) fn root_note(
         fully_scrubbed: true,
         created_at: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::DaemonState;
+    use crate::storage::run_detached;
+
+    #[test]
+    fn an_imported_agent_created_here_passes_the_undo_comparison() {
+        let mut state = DaemonState::default();
+        let mut created = Vec::new();
+        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            put_agent(
+                tx,
+                "mission-1",
+                NewAgent {
+                    id: "agent-imp",
+                    parent_id: None,
+                    title: "Imported".into(),
+                    role_key: "coordinator",
+                    state: v1::AgentState::Waiting,
+                    child_count: 0,
+                    ordinal: 3,
+                    origin: MigratedThreadMeta {
+                        source_flavor: "t3_code".into(),
+                        source_thread_id: "src-1".into(),
+                        source_provider: None,
+                        source_model: None,
+                        native_session_id: None,
+                        imported_through_ordinal: 5,
+                    },
+                },
+                &mut created,
+            )?;
+            let meta = tx
+                .internal_ref()
+                .agents
+                .get("agent-imp")
+                .expect("stored agent meta");
+            assert_eq!(
+                *meta,
+                initial_agent_meta(&meta.mission_id, "agent-imp", 5, meta.ordinal)
+            );
+            assert!(tx.get::<v1::Agent>("agent-imp").is_some());
+            Ok(())
+        })
+        .expect("no storage error")
+        .expect("put_agent accepted");
+        assert_eq!(created.len(), 1);
+    }
+
+    #[test]
+    fn each_caller_stores_the_same_meta_as_before() {
+        let mut state = DaemonState::default();
+        let mut created = Vec::new();
+        run_detached(&mut state, "env", chrono::Utc::now(), |tx| {
+            put_agent(
+                tx,
+                "mission-1",
+                NewAgent {
+                    id: "agent-imp",
+                    parent_id: None,
+                    title: "Imported".into(),
+                    role_key: "coordinator",
+                    state: v1::AgentState::Waiting,
+                    child_count: 0,
+                    ordinal: 3,
+                    origin: MigratedThreadMeta {
+                        source_flavor: "t3_code".into(),
+                        source_thread_id: "src-1".into(),
+                        source_provider: None,
+                        source_model: None,
+                        native_session_id: None,
+                        imported_through_ordinal: 5,
+                    },
+                },
+                &mut created,
+            )?;
+            let expected = AgentMeta {
+                mission_id: "mission-1".into(),
+                turn_id: "turn-agent-imp-5".into(),
+                turn_settled: true,
+                ordinal: 3,
+                ..Default::default()
+            };
+            assert_eq!(tx.internal_ref().agents.get("agent-imp"), Some(&expected));
+            Ok(())
+        })
+        .expect("no storage error")
+        .expect("put_agent accepted");
+    }
 }

@@ -6,6 +6,47 @@ use std::ops::Deref;
 use akort_proto::v1;
 
 use super::secondary::{Secondary, link, unlink};
+use super::{AgentCheckout, AgentMeta, Entity, SpawnRoute};
+use crate::storage::Tx;
+
+/// Initial run fields for a newly created agent; `meta` is the sole constructor of [`AgentMeta`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NewAgentRun {
+    pub mission_id: String,
+    pub turn_id: String,
+    pub settled: bool,
+    pub ordinal: u64,
+    pub policy_id: Option<String>,
+    pub route_ordinal: u64,
+    pub owned_files: Vec<String>,
+    pub spawn_route: Option<SpawnRoute>,
+    pub checkout: Option<AgentCheckout>,
+    pub checkout_from: Option<String>,
+}
+
+impl NewAgentRun {
+    pub fn meta(self) -> AgentMeta {
+        AgentMeta {
+            mission_id: self.mission_id,
+            turn_id: self.turn_id,
+            turn_settled: self.settled,
+            ordinal: self.ordinal,
+            policy_id: self.policy_id,
+            route_ordinal: self.route_ordinal,
+            owned_files: self.owned_files,
+            spawn_route: self.spawn_route,
+            checkout: self.checkout,
+            checkout_from: self.checkout_from,
+            ..Default::default()
+        }
+    }
+}
+
+/// Inserts an agent's run fields before its public row so `event_scope` resolves its mission and project.
+pub fn create(tx: &mut Tx<'_>, agent: v1::Agent, run: NewAgentRun) {
+    tx.internal().agents.insert(agent.key(), run.meta());
+    tx.put(agent);
+}
 
 /// Every agent, an empty thread id included, is indexed under its thread.
 #[derive(Debug, Default, Clone)]

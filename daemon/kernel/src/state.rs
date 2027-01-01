@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::provider_catalog::ProviderCatalog;
 use crate::storage::Tx;
 
-mod agents;
+pub mod agents;
 mod secondary;
 
 pub use agents::IndexedAgentTable;

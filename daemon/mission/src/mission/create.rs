@@ -9,7 +9,7 @@ use crate::error::{Rejection, invalid, not_found};
 use crate::harness::workspace::WorkspaceResolver;
 use crate::ledger::{bump, enum_field, expect_revision, required, revision, target};
 use crate::scheduler;
-use crate::state::{AgentMeta, MissionMeta};
+use crate::state::{MissionMeta, agents};
 use crate::storage::{Accepted, Decision, Tx};
 
 /// What was found out about a new mission before its transaction.
@@ -248,18 +248,18 @@ fn create_mission_with_workspaces(
         },
     )?;
     let (checkout, checkout_from) = assigned.stored();
-    tx.internal().agents.insert(
-        root_id.clone(),
-        AgentMeta {
+    agents::create(
+        tx,
+        root,
+        agents::NewAgentRun {
             mission_id: mission_id.clone(),
             turn_id: format!("turn-{root_id}-1"),
-            turn_settled: true,
+            settled: true,
             checkout,
             checkout_from,
             ..Default::default()
         },
     );
-    tx.put(root);
     assigned.request(tx);
     if !goal.is_empty() {
         delivery::dispatch_goal(tx, &root_id, request, goal)?;
@@ -292,3 +292,55 @@ pub fn archive_mission(tx: &mut Tx, request: &v1::ArchiveMissionRequest) -> Deci
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod create_meta_tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::state::{AgentCheckout, AgentMeta, CheckoutOrigin, CheckoutState, DaemonState};
+    use crate::storage::run_detached;
+
+    #[test]
+    fn each_caller_stores_the_same_meta_as_before() {
+        run_detached(&mut DaemonState::default(), "env", Utc::now(), |tx| {
+            tx.put(v1::Project {
+                r#ref: Some(tx.make_ref("projects", "p1", 1)),
+                name: "Project".into(),
+                ..Default::default()
+            });
+            let req = v1::CreateMissionRequest {
+                meta: Some(v1::CommandMeta {
+                    target: Some(v1::Target {
+                        environment_id: "env".into(),
+                        project_id: Some("p1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                title: Some("Title".into()),
+                runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+                interaction_mode: Some(v1::InteractionMode::Default as i32),
+                worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+                ..Default::default()
+            };
+            let mission_id = create_mission(tx, &req)?.result.expect("mission ref").id;
+            let root_id = tx.get::<v1::Mission>(&mission_id).expect("mission").root_id.clone();
+            let expected = AgentMeta {
+                mission_id,
+                turn_id: format!("turn-{root_id}-1"),
+                turn_settled: true,
+                checkout: Some(AgentCheckout {
+                    state: CheckoutState::Provisioning,
+                    origin: CheckoutOrigin::ProjectHead,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(tx.internal_ref().agents.get(&root_id), Some(&expected));
+            Ok(())
+        })
+        .expect("ledger")
+        .expect("accepted");
+    }
+}

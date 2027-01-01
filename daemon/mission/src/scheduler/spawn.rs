@@ -18,7 +18,7 @@ use crate::routing::governance::{ApprovalTuple, GovernanceDecision};
 use crate::spawn_admission::{
     admit_route_ref, advertised_pools_for_spawn, reject_reason_rejection,
 };
-use crate::state::{AgentMeta, DaemonState, SpawnRoute, agent_state};
+use crate::state::{DaemonState, SpawnRoute, agent_state, agents};
 use crate::storage::{Accepted, Decision, Tx, read_meta};
 
 mod route_choice;
@@ -253,24 +253,23 @@ fn spawn_in_tx(
     tx.internal().agent_ordinal += 1;
     let ordinal = tx.internal_ref().agent_ordinal;
     let (checkout, checkout_from) = assigned.stored();
-    tx.internal().agents.insert(
-        agent_id.clone(),
-        AgentMeta {
+    agents::create(
+        tx,
+        agent,
+        agents::NewAgentRun {
             mission_id: mission_id.clone(),
             turn_id: format!("turn-{agent_id}-1"),
+            settled: true,
+            ordinal,
             policy_id: choice.policy_id(),
             route_ordinal: chosen.map(|chosen| chosen.ordinal).unwrap_or_default(),
-            ordinal,
-            turn_settled: true,
             owned_files: request.owned_files.clone(),
             spawn_route,
             checkout,
             checkout_from,
-            ..Default::default()
         },
     );
     assigned.request(tx);
-    tx.put(agent);
     if let Some(w) = &request.wave_id {
         crate::mission::waves::on_member_spawned(tx, w, &agent_id)?;
     }
@@ -367,3 +366,215 @@ fn assign_checkout(
 
 #[cfg(test)]
 mod checkout_tests;
+
+#[cfg(test)]
+mod create_meta_tests {
+    use chrono::Utc;
+    use rusqlite::params;
+
+    use super::*;
+    use crate::state::{
+        AccountMeta, AgentCheckout, AgentMeta, CheckoutOrigin, CheckoutState, MissionMeta,
+    };
+    use crate::storage::run_detached;
+
+    fn put_mission_and_root(tx: &mut Tx) {
+        tx.internal().missions.insert(
+            "m1".into(),
+            MissionMeta {
+                owner_environment_id: "env".into(),
+                worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+                ..Default::default()
+            },
+        );
+        tx.put(v1::Mission {
+            r#ref: Some(tx.make_ref("missions", "m1", 1)),
+            root_id: "root".into(),
+            pause_phase: Some(v1::PausePhase::Live as i32),
+            ..Default::default()
+        });
+        tx.internal().agents.insert(
+            "root".into(),
+            AgentMeta {
+                mission_id: "m1".into(),
+                turn_settled: true,
+                checkout: Some(AgentCheckout {
+                    state: CheckoutState::Ready,
+                    path: "/work/root".into(),
+                    cwd: "/work/root".into(),
+                    was_ready: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        tx.put(v1::Agent {
+            r#ref: Some(tx.make_ref("agents", "root", 1)),
+            thread_id: "thread-root".into(),
+            role_key: "coordinator".into(),
+            state: Some(AgentState::Waiting as i32),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn each_caller_stores_the_same_meta_as_before() {
+        run_detached(&mut DaemonState::default(), "env", Utc::now(), |tx| {
+            put_mission_and_root(tx);
+            tx.put(v1::FallbackPolicy {
+                r#ref: Some(tx.make_ref("policies", "policy-implementer", 1)),
+                scope: Some(v1::fallback_policy::Scope::RoleKey("implementer".into())),
+                primary: Some(v1::RouteTarget {
+                    harness_key: "codex".into(),
+                    model_key: "policy-model".into(),
+                    pool_key: "pool-a".into(),
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let req = v1::SpawnRequest {
+                meta: Some(v1::CommandMeta {
+                    target: Some(v1::Target {
+                        environment_id: "env".into(),
+                        mission_id: Some("m1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                parent_id: "root".into(),
+                role_key: "implementer".into(),
+                action: Some(v1::SpawnAction::SpawnLead as i32),
+                route_ref: Some(v1::Ref {
+                    kind: "pool".into(),
+                    id: "pool-a".into(),
+                    ..Default::default()
+                }),
+                owned_files: vec!["a.rs".into()],
+                ..Default::default()
+            };
+            let child_id = spawn(tx, &req)?.result.expect("child ref").id;
+            let expected = AgentMeta {
+                mission_id: "m1".into(),
+                turn_id: format!("turn-{child_id}-1"),
+                turn_settled: true,
+                ordinal: 1,
+                policy_id: Some("policy-implementer".into()),
+                route_ordinal: 0,
+                owned_files: vec!["a.rs".into()],
+                spawn_route: Some(SpawnRoute {
+                    pool_hint: Some("pool-a".into()),
+                }),
+                checkout: Some(AgentCheckout {
+                    state: CheckoutState::Provisioning,
+                    origin: CheckoutOrigin::Agent("root".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(tx.internal_ref().agents.get(&child_id), Some(&expected));
+            Ok(())
+        })
+        .expect("ledger")
+        .expect("accepted");
+    }
+
+    #[test]
+    fn each_caller_stores_the_same_meta_as_before_on_a_fallback_route() {
+        run_detached(&mut DaemonState::default(), "env", Utc::now(), |tx| {
+            put_mission_and_root(tx);
+            tx.put(v1::Account {
+                r#ref: Some(tx.make_ref("accounts", "acct-fb", 1)),
+                harness_key: "codex".into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                health: Some(v1::AccountHealth::Healthy as i32),
+                ..Default::default()
+            });
+            tx.internal().accounts.insert(
+                "acct-fb".into(),
+                AccountMeta {
+                    pool_key: "pool-fallback".into(),
+                    aimd_window: 8,
+                    aimd_capacity: 8,
+                    ..Default::default()
+                },
+            );
+            tx.sql
+                .execute(
+                    "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled,
+                       refresh_owner, home_path, generation, created_at_ms, updated_at_ms)
+                     VALUES (?1, 'codex', ?1, 'local', 1, 1, 'local_harness', '/home/x', 1, 0, 0)",
+                    params!["acct-fb"],
+                )
+                .expect("source");
+            tx.put(v1::FallbackPolicy {
+                r#ref: Some(tx.make_ref("policies", "policy-implementer", 1)),
+                scope: Some(v1::fallback_policy::Scope::RoleKey("implementer".into())),
+                primary: Some(v1::RouteTarget {
+                    harness_key: "codex".into(),
+                    model_key: "policy-model".into(),
+                    pool_key: "pool-empty".into(),
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    ..Default::default()
+                }),
+                chain: Some(v1::FallbackChain {
+                    r#ref: Some(tx.make_ref("chains", "chain-1", 1)),
+                    entry_count: 1,
+                }),
+                trigger: Some(v1::FallbackTrigger {
+                    on_macro_quota: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            tx.put(v1::FallbackEntry {
+                r#ref: Some(tx.make_ref("fallback_entries", "chain-1/2", 1)),
+                ordinal: 2,
+                route: Some(v1::RouteTarget {
+                    harness_key: "codex".into(),
+                    model_key: "policy-model".into(),
+                    pool_key: "pool-fallback".into(),
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    ..Default::default()
+                }),
+                trigger_override: None,
+            });
+            let req = v1::SpawnRequest {
+                meta: Some(v1::CommandMeta {
+                    target: Some(v1::Target {
+                        environment_id: "env".into(),
+                        mission_id: Some("m1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                parent_id: "root".into(),
+                role_key: "implementer".into(),
+                action: Some(v1::SpawnAction::SpawnLead as i32),
+                owned_files: vec!["b.rs".into()],
+                ..Default::default()
+            };
+            let child_id = spawn(tx, &req)?.result.expect("child ref").id;
+            let expected = AgentMeta {
+                mission_id: "m1".into(),
+                turn_id: format!("turn-{child_id}-1"),
+                turn_settled: true,
+                ordinal: 1,
+                policy_id: Some("policy-implementer".into()),
+                route_ordinal: 2,
+                owned_files: vec!["b.rs".into()],
+                pin_high_water: 1,
+                checkout: Some(AgentCheckout {
+                    state: CheckoutState::Provisioning,
+                    origin: CheckoutOrigin::Agent("root".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(tx.internal_ref().agents.get(&child_id), Some(&expected));
+            Ok(())
+        })
+        .expect("ledger")
+        .expect("accepted");
+    }
+}
