@@ -79,8 +79,8 @@ fn assert_one_block(screen: &mut Screen) {
         assert_eq!(screen.shows(&copy), ordinal == 1, "row {ordinal}");
         let message = format!("copy-message-{}:Copy", key(screen, ordinal));
         assert_eq!(screen.shows(&message), ordinal == 1, "row {ordinal}");
-        let next = screen.row(ordinal + 1);
-        if let Some(next) = bounds(screen, &next).filter(|_| ordinal < last) {
+        let next = (ordinal < last).then(|| screen.row(ordinal + 1));
+        if let Some(next) = next.and_then(|next| bounds(screen, &next)) {
             let row = bounds(screen, &row).expect("drawn");
             let gap = next.top() - row.bottom();
             assert!(gap.abs() < px(0.01), "{gap:?} below row {ordinal}");

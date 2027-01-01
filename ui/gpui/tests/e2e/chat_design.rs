@@ -41,11 +41,11 @@ fn a_fig_from_the_chat_opens_on_the_canvas_and_its_project_copy_opens_the_step()
     app.until_uploaded(&thread);
     app.type_message(MESSAGE);
     app.press_enter();
-    review.host.turn(&review.root, MESSAGE);
     app.until("the message with its file", |app| {
         !app.messages(&thread, |item| !item.attachments.is_empty())
             .is_empty()
     });
+    review.host.turn(&review.root, MESSAGE);
     let message = app
         .messages(&thread, |item| !item.attachments.is_empty())
         .remove(0);

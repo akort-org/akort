@@ -1354,7 +1354,10 @@ impl Command {
     /// Whether explicit receipt absence permits resending the identical intent under the same ID.
     pub fn resend_eligible(&self) -> bool {
         match self {
-            Self::Send(send) => send.delivery_mode() == v1::SendDeliveryMode::Queue,
+            // `delivery_mode()` would read an unset mode as Auto.
+            Self::Send(send) => [v1::SendDeliveryMode::Auto, v1::SendDeliveryMode::Queue]
+                .iter()
+                .any(|mode| send.delivery_mode == Some(*mode as i32)),
             Self::StageBatch(_)
             | Self::EditQueue(_)
             | Self::UpdateTodo(_)
@@ -1973,11 +1976,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_queued_send_is_resend_eligible() {
+    fn only_an_auto_or_queued_send_is_resend_eligible() {
         use v1::SendDeliveryMode::{Auto, Queue, Restart, Steer};
         for (mode, eligible) in [
             (None, false),
-            (Some(Auto), false),
+            (Some(Auto), true),
             (Some(Queue), true),
             (Some(Steer), false),
             (Some(Restart), false),

@@ -75,12 +75,12 @@ fn a_draft_with_a_quote_and_a_file_is_back_after_a_quit_and_can_be_sent() {
     app.type_message("!");
     app.press_enter();
     let sent = format!("{DRAFT}!");
-    let told = host.turn(&root, &sent);
-    assert!(told.text.contains(QUOTED), "{}", told.text);
     app.until("the message", |app| {
         let own = app.messages(thread, |item| !item.attachments.is_empty());
         own.len() == 1 && own[0].citations.len() == 1 && own[0].attachments[0].name == "notes.rs"
     });
+    let told = host.turn(&root, &sent);
+    assert!(told.text.contains(QUOTED), "{}", told.text);
     app.until("an empty composer", |app| {
         draft(app, thread).is_empty() && app.files(thread).is_empty()
     });

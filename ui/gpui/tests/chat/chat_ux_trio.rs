@@ -62,25 +62,29 @@ fn quote_texts(h: &mut Harness, tid: &str) -> Vec<String> {
 #[gpui::test]
 fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext) {
     let mut h = open_harness(cx);
-    let target = open_inline(&mut h, AGENT_PR_WATCH);
-    let src_id = h.session.read_with(&h.vcx, |s, _| {
-        s.snapshot
-            .transcript
-            .values()
-            .find(|i| i.thread_id == target.thread_id)
-            .and_then(|i| i.r#ref.as_ref())
-            .map_or_else(|| "ti-assistant-seed".to_owned(), |r| r.id.clone())
+    let target = open_inline(&mut h, AGENT_MAP_VIEW);
+    pump_until(&mut h, |s| s.known_turn(&target.thread_id).is_some());
+    let quoted = "stale ticks";
+    let (src_id, full) = h.session.read_with(&h.vcx, |s, _| {
+        let own = s.snapshot.transcript.values();
+        own.filter(|item| item.thread_id == target.thread_id)
+            .find_map(|item| match item.body.as_ref()? {
+                v1::transcript_item::Body::Text(said) if said.text.contains(quoted) => {
+                    Some((item.r#ref.as_ref()?.id.clone(), said.text.clone()))
+                }
+                _ => None,
+            })
+            .expect("a message to quote")
     });
-    let full = "Prefix text before quoted insight and trailing context.";
-    let q0 = full.find("quoted insight").unwrap();
+    let q0 = full.find(quoted).unwrap();
     h.vcx.update(|_, cx| {
         let selection = selectable_text::ActiveAssistantSelection {
             thread_id: target.thread_id.clone(),
             source_item_id: src_id.clone(),
             block_id: "p-0".into(),
-            full_text: full.into(),
+            full_text: full.clone(),
             anchor_offset: q0,
-            head_offset: q0 + "quoted insight".len(),
+            head_offset: q0 + quoted.len(),
             dragging: false,
         };
         assert!(selectable_text::select_in_thread(selection, cx));
@@ -95,7 +99,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
             .read_from_clipboard()
             .and_then(|c| c.text())
             .as_deref(),
-        Some("quoted insight")
+        Some(quoted)
     );
 
     h.vcx.dispatch_action(QuoteSelection);
@@ -107,11 +111,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
         assert_eq!(list.len(), 1);
         assert_eq!(
             (&list[0].id, &list[0].quoted_text, &list[0].source_item_id),
-            (
-                &"assistant-quote-1".into(),
-                &"quoted insight".into(),
-                &src_id
-            )
+            (&"assistant-quote-1".into(), &quoted.into(), &src_id)
         );
         let note = "Please explain this edge case";
         assert!(st.set_comment(&target.thread_id, "assistant-quote-1", note.into()));
@@ -125,7 +125,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
     });
 
     let sent = "Following up on [assistant-quote-1]";
-    send_inline(&mut h, &target, sent, false);
+    send_inline(&mut h, &target, sent, true);
     let item = pump_text(&mut h, &target.thread_id, sent);
     let c0 = &item.citations[0];
     assert_eq!(
@@ -138,7 +138,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
         (
             1,
             "assistant-quote-1",
-            "quoted insight",
+            quoted,
             "Please explain this edge case"
         )
     );
@@ -149,7 +149,11 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
         assert!(!ui.is_expanded(sent_id, "assistant-quote-1"));
         ui.toggle_expanded(sent_id, "assistant-quote-1");
         assert!(ui.is_expanded(sent_id, "assistant-quote-1"));
-        ui.request_jump(&target.thread_id, &src_id, 0);
+        ui.request_jump(
+            &target.thread_id,
+            &c0.source_item_id,
+            c0.start_offset as usize,
+        );
         w.refresh();
     });
     h.vcx.run_until_parked();
