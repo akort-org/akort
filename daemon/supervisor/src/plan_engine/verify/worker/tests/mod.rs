@@ -451,6 +451,7 @@ async fn attempts_bind_the_tuple_and_settle_strictly_by_attempt_id() {
 }
 
 mod attempts;
+mod doc_staleness;
 mod lifecycle;
 #[cfg(unix)]
 mod placed;

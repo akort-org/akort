@@ -1,4 +1,49 @@
 use super::*;
+use crate::bound::doc_changes::doc_changes;
+use crate::daemon::Actor;
+use crate::fixture::ids::{ENV_LOCAL, MISSION_LIVE};
+
+const LANE: &str = "lane-docs";
+
+async fn add_lane(daemon: &AkortDaemon) {
+    let lane = v1::PlanNode {
+        id: LANE.into(),
+        kind: Some(v1::PlanNodeKind::Lane as i32),
+        ..Default::default()
+    };
+    daemon
+        .plan_add_node(MISSION_LIVE, "atlas-app", lane)
+        .await
+        .expect("lane");
+}
+
+/// Starts a check of `LANE` at `head` and returns its attempt.
+async fn verify_lane(daemon: &AkortDaemon, base: &str, head: &str) -> String {
+    let request = v1::PlanVerifyLaneRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: uuid::Uuid::now_v7().to_string(),
+            target: Some(v1::Target {
+                environment_id: ENV_LOCAL.into(),
+                node_id: Some(LANE.into()),
+                ..Default::default()
+            }),
+            expected_revision: 0,
+            device_id: Actor::owner().device,
+        }),
+        baseline_ref: Some(v1::Ref {
+            kind: "baselines".into(),
+            id: base.into(),
+            ..Default::default()
+        }),
+        head_sha: head.into(),
+    };
+    let receipt = daemon
+        .submit(&Actor::owner(), request)
+        .await
+        .expect("submit");
+    assert!(receipt.issue.is_none(), "{receipt:?}");
+    receipt.result.expect("attestation ref").id
+}
 
 #[tokio::test]
 async fn for_files_truncates_at_32_with_invariants_first() {
@@ -176,6 +221,7 @@ async fn staleness_diffs_owned_paths_against_verified_commit() {
     git(&root, &["commit", "-qam", "c2"]);
     let c2 = git(&root, &["rev-parse", "HEAD"]);
 
+    add_lane(&daemon).await;
     let project = daemon
         .read(|state| {
             let mission = &state.internal.nodes.get(NODE_MAP_VIEW)?.mission_id;
@@ -198,12 +244,11 @@ async fn staleness_diffs_owned_paths_against_verified_commit() {
         .await
         .expect("lib doc");
 
-    let head = c2.clone();
-    host(&daemon, move |tx| {
-        stale::on_head_advanced(tx, NODE_MAP_VIEW, &head)
-    })
-    .await
-    .expect("advance");
+    let attempt = verify_lane(&daemon, &c1, &c2).await;
+    daemon
+        .record_verification(LANE, &attempt, true)
+        .await
+        .expect("advance");
     let list = |p: String| {
         move |sql: &Connection| {
             index::list_stale(
@@ -236,12 +281,11 @@ async fn staleness_diffs_owned_paths_against_verified_commit() {
         .await
         .expect("mark verified");
     assert!(ledger(&daemon, list(project.clone())).await.rows.is_empty());
-    let head = c2.clone();
-    host(&daemon, move |tx| {
-        stale::on_head_advanced(tx, NODE_MAP_VIEW, &head)
-    })
-    .await
-    .expect("advance again");
+    let attempt = verify_lane(&daemon, &c1, &c2).await;
+    daemon
+        .record_verification(LANE, &attempt, true)
+        .await
+        .expect("advance again");
     assert!(ledger(&daemon, list(project.clone())).await.rows.is_empty());
 }
 
@@ -314,12 +358,14 @@ async fn staleness_counts_renamed_owned_paths() {
     put(&daemon, PROJECT_ATLAS, "src.md", &body, 0)
         .await
         .expect("doc");
-    let head = c2.clone();
+    add_lane(&daemon).await;
+    let attempt = verify_lane(&daemon, &c1, &c2).await;
+    let changes = doc_changes(&daemon, LANE, &attempt)
+        .await
+        .expect("read")
+        .expect("bound");
     let stale = host(&daemon, move |tx| {
-        let root = bound_root(tx.sql, PROJECT_ATLAS)
-            .map_err(sql_failed)?
-            .expect("root");
-        refresh_stale(tx.sql, PROJECT_ATLAS, &root, &head).map_err(sql_failed)
+        refresh_stale(tx.sql, &changes).map_err(sql_failed)
     })
     .await
     .expect("refresh");

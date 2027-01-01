@@ -20,6 +20,7 @@ use super::worker::{
 use super::{
     MANIFEST_MEDIA_TYPE, VERIFY_KIND, VerifyConfig, attempt_of, attempt_row, intent_key, wake,
 };
+use crate::bound::doc_changes::doc_changes;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue_status};
 use crate::plan_engine::verify::worker;
@@ -63,12 +64,20 @@ pub(crate) async fn recover(
             }
         };
         if let Some(outcome) = journaled {
+            let docs = match doc_changes(daemon, &claim.lane_id, &claim.attempt_id).await {
+                Ok(docs) => docs,
+                Err(error) => {
+                    tracing::error!(code = "verify_docs_unreadable", attempt_id = %claim.attempt_id, %error, "the project's docs could not be read; claim and journal kept for the next pass");
+                    continue;
+                }
+            };
             settle_outcome(
                 daemon,
                 &config,
                 &claim.lane_id,
                 claim.claim_generation,
                 &outcome,
+                docs,
             )
             .await?;
             continue;

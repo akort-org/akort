@@ -954,6 +954,40 @@ fn ids_of(payload: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Runs one check of a new lane at `head` to a pass, as the host reports it.
+async fn pass_check(daemon: &AkortDaemon, base: &str, head: &str) {
+    let lane = v1::PlanNode {
+        id: "docs-lane".into(),
+        kind: Some(v1::PlanNodeKind::Lane as i32),
+        ..Default::default()
+    };
+    daemon
+        .plan_add_node(ids::MISSION_LIVE, "atlas-app", lane)
+        .await
+        .expect("lane");
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::PlanVerifyLaneRequest {
+                meta: common::meta(common::node("docs-lane"), 0),
+                head_sha: head.into(),
+                baseline_ref: Some(v1::Ref {
+                    kind: "baselines".into(),
+                    id: base.into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("verify lane");
+    common::assert_accepted(&receipt);
+    let attempt = receipt.result.expect("attestation ref").id;
+    daemon
+        .record_verification("docs-lane", &attempt, true)
+        .await
+        .expect("record verification");
+}
+
 #[tokio::test]
 async fn docs_over_mcp_end_to_end() {
     let dir = TestDir::new("lsd-docs");
@@ -1164,12 +1198,7 @@ async fn docs_over_mcp_end_to_end() {
         .expect("list_stale");
     assert_eq!(none_stale["docs"], json!([]));
     let c2 = commit_file(&root, "crates/stale/src/lib.rs", "fn s() { 1; }\n", "c2");
-    let head = c2.clone();
-    docs_host(&daemon, move |tx| {
-        akort_daemon_workspace::docs::stale::on_head_advanced(tx, ids::NODE_MAP_VIEW, &head)
-    })
-    .await
-    .expect("head advanced");
+    pass_check(&daemon, &c1, &c2).await;
     let stale = docs(&daemon, &lead, json!({ "action": "list_stale" }))
         .await
         .expect("list_stale");

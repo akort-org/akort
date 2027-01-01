@@ -30,7 +30,7 @@ async fn a_mission_handoff_or_rebinding_between_claim_and_settle_is_stale() {
         .expect("handoff");
     let (stale_attempt, evidence) = (attempt.clone(), settlement(&outcome, 1));
     let settled = daemon
-        .host(move |tx| settle(tx, LANE, &stale_attempt, true, Some(&evidence)))
+        .host(move |tx| settle(tx, LANE, &stale_attempt, true, None, Some(&evidence)))
         .await
         .expect("host");
     assert_eq!(

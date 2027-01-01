@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use akort_daemon_workspace::docs::stale::DocChanges;
 use akort_proto::v1;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,7 @@ use super::{
     VerifyConfig, attempt_of, current_attempt, intent_key, lane_policy, reconciled_baseline,
     require_verify_lease, settle,
 };
+use crate::bound::doc_changes::doc_changes;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
 use crate::plan_engine::verify::WAKE;
@@ -181,12 +183,14 @@ pub async fn run_one(
     let publish = stop != StopAt::Journaled;
     let outcome = run_claim(daemon, &config, &claim, publish, flight.clone()).await?;
     if stop == StopAt::Settled {
+        let docs = doc_changes(daemon, &claim.lane_id, &outcome.attempt_id).await?;
         settle_outcome(
             daemon,
             &config,
             &claim.lane_id,
             claim.claim_generation,
             &outcome,
+            docs,
         )
         .await?;
     }
@@ -351,13 +355,14 @@ pub(super) fn sql_error(_: rusqlite::Error) -> Rejection {
     issue(v1::IssueCode::Unsupported)
 }
 
-/// Settles under the writer; a stale or rejected settlement discards the claim instead.
+/// Settles under the writer with the attempt's [`doc_changes`]; a stale or rejected settlement discards the claim instead.
 pub(super) async fn settle_outcome(
     daemon: &AkortDaemon,
     config: &VerifyConfig,
     lane_id: &str,
     claim_generation: u64,
     outcome: &AttemptOutcome,
+    docs: Option<DocChanges>,
 ) -> Result<(), Status> {
     let (lane, attempt) = (lane_id.to_owned(), outcome.attempt_id.clone());
     let (passed, manifest) = (outcome.passed, outcome.manifest.clone());
@@ -371,7 +376,14 @@ pub(super) async fn settle_outcome(
                 failed_entries,
                 failed_entries_total,
             };
-            settle(tx, &lane, &attempt, passed, Some(&settlement))
+            settle(
+                tx,
+                &lane,
+                &attempt,
+                passed,
+                docs.as_ref(),
+                Some(&settlement),
+            )
         })
         .await?;
     if let Err(rejection) = settled {

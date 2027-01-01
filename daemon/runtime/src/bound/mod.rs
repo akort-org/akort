@@ -8,6 +8,8 @@ pub mod artifacts;
 pub(crate) mod bridge_token;
 pub(crate) mod design_gate;
 #[doc(hidden)]
+pub mod doc_changes;
+#[doc(hidden)]
 pub mod forge_outbox;
 #[doc(hidden)]
 pub mod harness;

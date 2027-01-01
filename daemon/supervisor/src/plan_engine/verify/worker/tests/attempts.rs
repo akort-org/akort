@@ -354,7 +354,7 @@ async fn a_settled_attempt_never_settles_again_on_any_path() {
     assert!(host_first.is_ok());
     let (attempt, evidence) = (worker_attempt.clone(), settlement(&outcome, 1));
     let worker_late = daemon
-        .host(move |tx| settle(tx, LANE, &attempt, true, Some(&evidence)))
+        .host(move |tx| settle(tx, LANE, &attempt, true, None, Some(&evidence)))
         .await
         .expect("host");
     assert_eq!(

@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use akort_proto::v1;
 use rusqlite::Connection;
 
@@ -76,11 +74,9 @@ pub fn write_index(
 #[doc(hidden)]
 pub fn refresh_stale(
     sql: &Connection,
-    project_id: &str,
-    root: &Path,
-    head: &str,
+    changes: &super::stale::DocChanges,
 ) -> Result<u64, rusqlite::Error> {
-    super::stale::refresh_stale(sql, project_id, root, head)
+    super::stale::refresh_stale(sql, changes)
 }
 
 /// The prefix probes and SQLite VM steps of one counted query.

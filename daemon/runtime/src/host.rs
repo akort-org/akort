@@ -5,6 +5,7 @@ use akort_daemon_mission::{harness, remote};
 use akort_proto::v1;
 use tonic::Status;
 
+use crate::bound::doc_changes::doc_changes;
 use crate::daemon::AkortDaemon;
 use crate::error::issue_status;
 use crate::plan_engine::{self, SettleOutcome};
@@ -182,9 +183,12 @@ impl AkortDaemon {
         attempt_id: &str,
         passed: bool,
     ) -> Result<(), Status> {
+        let docs = doc_changes(self, lane_id, attempt_id).await?;
         let (lane, attempt) = (lane_id.to_owned(), attempt_id.to_owned());
-        self.host_call(move |tx| plan_engine::verify::settle_attempt(tx, &lane, &attempt, passed))
-            .await
+        self.host_call(move |tx| {
+            plan_engine::verify::settle(tx, &lane, &attempt, passed, docs.as_ref(), None)
+        })
+        .await
     }
 
     pub async fn observe_check(

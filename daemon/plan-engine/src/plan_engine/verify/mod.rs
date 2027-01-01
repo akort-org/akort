@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::pipelining::{ReconcileBaseline, gate, hooks};
 use super::{contracts, live_node, node_target, review_gates};
+use crate::docs::stale::{DocChanges, on_head_advanced};
 use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
 use crate::state::{Attestation, DaemonState, FailedEntry};
 use crate::storage::{Accepted, Decision, Tx};
@@ -372,8 +373,16 @@ pub struct AttemptRow {
 
 #[doc(hidden)]
 pub fn attempt_row(tx: &Tx, attempt_id: &str) -> Result<Option<AttemptRow>, Rejection> {
-    let row = tx
-        .sql
+    read_attempt_row(tx.sql, attempt_id)
+}
+
+/// [`attempt_row`] on any connection, for readers outside the writer.
+#[doc(hidden)]
+pub fn read_attempt_row(
+    sql: &Connection,
+    attempt_id: &str,
+) -> Result<Option<AttemptRow>, Rejection> {
+    let row = sql
         .query_row(
             "SELECT payload, state, claim_generation FROM outbox WHERE intent_key = ?1 AND kind = ?2",
             params![intent_key(attempt_id), VERIFY_KIND],
@@ -565,23 +574,25 @@ pub struct Settlement {
     pub failed_entries_total: u64,
 }
 
-/// Settles one verify attempt strictly by `attempt_id`; a stale tuple or an already settled attempt is `STALE_TURN`.
+/// [`settle`] for tests of the attempt alone: no worker evidence, and no doc is refreshed.
+#[cfg(any(test, feature = "test-support"))]
 pub fn settle_attempt(
     tx: &mut Tx,
     lane_id: &str,
     attempt_id: &str,
     passed: bool,
 ) -> Result<(), Rejection> {
-    settle(tx, lane_id, attempt_id, passed, None)
+    settle(tx, lane_id, attempt_id, passed, None, None)
 }
 
-/// The single settlement path (host, worker, recovery): full-tuple recheck, then one atomic `→ done` transition.
+/// The single settlement path (host, worker, recovery): full-tuple recheck (`STALE_TURN`), then one atomic `→ done` transition; `docs` was read for this attempt before the transaction, `None` without a repo.
 #[doc(hidden)]
 pub fn settle(
     tx: &mut Tx,
     lane_id: &str,
     attempt_id: &str,
     passed: bool,
+    docs: Option<&DocChanges>,
     worker: Option<&Settlement>,
 ) -> Result<(), Rejection> {
     let (attestation, _) = current_attempt(tx, lane_id, attempt_id)?;
@@ -600,7 +611,6 @@ pub fn settle(
     if transitioned != 1 {
         return Err(stale());
     }
-    let head_sha = attestation.head_sha.clone();
     let mut settled = Attestation {
         passed: Some(passed),
         ..attestation
@@ -609,7 +619,7 @@ pub fn settle(
         let artifact_ref = tx.make_ref("artifacts", attempt_id, 1);
         tx.put(v1::Artifact {
             r#ref: Some(artifact_ref),
-            source_revision: head_sha.clone(),
+            source_revision: settled.head_sha.clone(),
             digest: settlement.manifest.digest.clone(),
             media_type: MANIFEST_MEDIA_TYPE.to_owned(),
             size_bytes: settlement.manifest.size_bytes,
@@ -630,8 +640,7 @@ pub fn settle(
         hooks::on_attested(tx, lane_id)?;
     }
     crate::mission::control::reopen_checks_for(tx, lane_id)?;
-    crate::docs::stale::on_head_advanced(tx, lane_id, &head_sha)?;
-    Ok(())
+    docs.map_or(Ok(()), |docs| on_head_advanced(tx, docs))
 }
 
 /// Path of a manifest digest (`sha256:<64 hex>`) under a resolved `manifest_root`.
