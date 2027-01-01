@@ -9,7 +9,7 @@ use super::super::adopt_gate::host;
 use super::list_support::*;
 use super::support::Workspace;
 
-const PAGE: &str = "design/home.akd";
+const PAGE: &str = "design/screens/home.akd";
 const FILES: [(&str, &str); 2] = [
     ("design/akdesign.toml", "name = \"demo\"\n"),
     (PAGE, "frame \"Home\" id=\"home\" w=100 h=100 {\n}\n"),

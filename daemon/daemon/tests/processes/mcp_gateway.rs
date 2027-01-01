@@ -665,7 +665,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
     let lead = rig.mint_role(CanonicalRole::Lead).await;
     let before = rig.tool_names(&lead).await;
     assert!(!before.iter().any(|n| n == "akort.delegate_custom"));
-    assert_eq!(before.len(), 27);
+    assert_eq!(before.len(), 28);
 
     rig.daemon
         .host(|tx| {
@@ -689,7 +689,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
         after.iter().any(|n| n == "akort.delegate_custom"),
         "{after:?}"
     );
-    assert_eq!(after.len(), 28);
+    assert_eq!(after.len(), 29);
     let direct = list_configured_tools_for_actor(
         &rig.daemon,
         &rig.gateway
@@ -700,7 +700,7 @@ async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
     )
     .await
     .expect("configured list");
-    assert_eq!(direct.len(), 28);
+    assert_eq!(direct.len(), 29);
     rig.stop().await;
 }
 

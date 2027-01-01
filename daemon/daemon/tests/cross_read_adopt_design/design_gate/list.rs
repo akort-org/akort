@@ -12,8 +12,8 @@ use super::list_support::*;
 use super::support::Workspace;
 use crate::common::*;
 
-const KEPT: &str = "design/kept.akd";
-const EDITED: &str = "design/edited.akd";
+const KEPT: &str = "design/screens/kept.akd";
+const EDITED: &str = "design/screens/edited.akd";
 const DESIGNS: [(&str, &str); 3] = [
     ("design/akdesign.toml", "name = \"demo\"\n"),
     (KEPT, "frame \"Kept\" id=\"home\" w=100 h=100 {\n}\n"),
