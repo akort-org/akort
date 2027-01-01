@@ -278,6 +278,7 @@ pub struct DesktopSession {
     palette_search_last_query: Option<String>,
     pub projects_loaded: bool,
     projects_fetch_in_flight: bool,
+    unknown_projects: project_list::UnknownProjects,
     /// Why no project list has arrived yet; cleared while a new read runs.
     pub projects_error: Option<String>,
     pub fresh_onboarding_dismissed: bool,

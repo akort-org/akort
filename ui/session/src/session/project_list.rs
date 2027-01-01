@@ -1,11 +1,63 @@
 //! The project list, and creating or configuring projects.
 
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+
 use gpui::Context;
 
 use super::DesktopSession;
 use crate::v1;
 
+type Missions = BTreeMap<String, v1::Mission>;
+type Projects = BTreeMap<String, v1::Project>;
+
+#[derive(Default)]
+pub(super) struct UnknownProjects {
+    checked: Option<(Arc<Missions>, Arc<Projects>)>,
+    asked: HashSet<String>,
+}
+
+impl UnknownProjects {
+    fn is_checked(&self, missions: &Arc<Missions>, projects: &Arc<Projects>) -> bool {
+        self.checked
+            .as_ref()
+            .is_some_and(|(m, p)| Arc::ptr_eq(m, missions) && Arc::ptr_eq(p, projects))
+    }
+
+    fn collect_new(&mut self, missions: &Arc<Missions>, projects: &Arc<Projects>) -> usize {
+        self.checked = Some((Arc::clone(missions), Arc::clone(projects)));
+        self.asked.retain(|id| !projects.contains_key(id));
+        let mut newly_unknown = 0;
+        for mission in missions.values() {
+            let id = mission.project_id.trim();
+            if !id.is_empty() && !projects.contains_key(id) && self.asked.insert(id.to_owned()) {
+                newly_unknown += 1;
+            }
+        }
+        newly_unknown
+    }
+}
+
 impl DesktopSession {
+    pub(super) fn sync_unknown_mission_projects(&mut self, cx: &mut Context<Self>) {
+        if !self.projects_loaded || self.projects_fetch_in_flight {
+            return;
+        }
+        let missions = &self.snapshot.missions;
+        let projects = &self.snapshot.projects;
+        if self.unknown_projects.is_checked(missions, projects) {
+            return;
+        }
+        let count = self.unknown_projects.collect_new(missions, projects);
+        if count > 0 {
+            tracing::debug!(
+                unknown_projects = count,
+                "refreshing project list for unknown mission projects"
+            );
+            self.refresh_projects(cx);
+        }
+    }
+
     pub fn all_projects(&self) -> Vec<v1::Project> {
         self.snapshot.projects.values().cloned().collect()
     }
@@ -28,8 +80,8 @@ impl DesktopSession {
         cx.spawn(async move |this, cx| {
             let outcome = handle.await;
             this.update(cx, |session, cx| {
-                session.projects_fetch_in_flight = false;
                 let snapshot_changed = session.apply_store_snapshot(session.store.snapshot(), cx);
+                session.projects_fetch_in_flight = false;
                 let error = match outcome {
                     Ok(Ok(_)) => None,
                     Ok(Err(error)) => Some(error.to_string()),
@@ -45,6 +97,7 @@ impl DesktopSession {
                 if first_load || snapshot_changed {
                     cx.notify();
                 }
+                session.sync_unknown_mission_projects(cx);
             })
             .ok();
         })

@@ -211,6 +211,7 @@ impl DesktopSession {
             palette_search_last_query: None,
             projects_loaded: false,
             projects_fetch_in_flight: false,
+            unknown_projects: Default::default(),
             projects_error: None,
             fresh_onboarding_dismissed: false,
             import_modal_open: false,
@@ -338,6 +339,7 @@ impl DesktopSession {
         self.sync_resource_usage_on_snapshot(seen_connections, cx);
         self.follow_activity(cx);
         self.follow_import_journal(cx);
+        self.sync_unknown_mission_projects(cx);
         self.restore_arrived_targets();
         self.settle_pending_agent_jump(cx);
         self.drop_left_reveal();

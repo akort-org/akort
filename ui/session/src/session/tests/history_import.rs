@@ -5,6 +5,7 @@ mod host;
 mod imported_items;
 mod overlap;
 mod told;
+mod unknown_projects;
 
 use akort_client::shadow::atlas::{
     IMPORT_SHADOW_CLAUDE as CLAUDE, IMPORT_SHADOW_CODEX as CODEX, IMPORT_SHADOW_T3 as T3,
