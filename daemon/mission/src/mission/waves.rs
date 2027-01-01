@@ -173,8 +173,7 @@ pub(super) fn awaits_barrier(tx: &Tx, agent_id: &str) -> bool {
         .is_some_and(|wave| wave.wake_receipt.is_none())
 }
 
-/// Turn-end hook: seals every open wave of `parent` at its real size, since nobody else could. An empty one blocks
-/// nobody and stays open.
+/// Seals the open waves of a `parent` whose turn, or which itself, ended; an empty one blocks nobody and stays open.
 pub(super) fn seal_own_waves(tx: &mut Tx, parent: &str) -> Result<(), Rejection> {
     for wave_id in parent_waves(tx, parent) {
         let meta = tx.internal_ref().wave_meta.get(&wave_id);
@@ -184,7 +183,7 @@ pub(super) fn seal_own_waves(tx: &mut Tx, parent: &str) -> Result<(), Rejection>
         let Some(wave) = wave.filter(|_| member_count > 0) else {
             continue;
         };
-        tracing::warn!(%parent, %wave_id, member_count, expected = wave.required_count, "a turn ended with its wave unsealed; sealed at its real size");
+        tracing::warn!(%parent, %wave_id, member_count, expected = wave.required_count, "a parent's turn, or the parent itself, ended with a wave unsealed; sealed at its real size");
         seal(tx, wave, member_count);
         evaluate_barrier(tx, &wave_id)?;
     }

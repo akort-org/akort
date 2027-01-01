@@ -205,3 +205,196 @@ async fn restart_delivers_a_wake_parked_for_a_failed_parent() {
     assert!(inbox(&daemon, &parent).is_empty());
     shutdown(daemon);
 }
+
+#[derive(Debug, Clone, Copy)]
+enum StopScope {
+    Subtree,
+    Mission,
+}
+
+async fn stop_scope(daemon: &AkortDaemon, scope: StopScope, parent: &str) -> v1::Receipt {
+    let scope_ref = |kind: &str, id: &str| {
+        Some(v1::Ref {
+            environment_id: ids::ENV_LOCAL.into(),
+            kind: kind.into(),
+            id: id.into(),
+            ..Default::default()
+        })
+    };
+    let stopped = match scope {
+        StopScope::Subtree => {
+            let request = v1::StopSubtreeRequest {
+                meta: meta(entity(parent), 0),
+                scope_ref: scope_ref("agents", parent),
+            };
+            daemon.submit(&owner(), request).await
+        }
+        StopScope::Mission => {
+            let request = v1::StopAllRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                scope_ref: scope_ref("missions", ids::MISSION_LIVE),
+            };
+            daemon.submit(&owner(), request).await
+        }
+    };
+    stopped.expect("stop")
+}
+
+/// A pinned idle parent with a wave that expects two members and has one; returns `(parent, wave_id, member)`.
+async fn partly_spawned_wave(daemon: &AkortDaemon) -> (String, String, String) {
+    install_probe_policy(daemon).await;
+    let request = v1::SpawnRequest {
+        meta: meta(mission(ids::MISSION_LIVE), 0),
+        parent_id: ids::AGENT_COORDINATOR.into(),
+        role_key: ids::ROLE_PROBE.into(),
+        stages_ref: Some(v1::Ref {
+            kind: "stages".into(),
+            id: "guided".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let spawned = daemon.submit(&owner(), request).await.expect("spawn");
+    assert_accepted(&spawned);
+    let parent = spawned.result.expect("parent").id;
+    let id = v7();
+    assert_accepted(&open_wave(daemon, &id, &parent, Some(2)).await);
+    let member = spawn_ok(daemon, &parent, Some((&id, 1))).await;
+    assert!(!wave(daemon, &id).sealed);
+    (parent, id, member)
+}
+
+/// Queues an owner message, which stays in the queue for as long as the parent waits for a wave.
+async fn queue_message(daemon: &AkortDaemon, agent: &str) {
+    let thread_id = daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").thread_id.clone());
+    let thread = v1::Target {
+        thread_id: Some(thread_id),
+        ..entity(agent)
+    };
+    let message = staged_message(daemon, &owner(), thread.clone(), MESSAGE).await;
+    let sent = daemon.submit(&owner(), queue_send(thread, message)).await;
+    assert_accepted(&sent.expect("send"));
+}
+
+const MESSAGE: &str = "Carry on without the second member.";
+
+fn turn_is_open(daemon: &AkortDaemon, agent: &str) -> bool {
+    daemon.read(|s| !s.internal.agents[agent].turn_settled)
+}
+
+/// F83: the member stops in the same transaction, so nothing is left to report or to wait for.
+#[tokio::test]
+async fn a_parent_stopped_with_its_partly_spawned_wave_runs_messages_after_a_resume() {
+    for scope in [StopScope::Subtree, StopScope::Mission] {
+        let (_dir, daemon) = seeded_with_pool("wave-stop-partial").await;
+        let (parent, id, member) = partly_spawned_wave(&daemon).await;
+        assert_accepted(&stop_scope(&daemon, scope, &parent).await);
+        let stopped = Some(AgentState::Stopped as i32);
+        assert_eq!(state_of(&daemon, &parent), stopped, "{scope:?}");
+        assert_eq!(state_of(&daemon, &member), stopped, "{scope:?}");
+        let fired = wave(&daemon, &id);
+        assert!(fired.sealed && fired.wake_receipt.is_some(), "{scope:?}");
+        assert_eq!(fired.required_count, 1, "{scope:?}");
+        assert!(inbox(&daemon, &parent).is_empty(), "{scope:?}");
+        assert_eq!(send_rows(&daemon, &parent), 0, "{scope:?}");
+
+        resume(&daemon, &parent).await;
+        queue_message(&daemon, &parent).await;
+        let rec = Recorder::default();
+        daemon.drain_agent_outbox(&rec).await.expect("drain");
+        assert_eq!(rec.delivered(MESSAGE), 1, "{scope:?}");
+        assert!(turn_is_open(&daemon, &parent), "{scope:?}");
+        shutdown(daemon);
+    }
+}
+
+/// A parent with a fired wave, ended in `state`: the results wait in its inbox and nothing starts it.
+fn assert_told_but_not_woken(daemon: &AkortDaemon, parent: &str, wave_id: &str, state: AgentState) {
+    let fired = wave(daemon, wave_id);
+    assert!(fired.sealed && fired.wake_receipt.is_some(), "{state:?}");
+    assert_eq!(state_of(daemon, parent), Some(state as i32));
+    assert_eq!(send_rows(daemon, parent), 0, "{state:?}: nothing starts it");
+    assert_eq!(inbox(daemon, parent), [format!("wave_wake:{wave_id}:2")]);
+}
+
+/// The resumed parent first hears of its wave, then runs the owner's message in a turn of its own.
+async fn resume_and_run_message(daemon: &AkortDaemon, parent: &str, wave_id: &str) {
+    resume(daemon, parent).await;
+    queue_message(daemon, parent).await;
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered(&wake_text(wave_id)), 1);
+    end_turn(daemon, parent).await.expect("the wake's turn");
+    daemon.drain_agent_outbox(&rec).await.expect("drain again");
+    assert_eq!(rec.delivered(MESSAGE), 1);
+    assert!(turn_is_open(daemon, parent));
+}
+
+/// F83: sealing fires the wave at once, but the stopped parent hears of it only after its resume.
+#[tokio::test]
+async fn a_finished_member_of_an_unsealed_wave_neither_wakes_nor_blocks_its_stopped_parent() {
+    let (_dir, daemon) = seeded_with_pool("wave-stop-finished").await;
+    let (parent, id, member) = partly_spawned_wave(&daemon).await;
+    finish(&daemon, &member, AgentState::Done).await;
+    assert!(wave(&daemon, &id).wake_receipt.is_none());
+
+    assert_accepted(&stop(&daemon, &parent).await);
+    assert_told_but_not_woken(&daemon, &parent, &id, AgentState::Stopped);
+    resume_and_run_message(&daemon, &parent, &id).await;
+    shutdown(daemon);
+}
+
+/// F83: a recovery pause ends the parent without a stop command, so only its state keeps it from starting.
+#[tokio::test]
+async fn a_spawning_parent_paused_by_recovery_runs_messages_after_a_resume() {
+    let (_dir, daemon) = seeded_with_pool("wave-recovery-pause").await;
+    let (parent, id, member) = partly_spawned_wave(&daemon).await;
+    finish(&daemon, &member, AgentState::Done).await;
+
+    let paused = daemon.recovery_pause("rec-wave", vec![parent.clone()]);
+    paused.await.expect("recovery pause");
+    assert!(!daemon.read(|s| s.internal.agents[&parent].explicit_stop));
+    assert_told_but_not_woken(&daemon, &parent, &id, AgentState::Stopped);
+    resume_and_run_message(&daemon, &parent, &id).await;
+    shutdown(daemon);
+}
+
+/// F83: a message, not a resume, brings a failed parent back; the wave's results go along in its turn.
+#[tokio::test]
+async fn a_spawning_parent_that_failed_runs_the_message_that_brings_it_back() {
+    let (_dir, daemon) = seeded_with_pool("wave-failed-message").await;
+    let (parent, id, member) = partly_spawned_wave(&daemon).await;
+    finish(&daemon, &member, AgentState::Done).await;
+
+    finish(&daemon, &parent, AgentState::Failed).await;
+    assert_told_but_not_woken(&daemon, &parent, &id, AgentState::Failed);
+    queue_message(&daemon, &parent).await;
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered(MESSAGE), 1);
+    assert_eq!(rec.delivered(&wake_text(&id)), 1);
+    assert!(turn_is_open(&daemon, &parent));
+    shutdown(daemon);
+}
+
+/// F83: a member that outlives the stop is still waited for, and its end releases the message.
+#[tokio::test]
+async fn a_member_that_still_runs_holds_the_resumed_parent_only_until_it_ends() {
+    let (_dir, daemon) = seeded_with_pool("wave-stop-live-member").await;
+    let (parent, id, member) = partly_spawned_wave(&daemon).await;
+    assert_accepted(&stop(&daemon, &parent).await);
+    let sealed = wave(&daemon, &id);
+    assert!(sealed.sealed && sealed.wake_receipt.is_none());
+
+    resume(&daemon, &parent).await;
+    queue_message(&daemon, &parent).await;
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered(MESSAGE), 0, "the wave still runs");
+
+    finish(&daemon, &member, AgentState::Done).await;
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered(MESSAGE), 1);
+    assert_eq!(rec.delivered(&wake_text(&id)), 1, "in the same turn");
+    shutdown(daemon);
+}

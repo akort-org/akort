@@ -72,6 +72,10 @@ pub fn finish(
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.ended_at_ms = Some(now_ms);
     }
+    // Before any step that can start another agent. Not for `Done`: the results of a wave that fires would reopen it.
+    if state != AgentState::Done {
+        waves::seal_own_waves(tx, agent_id)?;
+    }
     ask::withdraw_requests(tx, agent_id)?;
     ask::reroute_from(tx, agent_id)?;
     end_holder(tx, agent_id)?;
