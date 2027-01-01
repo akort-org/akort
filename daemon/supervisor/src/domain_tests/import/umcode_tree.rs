@@ -83,8 +83,20 @@ async fn a_full_import_writes_the_whole_tree_with_the_previewed_counts() {
     let a = rig.agent(&mission, "a").await;
     let expected = [
         ("r", None, AgentState::Waiting, 2, "Coordinator"),
-        ("a", Some(&root), AgentState::Done, 2, "Agent s-a"),
-        ("b", Some(&a), AgentState::Failed, 0, "Agent s-b"),
+        (
+            "a",
+            Some(&root),
+            AgentState::Done,
+            2,
+            "Agent s-a · was running",
+        ),
+        (
+            "b",
+            Some(&a),
+            AgentState::Done,
+            0,
+            "Agent s-b · was waiting",
+        ),
         (
             "live",
             Some(&root),
@@ -92,7 +104,13 @@ async fn a_full_import_writes_the_whole_tree_with_the_previewed_counts() {
             0,
             "Agent s-live · was running",
         ),
-        ("subagent:leaf", Some(&a), AgentState::Done, 0, "Agent leaf"),
+        (
+            "subagent:leaf",
+            Some(&a),
+            AgentState::Done,
+            0,
+            "Agent leaf · was pending",
+        ),
     ];
     for (thread, parent, state, children, title) in expected {
         let agent = rig.agent(&mission, thread).await;
@@ -110,16 +128,23 @@ async fn a_full_import_writes_the_whole_tree_with_the_previewed_counts() {
             "{thread}"
         );
     }
+    let origins = rig.origins(&mission).await;
+    assert!(
+        !origins
+            .values()
+            .any(|origin| origin.source_thread_id == "settled"),
+        "settled subagent must not be imported"
+    );
     let row = rig.daemon.read(|s| s.get::<v1::Mission>(&mission).cloned());
     let counts = row.expect("mission").counts.expect("counts");
-    assert_eq!((counts.waiting, counts.done, counts.failed), (1, 3, 1));
+    assert_eq!((counts.waiting, counts.done, counts.failed), (1, 4, 0));
     let leaf = rig.agent(&mission, "subagent:leaf").await;
     assert_eq!(rig.texts(&leaf)[..2], ["Do leaf", "Did leaf"]);
 
     let b = rig.agent(&mission, "b").await;
     let nodes = [
         ("Node n1", true, a.id.as_str()),
-        ("Node n2 · done", true, ""),
+        ("Node n2", true, b.id.as_str()),
         ("Node n3", false, ""),
         ("Node n4", false, ""),
         ("Plan-wide findings", true, ""),

@@ -4497,11 +4497,13 @@ INSERT INTO orchestration_v2_projection_threads VALUES
   ('t-main-2', 'proj-dir', 'Organize docs', 'codex', NULL, '2026-03-01T09:00:00Z', '2026-03-01T09:05:00Z', NULL, NULL, '{}'),
   ('t-unselected', 'proj-dir', 'Skip this thread', 'codex', NULL, '2026-03-01T08:00:00Z', '2026-03-01T08:05:00Z', NULL, NULL, '{}'),
   ('t-sub-lineage', 'proj-git', 'Subagent via lineage', 'claude', NULL, '2026-03-01T10:01:00Z', '2026-03-01T10:02:00Z', NULL, NULL, '{"lineage":{"parentThreadId":"t-main-1"}}'),
-  ('t-sub-table', 'proj-git', 'Subagent via table', 'claude', NULL, '2026-03-01T10:01:30Z', '2026-03-01T10:02:30Z', NULL, NULL, '{}');
+  ('t-sub-table', 'proj-git', 'Subagent via table', 'claude', NULL, '2026-03-01T10:01:30Z', '2026-03-01T10:02:30Z', NULL, NULL, '{}'),
+  ('t-sub-settled', 'proj-git', 'Settled subagent', 'claude', NULL, '2026-03-01T10:01:45Z', '2026-03-01T10:02:45Z', NULL, NULL, '{"lineage":{"parentThreadId":"t-main-1"}}');
 INSERT INTO orchestration_v2_projection_subagents
   (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, started_at, updated_at, payload_json) VALUES
-  ('sub-1', 't-main-1', 'n', 'claude', 't-sub-lineage', 'app', 'completed', '1', '1', '{}'),
-  ('sub-2', 't-main-1', 'n', 'claude', 't-sub-table', 'app', 'failed', '2', '2', '{}');
+  ('sub-1', 't-main-1', 'n', 'claude', 't-sub-lineage', 'app', 'running', '1', '1', '{}'),
+  ('sub-2', 't-main-1', 'n', 'claude', 't-sub-table', 'app', 'waiting', '2', '2', '{}'),
+  ('sub-3', 't-main-1', 'n', 'claude', 't-sub-settled', 'app', 'completed', '3', '3', '{}');
 INSERT INTO orchestration_v2_projection_messages VALUES
   ('msg-1', 't-main-1', 'user', 0, '2026-03-01T10:00:01Z', '{"text":"Migrate with token sk-ant-api03-livewalsecret987654"}'),
   ('msg-2', 't-main-1', 'assistant', 0, '2026-03-01T10:00:02Z', '{"text":"Migration plan ready."}'),
@@ -4510,7 +4512,8 @@ INSERT INTO orchestration_v2_projection_messages VALUES
   ('msg-5', 't-main-2', 'assistant', 0, '2026-03-01T09:00:02Z', '{"text":"Notes summary complete."}'),
   ('msg-6', 't-unselected', 'user', 0, '2026-03-01T08:00:01Z', '{"text":"Should stay unselected"}'),
   ('msg-7', 't-sub-lineage', 'user', 0, '2026-03-01T10:01:01Z', '{"text":"Hidden lineage subagent work"}'),
-  ('msg-8', 't-sub-table', 'user', 0, '2026-03-01T10:01:31Z', '{"text":"Hidden table subagent work"}');
+  ('msg-8', 't-sub-table', 'user', 0, '2026-03-01T10:01:31Z', '{"text":"Hidden table subagent work"}'),
+  ('msg-9', 't-sub-settled', 'user', 0, '2026-03-01T10:01:46Z', '{"text":"Hidden settled subagent work"}');
 "#,
         )
         .expect("rows");
@@ -4578,6 +4581,10 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     assert!(
         !paths.contains("thread:t-sub-table"),
         "table subagent excluded"
+    );
+    assert!(
+        !paths.contains("thread:t-sub-settled"),
+        "settled subagent excluded"
     );
     for expected in [
         "project:proj-git",
@@ -4699,14 +4706,14 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     assert_eq!(children.len(), 2);
     for (child, (title, state, source, text)) in children.iter().zip([
         (
-            "Subagent via lineage",
+            "Subagent via lineage · was running",
             v1::AgentState::Done,
             "t-sub-lineage",
             "Hidden lineage subagent work",
         ),
         (
-            "Subagent via table",
-            v1::AgentState::Failed,
+            "Subagent via table · was waiting",
+            v1::AgentState::Done,
             "t-sub-table",
             "Hidden table subagent work",
         ),
@@ -4726,8 +4733,8 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     assert_eq!(m1_agent.child_count, 2);
     let counts = v1::AgentCounts {
         waiting: 1,
-        done: 1,
-        failed: 1,
+        done: 2,
+        failed: 0,
         ..Default::default()
     };
     assert_eq!(m1.counts, Some(counts));
@@ -4745,6 +4752,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
         "Should stay unselected",
         "Hidden lineage subagent work",
         "Hidden table subagent work",
+        "Hidden settled subagent work",
         "unterminated-wal-secret",
     ] {
         assert!(!all_texts.contains(excluded), "{excluded} leaked");

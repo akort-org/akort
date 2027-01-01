@@ -32,25 +32,37 @@ pub fn node<'a>(snapshot: &'a StoreSnapshot, title: &str) -> &'a v1::PlanNode {
 
 /// What the agent tree reads: parents, roles, states and counts.
 pub fn assert_tree(s: &StoreSnapshot) {
-    use v1::AgentState::{Done, Failed, Waiting};
+    use v1::AgentState::{Done, Waiting};
     let main = mission(s, "Mission main");
     let counts = main.counts.expect("counts");
-    assert_eq!((counts.waiting, counts.done, counts.failed), (1, 3, 1));
+    assert_eq!((counts.waiting, counts.done, counts.failed), (1, 4, 0));
     let root = &s.agents[&main.root_id];
     assert_eq!(root.parent_id, None);
     let expected = [
-        ("Lead the reader", "Coordinator", "lead", Done, 1),
-        ("Search the docs", "Coordinator", "researcher", Done, 0),
         (
-            "Build the reader",
-            "Lead the reader",
+            "Lead the reader · was waiting",
+            "Coordinator",
+            "lead",
+            Done,
+            1,
+        ),
+        (
+            "Search the docs · was waiting",
+            "Coordinator",
+            "researcher",
+            Done,
+            0,
+        ),
+        (
+            "Build the reader · was pending",
+            "Lead the reader · was waiting",
             "implementer",
-            Failed,
+            Done,
             1,
         ),
         (
             "Probe the schema · was running",
-            "Build the reader",
+            "Build the reader · was pending",
             "reviewer",
             Done,
             0,
@@ -78,8 +90,14 @@ pub fn assert_tree(s: &StoreSnapshot) {
             "{title}"
         );
     }
+    assert!(
+        !s.agents
+            .values()
+            .any(|agent| agent.title.starts_with("Settled helper")),
+        "settled subagent must not be imported"
+    );
     let fork = mission(s, "Fork of the importer");
-    let child = agent(s, "Try the other way");
+    let child = agent(s, "Try the other way · was waiting");
     assert_eq!(child.parent_id.as_deref(), Some(fork.root_id.as_str()));
     assert_eq!(child.role_key, "mechanical");
     for agent in s.agents.values() {
@@ -92,7 +110,7 @@ pub fn assert_tree(s: &StoreSnapshot) {
 /// What the plan view reads: kinds, owners, titles, edges and findings.
 pub fn assert_plan(s: &StoreSnapshot) {
     use v1::PlanNodeKind::{Build, Decision, Lane, Review, Seam};
-    let lead = id(&agent(s, "Lead the reader").r#ref);
+    let lead = id(&agent(s, "Lead the reader · was waiting").r#ref);
     for (title, kind, owner, requires_pr) in [
         ("Reader seam", Seam, lead, Some(false)),
         (
@@ -195,10 +213,10 @@ pub fn assert_plan(s: &StoreSnapshot) {
 pub fn assert_prs(s: &StoreSnapshot, numbers: &[u64]) {
     use v1::MergeQueueState::{Merged, NotQueued};
     let expected = [
-        (11, "Lead the reader", "open", NotQueued),
-        (12, "Build the reader", "merged", Merged),
-        (13, "Lead the reader", "closed", NotQueued),
-        (21, "Try the other way", "open", NotQueued),
+        (11, "Lead the reader · was waiting", "open", NotQueued),
+        (12, "Build the reader · was pending", "merged", Merged),
+        (13, "Lead the reader · was waiting", "closed", NotQueued),
+        (21, "Try the other way · was waiting", "open", NotQueued),
         (31, "Coordinator", "open", NotQueued),
     ];
     let held: BTreeSet<u64> = s.prs.values().map(|pr| pr.number).collect();
@@ -250,13 +268,13 @@ pub fn assert_transcripts(s: &StoreSnapshot) {
         ]
     );
     assert_eq!(
-        texts(agent(s, "Lead the reader")),
+        texts(agent(s, "Lead the reader · was waiting")),
         [
             says(OWNER, "Lead the reader work"),
             says(AGENT, "Reader delegated"),
             says(
                 SYSTEM,
-                "Imported from Umcode; not resumed. Status there: completed. Role: lead."
+                "Imported from Umcode; not resumed. Status there: waiting. Role: lead."
             ),
         ]
     );

@@ -158,7 +158,7 @@ async fn an_auto_send_queues_one_turn_for_exactly_the_agent_it_names() {
     for (thread, state, own) in [
         ("r", AgentState::Waiting, "Build the importer"),
         ("a", AgentState::Done, "Write part a"),
-        ("b", AgentState::Failed, "Write part b"),
+        ("b", AgentState::Done, "Write part b"),
     ] {
         let rig = Rig::new("send").await;
         let imported = rig.import(&source, DuplicatePolicy::Skip, &[]).await;

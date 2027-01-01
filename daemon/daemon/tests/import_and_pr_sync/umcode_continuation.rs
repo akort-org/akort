@@ -27,12 +27,14 @@ const STEP_LIMIT: Duration = Duration::from_secs(30);
 const INPUT: &str = "Carry on with step seven";
 
 /// `(thread, parent, subagent status)`; a thread without a status is the root.
-const THREADS: [(&str, Option<&str>, &str); 4] = [
+const THREADS: [(&str, Option<&str>, &str); 5] = [
     ("root", None, ""),
-    ("done", Some("root"), "completed"),
-    ("failed", Some("done"), "failed"),
+    ("done", Some("root"), "waiting"),
+    ("failed", Some("done"), "pending"),
     ("live", Some("root"), "running"),
+    ("settled", Some("root"), "completed"),
 ];
+const IMPORTED_THREADS: usize = 4;
 
 async fn within<T>(what: &str, step: impl Future<Output = T>) -> T {
     let done = tokio::time::timeout(STEP_LIMIT, step).await;
@@ -151,12 +153,20 @@ async fn agent_of(d: &AkortDaemon, mission: &str, thread: &'static str) -> Strin
         let ours = agents.filter(|(_, meta)| meta.mission_id == mission);
         ours.map(|(id, _)| id.clone()).collect()
     });
-    assert_eq!(ids.len(), THREADS.len());
+    assert_eq!(ids.len(), IMPORTED_THREADS);
     let read = d.query_ledger(move |sql| {
-        let is_it = |id: &String| {
-            read_migrated_thread_meta(sql, id).is_some_and(|m| m.source_thread_id == thread)
-        };
-        Ok(ids.into_iter().find(is_it))
+        let mut found = None;
+        for id in ids {
+            let meta = read_migrated_thread_meta(sql, &id).expect("origin");
+            assert_ne!(
+                meta.source_thread_id, "settled",
+                "settled subagent must not be imported"
+            );
+            if meta.source_thread_id == thread {
+                found = Some(id);
+            }
+        }
+        Ok(found)
     });
     within("agent", read).await.expect("read").expect("agent")
 }
@@ -252,8 +262,8 @@ async fn continues(thread: &'static str, state: v1::AgentState) {
     assert_eq!(role, ReplayRole::System);
     let expected = match thread {
         "root" => "Imported from Umcode; nothing was resumed. Agents: 3.",
-        "done" => "Imported from Umcode; not resumed. Status there: completed.",
-        _ => "Imported from Umcode; not resumed. Status there: failed.",
+        "done" => "Imported from Umcode; not resumed. Status there: waiting.",
+        _ => "Imported from Umcode; not resumed. Status there: pending.",
     };
     assert!(note.starts_with(expected), "{note}");
     assert_eq!((replay.covered_from, replay.covered_to), (1, 3));
@@ -283,5 +293,5 @@ async fn a_send_to_an_imported_done_child_delivers_its_own_history() {
 
 #[tokio::test]
 async fn a_send_to_an_imported_failed_child_delivers_its_own_history() {
-    continues("failed", v1::AgentState::Failed).await;
+    continues("failed", v1::AgentState::Done).await;
 }

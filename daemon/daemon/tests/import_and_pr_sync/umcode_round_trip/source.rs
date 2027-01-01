@@ -85,7 +85,7 @@ impl Umcode {
                 parent: "wide",
                 id: &format!("wide-{n:03}"),
                 title: &format!("Wide worker {n:03}"),
-                status: "completed",
+                status: "running",
                 role: "implementer",
             });
         }
@@ -106,9 +106,22 @@ impl Umcode {
         self.message("main", 1, "user", "Ship the importer");
         self.message("main", 2, "assistant", "Planning it now");
         for (parent, id, title, status, role) in [
-            ("main", "lead", "Lead the reader", "completed", "lead"),
-            ("lead", "build", "Build the reader", "failed", "implementer"),
+            ("main", "lead", "Lead the reader", "waiting", "lead"),
+            (
+                "lead",
+                "build",
+                "Build the reader",
+                "pending",
+                "implementer",
+            ),
             ("build", "probe", "Probe the schema", "running", "db-critic"),
+            (
+                "main",
+                "settled",
+                "Settled helper",
+                "completed",
+                "implementer",
+            ),
         ] {
             self.child(&Child {
                 parent,
@@ -118,7 +131,7 @@ impl Umcode {
                 role,
             });
         }
-        self.sub("native", "main", None, "Search the docs", "completed");
+        self.sub("native", "main", None, "Search the docs", "waiting");
         self.message("lead", 1, "user", "Lead the reader work");
         self.message("lead", 2, "assistant", "Reader delegated");
         self.fork
@@ -296,7 +309,7 @@ impl Umcode {
             parent: "forked",
             id: "forked-child",
             title: "Try the other way",
-            status: "completed",
+            status: "waiting",
             role: "mechanical-implementer",
         });
         self.prs("forked-child", &[pull(21, "open")]);

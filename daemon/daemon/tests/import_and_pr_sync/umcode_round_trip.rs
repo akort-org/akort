@@ -134,7 +134,7 @@ async fn assert_todos_and_servers(store: &AkortStore) {
             ((6, "Todo t5"), Cancelled, (Some("Not needed"), None)),
         ]
     );
-    let (listed, _) = todos(store, id(&agent(&s, "Lead the reader").r#ref)).await;
+    let (listed, _) = todos(store, id(&agent(&s, "Lead the reader · was waiting").r#ref)).await;
     let titles: Vec<&str> = listed.iter().map(|todo| todo.title.as_str()).collect();
     assert_eq!(titles, ["Todo l0"]);
 
