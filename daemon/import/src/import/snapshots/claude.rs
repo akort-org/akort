@@ -6,6 +6,7 @@ mod head;
 mod sessions;
 #[cfg(test)]
 mod tests;
+mod warm;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

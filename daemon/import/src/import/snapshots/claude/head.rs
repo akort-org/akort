@@ -20,6 +20,8 @@ use crate::import::umcode::TreeOutline;
 
 const PROVIDER: &str = "claude";
 const UNTITLED: &str = "Untitled thread";
+/// The `entrypoint` of the messages in a session that Umcode launched.
+const UMCODE_ENTRYPOINT: &str = "t3-code";
 
 pub(super) enum Class {
     Root {
@@ -139,6 +141,7 @@ struct Head {
     updated_at: Option<String>,
     message_count: u32,
     opening: Opening,
+    is_umcode_entrypoint: bool,
     has_unread: bool,
 }
 
@@ -152,10 +155,19 @@ impl Head {
                     if !had_first && self.first.is_some() {
                         self.first_bytes = records.charged();
                     }
+                    if self.is_managed_root() {
+                        // Nothing later changes the class, and most files of an Umcode user end here.
+                        return;
+                    }
                 }
                 HeadLine::Unread => self.has_unread = true,
             }
         }
+    }
+
+    fn is_managed_root(&self) -> bool {
+        let is_root = self.first.as_ref().is_some_and(|first| !first.is_child);
+        is_root && (self.is_umcode_entrypoint || self.opening.is_managed())
     }
 
     fn add(&mut self, record: &Value, counted: bool, by_path: bool) {
@@ -182,6 +194,12 @@ impl Head {
         };
         if self.first.is_none() {
             self.first = First::of(record, by_path);
+            // Only the start tells who made the session: a resume by another client appends its own.
+            self.is_umcode_entrypoint =
+                non_empty_str(record.get("entrypoint")) == Some(UMCODE_ENTRYPOINT);
+        }
+        if self.is_managed_root() {
+            return;
         }
         let text = content_text(message.get("content"));
         let is_blank = text.trim().is_empty();
@@ -223,7 +241,7 @@ impl Head {
                 created_at: self.created_at,
             }));
         }
-        if self.opening.is_managed() {
+        if self.is_umcode_entrypoint || self.opening.is_managed() {
             return Class::Managed;
         }
         let is_named = self.session_id.is_some() || self.folder.is_some();

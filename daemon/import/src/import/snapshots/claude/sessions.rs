@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::evidence::set_parents;
 use super::head::{Class, classify, is_agent_file};
+use super::warm::warm;
 use crate::error::Rejection;
 use crate::import::envelope::thread_title;
 use crate::import::snapshots::MAX_PREVIEW_CLAUDE_SESSIONS;
@@ -229,6 +230,8 @@ pub(super) fn scan_folder(
     // A quarter is kept for the agents, however many sessions there are.
     let total = ReadBudget::for_scan().left();
     let reads = ReadBudget::new(total - total / 4);
+    let paths: Vec<String> = listing.files.iter().map(Listed::rel_path).collect();
+    warm(dir, &paths);
     let legacy = scan.add_roots(&listing, is_below_subagents(root), &reads);
     let reads = ReadBudget::new(reads.left() + total / 4);
     scan.add_agents(&listing, legacy, budget, &reads);

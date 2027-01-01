@@ -192,3 +192,47 @@ fn agent(session: &str, id: &str, more: &[Value]) -> Vec<Value> {
     let records = records.into_iter();
     records.map(|record| of_agent(id, record)).collect()
 }
+
+#[cfg(target_os = "linux")]
+#[ignore = "reads live ~/.claude read-only; set AKORT_CLAUDE_TIMING"]
+#[test]
+fn real_claude_timing_probe() {
+    use std::time::Instant;
+
+    if std::env::var_os("AKORT_CLAUDE_TIMING").is_none() {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME set"));
+    let root = fs::canonicalize(home.join(".claude")).expect("~/.claude");
+    let state = TempDir::new("real-claude-timing");
+    let mut files = 0;
+    for folder in fs::read_dir(root.join("projects")).expect("projects") {
+        let Ok(entries) = fs::read_dir(folder.expect("folder").path()) else {
+            continue;
+        };
+        for path in entries.map(|entry| entry.expect("entry").path()) {
+            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                let file = fs::File::open(&path).expect("open readonly");
+                rustix::fs::fadvise(&file, 0, None, rustix::fs::Advice::DontNeed).expect("fadvise");
+                files += 1;
+            }
+        }
+    }
+    for label in ["cold", "warm"] {
+        let started = Instant::now();
+        let raw = root.to_str().expect("utf8 path");
+        let (found, log) =
+            logged(|| scan_and_load_snapshot(SourceKind::ClaudeCode, raw, &state.0, &[], 0));
+        let ms = started.elapsed().as_millis();
+        let threads = found.expect("scan").0.migration.expect("plan").threads;
+        let paths: Vec<&str> = threads.iter().map(|t| t.source_path.as_str()).collect();
+        let digest = paths.join("\n");
+        println!(
+            "[timing] {label} ms={ms} files={files} threads={}\n{log}",
+            paths.len()
+        );
+        if let Some(out) = std::env::var_os("AKORT_CLAUDE_TIMING_OUT") {
+            fs::write(out, digest).expect("write");
+        }
+    }
+}

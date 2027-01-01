@@ -48,6 +48,44 @@ fn sessions_started_by_umcode_are_left_out_with_a_notice() {
 }
 
 #[test]
+fn the_entrypoint_of_the_first_message_tells_who_launched_a_session() {
+    let source = Source::new("claude-entrypoint");
+    let launched = |id: &str, by: &str| with(user(id, "Review the plan"), "entrypoint", json!(by));
+    for (id, by) in [("umcode", "t3-code"), ("own", "cli"), ("script", "sdk-cli")] {
+        let path = format!("projects/p/{id}.jsonl");
+        source.write(&path, &[launched(id, by), answer(id)]);
+    }
+    source.write(
+        "projects/p/resumed.jsonl",
+        &[
+            launched("resumed", "cli"),
+            answer("resumed"),
+            launched("resumed", "t3-code"),
+        ],
+    );
+    // An agent follows its session, whatever launched the process that wrote it.
+    let child = agent("own", "child", &[]).into_iter();
+    let child: Vec<Value> = child
+        .map(|record| with(record, "entrypoint", json!("t3-code")))
+        .collect();
+    source.write("projects/p/agent-child.jsonl", &child);
+
+    let found = source.load(&["projects/p/own.jsonl"]);
+    let mut sessions = found.sessions();
+    sessions.sort_unstable();
+    assert_eq!(
+        sessions,
+        [
+            "projects/p/own.jsonl",
+            "projects/p/resumed.jsonl",
+            "projects/p/script.jsonl"
+        ]
+    );
+    assert_eq!(found.parents("projects/p/own.jsonl").len(), 1);
+    assert!(found.counted("umcode_managed_skipped", 1), "{}", found.log);
+}
+
+#[test]
 fn root_sessions_in_umcode_folders_are_managed_while_children_follow_their_parent() {
     let source = Source::new("claude-umcode-folders");
     source.write("projects/p/real.jsonl", &session("real", &[]));

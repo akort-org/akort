@@ -122,6 +122,14 @@ impl SessionFile {
         file_mtime_ms(&self.file)
     }
 
+    /// Turns the read-ahead off, where the system allows it.
+    pub(super) fn expect_short_reads(&self) {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = rustix::fs::fadvise(&self.file, 0, None, rustix::fs::Advice::Random) {
+            tracing::debug!(reason = "session_read_advice_failed", %error);
+        }
+    }
+
     /// Reads at most the first `max_bytes`.
     pub(super) fn head(&self, max_bytes: u64) -> Result<Take<&fs::File>, Rejection> {
         self.read_from(0, max_bytes)
