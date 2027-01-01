@@ -1,7 +1,8 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::sync::Arc;
 
-use super::removal::{MARKER, aside_of};
+use super::removal::aside_of;
 use super::*;
 use crate::plan_engine::pipelining::git::test_support::{Repo, write};
 
@@ -431,22 +432,289 @@ async fn a_crash_after_the_move_is_finished() {
     assert!(aside.join("late.txt").exists() && !path.exists());
 }
 
+/// Back at its own path, whole and unlocked.
+async fn assert_put_back(repo: &Repo, git: &RepoGit, path: &Path) {
+    git.verify_checkout(path, BRANCH).await.expect("whole");
+    assert!(!aside_of(path).expect("aside").exists());
+    let listed = repo.git(repo.main(), &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains("locked"), "{listed}");
+}
+
+fn read(dir: &Path, file: &str) -> String {
+    fs::read_to_string(dir.join(file)).expect("kept")
+}
+
 #[tokio::test]
 async fn a_half_finished_deletion_never_returns() {
     for gone in [
-        &[".gitignore", ".venv/.gitignore"][..],
-        &[".gitignore", ".git", "a.txt"][..],
+        &["a.txt"][..],
+        &[".gitignore", "a.txt"][..],
+        &[".gitignore", ".git", "a.txt", "build/out"][..],
     ] {
         let (repo, git, path, _) = created().await;
         with_ignored(&repo, &path);
         let aside = move_aside(&repo, &path);
-        lock(&repo, &aside, MARKER);
         for file in gone {
             fs::remove_file(aside.join(file)).expect("delete");
         }
-        assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
+        let removed = git.remove_checkout(&path).await;
+        assert_eq!(removed, Ok(Removal::Removed), "{gone:?}");
         assert_gone(&repo, &path);
     }
+}
+
+#[tokio::test]
+async fn a_crash_while_the_link_is_written_is_finished() {
+    let (repo, git, path, _) = created().await;
+    let aside = move_aside(&repo, &path);
+    fs::remove_file(aside.join(".git")).expect("delete");
+    let parent = aside.parent().expect("parent");
+    // Neither half a draft of an earlier try nor a file of someone else is touched.
+    let others = ["a.removing.link", "a.removing.link-old"];
+    for other in others {
+        write(parent, other, "gitd");
+    }
+    assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
+    assert_gone(&repo, &path);
+    for other in others {
+        assert_eq!(read(parent, other), "gitd");
+        fs::remove_file(parent.join(other)).expect("remove");
+    }
+    assert_eq!(fs::read_dir(parent).expect("list").count(), 0);
+}
+
+/// Half-deleted, without its link, pruned by a person, and with late work in it.
+#[tokio::test]
+async fn a_pruned_half_deleted_folder_is_never_deleted() {
+    let (repo, git, path, base) = created().await;
+    with_ignored(&repo, &path);
+    let aside = move_aside(&repo, &path);
+    for file in [".git", "a.txt"] {
+        fs::remove_file(aside.join(file)).expect("delete");
+    }
+    write(&aside, "late.txt", "late\n");
+    repo.git(repo.main(), &["worktree", "prune"]);
+    let untouched = || {
+        assert_eq!(read(&aside, "late.txt"), "late\n");
+        assert_eq!(read(&aside, "build/out"), "out\n");
+        assert!(!aside.join(".git").exists() && !aside.join("a.txt").exists());
+    };
+    // Nothing is left at the path itself, so there is nothing to refuse.
+    assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
+    untouched();
+
+    let ready = CheckoutSpec {
+        was_ready: true,
+        ..spec(&path, &base)
+    };
+    git.create_checkout(&ready)
+        .await
+        .expect("its branch is free");
+    untouched();
+    for _ in 0..2 {
+        let why = refusal(git.remove_checkout(&path).await.expect("in the way"));
+        assert!(why.contains(shown(&aside)), "{why}");
+        assert!(why.contains("a person has to check"), "{why}");
+        git.verify_checkout(&path, BRANCH).await.expect("whole");
+        untouched();
+    }
+    fs::remove_dir_all(&aside).expect("a person deletes it");
+    assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
+    assert_gone(&repo, &path);
+}
+
+#[tokio::test]
+async fn an_unrelated_folder_in_the_way_is_never_deleted() {
+    let (repo, git, path, base) = created().await;
+    let aside = aside_of(&path).expect("aside");
+    write(&aside, "notes.txt", "notes\n");
+    let why = refusal(git.remove_checkout(&path).await.expect("in the way"));
+    assert!(why.contains(shown(&aside)), "{why}");
+    git.verify_checkout(&path, BRANCH).await.expect("whole");
+    git.create_checkout(&spec(&path, &base))
+        .await
+        .expect("already there");
+    assert_eq!(read(&aside, "notes.txt"), "notes\n");
+
+    let other = repo.dir().join("state-worktrees/p/b");
+    let beside = CheckoutSpec {
+        branch: "akort/m/b",
+        ..spec(&other, &base)
+    };
+    git.create_checkout(&beside).await.expect("another one");
+    assert_eq!(git.remove_checkout(&other).await, Ok(Removal::Removed));
+    assert_eq!(read(&aside, "notes.txt"), "notes\n");
+}
+
+#[tokio::test]
+async fn a_failed_restore_is_not_put_back() {
+    let (repo, git, path, _) = created().await;
+    repo.commit(&path, &[("d/b.txt", "b\n"), ("d/c.txt", "c\n")]);
+    let aside = move_aside(&repo, &path);
+    fs::remove_file(aside.join("d/b.txt")).expect("delete");
+    write(&aside, "late.txt", "late\n");
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(aside.join("d"), mode).expect("chmod");
+    };
+    mode(0o555);
+    for _ in 0..2 {
+        let error = git.remove_checkout(&path).await.expect_err("incomplete");
+        assert!(error.stderr.contains(shown(&aside)), "{error:?}");
+        assert!(error.stderr.contains("d/b.txt"), "{error:?}");
+        assert!(!path.exists());
+        assert_eq!(read(&aside, "late.txt"), "late\n");
+    }
+    mode(0o755);
+    refusal(git.remove_checkout(&path).await.expect("whole again"));
+    assert_eq!(read(&path, "d/b.txt"), "b\n");
+    assert_eq!(read(&path, "late.txt"), "late\n");
+    assert_put_back(&repo, &git, &path).await;
+}
+
+#[tokio::test]
+async fn late_work_returns_with_the_missing_tracked_files() {
+    let (repo, git, path, _) = created().await;
+    with_ignored(&repo, &path);
+    let files = [("gone.txt", "gone\n"), ("d/b.txt", "b\n"), ("z.txt", "z\n")];
+    repo.commit(&path, &files);
+    repo.commit(&path, &[("f", "a folder later\n")]);
+    let aside = move_aside(&repo, &path);
+    for file in [".git", ".gitignore", "gone.txt", "d/b.txt", "f", "z.txt"] {
+        fs::remove_file(aside.join(file)).expect("delete");
+    }
+    fs::remove_dir(aside.join("d")).expect("delete");
+    write(&aside, "late.txt", "late\n");
+    write(&aside, "a.txt", "edited\n");
+    write(&aside, "d", "a file now\n");
+    write(&aside, "f/new.txt", "a folder now\n");
+    let why = refusal(git.remove_checkout(&path).await.expect("run"));
+    assert!(why.contains("uncommitted"), "{why}");
+    for (file, text) in [
+        ("late.txt", "late\n"),
+        ("a.txt", "edited\n"),
+        ("d", "a file now\n"),
+        ("f/new.txt", "a folder now\n"),
+        ("gone.txt", "gone\n"),
+        ("z.txt", "z\n"),
+        (".gitignore", "build/\n"),
+        ("build/out", "out\n"),
+    ] {
+        assert_eq!(read(&path, file), text, "{file}");
+    }
+    assert_put_back(&repo, &git, &path).await;
+}
+
+#[tokio::test]
+async fn a_self_ignoring_folder_without_its_rule_is_kept() {
+    let (repo, git, path, _) = created().await;
+    with_ignored(&repo, &path);
+    let aside = move_aside(&repo, &path);
+    fs::remove_file(aside.join(".venv/.gitignore")).expect("delete");
+    fs::remove_file(aside.join("a.txt")).expect("delete");
+    write(&aside, ".venv/late", "late\n");
+    let why = refusal(git.remove_checkout(&path).await.expect("run"));
+    assert!(why.contains(".venv/"), "{why}");
+    assert_eq!(read(&path, ".venv/late"), "late\n");
+    assert!(path.join(".venv/lib").exists() && path.join("a.txt").exists());
+    assert_put_back(&repo, &git, &path).await;
+}
+
+#[tokio::test]
+async fn a_file_like_an_ignored_name_is_kept() {
+    let (repo, git, path, _) = created().await;
+    repo.commit(&path, &[(".gitignore", "note?file\n!notexfile\n")]);
+    write(&path, "note\nfile", "ignored\n");
+    let aside = move_aside(&repo, &path);
+    fs::remove_file(aside.join(".gitignore")).expect("delete");
+    write(&aside, "notexfile", "work\n");
+    let why = refusal(git.remove_checkout(&path).await.expect("run"));
+    assert!(why.contains("notexfile"), "{why}");
+    assert_eq!(read(&path, "notexfile"), "work\n");
+    assert_put_back(&repo, &git, &path).await;
+}
+
+/// The committed rule calls everything in `build/` disposable, so git deletes a late file there too.
+#[tokio::test]
+async fn a_late_file_below_a_committed_ignore_rule_goes() {
+    let (repo, git, path, _) = created().await;
+    with_ignored(&repo, &path);
+    let aside = move_aside(&repo, &path);
+    fs::remove_file(aside.join(".gitignore")).expect("delete");
+    write(&aside, "build/late", "late\n");
+    assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
+    assert_gone(&repo, &path);
+}
+
+#[tokio::test]
+async fn a_refused_removal_leaves_deletions_alone() {
+    for late in ["new.rs", "untracked.rs"] {
+        let (repo, git, path, _) = created().await;
+        repo.commit(&path, &[("old.rs", "old\n"), ("new.rs", "new\n")]);
+        fs::remove_file(path.join("old.rs")).expect("the agent deletes it");
+        write(&path, late, "work\n");
+        // Any rename of the worktree would change its parent folder.
+        let parent = path.parent().expect("parent");
+        let changed = || fs::metadata(parent).and_then(|meta| meta.modified());
+        let before = changed().expect("time");
+        let why = refusal(git.remove_checkout(&path).await.expect("run"));
+        assert!(why.contains(late), "{why}");
+        assert_eq!(changed().expect("time"), before, "moved");
+        assert!(!path.join("old.rs").exists());
+        assert_eq!(read(&path, late), "work\n");
+        assert_put_back(&repo, &git, &path).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_written_before_the_move_is_kept() {
+    let (repo, git, path, _) = created().await;
+    let folder = path.clone();
+    git.after_status(move || write(&folder, "late.txt", "late\n"));
+    let why = refusal(git.remove_checkout(&path).await.expect("run"));
+    assert!(why.contains("late.txt"), "{why}");
+    assert_eq!(read(&path, "late.txt"), "late\n");
+    assert_put_back(&repo, &git, &path).await;
+}
+
+#[tokio::test]
+async fn a_file_written_after_the_check_is_refused_by_git() {
+    let (repo, git, path, _) = created().await;
+    with_ignored(&repo, &path);
+    repo.git(repo.main(), &["config", "status.showUntrackedFiles", "no"]);
+    let git = Arc::new(git);
+    let (aside, again) = (aside_of(&path).expect("aside"), Arc::clone(&git));
+    // The first look is before the move, the second after it.
+    git.after_status(move || {
+        again.after_status(move || write(&aside, "late.txt", "late\n"));
+    });
+    let why = refusal(git.remove_checkout(&path).await.expect("run"));
+    assert!(why.contains("untracked"), "{why}");
+    assert!(path.join("late.txt").exists() && path.join("build/out").exists());
+    assert_put_back(&repo, &git, &path).await;
+
+    fs::remove_file(path.join("late.txt")).expect("remove");
+    assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
+    assert_gone(&repo, &path);
+}
+
+#[tokio::test]
+async fn an_initialized_submodule_stays() {
+    const LOCAL: [&str; 2] = ["-c", "protocol.file.allow=always"];
+    let (repo, other) = (Repo::new(), Repo::new());
+    let (git, path) = (repo.open().await, place(&repo));
+    let add = ["submodule", "--quiet", "add", shown(other.main()), "sm"];
+    repo.git(repo.main(), &[&LOCAL[..], &add].concat());
+    let base = repo.commit(repo.main(), &[]);
+    git.create_checkout(&spec(&path, &base))
+        .await
+        .expect("create");
+    let init = ["submodule", "--quiet", "update", "--init"];
+    repo.git(&path, &[&LOCAL[..], &init].concat());
+    let why = refusal(git.remove_checkout(&path).await.expect("run"));
+    assert!(why.contains("submodules"), "{why}");
+    assert!(path.join("sm/a.txt").exists());
+    assert_put_back(&repo, &git, &path).await;
 }
 
 #[tokio::test]
@@ -501,6 +769,8 @@ async fn files_that_cannot_be_deleted_never_stay_at_the_path() {
     assert!(why.contains(shown(&aside)), "{why}");
     git.verify_checkout(&path, BRANCH).await.expect("whole");
     mode(&aside.join("build"), 0o755);
+    refusal(git.remove_checkout(&path).await.expect("still in the way"));
+    fs::remove_dir_all(&aside).expect("a person deletes it");
     assert_eq!(git.remove_checkout(&path).await, Ok(Removal::Removed));
     assert_gone(&repo, &path);
 }
