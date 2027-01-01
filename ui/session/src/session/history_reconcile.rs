@@ -151,7 +151,8 @@ fn status_of(manifest: &v1::ImportManifest) -> Option<v1::ImportStatus> {
 }
 
 /// Whether an earlier run of a restage left a replacement to go on with, so that nothing is imported twice.
-fn replacement_to_finish(
+async fn replacement_to_finish(
+    store: &AkortStore,
     op: &WorkspaceImportOp,
     imports: &Imports,
     progress: &mut ImportProgress,
@@ -164,7 +165,7 @@ fn replacement_to_finish(
     else {
         return Ok(None);
     };
-    let Some(replacement) = &progress.replacement else {
+    let Some(replacement) = progress.replacement.clone() else {
         return Ok(None);
     };
     let staged = replacement.staged.clone();
@@ -177,6 +178,23 @@ fn replacement_to_finish(
             return Ok(None);
         }
     };
+    if is_committed && replacement.policy == v1::DuplicatePolicy::Skip {
+        let items = committed_items(store, staged.clone())
+            .await
+            .map_err(|error| format!("{label}: {error}; original staged import was preserved"))?;
+        let missing = replacement.missing_paths(&items);
+        if missing > 0 {
+            tracing::warn!(
+                %label,
+                manifest_id = %staged.id,
+                missing,
+                "committed Skip replacement is missing selected items; restaging from scratch"
+            );
+            progress.replacement = None;
+            progress.committed = None;
+            return Ok(None);
+        }
+    }
     if is_committed {
         progress.committed = Some(staged.id);
     }
@@ -233,7 +251,7 @@ async fn reconcile(
         None => return Err("a folder has no history to import".to_owned()),
     };
     let imports = Imports::read(store).await?;
-    if let Some(remaining) = replacement_to_finish(&op, &imports, progress)? {
+    if let Some(remaining) = replacement_to_finish(store, &op, &imports, progress).await? {
         return Ok(remaining);
     }
     let Some(manifest) = imports.get(&id)? else {

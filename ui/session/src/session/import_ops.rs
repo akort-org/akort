@@ -61,6 +61,21 @@ pub(super) struct Replacement {
     pub(super) staged: v1::Ref,
     /// Source paths its commit has to hold before the old manifest is cancelled.
     confirm_paths: BTreeSet<String>,
+    pub(super) policy: v1::DuplicatePolicy,
+}
+
+impl Replacement {
+    pub(super) fn missing_paths(&self, items: &[v1::ImportItem]) -> usize {
+        let confirmed: BTreeSet<&str> = items
+            .iter()
+            .filter(|item| is_imported(item))
+            .map(|item| item.source_path.as_str())
+            .collect();
+        self.confirm_paths
+            .iter()
+            .filter(|path| !confirmed.contains(path.as_str()))
+            .count()
+    }
 }
 
 pub(super) fn require_completed_receipt(label: &str, receipt: &v1::Receipt) -> Result<(), String> {
@@ -108,7 +123,7 @@ async fn cancel_temp_import(
     label: &str,
     temp_ref: v1::Ref,
     touched: &mut Vec<v1::Ref>,
-) {
+) -> bool {
     match store.cancel_import(temp_ref.clone()).await {
         Ok(receipt) => match require_completed_receipt(label, &receipt) {
             Ok(()) => {
@@ -116,13 +131,16 @@ async fn cancel_temp_import(
                 {
                     touched.push(r);
                 }
+                true
             }
             Err(reason) => {
                 tracing::warn!(%label, manifest_id = %temp_ref.id, %reason, "cleanup cancel of temporary import manifest did not complete");
+                false
             }
         },
         Err(error) => {
             tracing::warn!(%label, manifest_id = %temp_ref.id, %error, "cleanup cancel of temporary import manifest failed");
+            false
         }
     }
 }
@@ -321,30 +339,28 @@ pub(super) async fn finish_restage(
     old: Option<v1::Ref>,
     progress: &mut ImportProgress,
 ) -> Result<(), String> {
-    let Some(Replacement {
-        staged,
-        confirm_paths,
-    }) = progress.replacement.clone()
-    else {
+    let Some(replacement) = progress.replacement.clone() else {
         return Err(format!(
             "{label}: nothing was staged in place of the import"
         ));
     };
+    let staged = replacement.staged.clone();
     if progress.committed.as_ref() != Some(&staged.id)
         && let Err(reason) = commit_staged(store, label, staged.clone(), progress).await
     {
-        if progress.committed.as_ref() != Some(&staged.id) {
-            cancel_temp_import(store, label, staged, &mut progress.touched).await;
+        if progress.committed.as_ref() != Some(&staged.id)
+            && replacement.policy != v1::DuplicatePolicy::KeepBoth
+            && cancel_temp_import(store, label, staged, &mut progress.touched).await
+        {
+            progress.replacement = None;
+            progress.committed = None;
         }
         return Err(reason);
     }
     let items = committed_items(store, staged)
         .await
         .map_err(|error| format!("{label}: {error}; original staged import was preserved"))?;
-    let confirmed = items.iter().filter(|item| is_imported(item));
-    let confirmed: BTreeSet<&str> = confirmed.map(|item| item.source_path.as_str()).collect();
-    let is_missing = |path: &&String| !confirmed.contains(path.as_str());
-    let unconfirmed = confirm_paths.iter().filter(is_missing).count();
+    let unconfirmed = replacement.missing_paths(&items);
     if unconfirmed > 0 {
         return Err(format!(
             "{label}: committed replacement skipped or omitted {unconfirmed} selected item(s); original staged import was preserved"
@@ -500,6 +516,7 @@ pub(super) async fn execute_workspace_import_op(
             progress.replacement = Some(Replacement {
                 staged: staged_ref,
                 confirm_paths: confirm_paths.into_iter().map(str::to_owned).collect(),
+                policy,
             });
             finish_restage(store, &label, Some(manifest_ref), progress).await
         }

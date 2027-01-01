@@ -27,6 +27,8 @@ use super::{
     notice_banner,
 };
 
+pub(super) const CANCEL_STAGED_COPY: &str = "Threads already imported stay in Akort if you cancel.";
+
 /// What a manifest's source is previewed again as; a plain folder goes through the repository preview.
 pub(super) fn preview_kind(ref_kind: &str) -> Option<ImportSourceKind> {
     match ref_kind {
@@ -533,8 +535,23 @@ pub(super) fn render_manifest_detail(
             ))
         })
         .when(has_actions, |d| d.child(actions_row))
+        .when(actions.can_commit, |d| {
+            d.child(
+                components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    TEXT_MUTED,
+                    CANCEL_STAGED_COPY,
+                )
+                .min_w_0()
+                .debug_selector(|| "import-wizard-cancel-staged-note".to_owned()),
+            )
+        })
         .into_any_element()
 }
+
+#[cfg(test)]
+#[path = "history_detail_tests.rs"]
+mod detail_tests;
 
 #[cfg(test)]
 mod tests {

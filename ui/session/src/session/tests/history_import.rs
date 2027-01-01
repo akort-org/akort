@@ -4,6 +4,7 @@ mod committed;
 mod host;
 mod imported_items;
 mod overlap;
+mod partial_restage;
 mod told;
 mod unknown_projects;
 

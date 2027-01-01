@@ -19,6 +19,11 @@ use crate::session::{DesktopSession, HistoryImportPhase, ToastKind, bootstrap_st
 use crate::test_support::{test_runtime, wait_until};
 use crate::v1;
 
+struct PartialPlan {
+    landed_path: String,
+    source_ref: v1::Ref,
+}
+
 #[derive(Default)]
 struct Script {
     /// Every preview, stage, commit and cancel, as `preview <path>` or `stage <manifest id>`.
@@ -27,6 +32,12 @@ struct Script {
     held: Mutex<HashMap<String, oneshot::Receiver<()>>>,
     /// The next such call is refused.
     refused: Mutex<HashSet<String>>,
+    /// Next commit fails midway while leaving the manifest Staged.
+    partial_next: Mutex<Option<PartialPlan>>,
+    /// Staged manifests whose commit failed midway; a cancel settles them as Committed with what landed.
+    partial_staged: Mutex<HashMap<String, PartialPlan>>,
+    /// Manifests settled as Committed by cancelling a partly written commit.
+    settled_partial: Mutex<HashMap<String, String>>,
     projects_fail: Mutex<bool>,
     projects_end_early: Mutex<bool>,
     items_end_early: Mutex<bool>,
@@ -43,6 +54,7 @@ struct Verdict {
     is_down: bool,
     is_cut_short: bool,
     lost: Option<oneshot::Receiver<()>>,
+    settle_partial: Option<(String, PartialPlan)>,
 }
 
 impl Script {
@@ -80,9 +92,26 @@ impl Script {
             };
         let id = &subject.as_ref().expect("a subject").id;
         let call = format!("{verb} {id}");
+        let partial_refusal = if verb == "commit"
+            && let Some(plan) = self.partial_next.lock().take()
+        {
+            self.partial_staged.lock().insert(id.clone(), plan);
+            true
+        } else {
+            false
+        };
         let mut refused = self.refused.lock();
-        let is_refused = refused.remove(&call) || refused.remove(&format!("{verb} *"));
+        let is_refused =
+            partial_refusal || refused.remove(&call) || refused.remove(&format!("{verb} *"));
         drop(refused);
+        let settle_partial = if verb == "cancel" && !is_refused {
+            self.partial_staged
+                .lock()
+                .remove(id)
+                .map(|plan| (id.clone(), plan))
+        } else {
+            None
+        };
         let refusal = is_refused.then(|| v1::Receipt {
             client_request_id: meta.as_ref().expect("meta").client_request_id.clone(),
             phase: Some(v1::ReceiptPhase::Rejected as i32),
@@ -93,12 +122,17 @@ impl Script {
             ..Default::default()
         });
         let held = self.held.lock().remove(&call);
-        let lost = self.lost.lock().remove(&call);
+        let mut lost_map = self.lost.lock();
+        let lost = lost_map
+            .remove(&call)
+            .or_else(|| lost_map.remove(&format!("{verb} *")));
+        drop(lost_map);
         self.calls.lock().push(call);
         Verdict {
             held,
             refusal,
             lost,
+            settle_partial,
             ..Default::default()
         }
     }
@@ -135,12 +169,44 @@ impl ScriptedClient {
                 return Ok(as_answer(refusal).expect("a receipt"));
             }
             let mut answer = ask(inner.as_ref(), request).await?;
+            if let Some((manifest_id, plan)) = verdict.settle_partial {
+                land_one_thread(inner.clone(), plan.source_ref, &plan.landed_path).await;
+                script
+                    .settled_partial
+                    .lock()
+                    .insert(manifest_id, plan.landed_path);
+            }
             if let Some(lost) = verdict.lost {
                 lost.await.ok();
                 *script.receipt_is_lost.lock() = true;
                 return Err(ClientError::Transport("answer lost".into()));
             }
             let listed = &mut answer as &mut dyn Any;
+            if let Some(list) = listed.downcast_mut::<v1::ListImportsResponse>() {
+                let settled = script.settled_partial.lock();
+                for manifest in &mut list.rows {
+                    if manifest
+                        .r#ref
+                        .as_ref()
+                        .is_some_and(|r| settled.contains_key(&r.id))
+                    {
+                        manifest.status = Some(v1::ImportStatus::Committed as i32);
+                    }
+                }
+            } else if let Some(list) = listed.downcast_mut::<v1::ListImportItemsResponse>() {
+                let settled = script.settled_partial.lock();
+                for item in &mut list.rows {
+                    if let Some(landed_path) = settled.get(&item.manifest_id) {
+                        if item.source_path == *landed_path {
+                            item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
+                            item.selected = Some(true);
+                        } else {
+                            item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
+                            item.verified_existing_copy = None;
+                        }
+                    }
+                }
+            }
             let page = if let Some(list) = listed.downcast_mut::<v1::ListProjectRecordsResponse>() {
                 Some(&mut list.page)
             } else {
@@ -153,6 +219,37 @@ impl ScriptedClient {
             Ok(answer)
         })
     }
+}
+
+async fn land_one_thread(inner: Arc<dyn AkortClient>, source_ref: v1::Ref, landed_path: &str) {
+    let scope = DeviceScope {
+        environment_id: ENV_LOCAL.to_owned(),
+        principal_id: "owner-test".to_owned(),
+        device_id: "desktop-local".to_owned(),
+    };
+    let raw = AkortStore::new(inner, scope);
+    let previewed = raw
+        .preview_import(source_ref)
+        .await
+        .expect("partial preview");
+    let manifest_ref = previewed.result.expect("partial manifest ref");
+    let items = raw
+        .import_items(manifest_ref.clone())
+        .await
+        .expect("partial items")
+        .rows;
+    let id = items
+        .iter()
+        .find(|item| item.source_path == landed_path)
+        .and_then(|item| item.r#ref.as_ref())
+        .map(|r| r.id.clone())
+        .expect("landed item");
+    let staged = raw
+        .stage_import_selected(manifest_ref, v1::DuplicatePolicy::Skip, vec![id])
+        .await
+        .expect("partial stage");
+    let staged_ref = staged.result.expect("partial staged ref");
+    raw.commit_import(staged_ref).await.expect("partial commit");
 }
 
 macro_rules! impl_extended {
@@ -276,6 +373,13 @@ impl Setup {
         lose
     }
 
+    /// The host handles the next matching call (e.g. `cancel *`), then its reply is lost immediately.
+    pub(super) fn lose_next(&self, call: &str) {
+        let (lose, lost) = oneshot::channel();
+        drop(lose);
+        self.script.lost.lock().insert(call.to_owned(), lost);
+    }
+
     /// Writes the journal's row about a commit, and waits until the session has it.
     pub(super) fn record_commit(&self, cx: &mut TestAppContext, manifest_id: &str) {
         let id = self.controls.record_activity(v1::ActivityEvent {
@@ -366,6 +470,14 @@ impl Setup {
     /// Refuses the next such call, for example `commit <manifest id>`, or `commit *` for any manifest.
     pub(super) fn refuse_next(&self, call: &str) {
         self.script.refused.lock().insert(call.to_owned());
+    }
+
+    /// Fails the next commit midway with `landed_path` already written while leaving the manifest Staged.
+    pub(super) fn fail_commit_midway(&self, landed_path: &str, source_ref: v1::Ref) {
+        *self.script.partial_next.lock() = Some(PartialPlan {
+            landed_path: landed_path.to_owned(),
+            source_ref,
+        });
     }
 
     pub(super) fn fail_project_reads(&self) {
