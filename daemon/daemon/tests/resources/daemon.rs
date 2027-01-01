@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use akort_client::{AkortClient, BackendMode};
 use akort_daemon_containment::containment::{ContainmentPolicy, probe_containment_available};
+use akort_daemon_kernel::outbox::OUTBOX_KIND_SEND;
 use akort_daemon_runtime::fixture::ids;
 use akort_proto::v1;
 use akort_shim::client::ShimClient;
@@ -255,11 +256,28 @@ async fn session(state_dir: &Path) -> (u32, u32) {
     }
 }
 
-/// The units of launches that count as running.
-fn open_units(state_dir: &Path) -> Vec<String> {
+/// Waits until akortd has committed that the agent took the turn; a crash before that holds or refuses the launch.
+async fn turn_accepted(state_dir: &Path) {
+    until("the turn to be accepted", || {
+        let sends = ledger(state_dir).query_row(
+            "SELECT COUNT(*), COALESCE(SUM(state = 'done'), 0) FROM outbox WHERE kind = ?1",
+            [OUTBOX_KIND_SEND],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        );
+        (sends.expect("the sends") == (1, 1)).then_some(())
+    })
+    .await;
+}
+
+fn ledger(state_dir: &Path) -> rusqlite::Connection {
     let path = state_dir.join(akort_daemon_kernel::storage::DATABASE_FILE);
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
-    let sql = rusqlite::Connection::open_with_flags(path, flags).expect("open the ledger");
+    rusqlite::Connection::open_with_flags(path, flags).expect("open the ledger")
+}
+
+/// The units of launches that count as running.
+fn open_units(state_dir: &Path) -> Vec<String> {
+    let sql = ledger(state_dir);
     let mut units = sql
         .prepare("SELECT unit FROM resource_scopes WHERE kind = 'session' AND ended_at IS NULL")
         .expect("query");
@@ -290,6 +308,7 @@ async fn an_agent_keeps_its_group_over_a_crash_and_loses_it_at_an_operator_stop(
     let project = limited_project(&client).await;
     limit_applies(&client, &project).await;
     turn(&client, &project).await;
+    turn_accepted(&state).await;
     let (shim, program) = session(&state).await;
     let (slice, unit) = placed_in(shim);
     assert_eq!(slice, groups.0.names.own(&project));
