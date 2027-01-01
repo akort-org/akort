@@ -89,7 +89,7 @@ fn a_sign_in_during_a_pause_takes_effect_on_resume() {
         assert_eq!(hold(tx), None);
         assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(ACCOUNT));
         assert_eq!(inbox(tx, AGENT), ["credential-restored:acct-1:1"]);
-        assert_eq!(open_sends(tx, AGENT), [key.clone()]);
+        assert_eq!(open_sends(tx, AGENT), std::slice::from_ref(&key));
         claim(tx, &key);
     });
 }

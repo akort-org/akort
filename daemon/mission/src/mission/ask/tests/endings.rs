@@ -41,7 +41,7 @@ fn an_ignored_question_brings_one_reminder_and_then_goes_up() {
             remind_unanswered(tx, agent).expect("first turn");
             assert_eq!(asks(tx, &id).as_deref(), Some(agent));
             let reminder = format!("request_reminder:{id}:{routing}");
-            assert_eq!(told_keys(tx, agent), [reminder.clone()]);
+            assert_eq!(told_keys(tx, agent), std::slice::from_ref(&reminder));
             remind_unanswered(tx, agent).expect("reminder still unread");
             assert_eq!(told_keys(tx, agent), [reminder]);
 

@@ -47,7 +47,7 @@ async fn a_seal_fires_one_barrier_and_a_later_ending_comes_directly() {
     });
     assert!(body.contains(&a) && body.contains(&b), "{body}");
     let barrier = format!("wave_wake:{id}:2");
-    assert_eq!(inbox(&daemon, &parent), [barrier.clone()]);
+    assert_eq!(inbox(&daemon, &parent), std::slice::from_ref(&barrier));
 
     resume(&daemon, &a).await;
     assert_accepted(&stop(&daemon, &a).await);

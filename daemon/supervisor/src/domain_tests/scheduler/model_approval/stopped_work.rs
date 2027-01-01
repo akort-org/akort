@@ -30,7 +30,7 @@ async fn a_resume_runs_untouched_messages_and_leaves_the_uncertain_one_held() {
     };
 
     begin(&daemon, &agent, Reason::Stopped).await;
-    assert_eq!(held(&daemon), [uncertain.clone()]);
+    assert_eq!(held(&daemon), std::slice::from_ref(&uncertain));
     assert_eq!(started(&daemon, &agent), 0);
     end(&daemon, &agent, Reason::Stopped).await;
     let provider = Provider::default();

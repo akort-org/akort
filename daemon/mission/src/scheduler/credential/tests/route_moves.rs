@@ -69,7 +69,7 @@ fn a_forced_migration_moves_the_pending_send_and_the_login_hold() {
             assert_eq!(pinned_account(tx, AGENT).as_deref(), Some(SECOND));
             assert_eq!(hold(tx), None, "held: {held_for_login}");
             assert_eq!(origin(tx, &key), pin_generation(tx));
-            assert_eq!(open_sends(tx, AGENT), [key.clone()]);
+            assert_eq!(open_sends(tx, AGENT), std::slice::from_ref(&key));
             claim(tx, &key);
         });
     }

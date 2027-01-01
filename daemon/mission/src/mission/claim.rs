@@ -57,11 +57,11 @@ fn starts_turn(action: &AgentDispatchAction) -> bool {
     }
 }
 
-/// The payload and claim generation of `intent_key` while it is pending.
-fn pending_row(
-    tx: &Tx,
-    intent_key: &str,
-) -> Result<Option<(Option<Vec<u8>>, i64)>, crate::error::Rejection> {
+/// The payload and claim generation of an outbox row.
+type PendingRow = (Option<Vec<u8>>, i64);
+
+/// The row of `intent_key` while it is pending.
+fn pending_row(tx: &Tx, intent_key: &str) -> Result<Option<PendingRow>, crate::error::Rejection> {
     tx.sql
         .query_row(
             "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",

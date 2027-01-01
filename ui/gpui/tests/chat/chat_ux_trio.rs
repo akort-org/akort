@@ -82,7 +82,7 @@ fn highlight_quote_to_citation_strip_send_and_jump_flow(cx: &mut TestAppContext)
             thread_id: target.thread_id.clone(),
             source_item_id: src_id.clone(),
             block_id: "p-0".into(),
-            full_text: full.clone(),
+            full_text: full.as_str().into(),
             anchor_offset: q0,
             head_offset: q0 + quoted.len(),
             dragging: false,

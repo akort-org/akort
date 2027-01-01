@@ -94,7 +94,6 @@ fn wire_cliproxy(
         refresh_owner: Some(v1::AccountRefreshOwner::Cliproxy as i32),
         home_path: None,
         generation: 1,
-        ..Default::default()
     }
 }
 

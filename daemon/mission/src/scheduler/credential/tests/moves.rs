@@ -59,7 +59,7 @@ fn two_held_agents_move_with_one_delivery_each() {
             assert_eq!(hold_of(tx, id), None, "{id}");
             assert_eq!(state_of(tx, id), Some(AgentState::Running), "{id}");
             assert_eq!(inbox(tx, id), Vec::<String>::new(), "{id}");
-            assert_eq!(open_sends(tx, id), [key.clone()], "{id}");
+            assert_eq!(open_sends(tx, id), std::slice::from_ref(key), "{id}");
             claim(tx, key);
         }
     });

@@ -190,8 +190,10 @@ fn closed_sessions_and_designs_elsewhere_keep_nothing() {
     });
 }
 
+type Return = fn(&mut Tx);
+
 /// Who needs the worktree again; each one is tried before and after the reservation.
-const RETURNS: [(&str, fn(&mut Tx)); 2] = [
+const RETURNS: [(&str, Return); 2] = [
     ("message to the owner", |tx| {
         assert!(reopen(tx, OWNER, Cause::Message).expect("reopened"));
     }),

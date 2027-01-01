@@ -209,7 +209,7 @@ async fn t23_redirect_is_refused_naming_status() {
     );
     let base_url = serve_tls(app, &pki).await;
 
-    let client = HyperStreamableHttpClient::with_extra_root_der(&[pki.ca_der.clone()]);
+    let client = HyperStreamableHttpClient::with_extra_root_der(std::slice::from_ref(&pki.ca_der));
     let err = client
         .send(ExternalHttpRequest {
             method: Method::POST,

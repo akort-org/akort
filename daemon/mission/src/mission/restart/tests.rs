@@ -62,7 +62,7 @@ fn restart(tx: &mut Tx) -> Decision {
 fn refused_untouched(tx: &mut Tx, says: &str) {
     let agent = tx.get::<v1::Agent>(AGENT).cloned();
     let meta = tx.internal_ref().agents[AGENT].clone();
-    let refusal = restart(tx).err().expect("refused");
+    let refusal = restart(tx).expect_err("refused");
     assert_eq!(refusal.code(), Some(IssueCode::GateBlocked));
     let provider = refusal.issue().provider.as_ref().expect("reason");
     assert!(provider.reason_code.contains(says), "{provider:?}");

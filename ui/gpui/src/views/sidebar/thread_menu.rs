@@ -198,13 +198,18 @@ fn close_rename(cx: &mut App) {
     }
 }
 
-fn activate_menu_item(
-    index: usize,
-    thread_id: &str,
-    title: &str,
+/// The thread a menu was opened for, as its items need it.
+struct MenuThread<'a> {
+    id: &'a str,
+    title: &'a str,
     archived: bool,
     revision: u64,
     archive_disabled: bool,
+}
+
+fn activate_menu_item(
+    index: usize,
+    thread: &MenuThread<'_>,
     bump: f32,
     shell_ui: &Entity<ShellUiState>,
     session: &mut DesktopSession,
@@ -214,16 +219,22 @@ fn activate_menu_item(
     match index {
         0 => {
             close_menu(shell_ui, None, window, cx);
-            start_rename(thread_id.to_owned(), title.to_owned(), bump, window, cx);
+            start_rename(
+                thread.id.to_owned(),
+                thread.title.to_owned(),
+                bump,
+                window,
+                cx,
+            );
         }
-        1 if archived => {
-            close_menu(shell_ui, Some(thread_id), window, cx);
-            session.restore_mission(thread_id.to_owned(), revision, cx);
+        1 if thread.archived => {
+            close_menu(shell_ui, Some(thread.id), window, cx);
+            session.restore_mission(thread.id.to_owned(), thread.revision, cx);
         }
-        1 if archive_disabled => {}
+        1 if thread.archive_disabled => {}
         1 => {
             close_menu(shell_ui, None, window, cx);
-            session.archive_mission(thread_id.to_owned(), revision, cx);
+            session.archive_mission(thread.id.to_owned(), thread.revision, cx);
         }
         _ => {}
     }
@@ -357,11 +368,13 @@ pub(super) fn render_thread_menu(
                         cx.stop_propagation();
                         activate_menu_item(
                             index,
-                            &thread_id,
-                            &title,
-                            archived,
-                            revision,
-                            archive_disabled,
+                            &MenuThread {
+                                id: &thread_id,
+                                title: &title,
+                                archived,
+                                revision,
+                                archive_disabled,
+                            },
                             bump,
                             &shell_ui,
                             session,

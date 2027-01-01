@@ -239,7 +239,6 @@ pub(super) fn load(session: &DesktopSession, project_id: &str, cx: &mut App) {
             tracked_folders: saved.tracked_folders,
             memory_max_mib: saved.memory_max_mib,
             memory_high_mib: saved.memory_high_mib,
-            ..Default::default()
         };
         hydrate_draft(
             &mut entry.draft,

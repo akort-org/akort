@@ -280,7 +280,8 @@ fn a_turn_ended_by_quota_goes_on_over_a_warm_session_too() {
 
 #[test]
 fn a_warm_session_is_not_taken_from_other_work() {
-    let others: [(&str, fn(&mut Tx), bool); 4] = [
+    type Other = fn(&mut Tx);
+    let others: [(&str, Other, bool); 4] = [
         ("nothing", |_| {}, true),
         ("a pause", |tx| set_pause(tx, v1::PausePhase::Paused), false),
         (

@@ -60,15 +60,12 @@ pub(in crate::scheduler) fn lacks_account(tx: &Tx, agent_id: &str) -> Result<boo
     };
     Ok(matches!(
         retry_choice(tx, agent_id, &source)?,
-        Retried::Chosen(SpawnChoice {
-            outcome: Outcome::NoAccount,
-            ..
-        })
+        Retried::Chosen(choice) if matches!(choice.outcome, Outcome::NoAccount)
     ))
 }
 
 enum Retried {
-    Chosen(SpawnChoice),
+    Chosen(Box<SpawnChoice>),
     /// The source names no usable route now; the text says why.
     NoSource(String),
 }
@@ -77,7 +74,7 @@ enum Retried {
 fn retry_choice(tx: &Tx, agent_id: &str, source: &SpawnSource) -> Result<Retried, Rejection> {
     let in_flight = InFlight::read(tx, agent_id)?;
     match choose_spawn_route(tx, &in_flight, source) {
-        Ok(choice) => Ok(Retried::Chosen(choice)),
+        Ok(choice) => Ok(Retried::Chosen(Box::new(choice))),
         Err(refusal) if refusal.code() == Some(IssueCode::Unsupported) => Err(refusal),
         Err(refusal) => {
             let given = refusal.issue().provider.as_ref();
@@ -109,7 +106,7 @@ pub(crate) fn route_waiting_spawn(tx: &mut Tx, agent_id: &str) -> Result<SendRou
         return Ok(SendRoute::Pinned);
     }
     let choice = match retry_choice(tx, agent_id, &source)? {
-        Retried::Chosen(choice) => choice,
+        Retried::Chosen(choice) => *choice,
         Retried::NoSource(why) => return Ok(SendRoute::Missing(why)),
     };
     let Outcome::Route(chosen) = &choice.outcome else {

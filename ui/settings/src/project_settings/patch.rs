@@ -150,6 +150,5 @@ pub fn validate_draft(draft: &ProjectSettingsDraft) -> Result<v1::ProjectSetting
         tracked_folders: draft.tracked_folders.clone(),
         memory_max_mib: max_mib,
         memory_high_mib: high_mib,
-        ..Default::default()
     })
 }

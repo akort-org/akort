@@ -44,7 +44,8 @@ fn an_older_login_continues_the_turn_on_the_same_account() {
 
 #[test]
 fn a_held_agent_with_nothing_pending_gets_one_wake_when_its_hold_ends() {
-    let ways: [(fn(&mut Tx), &str, &str); 2] = [
+    type End = fn(&mut Tx);
+    let ways: [(End, &str, &str); 2] = [
         (sign_in, "credential-restored:acct-1:1", ACCOUNT),
         (|tx| free(tx, SECOND), "credential-moved:1", SECOND),
     ];

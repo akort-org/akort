@@ -175,7 +175,7 @@ pub(super) enum Reserved {
 
 /// Why the reservation's savepoint unwound.
 enum Unreserved {
-    Gate(GateRefusal),
+    Gate(Box<GateRefusal>),
     Store(StoreError),
 }
 
@@ -197,13 +197,14 @@ pub(super) fn reserve_admitted_in_tx(
         if let Err(block) = reservation.commit(tx).map_err(Unreserved::Store)? {
             return Ok(Reserved::Blocked(block));
         }
-        let governance = gate_in_tx(tx, agent_id, kind).map_err(Unreserved::Gate)?;
+        let governance = gate_in_tx(tx, agent_id, kind)
+            .map_err(|refusal| Unreserved::Gate(Box::new(refusal)))?;
         Ok(Reserved::Admitted(Box::new(governance)))
     })?;
     let refusal = match decided {
         Ok(reserved) => return Ok(reserved),
         Err(Unreserved::Store(error)) => return Err(error),
-        Err(Unreserved::Gate(refusal)) => refusal,
+        Err(Unreserved::Gate(refusal)) => *refusal,
     };
     let error = match refusal {
         GateRefusal::Quota(error) => error,

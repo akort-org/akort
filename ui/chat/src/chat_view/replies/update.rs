@@ -209,7 +209,7 @@ impl Replies {
                 if before.is_none_or(|before| !self.rows.contains_key(&before)) {
                     self.lacking.insert(key.clone());
                 }
-                return part.into();
+                return (*part).into();
             }
         };
         let Some(text) = text_of(window, id) else {
@@ -220,7 +220,7 @@ impl Replies {
     }
 
     /// What a row gets from the one before it, or how it is shown without that.
-    fn received(&self, window: &ThreadWindow, key: &Key, id: &str) -> Result<HandsOn, Part> {
+    fn received(&self, window: &ThreadWindow, key: &Key, id: &str) -> Result<HandsOn, Box<Part>> {
         let own = self.rows.get(id);
         let is_source = |row: Option<&Row>| row.is_some_and(|row| row.part == Part::Source);
         let Some(before) = key_before(key).map(|before| id_of(&before)) else {
@@ -233,11 +233,11 @@ impl Replies {
             None => own.and_then(Row::received),
         };
         known.ok_or_else(|| {
-            if is_source(own) || is_source(self.rows.get(&before)) {
+            Box::new(if is_source(own) || is_source(self.rows.get(&before)) {
                 Part::Source
             } else {
                 Part::Unknown
-            }
+            })
         })
     }
 }

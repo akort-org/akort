@@ -97,8 +97,8 @@ fn design_gate_badge(
                 AgentState::Failed.color(),
             ),
         }
-    } else if let Some(gate) = gate {
-        match gate
+    } else {
+        match gate?
             .state
             .and_then(|raw| v1::DesignGateState::try_from(raw).ok())
         {
@@ -123,8 +123,6 @@ fn design_gate_badge(
                 AgentState::Waiting.color(),
             ),
         }
-    } else {
-        return None;
     };
     let mut label = base.to_owned();
     if need.is_some_and(|need| need.unverified) {

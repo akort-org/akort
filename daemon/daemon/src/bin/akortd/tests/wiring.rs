@@ -80,7 +80,7 @@ async fn without_a_secret_store_only_a_cliproxy_launch_is_refused() {
     for store in [None, Some(Arc::new(LeaseStore::new(None)))] {
         let source = VaultUpstreams::new(dir.clone(), client_key_vault(store));
         assert!(matches!(source.resolve("own").await, Ok(None)));
-        let reason = source.resolve("proxied").await.err().expect("refused");
+        let reason = source.resolve("proxied").await.expect_err("refused");
         assert!(reason.contains("no secret store"), "{reason}");
     }
     assert!(
