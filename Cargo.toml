@@ -53,6 +53,18 @@ members = [
     "ui/chat",
     "ui/onboarding",
     "ui/docs",
+    "core/git",
+    "core/import-format",
+    "core/jobs",
+    "core/private-fs",
+    "core/redact",
+    "daemon/accounts",
+    "daemon/demo",
+    "daemon/import-readers",
+    "daemon/leases",
+    "daemon/mcp-servers",
+    "daemon/server",
+    "providers/github",
 ]
 
 [workspace.package]
@@ -109,6 +121,18 @@ akort-ui-plan = { path = "ui/plan" }
 akort-ui-chat = { path = "ui/chat" }
 akort-ui-onboarding = { path = "ui/onboarding" }
 akort-ui-docs = { path = "ui/docs" }
+akort-git = { path = "core/git" }
+akort-import-format = { path = "core/import-format" }
+akort-jobs = { path = "core/jobs" }
+akort-private-fs = { path = "core/private-fs" }
+akort-redact = { path = "core/redact" }
+akort-daemon-accounts = { path = "daemon/accounts" }
+akort-demo = { path = "daemon/demo" }
+akort-import-readers = { path = "daemon/import-readers" }
+akort-daemon-leases = { path = "daemon/leases" }
+akort-daemon-mcp-servers = { path = "daemon/mcp-servers" }
+akort-daemon-server = { path = "daemon/server" }
+akort-provider-github = { path = "providers/github" }
 
 tonic = "0.14.10"
 tonic-prost = "0.14.10"

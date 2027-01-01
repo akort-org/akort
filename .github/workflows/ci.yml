@@ -62,7 +62,11 @@ jobs:
         with:
           tool: nextest@0.9.146
       - name: Workspace tests
-        run: scripts/test.sh
+        env:
+          AKORT_JOBS_NO_SYSTEMD: "1"
+        run: |
+          echo "Note: AKORT_JOBS_NO_SYSTEMD=1; real systemd scope tests in akort-jobs are omitted and not proven in portable CI."
+          scripts/test.sh
 
   design-parity:
     name: Design parity (akort-design v1.2.0, tokens, live captures)
@@ -207,9 +211,13 @@ jobs:
         with:
           key: ci-macos-15
       - name: Clippy
-        run: cargo clippy -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc --all-targets -- -D warnings
+        run: cargo clippy -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc -p akort-jobs -p akort-redact -p akort-git -p akort-private-fs -p akort-import-format -p akort-import-readers -p akort-demo --all-targets -- -D warnings
       - name: Tests
-        run: cargo test -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc --no-fail-fast
+        env:
+          AKORT_JOBS_NO_SYSTEMD: "1"
+        run: |
+          echo "Note: AKORT_JOBS_NO_SYSTEMD=1; real systemd scope tests in akort-jobs are omitted and not proven on macOS."
+          cargo test -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc -p akort-jobs -p akort-redact -p akort-git -p akort-private-fs -p akort-import-format -p akort-import-readers -p akort-demo --no-fail-fast
 
   rust-windows:
     name: Rust Windows (daemon, shim, bridge, client, desktop)
@@ -233,12 +241,16 @@ jobs:
       - name: Clippy
         id: clippy
         shell: bash
-        run: cargo clippy -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc --all-targets -- -D warnings
+        run: cargo clippy -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc -p akort-jobs -p akort-redact -p akort-git -p akort-private-fs -p akort-import-format -p akort-import-readers -p akort-demo --all-targets -- -D warnings
       - name: Tests
         id: tests
         if: ${{ !cancelled() }}
         shell: bash
-        run: cargo test -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc --no-fail-fast
+        env:
+          AKORT_JOBS_NO_SYSTEMD: "1"
+        run: |
+          echo "Note: AKORT_JOBS_NO_SYSTEMD=1; real systemd scope tests in akort-jobs are omitted and not proven on Windows."
+          cargo test -p 'akort-daemon*' -p 'akort-client*' -p 'akort-provider*' -p akort-shim -p akort-tray -p akort-mcp-bridge -p akort-desktop -p akort-host-fs -p akort-accounts -p akort-chat-ux -p akort-rpc -p akort-jobs -p akort-redact -p akort-git -p akort-private-fs -p akort-import-format -p akort-import-readers -p akort-demo --no-fail-fast
       - name: Warn on Windows failure
         if: ${{ !cancelled() && (steps.clippy.outcome == 'failure' || steps.tests.outcome == 'failure') }}
         shell: bash

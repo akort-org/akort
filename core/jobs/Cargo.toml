@@ -1,0 +1,17 @@
+[package]
+name = "akort-jobs"
+description = "Job admission rules, job folder and systemd scope runner."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.akort]
+layer = 3
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

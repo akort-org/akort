@@ -1,0 +1,17 @@
+[package]
+name = "akort-daemon-accounts"
+description = "Account sign-ins, login folders and proxy client engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.akort]
+layer = 6
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

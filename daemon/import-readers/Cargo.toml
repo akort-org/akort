@@ -1,0 +1,17 @@
+[package]
+name = "akort-import-readers"
+description = "External source readers for chat and folder import."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.akort]
+layer = 5
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

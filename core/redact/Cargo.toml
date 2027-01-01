@@ -1,0 +1,17 @@
+[package]
+name = "akort-redact"
+description = "Secret redaction rules."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.akort]
+layer = 1
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

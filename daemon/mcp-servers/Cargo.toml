@@ -1,0 +1,17 @@
+[package]
+name = "akort-daemon-mcp-servers"
+description = "External MCP server pool engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.akort]
+layer = 6
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false

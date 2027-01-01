@@ -378,6 +378,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-daemon-accounts"
+version = "0.1.0"
+
+[[package]]
 name = "akort-daemon-authz"
 version = "0.1.0"
 dependencies = [
@@ -549,6 +553,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-daemon-leases"
+version = "0.1.0"
+
+[[package]]
 name = "akort-daemon-mcp"
 version = "0.1.0"
 dependencies = [
@@ -589,6 +597,10 @@ dependencies = [
  "uuid",
  "zeroize",
 ]
+
+[[package]]
+name = "akort-daemon-mcp-servers"
+version = "0.1.0"
 
 [[package]]
 name = "akort-daemon-mesh"
@@ -782,6 +794,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-daemon-server"
+version = "0.1.0"
+
+[[package]]
 name = "akort-daemon-supervisor"
 version = "0.1.0"
 dependencies = [
@@ -877,6 +893,10 @@ dependencies = [
  "winapi-util",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "akort-demo"
+version = "0.1.0"
 
 [[package]]
 name = "akort-design"
@@ -977,6 +997,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-git"
+version = "0.1.0"
+
+[[package]]
 name = "akort-gpui"
 version = "0.1.0"
 dependencies = [
@@ -1026,6 +1050,18 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "akort-import-format"
+version = "0.1.0"
+
+[[package]]
+name = "akort-import-readers"
+version = "0.1.0"
+
+[[package]]
+name = "akort-jobs"
+version = "0.1.0"
 
 [[package]]
 name = "akort-mcp-bridge"
@@ -1088,6 +1124,10 @@ dependencies = [
  "uuid",
  "zeroize",
 ]
+
+[[package]]
+name = "akort-private-fs"
+version = "0.1.0"
 
 [[package]]
 name = "akort-proto"
@@ -1173,6 +1213,10 @@ dependencies = [
  "uuid",
  "zeroize",
 ]
+
+[[package]]
+name = "akort-provider-github"
+version = "0.1.0"
 
 [[package]]
 name = "akort-provider-local-v1"
@@ -1274,6 +1318,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
 ]
+
+[[package]]
+name = "akort-redact"
+version = "0.1.0"
 
 [[package]]
 name = "akort-rpc"
