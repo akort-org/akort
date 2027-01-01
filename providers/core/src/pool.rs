@@ -130,6 +130,11 @@ pub trait RuntimeAdapter: Send + Sync {
         self.runtime_class() == RuntimeClass::Multiplexed
     }
 
+    /// Whether [`Self::resume_tracking`] in a restarted daemon reports the turn's output again from its start, until the earlier daemon wrote and acknowledged it. Without that, output the earlier daemon still held is gone.
+    fn replays_turn_output(&self) -> bool {
+        false
+    }
+
     /// Readies the runtime without creating a session; multiplexed adapters ensure their host and return its URI.
     fn prepare<'a>(
         &'a self,

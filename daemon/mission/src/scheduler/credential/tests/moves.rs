@@ -83,10 +83,10 @@ fn a_held_agent_pinned_elsewhere_goes_on_there() {
     });
 }
 
-const FALLBACK: &str = "acct-3";
+pub const FALLBACK: &str = "acct-3";
 
 /// A chain whose first entry runs on a linked host and whose second one is local.
-fn fallback_chain(tx: &mut Tx, trigger: v1::FallbackTrigger) {
+pub fn fallback_chain(tx: &mut Tx, trigger: v1::FallbackTrigger) {
     account(tx, FALLBACK, 0, "claude", "pool-2");
     let local = v1::RouteTarget {
         harness_key: "claude".into(),

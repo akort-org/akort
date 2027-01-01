@@ -42,7 +42,10 @@ pub fn clear_attempt_in_tx(
 ) -> Option<ActiveAttempt> {
     let meta = tx.internal().agents.get_mut(agent_id)?;
     let cleared = match meta.active_attempt.as_ref().is_some_and(owns) {
-        true => meta.active_attempt.take(),
+        true => {
+            meta.attempt_governance = None;
+            meta.active_attempt.take()
+        }
         false => None,
     };
     // A turn settles before its attempt is cleared, so its account has room only now.

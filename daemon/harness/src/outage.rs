@@ -61,7 +61,7 @@ pub(crate) fn of_dispatched_login(
         tracing::warn!(
             code = "rejected_login_epoch_unknown",
             %intent_key,
-            "no login is recorded for this turn; its rejection counts against the account's current one"
+            "no login is recorded for this turn; its rejection counts against the account's current one, unless the turn can no longer be verified"
         );
     }
     ProviderSignal {

@@ -98,8 +98,13 @@ pub trait TurnObserver: Send + Sync {
         Box::pin(async {})
     }
 
-    /// Drains any buffered turn output and settlements durably before acknowledging upstream state; returns `false` if any write failed.
-    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
+    /// Writes the agent's buffered output and settlements before its runtime forgets them; `false` while any of them is unwritten or failed to write. Another agent's output never counts.
+    fn flush_durably<'a>(&'a self, _agent_id: &'a str) -> Io<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    /// The agent's runtime can keep no more unwritten output. Records that a restart can no longer replay all of it; until this is `true` the runtime must not forget any.
+    fn release_unwritten<'a>(&'a self, _agent_id: &'a str) -> Io<'a, bool> {
         Box::pin(async { true })
     }
 }

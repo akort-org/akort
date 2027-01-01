@@ -28,6 +28,7 @@ fn entry(pending: Vec<Output>, terminal: bool) -> Entry {
         hold_failures: 0,
         truncated: None,
         model_verified: false,
+        replayed: String::new(),
     }
 }
 
@@ -271,7 +272,7 @@ async fn fanout_flush_durably_forwards_to_inner_observers() {
             Box::pin(async {})
         }
 
-        fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
+        fn flush_durably<'a>(&'a self, _agent_id: &'a str) -> Io<'a, bool> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { true })
         }
@@ -315,10 +316,10 @@ async fn fanout_flush_durably_forwards_to_inner_observers() {
     ledger
         .push_output("a1", &attempt, Output::Text(big.clone()))
         .await;
-    // Unstarted entry must NOT cause flush_durably to spin.
-    ledger.expect("a1", &unstarted, 1);
+    // Another agent's unstarted entry must not stop or spin this agent's flush.
+    ledger.expect("a2", &unstarted, 1);
     ledger
-        .push_output("a1", &unstarted, Output::Text("held".into()))
+        .push_output("a2", &unstarted, Output::Text("held".into()))
         .await;
 
     let count1 = Arc::new(AtomicUsize::new(0));
@@ -328,7 +329,7 @@ async fn fanout_flush_durably_forwards_to_inner_observers() {
         Arc::new(SettlementBridge::new(ledger.clone())),
         Arc::new(CountingObserver(count2.clone())),
     ]);
-    assert!(fanout.flush_durably().await);
+    assert!(fanout.flush_durably("a1").await);
 
     assert_eq!(count1.load(Ordering::SeqCst), 1);
     assert_eq!(count2.load(Ordering::SeqCst), 1);
@@ -518,7 +519,7 @@ async fn fanout_flush_durably_returns_false_if_any_observer_fails_and_flushes_al
             Box::pin(async {})
         }
 
-        fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
+        fn flush_durably<'a>(&'a self, _agent_id: &'a str) -> Io<'a, bool> {
             self.count.fetch_add(1, Ordering::SeqCst);
             let result = self.result;
             Box::pin(async move { result })
@@ -544,7 +545,7 @@ async fn fanout_flush_durably_returns_false_if_any_observer_fails_and_flushes_al
     ]);
 
     assert!(
-        !fanout.flush_durably().await,
+        !fanout.flush_durably("a1").await,
         "FanOut must return false when any inner observer fails"
     );
     assert_eq!(c1.load(Ordering::SeqCst), 1);

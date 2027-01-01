@@ -1,19 +1,22 @@
 //! In-memory ledger of delivered turn attempts awaiting buffered writes and settlement.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
+use super::dispatched::{OUTPUT_MAY_BE_MISSING, earlier, unwritten};
 use super::{
     ATTEMPT_CAP, AkortDaemon, Cursor, DispatchedGovernance, Entry, Inner, Ledger, OutageTerminal,
     Output, Phase, ProviderSignal, SettleTicket, TICK, TOTAL_CAP, Tally, TickReport, TurnAttempt,
-    TurnOutcome, UsageSample, Watermark, cost, governance, is_strict_governance, matching,
+    TurnGovernance, TurnOutcome, UsageSample, Watermark, cost, governance, is_due, matching,
 };
-use crate::state::AccountEndpoint;
+use crate::pool::{PoolError, RuntimeAdapter, SessionLaunch};
+use crate::session_store as store;
+use crate::state::{AccountEndpoint, ActiveAttempt, AttemptPhase};
 
-/// Attempts the runner delivered, keyed by `intent_key`; in memory, so turns in flight across a restart are not settled here.
+/// Attempts the runner delivered, keyed by `intent_key`; in memory, so a restarted daemon takes over an open one with [`TurnLedger::resume_tracking`].
 pub struct TurnLedger {
     inner: Arc<Inner>,
     flusher: Option<tokio::task::AbortHandle>,
@@ -86,8 +89,66 @@ impl TurnLedger {
                 hold_failures: 0,
                 truncated: None,
                 model_verified: false,
+                replayed: String::new(),
             },
         );
+    }
+
+    /// Takes over an attempt an earlier daemon process delivered, for every resume path: what it is checked against comes first, so that its first output already meets it, and tracking the runtime refuses leaves nothing behind.
+    pub(crate) async fn resume_tracking(
+        &self,
+        agent_id: &str,
+        attempt: &ActiveAttempt,
+        adapter: &dyn RuntimeAdapter,
+        launch: &SessionLaunch,
+    ) -> Result<(), PoolError> {
+        let turn = TurnAttempt {
+            intent_key: attempt.intent_key.clone(),
+            turn_id: attempt.turn_id.clone(),
+            turn_generation: attempt.turn_generation,
+        };
+        let earlier = match earlier(&self.inner.daemon, agent_id, attempt).await {
+            Ok(earlier) => earlier,
+            Err(error) => {
+                tracing::error!(code = "resumed_turn_unreadable", agent_id, intent_key = %turn.intent_key, %error, "the stored state of an open turn could not be read; it is not resumed");
+                return Err(PoolError::Launch(format!("open turn unreadable: {error}")));
+            }
+        };
+        let replays = adapter.replays_turn_output();
+        let lost = earlier.governance.is_lost();
+        let may_miss =
+            !lost && (earlier.output_released || (earlier.governance.is_strict() && !replays));
+        self.inner
+            .entries
+            .lock()
+            .governance
+            .insert(turn.intent_key.clone(), earlier.governance);
+        // Registered before adoption: a terminal callback for an unknown attempt is dropped, leaving the turn open forever.
+        self.expect(agent_id, &turn, attempt.pin_generation);
+        if let Some(entry) = self.inner.entries.lock().entries.get_mut(&turn.intent_key) {
+            entry.cursor.rows = earlier.rows;
+            if replays && !lost {
+                entry.replayed.clone_from(&earlier.text);
+            }
+        }
+        if may_miss && !earlier.text.contains(OUTPUT_MAY_BE_MISSING) {
+            tracing::error!(code = "resumed_turn_output_missing", agent_id, intent_key = %turn.intent_key, "the runtime cannot repeat all output from before the restart; the turn's text says so");
+            let notice = Output::Text(OUTPUT_MAY_BE_MISSING.to_owned());
+            self.push_output(agent_id, &turn, notice).await;
+        }
+        self.started(&turn.intent_key).await;
+        let provider_turn_id = match &attempt.phase {
+            AttemptPhase::Accepted { provider_turn_id } => provider_turn_id.as_deref(),
+            AttemptPhase::Reserved => None,
+        };
+        let tracked = adapter
+            .resume_tracking(launch, &turn, provider_turn_id)
+            .await;
+        if let Err(error) = &tracked {
+            tracing::warn!(code = "turn_tracking_not_resumed", agent_id, intent_key = %turn.intent_key, %error, "the runtime did not resume an open turn");
+            self.forget(&turn.intent_key);
+        }
+        tracked
     }
 
     /// The dispatch ended without the runtime owning the turn; its buffers and any held terminal event are dropped unwritten.
@@ -102,20 +163,17 @@ impl TurnLedger {
 
     /// Retains the admitted dispatch facts so the settle verifies the executed model against the dispatched policy.
     pub(crate) fn record_dispatched_governance(&self, intent_key: &str, gov: DispatchedGovernance) {
-        self.inner
-            .entries
-            .lock()
-            .governance
-            .insert(intent_key.to_owned(), gov);
+        self.inner.entries.lock().governance.insert(
+            intent_key.to_owned(),
+            TurnGovernance::Dispatched(Box::new(gov)),
+        );
     }
 
     pub(crate) fn dispatched_governance(&self, intent_key: &str) -> Option<DispatchedGovernance> {
-        self.inner
-            .entries
-            .lock()
-            .governance
-            .get(intent_key)
-            .cloned()
+        match self.inner.entries.lock().governance.get(intent_key)? {
+            TurnGovernance::Dispatched(governance) => Some((**governance).clone()),
+            TurnGovernance::Lost(_) => None,
+        }
     }
 
     /// Whether the dispatch gate admitted `intent_key` to exactly `endpoint`; false for a turn it never admitted.
@@ -163,7 +221,7 @@ impl TurnLedger {
                 let strict = ledger
                     .governance
                     .get(&attempt.intent_key)
-                    .is_some_and(is_strict_governance);
+                    .is_some_and(TurnGovernance::is_strict);
                 let Some(entry) = matching(&mut ledger, agent_id, attempt) else {
                     tracing::debug!(
                         agent_id,
@@ -180,6 +238,15 @@ impl TurnLedger {
                     );
                     return;
                 }
+                let output = match output {
+                    Output::Text(text) if !entry.replayed.is_empty() => {
+                        match unwritten(&mut entry.replayed, text) {
+                            Some(text) => Output::Text(text),
+                            None => return,
+                        }
+                    }
+                    output => output,
+                };
                 if let Some(truncated) = entry.truncated.as_mut() {
                     truncated.add(&output);
                     return;
@@ -291,7 +358,73 @@ impl TurnLedger {
         self.inner.tick().await
     }
 
-    /// Drains ready buffered output and terminals across `TICK_BYTES` chunks; returns `false` if any write failed or stalled.
+    /// Writes what `agent_id`'s attempts may write now; `true` only if nothing of them is left in memory. It never waits for a held turn, and no other agent's output or failure counts.
+    pub async fn flush_agent_durably(&self, agent_id: &str) -> bool {
+        loop {
+            let before = self.backlog(agent_id);
+            if !before.due {
+                return !before.holds;
+            }
+            let report = self.tick().await;
+            if report.failed || report.faults.iter().any(|key| before.keys.contains(key)) {
+                return false;
+            }
+            let after = self.backlog(agent_id);
+            let progressed = after.cost < before.cost || after.keys.len() < before.keys.len();
+            if !progressed {
+                return !after.holds;
+            }
+        }
+    }
+
+    fn backlog(&self, agent_id: &str) -> Backlog {
+        let ledger = self.inner.entries.lock();
+        let mut backlog = Backlog::default();
+        for (key, entry) in &ledger.entries {
+            if entry.agent_id != agent_id {
+                continue;
+            }
+            let strict = ledger
+                .governance
+                .get(key)
+                .is_some_and(TurnGovernance::is_strict);
+            backlog.keys.insert(key.clone());
+            backlog.cost += entry.pending_cost;
+            backlog.due |= is_due(entry, strict);
+            backlog.holds |= holds(entry);
+        }
+        backlog
+    }
+
+    /// Stores on each of `agent_id`'s attempts with unwritten output that its runtime no longer keeps that output; `false` if that failed.
+    pub(crate) async fn release_unwritten(&self, agent_id: &str) -> bool {
+        let held: BTreeSet<String> = {
+            let ledger = self.inner.entries.lock();
+            let entries = ledger.entries.iter();
+            entries
+                .filter(|(_, entry)| entry.agent_id == agent_id && holds(entry))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        let agent = agent_id.to_owned();
+        let stored = store::write(&self.inner.daemon, move |tx| {
+            let meta = tx.internal().agents.get_mut(&agent);
+            if let Some(stored) = meta.and_then(|meta| meta.attempt_governance.as_mut())
+                && held.contains(&stored.intent_key)
+            {
+                stored.output_released = true;
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = &stored {
+            // The caller retries, and reports the failure once.
+            tracing::debug!(code = "output_release_not_stored", agent_id, %error, "the runtime keeps its output: a restart could not tell that some was lost");
+        }
+        stored.is_ok()
+    }
+
+    /// Drains ready buffered output and terminals of every agent across `TICK_BYTES` chunks; returns `false` if any write failed or stalled, and `true` says nothing about output that is held.
     pub async fn flush_durably(&self) -> bool {
         let mut all_flushed = true;
         loop {
@@ -333,6 +466,23 @@ impl TurnLedger {
             .values()
             .any(|entry| entry.agent_id == agent_id && entry.phase == Phase::Quarantined)
     }
+}
+
+/// What the ledger keeps in memory for one agent.
+#[derive(Default)]
+struct Backlog {
+    keys: BTreeSet<String>,
+    cost: usize,
+    /// Some of it can be written now.
+    due: bool,
+    /// Some of it is not written yet.
+    holds: bool,
+}
+
+/// Whether output, a count of dropped output or the end of `entry` exists only in memory; a quarantined attempt is over and never written.
+fn holds(entry: &Entry) -> bool {
+    entry.phase != Phase::Quarantined
+        && (!entry.pending.is_empty() || entry.truncated.is_some() || entry.terminal.is_some())
 }
 
 async fn flush_every_tick(inner: Weak<Inner>) {

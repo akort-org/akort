@@ -90,6 +90,13 @@ fn agent() -> AgentMeta {
             instance: "i".into(),
             in_process: true,
         }),
+        attempt_governance: Some(AttemptGovernance {
+            intent_key: "send:a".into(),
+            turn_id: "t".into(),
+            turn_generation: 2,
+            admitted: "{}".into(),
+            output_released: true,
+        }),
         boot_absence: Some(attempt()),
         fresh_context_watermark: Some(3),
         checkout: Some(AgentCheckout {
@@ -275,6 +282,7 @@ fn the_fields_added_for_checkouts_and_results_survive_a_reload() {
         &state.agents["k"],
         &[
             "checkout",
+            "attempt_governance",
             "checkout_from",
             "spawn_route",
             "last_turn_end",

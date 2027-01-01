@@ -228,6 +228,10 @@ impl RuntimeAdapter for WithAgentSockets {
         self.inner.launched_account(launch)
     }
 
+    fn replays_turn_output(&self) -> bool {
+        self.inner.replays_turn_output()
+    }
+
     fn records_launched_account(&self) -> bool {
         self.inner.records_launched_account()
     }

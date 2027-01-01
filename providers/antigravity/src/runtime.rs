@@ -556,6 +556,10 @@ impl RuntimeAdapter for AcpRuntime {
         host.record.launch.account()
     }
 
+    fn replays_turn_output(&self) -> bool {
+        false
+    }
+
     fn records_launched_account(&self) -> bool {
         true
     }

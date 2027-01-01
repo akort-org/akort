@@ -127,7 +127,7 @@ pub fn write_in_tx(
         let newest = tx.transcripts().max_ordinal(&agent.thread_id);
         let ordinal = newest.map_err(unreadable)? + 1;
         *made += 1;
-        let id = row_id(attempt, *made);
+        let id = row_id(&attempt.intent_key, *made);
         Ok(v1::TranscriptItem {
             r#ref: Some(tx.make_ref("transcript", &id, 1)),
             thread_id: agent.thread_id.clone(),
@@ -177,7 +177,7 @@ pub fn write_in_tx(
                 key,
                 summary,
             } => {
-                let item_id = row_id(attempt, made + 1);
+                let item_id = row_id(&attempt.intent_key, made + 1);
                 let opened =
                     tool_results::open_in_tx(tx, attempt, call_id, &item_id, &agent.thread_id)?;
                 let Some((detail_ref, outcome)) = opened else {
@@ -218,8 +218,8 @@ pub fn write_in_tx(
     Ok((Cursor { open, rows: made }, writes))
 }
 
-fn row_id(attempt: &TurnAttempt, row: u64) -> String {
-    format!("transcript-{}-{row}", attempt.intent_key)
+pub(super) fn row_id(intent_key: &str, row: u64) -> String {
+    format!("transcript-{intent_key}-{row}")
 }
 
 fn text_len(item: &v1::TranscriptItem) -> usize {
@@ -320,8 +320,8 @@ impl TurnObserver for TranscriptBridge {
         )
     }
 
-    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
-        Box::pin(self.ledger.flush_durably())
+    fn flush_durably<'a>(&'a self, agent_id: &'a str) -> Io<'a, bool> {
+        Box::pin(self.ledger.flush_agent_durably(agent_id))
     }
 }
 

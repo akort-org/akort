@@ -2,7 +2,7 @@
 
 use akort_daemon_routing::families;
 use akort_proto::v1;
-use akort_proto::v1::{AgentState, ErrorClass, RouteEventKind};
+use akort_proto::v1::{AccountLifecycleStatus as Status, AgentState, ErrorClass, RouteEventKind};
 
 use super::accounts::route_accounts;
 use super::credential;
@@ -15,12 +15,12 @@ use super::provider_report::outage_threshold_secs;
 use super::review_family::{cross_family_ok, cross_family_wait, reviewer_author};
 use super::unbound::{Unbound, unbound_from_pin};
 use super::waiting::account_label;
-use crate::capacity::InFlight;
+use crate::capacity::{InFlight, now_ms};
 use crate::error::{Rejection, not_found};
 use crate::harness::session_store::turn_fence;
 use crate::mission::{continue_pending_sends, set_agent_state, waves};
 use crate::routing::governance;
-use crate::state::HoldReason;
+use crate::state::{HoldReason, account_status};
 use crate::storage::Tx;
 
 /// The first of the ranked `accounts` whose switch from `pin` to `route` the handoff gate admits: a gated warm account
@@ -181,12 +181,16 @@ fn find_failover(
         if candidate.ordinal <= route_ordinal {
             continue;
         }
-        let on_outage = || outage_threshold_secs(policy, &candidate.trigger).is_some();
+        let outage_secs = || outage_threshold_secs(policy, &candidate.trigger);
         let triggered = match cause {
             Some(ErrorClass::MacroQuotaExhausted) => candidate.trigger.on_macro_quota,
-            Some(ErrorClass::ProviderOutage) => on_outage(),
-            // A rejected login has no trigger of its own: an entry meant for any failover takes it.
-            Some(ErrorClass::FatalConfig) => candidate.trigger.on_macro_quota || on_outage(),
+            Some(ErrorClass::ProviderOutage) => {
+                outage_secs().is_some_and(|secs| out_for(tx, leaving, secs))
+            }
+            // A login or an account that works no more has no trigger of its own: an entry meant for any failover takes it.
+            Some(ErrorClass::FatalConfig) => {
+                candidate.trigger.on_macro_quota || outage_secs().is_some()
+            }
             Some(_) => false,
             None => true,
         };
@@ -205,6 +209,16 @@ fn find_failover(
         }
     }
     Ok(None)
+}
+
+/// Whether the recorded outage of `account` has lasted `secs`; without a recorded start it has not.
+fn out_for(tx: &Tx, account: &str, secs: u64) -> bool {
+    let meta = tx.internal_ref().accounts.get(account);
+    let threshold_ms = i64::try_from(secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000);
+    meta.and_then(|meta| meta.outage_since_ms)
+        .is_some_and(|since| now_ms(tx).saturating_sub(since) >= threshold_ms)
 }
 
 fn install_failover(
@@ -258,6 +272,12 @@ pub(super) fn fail_over(
     Ok(true)
 }
 
+/// Whether the account takes no new work but keeps the agents pinned to it. A forced drain leaves no pin behind.
+pub(super) fn drains(tx: &Tx, account: &str) -> bool {
+    let account = tx.get::<v1::Account>(account);
+    account.and_then(account_status) == Some(Status::AccountStatusDraining)
+}
+
 /// [`fail_over`] for an agent without a hold: only its pin and its pending Sends change.
 pub(super) fn move_with_sends(
     tx: &mut Tx,
@@ -266,6 +286,11 @@ pub(super) fn move_with_sends(
     cause: ErrorClass,
     reason: &str,
 ) -> Result<bool, Rejection> {
+    let pin = tx.get::<v1::Pin>(agent_id);
+    if pin.is_some_and(|pin| pin.account_key == leaving) && drains(tx, leaving) {
+        tracing::info!(code = "draining_account_kept", %agent_id, account_id = %leaving, "no failover: the account keeps its agents while it drains");
+        return Ok(false);
+    }
     let unbound = match unbound_from_pin(tx, agent_id)? {
         Ok(unbound) => unbound,
         Err(bound) => {

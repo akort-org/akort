@@ -1,5 +1,11 @@
 //! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
 
+#[cfg(unix)]
+mod acks;
+#[cfg(all(test, unix))]
+mod acks_reader_tests;
+#[cfg(all(test, unix))]
+mod acks_tests;
 mod adapter;
 #[cfg(all(test, unix))]
 mod delivery_tests;
@@ -26,6 +32,8 @@ mod stream;
 mod tests;
 mod upstream;
 
+#[cfg(unix)]
+use acks::{AckWindow, UNACKED_LIMIT};
 pub use adapter::CLAUDE_API_BASE;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use launch::{CLAUDE_COMPETING_ORCHESTRATION_TOOLS, CLAUDE_WRITE_TOOLS};

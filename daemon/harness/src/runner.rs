@@ -376,7 +376,7 @@ mod worker;
 
 #[cfg(test)]
 use gate::{GOVERNANCE_REFUSAL_PREFIX, refused};
-use gate::{Reserved, reserve_admitted_in_tx};
+use gate::{Reserved, leave_closed_in_tx, reserve_admitted_in_tx};
 pub(super) use gate::{admit_in_tx, gate_error, probe_in_tx};
-pub(super) use outdated::seedable;
+pub(super) use outdated::{ServingLogin, seedable};
 pub use worker::{OutboxWorker, shutdown_dispatch, spawn_outbox_worker};

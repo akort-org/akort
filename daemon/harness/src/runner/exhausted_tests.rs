@@ -1,4 +1,4 @@
-//! An account runs out of quota after a Send was claimed on it: the refusal, the move and the reservation are one decision.
+//! An account closes, for its quota or anything else, after a Send was claimed on it: the refusal, the move and the reservation are one decision.
 
 use akort_proto::v1::{AccountLifecycleStatus as Status, ReceiptPhase};
 
@@ -6,7 +6,7 @@ use super::tests::{FixedSpec, Rig, pin_governed, rig};
 use super::*;
 use crate::daemon::test_support::{self as ts, TempDir};
 use crate::mission::{IntentClaim, claim_intent};
-use crate::pool::FakeCall;
+use crate::pool::{FakeCall, NotRun};
 use crate::state::AccountMeta;
 
 const SPENT: &str = "acct";
@@ -15,16 +15,27 @@ const COMMAND: &str = "cmd-1";
 
 struct World {
     rig: Rig,
-    /// The Send `a1` got while its session on [`SPENT`] was warm.
+    /// The Send `a1` got on [`SPENT`].
     send: String,
     _cwd: TempDir,
 }
 
 impl World {
     async fn new(label: &str) -> Self {
+        Self::with_session(label, true).await
+    }
+
+    /// The agent has never run: its next Send launches its first session.
+    async fn cold(label: &str) -> Self {
+        Self::with_session(label, false).await
+    }
+
+    async fn with_session(label: &str, warm: bool) -> Self {
         let cwd = TempDir::new(&format!("{label}-cwd"));
         let rig = rig(label, FixedSpec(Ok(cwd.0.clone()))).await;
-        rig.warm().await;
+        if warm {
+            rig.warm().await;
+        }
         let send = rig.enqueue_command(COMMAND, "hello").await;
         let world = Self {
             rig,
@@ -89,13 +100,22 @@ impl World {
         .await;
     }
 
-    async fn set_status(&self, id: &'static str, status: Status) {
+    async fn change(
+        &self,
+        id: &'static str,
+        change: impl FnOnce(&mut v1::Account) + Send + 'static,
+    ) {
         self.write(move |tx| {
             let mut account = tx.get::<v1::Account>(id).cloned().expect("account");
-            account.status = Some(status as i32);
+            change(&mut account);
             tx.put(account);
         })
         .await;
+    }
+
+    async fn set_status(&self, id: &'static str, status: Status) {
+        self.change(id, move |account| account.status = Some(status as i32))
+            .await;
     }
 
     /// The Send as the outbox worker holds it right after its claim.
@@ -153,6 +173,51 @@ impl World {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The refused dispatch left the agent on [`FREE`] with its Send pending, and the next drain runs it there once.
+    async fn assert_moved_then_delivered(
+        &self,
+        refused: Result<DispatchAck, DispatchError>,
+        case: &str,
+    ) {
+        assert!(
+            matches!(&refused, Err(DispatchError::Transient(why)) if why.starts_with("moved to another account")),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(self.pin().account_key, FREE, "{case}");
+        assert!(self.rig.open_attempt_cleared(), "{case}");
+        assert_eq!(self.sends().await, self.only_send("pending"), "{case}");
+        assert!(self.rig.adapter.turns().is_empty(), "{case}");
+        assert_eq!(self.rig.drain().await.settled, 1, "{case}");
+        let turns = self.rig.adapter.turns();
+        assert_eq!(turns.len(), 1, "{case}");
+        assert_eq!(turns[0].1.attempt.intent_key, self.send, "{case}");
+        assert_eq!(self.sends().await, self.only_send("done"), "{case}");
+        assert_eq!(self.rig.drain().await.claimed, 0, "{case}");
+    }
+
+    /// Dispatches `claimed` and runs `close` while its first session is being launched.
+    async fn dispatch_closing(
+        &self,
+        claimed: AgentDispatch,
+        close: Shut,
+    ) -> Result<DispatchAck, DispatchError> {
+        let (entered, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        *self.rig.adapter.hold_spawn.lock() = Some((entered.clone(), release.clone()));
+        let closing = async {
+            entered.notified().await;
+            self.write(close).await;
+            release.notify_one();
+        };
+        let both = async { tokio::join!(self.rig.runner.dispatch(claimed), closing) };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), both)
+            .await
+            .expect("bounded");
+        outcome
     }
 
     /// The Send ran once, on [`FREE`], and its command is completed.
@@ -267,21 +332,300 @@ async fn a_send_authorized_on_an_earlier_pin_never_moves_the_newer_one() {
     assert!(world.rig.adapter.turns().is_empty());
 }
 
+type Close = fn(&mut v1::Account);
+
+/// The ways an account closes other than by its quota, and what the owner reads when nobody else takes the message.
+const CLOSED: [(&str, Close, &str); 3] = [
+    (
+        "rejected",
+        |account| account.sign_in_required = Some("Sign in again.".into()),
+        "The provider rejected the login of account acct. Sign in to acct again, or choose another account for this agent.",
+    ),
+    (
+        "disabled",
+        |account| account.status = Some(Status::AccountStatusDisabled as i32),
+        "Account acct is disabled. Turn it on again, or choose another account for this agent.",
+    ),
+    (
+        "unhealthy",
+        |account| account.health = Some(v1::AccountHealth::Unhealthy as i32),
+        "Account acct is unhealthy: its last requests failed. Try again when it has recovered, or choose another account for this agent.",
+    ),
+];
+
 #[tokio::test]
-async fn a_refusal_for_anything_but_quota_moves_nobody() {
-    let world = World::new("disabled-after-claim").await;
+async fn an_account_closed_after_the_claim_hands_the_send_to_a_free_one() {
+    for (label, close, _) in CLOSED {
+        let world = World::new(&format!("{label}-after-claim")).await;
+        world.free_account(FREE).await;
+        let claimed = world.claim().await;
+        world.change(SPENT, close).await;
+
+        let moved = world.rig.runner.dispatch(claimed).await;
+
+        assert!(
+            matches!(moved, Err(DispatchError::Transient(_))),
+            "{label}: {moved:?}"
+        );
+        assert!(world.rig.open_attempt_cleared(), "{label}");
+        assert_eq!(world.sends().await, world.only_send("pending"), "{label}");
+        assert_eq!(world.rig.drain().await.settled, 1, "{label}");
+        world.assert_delivered_once_on_the_free_account().await;
+    }
+}
+
+#[tokio::test]
+async fn a_closed_account_is_left_before_the_claim_too() {
+    for (label, close, _) in CLOSED {
+        let world = World::new(&format!("{label}-before-claim")).await;
+        world.free_account(FREE).await;
+        world.change(SPENT, close).await;
+        assert_eq!(world.rig.drain().await.settled, 1, "{label}");
+        world.assert_delivered_once_on_the_free_account().await;
+    }
+}
+
+#[tokio::test]
+async fn a_message_nobody_takes_fails_with_the_cause_alone() {
+    for (label, close, text) in CLOSED {
+        let world = World::new(&format!("{label}-alone")).await;
+        world.change(SPENT, close).await;
+        let before = world.pin();
+
+        let report = world.rig.drain().await;
+
+        assert_eq!((report.settled, report.failed), (0, 1), "{label}");
+        assert_eq!(world.pin(), before, "{label}");
+        assert!(world.rig.open_attempt_cleared(), "{label}");
+        assert!(world.rig.adapter.turns().is_empty(), "{label}");
+        let receipt = world.receipt().await;
+        assert_eq!(receipt.phase, Some(ReceiptPhase::Failed as i32), "{label}");
+        let provider = receipt.issue.and_then(|issue| issue.provider);
+        assert_eq!(provider.expect("reason").reason_code, text);
+    }
+}
+
+#[tokio::test]
+async fn a_draining_account_refuses_the_send_and_keeps_its_agent() {
+    for (label, rejected) in [("draining", false), ("draining-rejected", true)] {
+        let world = World::new(label).await;
+        world.free_account(FREE).await;
+        let claimed = world.claim().await;
+        world
+            .change(SPENT, move |account| {
+                account.status = Some(Status::AccountStatusDraining as i32);
+                account.sign_in_required = rejected.then(|| "Sign in again.".to_owned());
+            })
+            .await;
+        let before = world.pin();
+
+        let refused = world.rig.runner.dispatch(claimed).await;
+
+        let expected = "Account acct takes no new work but keeps its agents. Resume the account, or choose another account for this agent.";
+        assert!(
+            matches!(&refused, Err(DispatchError::NotExecuted(reason)) if reason == expected),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(world.pin(), before, "{label}");
+        assert_eq!(world.sends().await, world.only_send("claimed"), "{label}");
+        assert!(world.rig.open_attempt_cleared(), "{label}");
+        assert!(world.rig.adapter.turns().is_empty(), "{label}");
+    }
+}
+
+type Shut = fn(&mut Tx);
+
+fn edit_spent(tx: &mut Tx, edit: impl FnOnce(&mut v1::Account)) {
+    let mut account = tx.get::<v1::Account>(SPENT).cloned().expect("account");
+    edit(&mut account);
+    tx.put(account);
+}
+
+fn disable(tx: &mut Tx) {
+    edit_spent(tx, |account| {
+        account.status = Some(Status::AccountStatusDisabled as i32)
+    });
+}
+
+fn reject(tx: &mut Tx) {
+    edit_spent(tx, |account| {
+        account.sign_in_required = Some("Sign in again.".into())
+    });
+}
+
+/// Leaves the account without its source row, which no command does.
+fn remove_source(tx: &mut Tx) {
+    crate::storage::commit_check::expect_silent_change(tx);
+    let guard = "SELECT sql FROM sqlite_master WHERE name = 'account_sources_never_deleted'";
+    let guard: String = tx
+        .sql
+        .query_row(guard, [], |row| row.get(0))
+        .expect("guard");
+    tx.sql
+        .execute_batch(&format!(
+            "DROP TRIGGER account_sources_never_deleted;
+             DELETE FROM account_sources WHERE account_id = '{SPENT}'; {guard};"
+        ))
+        .expect("source removed");
+}
+
+/// What closes an account under an agent without a session, and what the owner reads when nobody else takes the message.
+const SHUT: [(&str, Shut, &str); 3] = [
+    (
+        "disabled",
+        disable,
+        "Account acct is disabled. Turn it on again, or choose another account for this agent.",
+    ),
+    (
+        "sourceless",
+        remove_source,
+        "Account acct no longer exists. Choose another account for this agent.",
+    ),
+    (
+        "rejected",
+        reject,
+        "The provider rejected the login of account acct. Sign in to acct again, or choose another account for this agent.",
+    ),
+];
+
+#[tokio::test]
+async fn a_cold_agent_leaves_an_account_closed_after_the_claim_before_any_launch() {
+    for (label, close, _) in SHUT {
+        let world = World::cold(&format!("cold-{label}")).await;
+        world.free_account(FREE).await;
+        let claimed = world.claim().await;
+        world.write(close).await;
+        let refused = world.rig.runner.dispatch(claimed).await;
+        assert_eq!(world.launched_on(), Vec::<String>::new(), "{label}");
+        world.assert_moved_then_delivered(refused, label).await;
+        world.assert_delivered_once_on_the_free_account().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cold_agent_nobody_admits_is_refused_with_the_cause_before_any_launch() {
+    for (label, close, text) in SHUT {
+        let world = World::cold(&format!("cold-{label}-alone")).await;
+        let claimed = world.claim().await;
+        world.write(close).await;
+        let before = world.pin();
+        let refused = world.rig.runner.dispatch(claimed).await;
+        assert!(
+            matches!(&refused, Err(DispatchError::NotExecuted(why)) if why == text),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(world.pin(), before, "{label}");
+        assert_eq!(world.sends().await, world.only_send("claimed"), "{label}");
+        assert!(world.rig.open_attempt_cleared(), "{label}");
+        assert_eq!(world.launched_on(), Vec::<String>::new(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_cold_agent_stays_on_a_draining_account() {
+    let world = World::cold("cold-draining").await;
     world.free_account(FREE).await;
     let claimed = world.claim().await;
-    world.set_status(SPENT, Status::AccountStatusDisabled).await;
+    world.set_status(SPENT, Status::AccountStatusDraining).await;
     let before = world.pin();
-
     let refused = world.rig.runner.dispatch(claimed).await;
-
     assert!(
-        matches!(refused, Err(DispatchError::NotExecuted(_))),
+        matches!(&refused, Err(DispatchError::NotExecuted(why)) if why.contains("keeps its agents")),
         "{refused:?}"
     );
     assert_eq!(world.pin(), before);
-    assert!(world.rig.open_attempt_cleared());
+    assert_eq!(world.sends().await, world.only_send("claimed"));
+    assert_eq!(world.launched_on(), Vec::<String>::new());
+}
+
+/// The launch is refused because the account closed meanwhile, as an adapter that reads the account's row does.
+#[tokio::test]
+async fn an_account_that_closes_during_the_launch_is_left_too() {
+    for (label, close, _) in SHUT {
+        let world = World::cold(&format!("closing-{label}")).await;
+        world.free_account(FREE).await;
+        let claimed = world.claim().await;
+        let refusal = PoolError::LaunchRefused("the account cannot be used".into());
+        world.rig.adapter.inner.fail_next_launch(refusal);
+        let refused = world.dispatch_closing(claimed, close).await;
+        assert_eq!(world.rig.adapter.inner.launch_specs().len(), 1, "{label}");
+        world.assert_moved_then_delivered(refused, label).await;
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_closes_during_the_launch_refuses_with_the_cause_when_nobody_admits() {
+    for (label, close, text) in SHUT {
+        let world = World::cold(&format!("closing-{label}-alone")).await;
+        let claimed = world.claim().await;
+        let before = world.pin();
+        let refusal = PoolError::LaunchRefused("the account cannot be used".into());
+        world.rig.adapter.inner.fail_next_launch(refusal);
+        let refused = world.dispatch_closing(claimed, close).await;
+        assert!(
+            matches!(&refused, Err(DispatchError::NotExecuted(why)) if why == text),
+            "{label}: {refused:?}"
+        );
+        assert_eq!(world.pin(), before, "{label}");
+        assert_eq!(world.sends().await, world.only_send("claimed"), "{label}");
+    }
+}
+
+/// The session came up before the account was judged again: the gate decides, as for a warm agent.
+#[tokio::test]
+async fn an_account_that_closes_during_a_launch_that_succeeds_is_left_at_the_gate() {
+    let world = World::cold("closing-launched").await;
+    world.free_account(FREE).await;
+    let claimed = world.claim().await;
+    let refused = world.dispatch_closing(claimed, disable).await;
+    world.assert_moved_then_delivered(refused, "launched").await;
+}
+
+/// The runtime may still run, so the agent is held where it is and nothing is sent elsewhere.
+#[tokio::test]
+async fn a_launch_of_unknown_outcome_on_a_closing_account_moves_nobody() {
+    let world = World::cold("closing-unknown").await;
+    world.free_account(FREE).await;
+    let claimed = world.claim().await;
+    let before = world.pin();
+    let unknown = PoolError::Launch("exit status unknown".into());
+    world.rig.adapter.inner.fail_next_launch(unknown);
+    let refused = world.dispatch_closing(claimed, disable).await;
+    assert!(
+        matches!(&refused, Err(DispatchError::Transient(why)) if !why.starts_with("moved")),
+        "{refused:?}"
+    );
+    assert_eq!(world.pin(), before);
+    assert_eq!(world.rig.drain().await.claimed, 0, "the hold keeps it");
+    assert_eq!(world.pin(), before);
     assert!(world.rig.adapter.turns().is_empty());
+}
+
+#[tokio::test]
+async fn a_launch_refused_for_another_reason_still_fails_the_send_once() {
+    for (label, refusal) in [
+        (
+            "refused",
+            PoolError::LaunchRefused("no such program".into()),
+        ),
+        (
+            "never-ran",
+            PoolError::NeverRan(NotRun::KeptFailing("claude".into())),
+        ),
+    ] {
+        let world = World::cold(&format!("open-{label}")).await;
+        world.free_account(FREE).await;
+        let before = world.pin();
+        let expected = refusal.to_string();
+        world.rig.adapter.inner.fail_next_launch(refusal);
+        let report = world.rig.drain().await;
+        assert_eq!((report.settled, report.failed), (0, 1), "{label}");
+        assert_eq!(world.pin(), before, "{label}");
+        let receipt = world.receipt().await;
+        assert_eq!(receipt.phase, Some(ReceiptPhase::Failed as i32), "{label}");
+        let provider = receipt.issue.and_then(|issue| issue.provider);
+        assert_eq!(provider.expect("reason").reason_code, expected);
+        assert_eq!(world.rig.drain().await.claimed, 0, "{label}");
+        assert_eq!(world.rig.adapter.inner.launch_specs().len(), 1, "{label}");
+    }
 }

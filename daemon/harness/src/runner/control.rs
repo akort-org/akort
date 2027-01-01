@@ -104,23 +104,13 @@ impl PoolRunner {
         if self.ledger.ticket(&attempt.intent_key).is_some() {
             return Binding::Live(launch);
         }
-        let turn = turn_of(attempt);
-        self.ledger
-            .expect(&key.agent_id, &turn, attempt.pin_generation);
-        self.ledger.started(&turn.intent_key).await;
-        let provider_turn_id = match &attempt.phase {
-            AttemptPhase::Accepted { provider_turn_id } => provider_turn_id.as_deref(),
-            AttemptPhase::Reserved => None,
-        };
-        match adapter
-            .resume_tracking(&launch, &turn, provider_turn_id)
-            .await
-        {
+        let resumed = self
+            .ledger
+            .resume_tracking(&key.agent_id, attempt, adapter, &launch)
+            .await;
+        match resumed {
             Ok(()) => Binding::Live(launch),
-            Err(_) => {
-                self.ledger.forget(&turn.intent_key);
-                Binding::Untracked(launch)
-            }
+            Err(_) => Binding::Untracked(launch),
         }
     }
 
@@ -691,3 +681,6 @@ impl PoolRunner {
         )
     }
 }
+
+#[cfg(test)]
+mod resumed_tests;

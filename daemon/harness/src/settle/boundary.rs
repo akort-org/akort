@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 
 use super::{
-    DispatchedGovernance, HoldPlan, OutageClose, OutageTerminal, Settled, Terminal, TurnAttempt,
-    Unanswered, UsageSample, clear_attempt_in_tx, governance, record_usage_in_tx,
+    HoldPlan, OutageClose, OutageTerminal, ProviderSignal, Settled, Terminal, TurnAttempt,
+    TurnGovernance, Unanswered, UsageSample, clear_attempt_in_tx, governance, record_usage_in_tx,
 };
 use crate::error::Rejection;
 use crate::routing::governance::GovernanceError;
@@ -223,16 +223,28 @@ pub(super) fn reported_models(usage: &[UsageSample]) -> BTreeSet<&str> {
 }
 
 /// F521: checks every reported model against the dispatched policy; a strict mismatch, missing evidence on a strict or
-/// gated turn, or an unverifiable tuple fails the agent.
+/// gated turn, an unverifiable tuple, or lost dispatch facts fail the agent.
 pub(super) fn executed_model_blocked(
     tx: &mut Tx,
     agent_id: &str,
     attempt: &TurnAttempt,
-    gov: &DispatchedGovernance,
-    usage: &[UsageSample],
+    gov: &TurnGovernance,
+    evidence: &Terminal,
 ) -> Result<bool, Rejection> {
+    let gov = match gov {
+        TurnGovernance::Dispatched(gov) => gov,
+        TurnGovernance::Lost(why) => {
+            // Never the outage close: nobody knows the login of this turn, so its rejection may not count against the current one.
+            let reason = match &evidence.signal {
+                Some(signal) => format!("{why}. The provider also reported {}", reported(signal)),
+                None => (*why).to_owned(),
+            };
+            refuse_turn(tx, agent_id, attempt, reason)?;
+            return Ok(true);
+        }
+    };
     let authorized = gov.input();
-    let mut executed = reported_models(usage);
+    let mut executed = reported_models(&evidence.usage);
     // No evidence verifies as the empty model: a strict or gated turn then fails closed, a lenient one passes unrecorded.
     if executed.is_empty()
         && matches!(
@@ -258,21 +270,41 @@ pub(super) fn executed_model_blocked(
             }
             Err(error) => error.to_string(),
         };
-        clear_attempt_in_tx(tx, agent_id, |active| {
-            active.intent_key == attempt.intent_key
-        });
-        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
-            meta.turn_settled = true;
-        }
-        let why = Some(reason.clone());
-        crate::mission::completion::finish(tx, agent_id, v1::AgentState::Failed, why)?;
-        if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), agent_id) {
-            crate::mission::refresh_mission(tx, &mission_id);
-        }
-        tracing::error!(agent_id, ?attempt, %reason, "executed model refused; turn not settled, agent failed");
+        refuse_turn(tx, agent_id, attempt, reason)?;
         return Ok(true);
     }
     Ok(false)
+}
+
+/// A provider error in a few words.
+fn reported(signal: &ProviderSignal) -> String {
+    match (signal.http_status, signal.reason_code.as_str()) {
+        (Some(status), _) => format!("HTTP {status}"),
+        (None, "") if signal.network_failure => "a network failure".to_owned(),
+        (None, "") => "an error".to_owned(),
+        (None, code) => code.to_owned(),
+    }
+}
+
+/// Ends a turn whose output must not be published: its attempt is cleared unsettled and its agent fails with `reason`.
+fn refuse_turn(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+    reason: String,
+) -> Result<(), Rejection> {
+    clear_attempt_in_tx(tx, agent_id, |active| {
+        active.intent_key == attempt.intent_key
+    });
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.turn_settled = true;
+    }
+    tracing::error!(agent_id, ?attempt, %reason, "executed model refused; turn not settled, agent failed");
+    crate::mission::completion::finish(tx, agent_id, v1::AgentState::Failed, Some(reason))?;
+    if let Some(mission_id) = crate::mission::mission_of_agent(tx.state(), agent_id) {
+        crate::mission::refresh_mission(tx, &mission_id);
+    }
+    Ok(())
 }
 
 /// True when `active` is exactly `attempt`: same intent and the same turn it was reserved for.

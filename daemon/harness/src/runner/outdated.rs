@@ -71,6 +71,46 @@ fn older_login(
     }
 }
 
+/// The login the process that will run a turn uses. A launch keeps its own for life, so it cannot go out of date between reading it and the gate, whose delivery fence checks that exact launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServingLogin {
+    /// What the launch's record says; `None` for a launch without one.
+    Recorded(Option<AccountStamp>),
+    /// This daemon reads the key itself after the gate, for each turn: it is the gate's login or a newer one.
+    ReadPerTurn,
+    /// Another process runs the turn, and its adapter keeps no record of the login it was started under.
+    Unrecorded,
+}
+
+impl ServingLogin {
+    pub(crate) fn of(adapter: &dyn RuntimeAdapter, launch: &SessionLaunch) -> Self {
+        match (adapter.records_launched_account(), adapter.runtime_class()) {
+            (true, _) => Self::Recorded(adapter.launched_account(launch)),
+            (false, RuntimeClass::InProcess) => Self::ReadPerTurn,
+            (false, _) => Self::Unrecorded,
+        }
+    }
+
+    /// The epoch a rejection of the turn is judged against, `None` when nothing proves one; `Err` says why the process may not run the turn now that `account` has `current`.
+    pub(super) fn admitted_epoch(
+        self,
+        account: &str,
+        current: Option<CredentialState>,
+    ) -> Result<Option<u64>, String> {
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        match self {
+            Self::Recorded(launched) => match older_login(account, launched, current) {
+                Some(why) => Err(why),
+                None => Ok(Some(current.epoch)),
+            },
+            Self::ReadPerTurn => Ok(Some(current.epoch)),
+            Self::Unrecorded => Ok(None),
+        }
+    }
+}
+
 /// Every other session on `handle`'s host. An adapter's URI names one host process, so equal URIs are the same host.
 fn neighbours(tx: &Tx, handle: &SessionHandle) -> Result<Vec<Neighbour>, StoreError> {
     let Some(uri) = handle

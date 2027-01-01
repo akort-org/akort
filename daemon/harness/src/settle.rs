@@ -24,6 +24,7 @@ pub(crate) use crate::turns::{accept_attempt_in_tx, clear_attempt_in_tx, record_
 
 mod boundary;
 mod bridge;
+mod dispatched;
 mod ledger;
 pub(crate) mod tool_results;
 
@@ -33,6 +34,7 @@ use boundary::{
     reported_models, settle_in_tx,
 };
 pub use bridge::{FanOut, SettlementBridge};
+use dispatched::TurnGovernance;
 pub use ledger::TurnLedger;
 
 /// One host tx per tick, committed or rolled back, recovery included.
@@ -101,6 +103,8 @@ struct Entry {
     truncated: Option<Tally>,
     /// A strict turn's executed model passed verification; its held output may now be written.
     model_verified: bool,
+    /// Text an earlier daemon already wrote of a turn that is replayed from its start; dropped as it arrives again.
+    replayed: String,
 }
 
 /// How a terminal event left the ledger.
@@ -112,7 +116,7 @@ pub enum Settled {
     OutageClosed,
     /// Its own settle failed [`POISON_AFTER`] ticks running; the agent carries a durable `SettleFailed` hold.
     Held,
-    /// A strict executed-model mismatch: the guardrail is recorded, the turn is not settled and the agent is Failed.
+    /// A strict executed-model mismatch, or a resumed turn nothing can verify: the guardrail of a mismatch is recorded, the turn is not settled and the agent is Failed.
     MismatchBlocked,
 }
 
@@ -275,7 +279,7 @@ struct Plan {
     pin_generation: u64,
     slice: Option<Slice>,
     hold: Option<HoldPlan>,
-    governance: Option<DispatchedGovernance>,
+    governance: Option<TurnGovernance>,
 }
 
 enum Outcome {
@@ -310,7 +314,7 @@ struct Ledger {
     entries: HashMap<String, Entry>,
     total: usize,
     /// Admitted dispatch facts per intent; evicted when the attempt settles or is forgotten.
-    governance: BTreeMap<String, DispatchedGovernance>,
+    governance: BTreeMap<String, TurnGovernance>,
 }
 
 impl Ledger {
@@ -435,16 +439,26 @@ fn truncate(entry: &mut Entry) -> usize {
     std::mem::take(&mut entry.pending_cost)
 }
 
+/// Whether the next tick has anything to write for `entry`.
+fn is_due(entry: &Entry, strict: bool) -> bool {
+    let ready = entry.terminal.is_some();
+    entry.started
+        && match entry.phase {
+            Phase::Normal => ready || !(strict || entry.pending.is_empty()),
+            Phase::Poisoned => ready,
+            Phase::Quarantined => false,
+        }
+}
+
 /// What `entry` does this tick, if anything; the hold is planned only when one more own failure poisons it.
-fn plan(key: &str, entry: &Entry, governance: Option<&DispatchedGovernance>) -> Option<Plan> {
-    let ready = entry.started && entry.terminal.is_some();
-    let strict = governance.is_some_and(is_strict_governance);
+fn plan(key: &str, entry: &Entry, governance: Option<&TurnGovernance>) -> Option<Plan> {
+    let strict = governance.is_some_and(TurnGovernance::is_strict);
+    if !is_due(entry, strict) {
+        return None;
+    }
+    let ready = entry.terminal.is_some();
     let (slice, hold) = match entry.phase {
-        Phase::Quarantined => return None,
-        _ if !entry.started => return None,
-        Phase::Poisoned if ready => (None, Some(hold_plan(entry))),
-        Phase::Poisoned => return None,
-        Phase::Normal if !ready && (strict || entry.pending.is_empty()) => return None,
+        Phase::Poisoned | Phase::Quarantined => (None, Some(hold_plan(entry))),
         Phase::Normal => {
             let mut next = slice(entry);
             next.verify = match (governance, strict) {
@@ -511,13 +525,14 @@ fn write_slice(
             settled: Some(settled),
             verified: false,
         };
-        let strict = is_strict_governance(gov);
+        let strict = gov.is_strict();
         match fence(tx, &plan.agent_id, &plan.attempt, plan.pin_generation)? {
             // F564: a provider that dropped before reporting a model leaves a strict turn unverifiable; the outage still closes it, unwritten.
             Fence::Current
                 if strict
                     && evidence.signal.is_some()
                     && outage.is_some()
+                    && !gov.is_lost()
                     && reported_models(&evidence.usage).is_empty() =>
             {
                 account_in_tx(tx, &plan.agent_id, evidence)?;
@@ -532,13 +547,7 @@ fn write_slice(
                 return Ok(unwritten(settled));
             }
             Fence::Current
-                if executed_model_blocked(
-                    tx,
-                    &plan.agent_id,
-                    &plan.attempt,
-                    gov,
-                    &evidence.usage,
-                )? =>
+                if executed_model_blocked(tx, &plan.agent_id, &plan.attempt, gov, evidence)? =>
             {
                 // F521/F559: an unverified model's output never reaches the transcript; its usage and guardrail still commit.
                 account_in_tx(tx, &plan.agent_id, evidence)?;

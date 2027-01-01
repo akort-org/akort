@@ -217,6 +217,10 @@ async fn shim_frame_pump(
     }
 }
 
+/// How soon giving unwritten output up is tried again after its mark could not be stored.
+#[cfg(unix)]
+const GIVE_UP_RETRY: Duration = Duration::from_secs(1);
+
 #[cfg(unix)]
 async fn read_shim_stream(
     session: Arc<Session>,
@@ -231,110 +235,69 @@ async fn read_shim_stream(
     }
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
-    let mut stdout_pending_start: Option<u64> = None;
-    let mut stderr_pending_start: Option<u64> = None;
-    let mut unflushed_stdout_start: Option<u64> = None;
-    let mut max_completed_seq: u64 = 0;
-    let mut last_acked_seq: u64 = 0;
+    let mut acks = AckWindow::new(UNACKED_LIMIT);
 
     let (reason, exited_seq) = loop {
-        match stream_rx.recv().await {
+        let event = tokio::select! {
+            event = stream_rx.recv() => event,
+            // No frame may ever come again: a shim whose ring is full stops reading claude.
+            () = tokio::time::sleep(GIVE_UP_RETRY), if acks.is_full() => {
+                give_up_unwritten(&session, observer.as_deref(), &mut acks).await;
+                send_due_ack(&shim, &mut acks).await;
+                continue;
+            }
+        };
+        match event {
             Some(ShimStreamEvent::Out {
                 seq,
                 stream,
                 more,
                 bytes,
-            }) => match stream {
-                akort_shim::StreamKind::Stdout => {
-                    if stdout_pending_start.is_none() {
-                        stdout_pending_start = Some(seq);
-                    }
-                    session.last_words.send_modify(|words| words.spoke = true);
-                    stdout_buf.extend_from_slice(&bytes);
-                    if more {
-                        continue;
-                    }
-                    let line_start_seq = stdout_pending_start.take().unwrap_or(seq);
-                    max_completed_seq = max_completed_seq.max(seq);
-                    let full = std::mem::take(&mut stdout_buf);
-                    let raw = String::from_utf8_lossy(&full);
-                    let line = raw.trim_end_matches(['\r', '\n']);
-                    match serde_json::from_str::<Value>(line) {
-                        // Acknowledged below, so an ask lost before its card is committed is replayed.
-                        Ok(event) => {
-                            if !on_control(&session, &event, Some(seq)).await {
-                                handle_event(&session, &event, observer.as_deref()).await;
+            }) => {
+                match stream {
+                    akort_shim::StreamKind::Stdout => {
+                        acks.stdout(seq, bytes.len());
+                        session.last_words.send_modify(|words| words.spoke = true);
+                        stdout_buf.extend_from_slice(&bytes);
+                        if !more {
+                            let full = std::mem::take(&mut stdout_buf);
+                            handle_line(&session, &full, seq, observer.as_deref()).await;
+                            let written = match &observer {
+                                Some(observer) => observer.flush_durably(&session.agent_id).await,
+                                None => true,
+                            };
+                            if acks.handled(seq, written) {
+                                tracing::info!(
+                                    code = "claude_output_not_written_yet",
+                                    session = %session.external_session_id,
+                                    seq,
+                                    "claude output is held or could not be written; the shim keeps it until it is"
+                                );
                             }
                         }
-                        Err(_) => {
+                    }
+                    akort_shim::StreamKind::Stderr => {
+                        acks.stderr(seq, bytes.len(), more);
+                        stderr_buf.extend_from_slice(&bytes);
+                        if !more {
+                            let full = std::mem::take(&mut stderr_buf);
+                            let raw = String::from_utf8_lossy(&full);
+                            let line = raw.trim_end_matches(['\r', '\n']);
                             tracing::debug!(
                                 session = %session.external_session_id,
-                                line = %redact_bearers(line),
-                                "unparsed claude output"
+                                stderr = %redact_bearers(line),
+                                "claude"
                             );
+                            session.note_stderr(line);
                         }
                     }
-                    let flushed = match &observer {
-                        Some(observer) => observer.flush_durably().await,
-                        None => true,
-                    };
-                    if flushed {
-                        unflushed_stdout_start = None;
-                    } else {
-                        tracing::warn!(
-                            session = %session.external_session_id,
-                            seq,
-                            "durable flush failed; withholding shim ack"
-                        );
-                        unflushed_stdout_start.get_or_insert(line_start_seq);
-                        continue;
-                    }
-                    let safe_seq = safe_ack_seq(
-                        max_completed_seq,
-                        stdout_pending_start,
-                        stderr_pending_start,
-                        unflushed_stdout_start,
-                    );
-                    if safe_seq > last_acked_seq {
-                        let _ = shim
-                            .send_frame(&akort_shim::ClientFrame::Ack { seq: safe_seq })
-                            .await;
-                        last_acked_seq = safe_seq;
-                    }
                 }
-                akort_shim::StreamKind::Stderr => {
-                    if stderr_pending_start.is_none() {
-                        stderr_pending_start = Some(seq);
-                    }
-                    stderr_buf.extend_from_slice(&bytes);
-                    if more {
-                        continue;
-                    }
-                    stderr_pending_start = None;
-                    max_completed_seq = max_completed_seq.max(seq);
-                    let full = std::mem::take(&mut stderr_buf);
-                    let raw = String::from_utf8_lossy(&full);
-                    let line = raw.trim_end_matches(['\r', '\n']);
-                    tracing::debug!(
-                        session = %session.external_session_id,
-                        stderr = %redact_bearers(line),
-                        "claude"
-                    );
-                    session.note_stderr(line);
-                    let safe_seq = safe_ack_seq(
-                        max_completed_seq,
-                        stdout_pending_start,
-                        stderr_pending_start,
-                        unflushed_stdout_start,
-                    );
-                    if safe_seq > last_acked_seq {
-                        let _ = shim
-                            .send_frame(&akort_shim::ClientFrame::Ack { seq: safe_seq })
-                            .await;
-                        last_acked_seq = safe_seq;
-                    }
+                // Checked on every frame, so that the parts of one very large line count as well.
+                if acks.is_full() {
+                    give_up_unwritten(&session, observer.as_deref(), &mut acks).await;
                 }
-            },
+                send_due_ack(&shim, &mut acks).await;
+            }
             Some(ShimStreamEvent::Exited { seq }) => {
                 break ("claude exited".to_owned(), Some(seq));
             }
@@ -353,7 +316,7 @@ async fn read_shim_stream(
     session.close(reason, observer.as_deref()).await;
     if let Some(seq) = exited_seq {
         let flushed = match &observer {
-            Some(observer) => observer.flush_durably().await,
+            Some(observer) => observer.flush_durably(&session.agent_id).await,
             None => true,
         };
         if flushed {
@@ -363,6 +326,73 @@ async fn read_shim_stream(
                 session = %session.external_session_id,
                 seq,
                 "durable flush failed; withholding shim Exited ack"
+            );
+        }
+    }
+}
+
+/// Lets the shim forget the unwritten lines once it is stored that a restart cannot replay them; the window stays full until then.
+#[cfg(unix)]
+async fn give_up_unwritten(
+    session: &Session,
+    observer: Option<&dyn TurnObserver>,
+    acks: &mut AckWindow,
+) {
+    let stored = match observer {
+        Some(observer) => observer.release_unwritten(&session.agent_id).await,
+        None => true,
+    };
+    if !stored {
+        if acks.release_refused() {
+            tracing::error!(
+                code = "claude_unwritten_output_not_given_up",
+                session = %session.external_session_id,
+                agent_id = %session.agent_id,
+                "the shim can hold no more unwritten output, and giving it up could not be stored; retried until it is"
+            );
+        }
+        return;
+    }
+    if acks.release() {
+        tracing::error!(
+            code = "claude_unwritten_output_acknowledged",
+            session = %session.external_session_id,
+            agent_id = %session.agent_id,
+            limit = UNACKED_LIMIT,
+            "the shim can hold no more unwritten output; it is acknowledged, and a daemon restart in this turn loses it"
+        );
+    }
+}
+
+#[cfg(unix)]
+async fn send_due_ack(shim: &ShimTransport, acks: &mut AckWindow) {
+    if let Some(seq) = acks.take_due() {
+        let _ = shim.send_frame(&akort_shim::ClientFrame::Ack { seq }).await;
+    }
+}
+
+/// Reports one whole stdout line of claude.
+#[cfg(unix)]
+async fn handle_line(
+    session: &Arc<Session>,
+    full: &[u8],
+    seq: u64,
+    observer: Option<&dyn TurnObserver>,
+) {
+    let raw = String::from_utf8_lossy(full);
+    let line = raw.trim_end_matches(['\r', '\n']);
+    match serde_json::from_str::<Value>(line) {
+        // Acknowledged by the caller, so an ask lost before its card is committed is replayed.
+        Ok(event) => {
+            if !on_control(session, &event, Some(seq)).await {
+                handle_event(session, &event, observer).await;
+            }
+        }
+        Err(_) => {
+            tracing::debug!(
+                session = %session.external_session_id,
+                line = %redact_bearers(line),
+                "unparsed claude output"
             );
         }
     }

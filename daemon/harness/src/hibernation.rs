@@ -33,10 +33,12 @@ use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
 mod launch_failure;
 mod owner_retirement;
 mod reservation;
+mod tracking;
 
 pub use launch_failure::LAUNCH_RETRY_WINDOW;
 use launch_failure::{classify, hold_and_report, report_hold, shown};
 pub(crate) use reservation::Reservation;
+use tracking::TrackAttempt;
 
 pub const CHECKPOINT_DIR: &str = "harness-checkpoints";
 /// Sampling cadence while non-multiplexed warm sessions exist.
@@ -172,12 +174,6 @@ pub enum Reconciled {
     AttemptTracked,
     /// An acknowledged seed turn whose runtime provably ended with akortd: the turn settled as interrupted.
     SeedSettledInterrupted,
-}
-
-enum TrackAttempt {
-    Tracked,
-    Hold,
-    Refused(ReattachRefused),
 }
 
 /// Who drives a `recovery_hold` pass; only the Owner's request for exactly `hold_id` may signal or terminate a runtime.
@@ -2497,36 +2493,6 @@ impl Hibernator {
         })
         .await
         .unwrap_or(false)
-    }
-
-    /// Reattaches a live session and resumes terminal tracking for an acknowledged attempt in the ledger.
-    async fn reattach_and_track(
-        &self,
-        handle: &SessionHandle,
-        adapter: &dyn RuntimeAdapter,
-        attempt: &ActiveAttempt,
-    ) -> TrackAttempt {
-        let reattached = match self.reattach_verified(handle, adapter).await {
-            Ok(reattached) => reattached,
-            Err(refused) => return TrackAttempt::Refused(refused),
-        };
-        let Some(ledger) = &self.ledger else {
-            return TrackAttempt::Hold;
-        };
-        let turn = turn_of(attempt);
-        // Registered before adoption: a terminal callback for an unknown attempt is dropped, leaving the turn open forever.
-        ledger.expect(&handle.key.agent_id, &turn, attempt.pin_generation);
-        ledger.started(&turn.intent_key).await;
-        match adapter
-            .resume_tracking(&reattached.launch, &turn, provider_turn_id_of(attempt))
-            .await
-        {
-            Ok(()) => TrackAttempt::Tracked,
-            Err(_) => {
-                ledger.forget(&turn.intent_key);
-                TrackAttempt::Hold
-            }
-        }
     }
 
     /// #5: an acknowledged seed resumes terminal tracking on its live session, settles as interrupted once its runtime is proven gone, else holds with the turn open.

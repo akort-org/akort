@@ -1,5 +1,17 @@
 use super::*;
 
+/// One mapping of the gate's decision on a claimed turn, before and after its session is prepared.
+fn decided(outcome: Reserved) -> Result<DispatchedGovernance, DispatchError> {
+    match outcome {
+        Reserved::Admitted(governance) => Ok(*governance),
+        Reserved::Blocked(block) => Err(block_error(block)),
+        Reserved::Moved(why) => Err(DispatchError::Transient(format!(
+            "moved to another account: {why}"
+        ))),
+        Reserved::Refused(why) => Err(gate_error(why)),
+    }
+}
+
 impl PoolRunner {
     pub fn new(
         daemon: Arc<AkortDaemon>,
@@ -105,8 +117,8 @@ impl PoolRunner {
         self.adapters.get(&key.harness_key).cloned()
     }
 
-    /// Reserves `attempt` on the warm session only if the live governance gate admits it (F219/F228); a turn refused for
-    /// its account's quota moves its agent instead. Every outcome is one writer tx.
+    /// Reserves `attempt` on the warm session only if the live governance gate admits it (F219/F228); a turn refused
+    /// because its account is closed moves its agent instead, and one whose process runs on an older login is requeued. Every outcome is one writer tx.
     async fn reserve_admitted(
         &self,
         auth: &store::DispatchAuthorization,
@@ -114,8 +126,10 @@ impl PoolRunner {
         claim: &OutboxClaim,
         attempt: ActiveAttempt,
         warm_reuse: bool,
+        serving: ServingLogin,
     ) -> Result<DispatchedGovernance, DispatchError> {
         let (key, launch) = (&warm.key, &warm.launch);
+        let reserved = attempt.clone();
         let reservation = self
             .launcher
             .reservation(auth, key, warm.session_gen, launch, claim, attempt, None)
@@ -124,19 +138,17 @@ impl PoolRunner {
             true => DispatchKind::WarmReuse,
             false => DispatchKind::FreshLaunch,
         };
-        let decided = store::write(&self.daemon, move |tx| {
-            reserve_admitted_in_tx(tx, &reservation, kind)
+        let outcome = store::write(&self.daemon, move |tx| {
+            let outcome = reserve_admitted_in_tx(tx, &reservation, serving, kind)?;
+            if let Reserved::Admitted(governance) = &outcome {
+                governance.store_in_tx(tx, &reserved)?;
+            }
+            Ok(outcome)
         })
         .await;
-        match decided {
-            Ok(Reserved::Admitted(governance)) => Ok(*governance),
-            Ok(Reserved::Blocked(block)) | Err(StoreError::Blocked(block)) => {
-                Err(block_error(block))
-            }
-            Ok(Reserved::Moved(why)) => Err(DispatchError::Transient(format!(
-                "moved to another account: {why}"
-            ))),
-            Ok(Reserved::Refused(why)) => Err(gate_error(why)),
+        match outcome {
+            Ok(outcome) => decided(outcome),
+            Err(StoreError::Blocked(block)) => Err(block_error(block)),
             Err(error) => Err(DispatchError::Transient(format!(
                 "delivery not reserved: {error}"
             ))),
@@ -385,12 +397,16 @@ impl PoolRunner {
             turn_gen: auth.turn_gen,
             pin_gen: auth.pin_gen,
         };
+        self.leave_closed(auth, &claim).await?;
         let (expected_gen, warm_reuse) = match self
             .prepare_session_for_delivery(&key, authorized, auth, &claim, origin)
             .await
         {
             Ok(prepared) => prepared,
-            Err(error) => return Err(self.unless_held(&intent.agent_id, error).await.into()),
+            Err(error) => {
+                let refused = self.refused_before_delivery(auth, &claim, &key, error);
+                return Err(refused.await.into());
+            }
         };
         let attempt = TurnAttempt {
             intent_key: intent.intent_key.clone(),
@@ -438,8 +454,9 @@ impl PoolRunner {
             pin_generation: auth.pin_gen,
             phase: AttemptPhase::Reserved,
         };
+        let serving = ServingLogin::of(adapter.as_ref(), &warm.launch);
         let governance = self
-            .reserve_admitted(auth, &warm, &claim, reserved.clone(), warm_reuse)
+            .reserve_admitted(auth, &warm, &claim, reserved.clone(), warm_reuse, serving)
             .await?;
         self.ledger
             .record_dispatched_governance(&intent.intent_key, governance);
@@ -489,12 +506,9 @@ impl PoolRunner {
                     delivered: Some(Box::new(delivery)),
                 }),
             },
-            Err(PoolError::NeverRan(reason)) => {
-                let ended = &delivery;
-                Err(self
-                    .session_ended(intent, &ended.key, ended.session_gen, authorized, reason)
-                    .await)
-            }
+            Err(PoolError::NeverRan(reason)) => Err(self
+                .session_ended(auth, &claim, &delivery, authorized, reason)
+                .await),
             Err(error) => Err(self
                 .rejected(&intent.agent_id, claim, auth.pin_gen, error, delivery)
                 .await),
@@ -505,51 +519,99 @@ impl PoolRunner {
     /// one launched for this Send, or over again, fails it with the reason.
     async fn session_ended(
         &self,
-        intent: &AgentDispatch,
-        key: &SessionKey,
-        session_gen: i64,
+        auth: &DispatchAuthorization,
+        claim: &OutboxClaim,
+        ended: &Delivery,
         was_warm: bool,
         reason: NotRun,
     ) -> Failed {
-        self.release_reserved(&intent.agent_id, &intent.intent_key)
+        self.release_reserved(&auth.agent_id, &claim.intent_key)
             .await;
         if let Err(error) = self
             .launcher
-            .release_ended(key, session_gen, reason.clone())
+            .release_ended(&ended.key, ended.session_gen, reason.clone())
             .await
         {
             return DispatchError::Transient(format!("ended session not released: {error}")).into();
         }
-        let first = self.relaunched.lock().insert(intent.intent_key.clone());
+        let first = self.relaunched.lock().insert(claim.intent_key.clone());
         if was_warm && first {
             return DispatchError::Transient(format!("relaunching an ended session: {reason}"))
                 .into();
         }
-        self.unless_held(
-            &intent.agent_id,
-            DispatchError::NotExecuted(reason.to_string()),
-        )
-        .await
-        .into()
+        let error = DispatchError::NotExecuted(reason.to_string());
+        self.refused_before_delivery(auth, claim, &ended.key, error)
+            .await
+            .into()
     }
 
-    /// A Send refused while its session is held stays queued behind that hold instead of failing as if nothing ran.
-    async fn unless_held(&self, agent_id: &str, error: DispatchError) -> DispatchError {
+    /// Before a session is prepared for it, a turn whose account is closed moves its agent or is refused, as at the gate.
+    async fn leave_closed(
+        &self,
+        auth: &DispatchAuthorization,
+        claim: &OutboxClaim,
+    ) -> Result<(), DispatchError> {
+        let (auth, claim) = (auth.clone(), claim.clone());
+        let left = store::write(&self.daemon, move |tx| {
+            leave_closed_in_tx(tx, &auth, &claim)
+        })
+        .await
+        .map_err(|error| DispatchError::Transient(format!("account not judged: {error}")))?;
+        match left {
+            Some(left) => decided(left).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// What a turn that never reached its runtime ends as. Behind a held session it stays queued; with nothing left
+    /// running on `key` its account is judged again, since a closed one may be why; anything else keeps `error`.
+    async fn refused_before_delivery(
+        &self,
+        auth: &DispatchAuthorization,
+        claim: &OutboxClaim,
+        key: &SessionKey,
+        error: DispatchError,
+    ) -> DispatchError {
+        enum After {
+            Held,
+            Kept,
+            Left(Reserved),
+        }
         let (DispatchError::Permanent(reason)
         | DispatchError::NotExecuted(reason)
         | DispatchError::Rejected { detail: reason, .. }) = &error
         else {
             return error;
         };
-        let agent = agent_id.to_owned();
-        let held = store::write(&self.daemon, move |tx| {
-            store::agent_has_session_recovery_hold(tx, &agent)
+        let (auth, claim, target) = (auth.clone(), claim.clone(), key.clone());
+        let after = store::write(&self.daemon, move |tx| {
+            if store::agent_has_session_recovery_hold(tx, &auth.agent_id)? {
+                return Ok(After::Held);
+            }
+            let unsettled = store::load(tx.sql, &target)?.is_some_and(|handle| {
+                matches!(
+                    handle.state,
+                    HandleState::Resuming | HandleState::Hibernating
+                )
+            });
+            if unsettled {
+                return Ok(After::Kept);
+            }
+            let left = leave_closed_in_tx(tx, &auth, &claim)?;
+            Ok(left.map_or(After::Kept, After::Left))
         })
-        .await
-        .unwrap_or(true);
-        match held {
-            true => DispatchError::Transient(format!("session held: {reason}")),
-            false => error,
+        .await;
+        match after {
+            Ok(After::Kept) => error,
+            Ok(After::Held) => DispatchError::Transient(format!("session held: {reason}")),
+            Ok(After::Left(left)) => {
+                tracing::warn!(code = "launch_refused_on_closed_account", agent_id = %key.agent_id, account_id = %key.account_key, %reason, "the account closed before the turn reached its runtime");
+                decided(left).err().unwrap_or(error)
+            }
+            Err(unread) => {
+                tracing::warn!(agent_id = %key.agent_id, %unread, %reason, "a refused turn could not be judged; it stays queued");
+                DispatchError::Transient(format!("session held: {reason}"))
+            }
         }
     }
 

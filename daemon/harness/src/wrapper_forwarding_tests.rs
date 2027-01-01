@@ -324,6 +324,10 @@ impl RuntimeAdapter for Answering {
         Some(STAMP)
     }
 
+    fn replays_turn_output(&self) -> bool {
+        true
+    }
+
     fn records_launched_account(&self) -> bool {
         true
     }
@@ -404,6 +408,7 @@ async fn with_agent_sockets_forwards_every_other_method_to_the_inner_adapter() {
     assert_eq!(wrapped.launch_contract(), LaunchContract::Contained);
     assert!(wrapped.reconnectable());
     assert!(wrapped.records_launched_account());
+    assert!(wrapped.replays_turn_output());
     assert_eq!(wrapped.launched_account(&launch), Some(STAMP));
     assert_eq!(
         wrapped.reconcile_turn(&launch, "intent").await,

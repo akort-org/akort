@@ -1,5 +1,7 @@
 //! Sessions left behind by a new login or key: relaunched once, with their conversation, and never under a busy neighbour.
 
+mod seed;
+
 use std::time::Duration;
 
 use super::tests::{FixedSpec, Rig, no_spec, pin_governed, rig, send};
@@ -7,10 +9,12 @@ use super::*;
 use crate::daemon::test_support::{self as ts, TempDir};
 use crate::memory::FakeSampler;
 use crate::mission::{OUTBOX_KIND_RESTART_AGENT, RestartProgress, RestartRotation};
+use crate::outage::HealthBridge;
 use crate::pool::{
     FakeAdapter, FakeCall, LaunchSpec, Prepared, Reattached, SessionBinding, TerminateOutcome,
-    TurnAccepted,
+    TurnAccepted, TurnObserver, TurnOutcome,
 };
+use crate::settle::Settled;
 
 const BOUND: Duration = Duration::from_secs(20);
 
@@ -22,6 +26,8 @@ struct HostAdapter {
     records: bool,
     /// Signs the account in again while the next delivery is on its way.
     sign_in_during_delivery: Mutex<Option<Arc<AkortDaemon>>>,
+    /// Signs the account in again while the next login check reads the record, so after the check read the current login.
+    sign_in_during_check: Mutex<Option<Arc<AkortDaemon>>>,
 }
 
 impl RuntimeAdapter for HostAdapter {
@@ -34,6 +40,12 @@ impl RuntimeAdapter for HostAdapter {
     }
 
     fn launched_account(&self, launch: &SessionLaunch) -> Option<AccountStamp> {
+        let signing_in = self.sign_in_during_check.lock().take();
+        if let Some(daemon) = signing_in {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(sign_in(&daemon));
+            });
+        }
         self.opened
             .lock()
             .get(&launch.session_bind_token)
@@ -156,6 +168,7 @@ impl World {
             opened: Mutex::default(),
             records,
             sign_in_during_delivery: Mutex::new(None),
+            sign_in_during_check: Mutex::new(None),
         });
         let registry = RuntimeTable::empty().with(host.clone());
         rig.hibernator = Arc::new(
@@ -558,6 +571,138 @@ async fn a_signal_carries_the_login_its_turn_was_dispatched_under() {
     };
     assert_eq!(of("intent-1"), Some(dispatched));
     assert_eq!(of("never-dispatched"), None);
+}
+
+fn stored_epoch(world: &World) -> Option<u64> {
+    let intent = world.rig.daemon.read(|state| {
+        let open = state.internal.agents["a1"].active_attempt.as_ref();
+        open.expect("an open turn").intent_key.clone()
+    });
+    world
+        .rig
+        .ledger
+        .dispatched_governance(&intent)
+        .expect("an admitted turn")
+        .credential_epoch
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_saved_between_the_login_check_and_the_gate_requeues_the_turn_for_a_new_process() {
+    let world = World::shared("outdated-gate").await;
+    let daemon = world.rig.daemon.clone();
+    *world.host.sign_in_during_check.lock() = Some(daemon);
+
+    let waits = world.deliver().await;
+
+    assert!(
+        matches!(&waits, Err(DispatchError::Transient(reason)) if reason.contains("older login")),
+        "{waits:?}"
+    );
+    assert!(world.host.inner.delivered_turns().is_empty());
+    assert_eq!(world.outbox_state().await, "pending");
+    let clean = world.rig.daemon.read(|state| {
+        let meta = &state.internal.agents["a1"];
+        meta.active_attempt.is_none() && meta.attempt_governance.is_none()
+    });
+    assert!(clean, "no reservation is left");
+
+    *world.host.runs_on.lock() = Some(current_login(&world.rig.daemon).await);
+    store::write(&world.rig.daemon, |tx| {
+        tx.sql.execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = 'intent-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let sent = world.deliver().await;
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!((world.spawns(&world.rig.key), world.stops()), (2, 1));
+    let current = current_login(&world.rig.daemon).await.credential_epoch;
+    assert_eq!(stored_epoch(&world), Some(current));
+}
+
+#[tokio::test]
+async fn a_late_401_rejects_only_the_login_its_process_was_started_under_also_after_a_restart() {
+    for restarted in [false, true] {
+        for signed_in_meanwhile in [false, true] {
+            let case = format!("restarted {restarted}, signed in {signed_in_meanwhile}");
+            let world = World::shared("outdated-late-401").await;
+            if signed_in_meanwhile {
+                let daemon = world.rig.daemon.clone();
+                *world.host.sign_in_during_delivery.lock() = Some(daemon);
+            }
+            world.rig.enqueue_send("hello").await;
+            assert_eq!(world.rig.drain().await.settled, 1, "{case}");
+            let open = world.rig.daemon.read(|state| {
+                let meta = &state.internal.agents["a1"];
+                meta.active_attempt.clone().expect("an open turn")
+            });
+            let ledger = match restarted {
+                false => world.rig.ledger.clone(),
+                true => {
+                    let ledger = Arc::new(TurnLedger::manual(world.rig.daemon.clone()));
+                    let adapter = FakeAdapter::new("claude", RuntimeClass::Multiplexed);
+                    adapter.script_resume_tracking(Ok(()));
+                    let handle = ts::get(&world.rig.daemon, &world.rig.key).await;
+                    let launch = store::launch_of(&handle, None);
+                    ledger
+                        .resume_tracking("a1", &open, &adapter, &launch)
+                        .await
+                        .expect("resumed");
+                    ledger
+                }
+            };
+            let turn = turn_of(&open);
+            HealthBridge::new(ledger.clone())
+                .on_provider_error("a1", &turn, unauthorized())
+                .await;
+            let ticket = ledger.ticket(&turn.intent_key).expect("tracked");
+            ledger.settled("a1", &turn, TurnOutcome::Failed("HTTP 401".into()));
+            ledger.tick().await;
+            let settled = tokio::time::timeout(BOUND, ticket.wait()).await;
+            assert_eq!(settled, Ok(Some(Settled::OutageClosed)), "{case}");
+            assert_eq!(world.sign_in_required(), !signed_in_meanwhile, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_process_without_a_login_record_claims_no_login() {
+    let world = World::new("outdated-unrecorded", RuntimeClass::Multiplexed, false).await;
+    world.converse().await;
+    world.deliver().await.unwrap();
+    assert_eq!(stored_epoch(&world), None);
+}
+
+#[test]
+fn only_a_daemon_that_reads_the_key_itself_may_take_the_login_of_the_gate() {
+    let launch = SessionLaunch {
+        pid: None,
+        start_identity: None,
+        external_session_id: "ext".into(),
+        control_channel_uri: None,
+        session_bind_token: "bind".into(),
+        process_group_token: None,
+    };
+    let current = Some(accounts::CredentialState {
+        generation: 1,
+        epoch: 7,
+        rejected_epoch: None,
+    });
+    for (class, epoch) in [
+        (RuntimeClass::InProcess, Some(7)),
+        (RuntimeClass::PerSessionSubprocess, None),
+        (RuntimeClass::Multiplexed, None),
+    ] {
+        let login = ServingLogin::of(&FakeAdapter::new("claude", class), &launch);
+        assert_eq!(
+            login.admitted_epoch("acct", current),
+            Ok(epoch),
+            "{class:?}"
+        );
+    }
 }
 
 /// A claimed restart whose target was relaunched and not seeded yet.

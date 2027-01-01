@@ -117,6 +117,8 @@ pub struct AgentMeta {
     pub owner_recovery: Vec<OwnerRecovery>,
     /// The daemon instance that reserved the open attempt.
     pub attempt_daemon: Option<AttemptDaemon>,
+    /// What the dispatch gate admitted the open attempt under; cleared with that attempt.
+    pub attempt_governance: Option<AttemptGovernance>,
     /// Boot's proof that this exact open in-process attempt's runtime died with an earlier daemon instance.
     pub boot_absence: Option<ActiveAttempt>,
     /// The Owner resumed this agent after Stop, and its re-pin was not admitted; its Sends wait for a pin.
@@ -212,6 +214,26 @@ pub struct AttemptDaemon {
 }
 
 impl AttemptDaemon {
+    pub fn names(&self, attempt: &ActiveAttempt) -> bool {
+        self.intent_key == attempt.intent_key
+            && self.turn_id == attempt.turn_id
+            && self.turn_generation == attempt.turn_generation
+    }
+}
+
+/// The admitted dispatch facts of one attempt, from which a later daemon checks the turn's model and login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptGovernance {
+    pub intent_key: String,
+    pub turn_id: String,
+    pub turn_generation: u64,
+    /// JSON only the harness writes and reads; opaque here, so that an unreadable record never stops the boot.
+    pub admitted: String,
+    /// The runtime was let to forget output that was still unwritten, so a restart cannot replay all of it.
+    pub output_released: bool,
+}
+
+impl AttemptGovernance {
     pub fn names(&self, attempt: &ActiveAttempt) -> bool {
         self.intent_key == attempt.intent_key
             && self.turn_id == attempt.turn_id
@@ -389,6 +411,7 @@ impl Default for AgentMeta {
             session_holds: BTreeMap::new(),
             owner_recovery: Vec::new(),
             attempt_daemon: None,
+            attempt_governance: None,
             boot_absence: None,
             awaiting_repin: false,
             pending_fresh_context: false,

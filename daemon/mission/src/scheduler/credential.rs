@@ -8,7 +8,7 @@ use akort_proto::v1::{AgentState, ErrorClass, IssueCode};
 use super::accounts::{pool_error, report_missing_source};
 use super::outage::{close_turn, open_turn_account, release_reservation, requeue_refused};
 use super::overlay::clear_overlay;
-use super::rollover::{account_name, current_account_name, fail_over, wake_interrupted};
+use super::rollover::{account_name, current_account_name, drains, fail_over, wake_interrupted};
 use super::waiting::account_label;
 use crate::error::{Rejection, issue, not_found};
 use crate::harness::ProviderSignal;
@@ -165,14 +165,8 @@ fn hold_for_sign_in(tx: &mut Tx, agent_id: &str, account: &str) -> Result<(), Re
         },
         since_ms,
     });
-    let label = account_label(tx, account);
-    mark_held(
-        tx,
-        agent_id,
-        format!(
-            "Paused: the provider rejected the login of account {label}, and no other account can run this agent now. Sign in to {label} again."
-        ),
-    )?;
+    let label = format!("Paused: the provider {}", rejected_and_stuck(tx, account));
+    mark_held(tx, agent_id, label)?;
     set_agent_state(tx, agent_id, AgentState::NeedsYou)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
@@ -253,10 +247,21 @@ fn restamp_older_sends(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
 
 /// The refusal a person gets when nothing admits the held agent.
 pub(crate) fn nobody_admits(tx: &Tx, account: &str) -> Rejection {
+    issue(IssueCode::GateBlocked)
+        .with_reason(&format!("The provider {}", rejected_and_stuck(tx, account)))
+}
+
+/// Why an agent held for the login of `account` goes nowhere else; follows "the provider".
+fn rejected_and_stuck(tx: &Tx, account: &str) -> String {
     let label = account_label(tx, account);
-    issue(IssueCode::GateBlocked).with_reason(&format!(
-        "The provider rejected the login of account {label}, and no other account can run this agent. Sign in to {label} again."
-    ))
+    if drains(tx, account) {
+        return format!(
+            "rejected the login of account {label}, which takes no new work but keeps its agents. Sign in to {label} again and resume the account, or choose another account for this agent."
+        );
+    }
+    format!(
+        "rejected the login of account {label}, and no other account can run this agent now. Sign in to {label} again."
+    )
 }
 
 /// A restart and a credential hold never stay open together: the hold keeps the restart from being claimed, and the

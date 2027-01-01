@@ -189,7 +189,8 @@ impl TurnObserver for Recorder {
         Box::pin(async {})
     }
 
-    fn flush_durably<'a>(&'a self) -> Io<'a, bool> {
+    fn flush_durably<'a>(&'a self, agent_id: &'a str) -> Io<'a, bool> {
+        assert_eq!(agent_id, AGENT);
         self.flushes.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
         let ok = !self.fail_flush.load(Ordering::SeqCst);

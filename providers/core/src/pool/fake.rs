@@ -72,6 +72,7 @@ pub struct FakeAdapter {
     state: Mutex<FakeState>,
     observer: Option<Arc<dyn TurnObserver>>,
     reads_attachments: bool,
+    replays_output: bool,
 }
 
 impl FakeAdapter {
@@ -99,12 +100,19 @@ impl FakeAdapter {
             }),
             observer: None,
             reads_attachments: false,
+            replays_output: false,
         }
     }
 
     /// Its agents can open attachments; without this, a turn with files is refused.
     pub fn with_readable_attachments(mut self) -> Self {
         self.reads_attachments = true;
+        self
+    }
+
+    /// It reports a resumed turn's output again from its start; the test pushes that output itself.
+    pub fn with_output_replay(mut self) -> Self {
+        self.replays_output = true;
         self
     }
 
@@ -319,6 +327,10 @@ impl RuntimeAdapter for FakeAdapter {
 
     fn runtime_class(&self) -> RuntimeClass {
         self.class
+    }
+
+    fn replays_turn_output(&self) -> bool {
+        self.replays_output
     }
 
     fn prepare<'a>(

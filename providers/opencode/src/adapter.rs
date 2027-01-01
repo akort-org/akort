@@ -317,6 +317,10 @@ impl RuntimeAdapter for OpenCodeServe {
         self.launcher().account_of(launch)
     }
 
+    fn replays_turn_output(&self) -> bool {
+        false
+    }
+
     fn records_launched_account(&self) -> bool {
         true
     }

@@ -194,6 +194,10 @@ impl RuntimeAdapter for ClaudeCli {
         self.launched(launch)?.account
     }
 
+    fn replays_turn_output(&self) -> bool {
+        true
+    }
+
     fn records_launched_account(&self) -> bool {
         true
     }

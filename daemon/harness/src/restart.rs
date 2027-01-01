@@ -11,8 +11,8 @@ use super::pool::{
     TurnReconcile, TurnRequest,
 };
 use super::runner::{
-    FirstTurn, admit_in_tx, block_error, first_turn_context, gate_error, launched, probe_in_tx,
-    seedable, turn_one_text,
+    FirstTurn, ServingLogin, admit_in_tx, block_error, first_turn_context, gate_error, launched,
+    probe_in_tx, seedable, turn_one_text,
 };
 use super::session_store::{
     self as store, DispatchAuthorization, DispatchBlock, Fence, HandleState, OutboxClaim,
@@ -583,27 +583,32 @@ impl Restarter<'_> {
             )
             .await
             .map_err(block_error)?;
+        let serving = ServingLogin::of(adapter.as_ref(), &input.launch);
         let admitted = {
-            let (intent, auth, key, launch, claim) = (
+            let (intent, auth, key, launch, claim, reserved) = (
                 intent.clone(),
                 auth.clone(),
                 key.clone(),
                 input.launch.clone(),
                 claim.clone(),
+                reserved.clone(),
             );
             store::write(self.daemon, move |tx| {
                 if claimed_row(tx, &claim)?.is_none() {
                     return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
                 }
-                admit_in_tx(
+                let governance = admit_in_tx(
                     tx,
                     &intent,
                     &auth,
                     &key,
                     session_gen,
                     &launch,
+                    serving,
                     DispatchKind::FreshLaunch,
-                )
+                )?;
+                governance.store_in_tx(tx, &reserved)?;
+                Ok(governance)
             })
             .await
         };

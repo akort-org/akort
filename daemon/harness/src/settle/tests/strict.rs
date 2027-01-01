@@ -1,5 +1,7 @@
 //! Tests for strict-governance model verification and outage closing before output publication.
 
+mod flush;
+
 use super::*;
 use crate::daemon::DaemonConfig;
 use crate::fixture::ids;
