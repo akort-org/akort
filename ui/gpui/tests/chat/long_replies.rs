@@ -208,9 +208,7 @@ fn take_quote(screen: &mut Screen) -> DraftCitation {
 }
 
 fn quote_selection(screen: &mut Screen) -> DraftCitation {
-    let is_quoted = screen
-        .vcx
-        .update(|window, cx| quote_active_assistant_selection(window, cx));
+    let is_quoted = screen.vcx.update(quote_active_assistant_selection);
     assert!(is_quoted);
     screen.vcx.run_until_parked();
     take_quote(screen)

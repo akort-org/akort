@@ -198,7 +198,11 @@ fn newer_work_asks_again_with_the_revision_of_the_host(cx: &mut TestAppContext) 
     app.press("ctrl-shift-.");
     app.click(CONFIRM);
     let first = stop_all(MISSION_LIVE, 7);
-    assert_eq!(sent(&mut app, &stops), [first.clone()], "no retry");
+    assert_eq!(
+        sent(&mut app, &stops),
+        std::slice::from_ref(&first),
+        "no retry"
+    );
     let (toast, detail) = app.read(|s| {
         let toast = s.toasts.last().expect("the question");
         assert_eq!(toast.title.as_ref(), "You started more work here.");
