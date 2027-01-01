@@ -229,13 +229,14 @@ impl World {
         self.mcp("akort.plan_manage", args).await
     }
 
-    /// Commits the plan and gives every node its own owner, so that one running lane never holds back another.
+    /// Commits the plan and gives every node its own idle owner, so that one running lane never holds back another.
     pub async fn dag(&self, nodes: &[Node], edges: &[Edge]) {
         let committed = self.commit_dag(nodes, edges).await;
         assert_eq!(phase(&committed), "accepted", "{committed}");
         for node in nodes {
-            self.edit(node.id, "owner", &format!("agent-{}", node.id))
-                .await;
+            let agent = format!("agent-{}", node.id);
+            self.idle_agent(&agent, "implementer").await;
+            self.edit(node.id, "owner", &agent).await;
         }
     }
 
@@ -268,6 +269,7 @@ impl World {
         });
         let ran = self.mcp("akort.plan_manage", args).await;
         assert_eq!(phase(&ran), "accepted", "{ran}");
+        assert_eq!(ran["issue"], Value::Null, "a ready node was left: {ran}");
         ran
     }
 

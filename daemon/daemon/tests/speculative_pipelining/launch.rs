@@ -225,6 +225,8 @@ async fn compaction_removes_node_specs() {
     });
 
     assert_done(&world.mark_done(P).await);
+    assert_blocked(&world.compact("m1", P).await, "file_locks");
+    world.release(P).await;
     let folded = world.compact("m1", P).await;
     assert_ne!(phase(&folded), "rejected", "{folded}");
     world.daemon.read(|s| {

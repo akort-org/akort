@@ -82,7 +82,7 @@ pub struct Reviewer {
     binding: ReviewBinding,
 }
 
-fn agent_row(id: &str, role: &str, parent: Option<&str>) -> v1::Agent {
+fn agent_row(id: &str, role: &str, parent: Option<&str>, state: v1::AgentState) -> v1::Agent {
     v1::Agent {
         r#ref: Some(v1::Ref {
             kind: "agents".to_owned(),
@@ -94,22 +94,42 @@ fn agent_row(id: &str, role: &str, parent: Option<&str>) -> v1::Agent {
         title: id.to_owned(),
         role_key: role.to_owned(),
         parent_id: parent.map(str::to_owned),
-        state: Some(v1::AgentState::Running as i32),
+        state: Some(state as i32),
         execution_environment_id: ENV.to_owned(),
         ..Default::default()
     }
 }
 
 impl World {
+    /// An agent with an open turn.
     pub async fn agent(&self, id: &str, role: &str, binding: Option<ReviewBinding>) {
-        let parent = agent_row(ROOT_AGENT, "root", None);
-        let agent = agent_row(id, role, Some(ROOT_AGENT));
+        self.put_agent(id, role, v1::AgentState::Running, binding)
+            .await;
+    }
+
+    /// An agent between two turns, which `run_ready` can give a node.
+    pub async fn idle_agent(&self, id: &str, role: &str) {
+        self.put_agent(id, role, v1::AgentState::Waiting, None)
+            .await;
+    }
+
+    async fn put_agent(
+        &self,
+        id: &str,
+        role: &str,
+        state: v1::AgentState,
+        binding: Option<ReviewBinding>,
+    ) {
+        let running = v1::AgentState::Running;
+        let parent = agent_row(ROOT_AGENT, "root", None, running);
+        let agent = agent_row(id, role, Some(ROOT_AGENT), state);
         self.tx(move |tx| {
             for (row, review_binding) in [(parent, None), (agent, binding)] {
                 let id = row.r#ref.as_ref().expect("ref").id.clone();
                 let meta = AgentMeta {
                     mission_id: MISSION.to_owned(),
                     turn_id: format!("turn-{id}"),
+                    turn_settled: row.state != Some(running as i32),
                     review_binding,
                     ..Default::default()
                 };
