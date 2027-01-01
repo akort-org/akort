@@ -376,6 +376,14 @@ impl ProjectThreads {
         self.first.map(|ix| self.thread_ids[ix].as_str())
     }
 
+    /// When the project's threads last saw activity; `None` without an unarchived thread.
+    #[doc(hidden)]
+    pub fn latest_activity(&self, index: &ProjectIndex) -> Option<(i64, i32)> {
+        let first = &self.thread_ids[self.first?];
+        let (seconds, nanos, _) = index.recency.get(first).copied().unwrap_or_default();
+        Some((seconds, nanos))
+    }
+
     /// The threads to list: the active one, then latest activity, then title and id.
     #[doc(hidden)]
     pub fn ordered<'a>(

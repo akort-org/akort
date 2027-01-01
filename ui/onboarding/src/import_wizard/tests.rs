@@ -374,6 +374,52 @@ fn detect_local_git_repos_scans_past_old_128_cap_and_picks_recent_logs_head() {
 }
 
 #[gpui::test]
+fn recent_repos_without_threads_are_offered_but_not_selected(cx: &mut gpui::TestAppContext) {
+    let now_ms: i64 = 1_800_000_000_000;
+    let manifest = v1::ImportManifest {
+        r#ref: Some(v1::Ref {
+            kind: "imports".to_owned(),
+            id: "imp-t3".to_owned(),
+            revision: 1,
+            environment_id: "env-local".to_owned(),
+        }),
+        source_ref: Some(v1::Ref {
+            kind: "t3_code".to_owned(),
+            id: "/src/t3".to_owned(),
+            revision: 0,
+            environment_id: "env-local".to_owned(),
+        }),
+        status: Some(v1::ImportStatus::Previewed as i32),
+        item_count: 2,
+        ..Default::default()
+    };
+    let mut thread = make_item("t1", Some("thread"), v1::ImportItemDisposition::New);
+    thread.manifest_id = "imp-t3".to_owned();
+    thread.workspace_root = Some("/projects/busy".to_owned());
+    let at = chrono::DateTime::from_timestamp_millis(now_ms - 120_000).unwrap();
+    thread.updated_at = Some(akort_proto::utc_to_timestamp(at));
+    let empty = DetectedLocalRepo {
+        canonical_path: "/projects/empty".to_owned(),
+        display_name: "empty".to_owned(),
+        modified_at_ms: Some(now_ms - 60_000),
+    };
+    let workspaces =
+        discover_workspaces_from_parts(&[&manifest], |_| vec![&thread], &[empty], &[], now_ms);
+    assert_eq!(workspaces.len(), 2);
+    assert!(
+        workspaces
+            .iter()
+            .all(|ws| ws.bucket == RecencyBucket::Active14d)
+    );
+
+    let selected = cx.update(|cx| {
+        ensure_selection_initialized(&workspaces, cx);
+        ui_state(cx).selected_paths.clone()
+    });
+    assert_eq!(selected.into_iter().collect::<Vec<_>>(), ["/projects/busy"]);
+}
+
+#[gpui::test]
 fn shadow_workspaces_auto_select_as_they_arrive_until_the_user_edits(
     cx: &mut gpui::TestAppContext,
 ) {

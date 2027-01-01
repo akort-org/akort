@@ -1,5 +1,6 @@
 //! The project list as flat rows, and the folded sidebar as tiles. A collapsed project is one row.
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -168,9 +169,17 @@ impl Inputs {
         }
     }
 
+    /// Latest activity first, then by name; projects without a thread come last.
+    fn active_projects(&self) -> Vec<&ProjectThreads> {
+        let mut projects: Vec<_> = self.index.active.iter().collect();
+        // Stable, and the index has them in name order.
+        projects.sort_by_key(|group| Reverse(group.latest_activity(&self.index)));
+        projects
+    }
+
     fn build(&self, session: &DesktopSession) -> RailContent {
         if self.folded {
-            let tiles = self.index.active.iter().map(|group| ProjectTile {
+            let tiles = self.active_projects().into_iter().map(|group| ProjectTile {
                 project: Arc::clone(&group.project),
                 first_thread: group
                     .first_thread(&self.index, self.order())
@@ -185,7 +194,7 @@ impl Inputs {
         if index.active.is_empty() && index.archived.is_empty() && !self.filter_active {
             rows.push(RailRow::NewProject);
         }
-        for group in &index.active {
+        for group in self.active_projects() {
             self.push_group(&mut rows, group, session);
         }
         let archived: Vec<&ProjectThreads> = index

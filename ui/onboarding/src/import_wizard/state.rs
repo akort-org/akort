@@ -126,10 +126,18 @@ pub(super) fn settle_session_selection(session: &DesktopSession, cx: &mut Contex
     ui_state(cx).selection_initialized = true;
 }
 
+/// The recent workspaces with threads to import: one without any would open as an empty project. When none
+/// has threads there is nothing to import, so all recent ones are offered.
 fn active_paths(workspaces: &[DiscoveredWorkspace]) -> impl Iterator<Item = String> {
+    let is_active = |ws: &&DiscoveredWorkspace| ws.bucket == RecencyBucket::Active14d;
+    let has_threads = workspaces
+        .iter()
+        .filter(is_active)
+        .any(|ws| ws.thread_count > 0);
     workspaces
         .iter()
-        .filter(|ws| ws.bucket == RecencyBucket::Active14d)
+        .filter(is_active)
+        .filter(move |ws| !has_threads || ws.thread_count > 0)
         .map(|ws| ws.canonical_path.clone())
 }
 

@@ -59,3 +59,56 @@ fn waiting_mission_with_done_children_counts_all_agents_and_stays_out_of_busy_fi
     assert!(mission_row(&app, Some(&busy_filter), &inactive_id).is_none());
     assert!(mission_row(&app, Some(&busy_filter), &mission_id(0)).is_some());
 }
+
+#[gpui::test]
+fn projects_follow_their_latest_activity_and_empty_ones_come_last(cx: &mut TestAppContext) {
+    let scale = Scale {
+        visible_rows: 2,
+        other_rows: 2,
+        agents: 4,
+        threads: 4,
+        projects: 2,
+    };
+    let mut app = ScaleApp::open(scale, cx);
+    let listed = |app: &ScaleApp, folded: bool| -> Vec<String> {
+        app.session.read_with(&app.vcx, |session, _| {
+            let content = ContentMemo::default().content(session, None, folded);
+            match content.0.as_ref() {
+                RailContent::Rows(rows) => rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        RailRow::Project { project, .. } => Some(project.id.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                RailContent::Tiles(tiles) => {
+                    tiles.iter().map(|tile| tile.project.id.clone()).collect()
+                }
+            }
+        })
+    };
+    for newest in [mission_id(0), mission_id(1)] {
+        let mut project_id = String::new();
+        app.publish(|snapshot| {
+            let projects = Arc::make_mut(&mut snapshot.projects);
+            let mut empty = projects.values().next().expect("a project").clone();
+            empty.name = "  A first name".to_owned();
+            empty.r#ref.as_mut().expect("a ref").id = "project-empty".to_owned();
+            projects.insert("project-empty".to_owned(), empty);
+            for (id, mission) in Arc::make_mut(&mut snapshot.missions) {
+                let seconds = if *id == newest { 9_000_000_000 } else { 1 };
+                let at = chrono::DateTime::from_timestamp(seconds, 0).expect("a time");
+                mission.stale_since = Some(akort_proto::utc_to_timestamp(at));
+                if *id == newest {
+                    project_id.clone_from(&mission.project_id);
+                }
+            }
+        });
+        for folded in [false, true] {
+            let projects = listed(&app, folded);
+            assert_eq!(projects.len(), 3, "{projects:?}");
+            assert_eq!(projects.first(), Some(&project_id), "{projects:?}");
+            assert_eq!(projects.last().map(String::as_str), Some("project-empty"));
+        }
+    }
+}
