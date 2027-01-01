@@ -1,6 +1,7 @@
 #!/bin/sh
-# Akort installer — downloads the latest (or requested) signed release archive,
-# verifies its SHA-256 digest against artifacts.sha256, and installs into ~/.local/bin.
+# Akort installer — downloads the latest (or requested) release archive,
+# verifies its SHA-256 digest against artifacts.sha256 from the same release (not a signature),
+# and installs into ~/.local/bin.
 #
 # Usage:
 #   curl -fsSL https://akort.dev/install.sh | sh
@@ -10,6 +11,8 @@ set -eu
 
 REPO="akort-org/akort"
 INSTALL_DIR="${AKORT_INSTALL_DIR:-$HOME/.local/bin}"
+MIN_GLIBC_VERSION="2.35"
+BWRAP_BIN="${AKORT_BWRAP_BIN:-/usr/bin/bwrap}"
 REQUESTED_VERSION=""
 
 usage() {
@@ -113,7 +116,106 @@ resolve_tag() {
   esac
 }
 
+version_ge() {
+  awk -v actual="$1" -v required="$2" '
+    BEGIN {
+      na = split(actual, a, ".")
+      nr = split(required, r, ".")
+      n = (na > nr ? na : nr)
+      for (i = 1; i <= n; i++) {
+        av = (i <= na ? a[i] + 0 : 0)
+        rv = (i <= nr ? r[i] + 0 : 0)
+        if (av > rv) exit 0
+        if (av < rv) exit 1
+      }
+      exit 0
+    }
+  '
+}
+
+check_linux_libc() {
+  ldd_out=""
+  if command -v ldd >/dev/null 2>&1; then
+    ldd_out="$(ldd --version 2>&1 || true)"
+  fi
+  case "$ldd_out" in
+    *musl*|*MUSL*)
+      echo "error: musl libc is not supported; Akort requires glibc ${MIN_GLIBC_VERSION} or newer" >&2
+      exit 1
+      ;;
+  esac
+
+  glibc_ver=""
+  if command -v getconf >/dev/null 2>&1; then
+    gc_out="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    case "$gc_out" in
+      glibc\ [0-9]*)
+        glibc_ver="$(printf '%s\n' "$gc_out" | awk '{print $2}')"
+        ;;
+    esac
+  fi
+  if [ -z "$glibc_ver" ] && [ -n "$ldd_out" ]; then
+    glibc_ver="$(printf '%s\n' "$ldd_out" | awk 'NR==1 { if (match($0, /[0-9]+\.[0-9]+(\.[0-9]+)?$/)) print substr($0, RSTART, RLENGTH) }')"
+  fi
+  if [ -z "$glibc_ver" ]; then
+    echo "error: could not determine glibc version; Akort requires glibc ${MIN_GLIBC_VERSION} or newer (musl is not supported)" >&2
+    exit 1
+  fi
+
+  if ! version_ge "$glibc_ver" "$MIN_GLIBC_VERSION"; then
+    echo "error: glibc ${glibc_ver} is older than the required ${MIN_GLIBC_VERSION}" >&2
+    exit 1
+  fi
+}
+
+check_linux_bwrap() {
+  if [ ! -x "$BWRAP_BIN" ]; then
+    {
+      echo "warning: bubblewrap (${BWRAP_BIN}) is not installed; agents will not start until it is installed."
+      if command -v apt-get >/dev/null 2>&1; then
+        echo "  Install with: sudo apt-get install -y bubblewrap"
+      elif command -v dnf >/dev/null 2>&1; then
+        echo "  Install with: sudo dnf install -y bubblewrap"
+      elif command -v pacman >/dev/null 2>&1; then
+        echo "  Install with: sudo pacman -S bubblewrap"
+      elif command -v zypper >/dev/null 2>&1; then
+        echo "  Install with: sudo zypper install -y bubblewrap"
+      else
+        echo "  Install bubblewrap with your package manager:"
+        echo "    apt:    sudo apt-get install -y bubblewrap"
+        echo "    dnf:    sudo dnf install -y bubblewrap"
+        echo "    pacman: sudo pacman -S bubblewrap"
+        echo "    zypper: sudo zypper install -y bubblewrap"
+      fi
+    } >&2
+    return 0
+  fi
+
+  if ! bwrap_err="$("$BWRAP_BIN" --unshare-user --ro-bind / / /bin/true 2>&1)"; then
+    {
+      echo "warning: bubblewrap sandbox check failed (${BWRAP_BIN} --unshare-user --ro-bind / / /bin/true):"
+      if [ -n "$bwrap_err" ]; then
+        printf '%s\n' "$bwrap_err"
+      fi
+      echo "warning: agents will not start until it is fixed."
+    } >&2
+    return 0
+  fi
+}
+
 TARGET="$(detect_target)"
+
+if [ -e "${INSTALL_DIR}/.akort-install.json" ]; then
+  echo "error: An Akort update was interrupted. Start Akort once, then run this again." >&2
+  exit 1
+fi
+
+case "$TARGET" in
+  linux-*)
+    check_linux_libc
+    ;;
+esac
+
 TAG="$(resolve_tag)"
 VERSION="${TAG#v}"
 ARCHIVE="akort-${VERSION}-${TARGET}.tar.gz"
@@ -174,5 +276,11 @@ case ":${PATH}:" in
   *)
     echo "Add ${INSTALL_DIR} to your PATH, then run: akort-desktop"
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
+    ;;
+esac
+
+case "$TARGET" in
+  linux-*)
+    check_linux_bwrap
     ;;
 esac

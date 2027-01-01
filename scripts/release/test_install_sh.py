@@ -15,6 +15,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SH = REPO_ROOT / "install.sh"
+PUBLIC_INSTALL_SH = REPO_ROOT / "apps/landing/public/install.sh"
 BINARIES = ("akortd", "akort-desktop", "akort-mcp-bridge", "akort-browser-host", "akort-shim")
 VERSION = "0.1.0"
 TARGET = "linux-x86_64"
@@ -24,6 +25,14 @@ def write_executable(path: Path, content: str) -> Path:
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+class PublicCopyTests(unittest.TestCase):
+    def test_the_installer_akort_dev_serves_is_the_root_installer(self) -> None:
+        self.assertTrue(
+            PUBLIC_INSTALL_SH.read_bytes() == INSTALL_SH.read_bytes(),
+            "apps/landing/public/install.sh is stale; run: cp install.sh apps/landing/public/install.sh",
+        )
 
 
 class InstallShTests(unittest.TestCase):
