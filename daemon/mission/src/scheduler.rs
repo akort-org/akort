@@ -68,7 +68,7 @@ use accounts::{report_missing_source, resolve_route_account, route_accounts};
 use dispatch_governance::dispatch_endpoint_fingerprint;
 pub(crate) use exhausted::leave_before_claim;
 #[doc(hidden)]
-pub use exhausted::requeue_off_exhausted_in_tx;
+pub use exhausted::{refused_for_quota, requeue_off_exhausted_in_tx};
 #[doc(hidden)]
 pub use failback::failback;
 pub(crate) use failback::policy_primary;

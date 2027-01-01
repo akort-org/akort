@@ -26,16 +26,17 @@ use crate::clock::Clock;
 use crate::containment::{ENV_AGENT_TOKEN, JoinOutcome, ScopeJoin};
 use crate::daemon::AkortDaemon;
 use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec, MintedAgentToken};
-use crate::mission::RestartProgress;
 use crate::process::cgroup::{self, ScopeFs, Undelegated};
 use crate::process::{Liveness, ProcessHost};
 use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
 
 mod launch_failure;
 mod owner_retirement;
+mod reservation;
 
 pub use launch_failure::LAUNCH_RETRY_WINDOW;
 use launch_failure::{classify, hold_and_report, report_hold, shown};
+pub(crate) use reservation::Reservation;
 
 pub const CHECKPOINT_DIR: &str = "harness-checkpoints";
 /// Sampling cadence while non-multiplexed warm sessions exist.
@@ -1595,60 +1596,6 @@ impl Hibernator {
             ),
             None => adapter.runtime_class() != RuntimeClass::Multiplexed,
         }
-    }
-
-    /// `reserve_delivery`'s gate (revalidation, claim, `Reserved` attempt, optional progress) in one tx; any refusal rolls all of it back.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn reserve_delivery(
-        &self,
-        auth: &store::DispatchAuthorization,
-        key: &SessionKey,
-        session_gen: i64,
-        launch: &SessionLaunch,
-        claim: &store::OutboxClaim,
-        attempt: ActiveAttempt,
-        progress: Option<RestartProgress>,
-    ) -> Result<(), DispatchBlock> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(DispatchBlock::ShuttingDown);
-        }
-        let (auth, key, launch, claim) = (auth.clone(), key.clone(), launch.clone(), claim.clone());
-        let instance = self.instance().to_owned();
-        let in_process = self
-            .adapters
-            .get(&key.harness_key)
-            .is_some_and(|adapter| adapter.runtime_class() == RuntimeClass::InProcess);
-        let self_flock_binding = (in_process
-            && crate::daemon::DaemonInstance::is_legacy_uuid(&instance))
-        .then(|| self.ensure_self_flock_binding())
-        .flatten();
-        store::write(&self.daemon, move |tx| {
-            let reserved = attempt.clone();
-            let outcome = store::reserve_delivery(
-                tx,
-                &auth,
-                &key,
-                session_gen,
-                &launch,
-                &claim,
-                attempt,
-                progress.as_ref(),
-            )?;
-            if outcome.is_ok() {
-                store::record_attempt_daemon(tx, &key.agent_id, &reserved, &instance, in_process);
-                if let Some(bound) = &self_flock_binding {
-                    let _ = store::record_self_process_handoff(tx, &instance, bound);
-                }
-            }
-            Ok(outcome)
-        })
-        .await
-        .map_err(|error| match error {
-            StoreError::Blocked(block) => block,
-            error => DispatchBlock::ResumeFailed {
-                reason: error.to_string(),
-            },
-        })?
     }
 
     /// Writes the manifest outside the writer, then records its ref on the still-`hibernating` row.

@@ -169,8 +169,10 @@ fn an_account_exhausted_after_the_claim_gives_the_send_back_once() {
     pinned(|tx| {
         second_account(tx);
         let (key, delivery) = deliver(tx);
-        let requeue =
-            |tx: &mut Tx| requeue_off_exhausted_in_tx(tx, AGENT, &delivery.claim).expect("requeue");
+        let requeue = |tx: &mut Tx| {
+            requeue_off_exhausted_in_tx(tx, AGENT, &delivery.claim, delivery.pin_generation)
+                .expect("requeue")
+        };
         assert!(!requeue(tx), "the account still has quota");
         assert_eq!(row_state(tx, &key), "claimed");
         cool(tx, ACCOUNT);
@@ -192,9 +194,25 @@ fn a_claimed_send_nobody_else_admits_keeps_its_claim_and_attempt() {
         let (key, delivery) = deliver(tx);
         cool(tx, ACCOUNT);
         let before = tx.internal_ref().agents[AGENT].clone();
-        let moved = requeue_off_exhausted_in_tx(tx, AGENT, &delivery.claim);
+        let moved =
+            requeue_off_exhausted_in_tx(tx, AGENT, &delivery.claim, delivery.pin_generation);
         assert!(!moved.expect("requeue"));
         assert_eq!(tx.internal_ref().agents[AGENT], before);
+        assert_eq!(row_state(tx, &key), "claimed");
+    });
+}
+
+#[test]
+fn a_send_refused_on_an_earlier_pin_moves_nothing() {
+    pinned(|tx| {
+        second_account(tx);
+        let (key, delivery) = deliver(tx);
+        let newer = pin_to(tx, AGENT, route(), ACCOUNT);
+        cool(tx, ACCOUNT);
+        let moved =
+            requeue_off_exhausted_in_tx(tx, AGENT, &delivery.claim, delivery.pin_generation);
+        assert!(!moved.expect("requeue"));
+        assert_eq!(tx.get::<v1::Pin>(AGENT), Some(&newer));
         assert_eq!(row_state(tx, &key), "claimed");
     });
 }

@@ -126,7 +126,96 @@ pub(crate) fn admit_in_tx(
     kind: DispatchKind,
 ) -> Result<DispatchedGovernance, StoreError> {
     store::revalidate_delivery(tx, auth, key, session_gen, launch).map_err(StoreError::Blocked)?;
-    gate_in_tx(tx, &intent.agent_id, kind)
+    gate_in_tx(tx, &intent.agent_id, kind).map_err(GateRefusal::into_store)
+}
+
+/// Why the live gate refused a pin.
+enum GateRefusal {
+    /// The account has no quota left: another account may take the turn.
+    Quota(StoreError),
+    Other(StoreError),
+}
+
+impl GateRefusal {
+    fn of(state: &crate::state::DaemonState, account_key: &str, error: GovernanceError) -> Self {
+        let quota = matches!(
+            &error,
+            GovernanceError::Rejected(reason)
+                if crate::scheduler::refused_for_quota(state, account_key, reason)
+        );
+        match quota {
+            true => Self::Quota(refused(error)),
+            false => Self::Other(refused(error)),
+        }
+    }
+
+    fn into_store(self) -> StoreError {
+        match self {
+            Self::Quota(error) | Self::Other(error) => error,
+        }
+    }
+}
+
+impl From<StoreError> for GateRefusal {
+    fn from(error: StoreError) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// How [`reserve_admitted_in_tx`] left a claimed turn.
+pub(super) enum Reserved {
+    Admitted(Box<DispatchedGovernance>),
+    /// A fence moved; the claim is pending again.
+    Blocked(DispatchBlock),
+    /// Its account ran out of quota: the agent is on another one, and the claim is pending again there.
+    Moved(StoreError),
+    /// The gate refused it: no reservation exists, and the claim is as it was.
+    Refused(StoreError),
+}
+
+/// Why the reservation's savepoint unwound.
+enum Unreserved {
+    Gate(GateRefusal),
+    Store(StoreError),
+}
+
+impl From<crate::error::DaemonError> for Unreserved {
+    fn from(error: crate::error::DaemonError) -> Self {
+        Self::Store(error.into())
+    }
+}
+
+/// Reserves the delivery and runs the live governance gate as one decision, so a crash never finds a reservation for a
+/// turn the gate refused. A quota refusal moves the agent in this same transaction, when another account admits it.
+pub(super) fn reserve_admitted_in_tx(
+    tx: &mut Tx,
+    reservation: &Reservation,
+    kind: DispatchKind,
+) -> Result<Reserved, StoreError> {
+    let agent_id = reservation.auth().agent_id.as_str();
+    let decided = tx.savepoint(|tx| -> Result<_, Unreserved> {
+        if let Err(block) = reservation.commit(tx).map_err(Unreserved::Store)? {
+            return Ok(Reserved::Blocked(block));
+        }
+        let governance = gate_in_tx(tx, agent_id, kind).map_err(Unreserved::Gate)?;
+        Ok(Reserved::Admitted(Box::new(governance)))
+    })?;
+    let refusal = match decided {
+        Ok(reserved) => return Ok(reserved),
+        Err(Unreserved::Store(error)) => return Err(error),
+        Err(Unreserved::Gate(refusal)) => refusal,
+    };
+    let error = match refusal {
+        GateRefusal::Quota(error) => error,
+        GateRefusal::Other(error) => return Ok(Reserved::Refused(error)),
+    };
+    let (claim, pin_gen) = (reservation.claim(), reservation.auth().pin_gen);
+    let moved = crate::scheduler::requeue_off_exhausted_in_tx(tx, agent_id, claim, pin_gen)
+        .map_err(|rejection| StoreError::Corrupt(format!("quota failover: {rejection:?}")))?;
+    Ok(match moved {
+        true => Reserved::Moved(error),
+        false => Reserved::Refused(error),
+    })
 }
 
 /// Why a probe's savepoint unwound: every outcome rolls back, so the probe never writes.
@@ -153,7 +242,7 @@ pub(crate) fn probe_in_tx(
         .savepoint(|tx| -> Result<std::convert::Infallible, Probe> {
             match gate_in_tx(tx, agent_id, kind) {
                 Ok(_) => Err(Probe::Admitted),
-                Err(error) => Err(Probe::Refused(error)),
+                Err(refusal) => Err(Probe::Refused(refusal.into_store())),
             }
         })
         .map_err(|error| StoreError::Writer(error.to_string()))?;
@@ -171,7 +260,7 @@ fn gate_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     kind: DispatchKind,
-) -> Result<DispatchedGovernance, StoreError> {
+) -> Result<DispatchedGovernance, GateRefusal> {
     let agent = tx
         .get::<v1::Agent>(agent_id)
         .cloned()
@@ -195,16 +284,15 @@ fn gate_in_tx(
     ) else {
         return Err(refused(format_args!(
             "agent {agent_id} has no complete route identity (model, role, mission, account)"
-        )));
+        ))
+        .into());
     };
     let execution_env = match agent.execution_environment_id.as_str() {
         "" => tx.env,
         env => env,
     };
     if governance::effort_refusal(tx.state(), &route, execution_env).is_some() {
-        return Err(refused(
-            "reasoning effort cannot be enforced by the runtime adapter",
-        ));
+        return Err(refused("reasoning effort cannot be enforced by the runtime adapter").into());
     }
     let chain_entry = if route_ordinal == 0 {
         ChainEntry::Standard
@@ -260,9 +348,9 @@ fn gate_in_tx(
             .map_err(refused)?;
             let approval = existing_approval(tx.sql, &input, &tuple).map_err(refused)?;
             governance::recheck_before_dispatch(tx.sql, &input, &live, approval.as_ref(), now_ms)
-                .map_err(refused)?
+                .map_err(|error| GateRefusal::of(tx.state(), &pin.account_key, error))?
         }
-        Err(error) => return Err(refused(error)),
+        Err(error) => return Err(GateRefusal::of(tx.state(), &pin.account_key, error)),
     };
     let credential_epoch = accounts::credential_state(tx.sql, &pin.account_key)
         .map_err(refused)?

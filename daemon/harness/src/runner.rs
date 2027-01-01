@@ -8,7 +8,8 @@ use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, params};
 
 use super::hibernation::{
-    Exit, HeldPass, HibernationError, Hibernator, RetireOutcome, RetirePlan, WakeOutcome,
+    Exit, HeldPass, HibernationError, Hibernator, Reservation, RetireOutcome, RetirePlan,
+    WakeOutcome,
 };
 use super::pool::{
     AccountStamp, CancelOutcome, NotRun, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
@@ -361,6 +362,8 @@ pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn>
 
 mod control;
 mod deliver;
+#[cfg(test)]
+mod exhausted_tests;
 mod gate;
 mod outdated;
 #[cfg(test)]
@@ -373,6 +376,7 @@ mod worker;
 
 #[cfg(test)]
 use gate::{GOVERNANCE_REFUSAL_PREFIX, refused};
+use gate::{Reserved, reserve_admitted_in_tx};
 pub(super) use gate::{admit_in_tx, gate_error, probe_in_tx};
 pub(super) use outdated::seedable;
 pub use worker::{OutboxWorker, shutdown_dispatch, spawn_outbox_worker};

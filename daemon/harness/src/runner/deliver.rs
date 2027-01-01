@@ -105,31 +105,42 @@ impl PoolRunner {
         self.adapters.get(&key.harness_key).cloned()
     }
 
-    /// Re-validates the delivery fence, then runs the live model-governance gate in the same writer tx (F219/F228).
-    async fn governance_pre_dispatch_gate(
+    /// Reserves `attempt` on the warm session only if the live governance gate admits it (F219/F228); a turn refused for
+    /// its account's quota moves its agent instead. Every outcome is one writer tx.
+    async fn reserve_admitted(
         &self,
-        intent: &AgentDispatch,
         auth: &store::DispatchAuthorization,
         warm: &Warm,
-        authorized: bool,
+        claim: &OutboxClaim,
+        attempt: ActiveAttempt,
+        warm_reuse: bool,
     ) -> Result<DispatchedGovernance, DispatchError> {
-        let (intent, auth, key, session_gen, launch) = (
-            intent.clone(),
-            auth.clone(),
-            warm.key.clone(),
-            warm.session_gen,
-            warm.launch.clone(),
-        );
-        let kind = if authorized {
-            DispatchKind::WarmReuse
-        } else {
-            DispatchKind::FreshLaunch
+        let (key, launch) = (&warm.key, &warm.launch);
+        let reservation = self
+            .launcher
+            .reservation(auth, key, warm.session_gen, launch, claim, attempt, None)
+            .map_err(block_error)?;
+        let kind = match warm_reuse {
+            true => DispatchKind::WarmReuse,
+            false => DispatchKind::FreshLaunch,
         };
-        store::write(&self.daemon, move |tx| {
-            admit_in_tx(tx, &intent, &auth, &key, session_gen, &launch, kind)
+        let decided = store::write(&self.daemon, move |tx| {
+            reserve_admitted_in_tx(tx, &reservation, kind)
         })
-        .await
-        .map_err(gate_error)
+        .await;
+        match decided {
+            Ok(Reserved::Admitted(governance)) => Ok(*governance),
+            Ok(Reserved::Blocked(block)) | Err(StoreError::Blocked(block)) => {
+                Err(block_error(block))
+            }
+            Ok(Reserved::Moved(why)) => Err(DispatchError::Transient(format!(
+                "moved to another account: {why}"
+            ))),
+            Ok(Reserved::Refused(why)) => Err(gate_error(why)),
+            Err(error) => Err(DispatchError::Transient(format!(
+                "delivery not reserved: {error}"
+            ))),
+        }
     }
 
     /// F519: the `Restarter` probes governance after its claim and origin checks and spends approvals only in the seed tx.
@@ -427,36 +438,9 @@ impl PoolRunner {
             pin_generation: auth.pin_gen,
             phase: AttemptPhase::Reserved,
         };
-        self.launcher
-            .reserve_delivery(
-                auth,
-                &warm.key,
-                warm.session_gen,
-                &warm.launch,
-                &claim,
-                reserved.clone(),
-                None,
-            )
-            .await
-            .map_err(block_error)?;
-        let governance = match self
-            .governance_pre_dispatch_gate(intent, auth, &warm, warm_reuse)
-            .await
-        {
-            Ok(governance) => governance,
-            Err(error) => {
-                if self.left_exhausted(&intent.agent_id, &claim).await {
-                    let why = format!("moved to another account after: {error}");
-                    return Err(DispatchError::Transient(why).into());
-                }
-                self.release_reserved(&intent.agent_id, &intent.intent_key)
-                    .await;
-                return Err(Failed {
-                    error,
-                    delivered: None,
-                });
-            }
-        };
+        let governance = self
+            .reserve_admitted(auth, &warm, &claim, reserved.clone(), warm_reuse)
+            .await?;
         self.ledger
             .record_dispatched_governance(&intent.intent_key, governance);
         let delivery = Delivery {
@@ -515,20 +499,6 @@ impl PoolRunner {
                 .rejected(&intent.agent_id, claim, auth.pin_gen, error, delivery)
                 .await),
         }
-    }
-
-    /// Whether the agent left an account that ran out after the claim; its Send is then pending again, unclaimed.
-    async fn left_exhausted(&self, agent_id: &str, claim: &OutboxClaim) -> bool {
-        let (agent, claim) = (agent_id.to_owned(), claim.clone());
-        let left = store::write(&self.daemon, move |tx| {
-            crate::scheduler::requeue_off_exhausted_in_tx(tx, &agent, &claim)
-                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
-        })
-        .await;
-        left.unwrap_or_else(|error| {
-            tracing::error!(%agent_id, %error, "an exhausted account could not be left; the refusal stands");
-            false
-        })
     }
 
     /// A session found over before it took this turn is let go. One that was warm already is relaunched, once per Send;

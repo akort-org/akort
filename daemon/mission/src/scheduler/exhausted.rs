@@ -11,6 +11,7 @@ use crate::error::{DaemonError, Rejection, issue};
 use crate::harness::session_store::{OutboxClaim, resume_fence};
 use crate::mission::{OUTBOX_KIND_SEND, requeue_claim};
 use crate::restart_keys::release_attempt_in_tx;
+use crate::routing::governance::RejectReason;
 use crate::state::{DaemonState, account_status};
 use crate::storage::Tx;
 
@@ -29,9 +30,28 @@ impl From<DaemonError> for Unmoved {
 
 /// Whether dispatch refuses the account for its quota: it cools down until its reset, or a window is fully used.
 fn out_of_quota(state: &DaemonState, account_key: &str) -> bool {
+    cools_down(state, account_key) || used_fraction(state, account_key) >= 1.0
+}
+
+fn cools_down(state: &DaemonState, account_key: &str) -> bool {
     let account = state.get::<v1::Account>(account_key);
     account.and_then(account_status) == Some(Status::AccountStatusCooldown)
-        || used_fraction(state, account_key) >= 1.0
+}
+
+/// Whether governance refused `account_key` for its quota and nothing else.
+#[doc(hidden)]
+pub fn refused_for_quota(state: &DaemonState, account_key: &str, reason: &RejectReason) -> bool {
+    match reason {
+        RejectReason::HardCap => true,
+        RejectReason::AccountIneligible => cools_down(state, account_key),
+        _ => false,
+    }
+}
+
+/// The claim of a Send that was refused before its delivery, and the pin it was authorized on.
+struct Refused {
+    claim_generation: u64,
+    pin_generation: u64,
 }
 
 /// Call it before the pending Send `intent_key` is claimed. `true` when the agent left its exhausted account; the
@@ -44,16 +64,21 @@ pub(crate) fn leave_before_claim(
     leave(tx, agent_id, intent_key, None)
 }
 
-/// The account ran out between the claim and the delivery, so the gate refused a Send no provider has seen. `true`
-/// when the agent left that account with the Send pending again; `false` leaves the claim and its attempt as they were.
+/// The account ran out after the claim. Call it in the transaction whose gate refused the Send for quota, with that
+/// reservation rolled back. `true` when the agent left the authorized pin with the Send pending again; `false`
+/// leaves the claim as it was, also when the live pin is another one.
 #[doc(hidden)]
 pub fn requeue_off_exhausted_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     claim: &OutboxClaim,
+    pin_generation: u64,
 ) -> Result<bool, Rejection> {
-    let generation = Some(claim.claim_generation);
-    let moved = leave(tx, agent_id, &claim.intent_key, generation)?;
+    let refused = Refused {
+        claim_generation: claim.claim_generation,
+        pin_generation,
+    };
+    let moved = leave(tx, agent_id, &claim.intent_key, Some(refused))?;
     if moved {
         tx.wake_outbox();
     }
@@ -64,12 +89,19 @@ fn leave(
     tx: &mut Tx,
     agent_id: &str,
     intent_key: &str,
-    claimed: Option<u64>,
+    refused: Option<Refused>,
 ) -> Result<bool, Rejection> {
-    let pin = tx.get::<v1::Pin>(agent_id);
-    let Some(account) = pin.map(|pin| pin.account_key.clone()) else {
+    let Some(pin) = tx.get::<v1::Pin>(agent_id) else {
         return Ok(false);
     };
+    let (account, live) = (pin.account_key.clone(), pin.generation);
+    if refused
+        .as_ref()
+        .is_some_and(|refused| refused.pin_generation != live)
+    {
+        tracing::info!(%agent_id, account_id = %account, "no failover: the refused Send was authorized on an earlier pin");
+        return Ok(false);
+    }
     if !out_of_quota(tx.state(), &account) || resume_fence(tx, agent_id).is_some() {
         return Ok(false);
     }
@@ -78,8 +110,9 @@ fn leave(
         return Ok(false);
     }
     let outcome = tx.savepoint(|tx| -> Result<(), Unmoved> {
-        if let Some(generation) = claimed
-            && !requeue_claim(tx, intent_key, generation).map_err(DaemonError::from)?
+        if let Some(refused) = &refused
+            && !requeue_claim(tx, intent_key, refused.claim_generation)
+                .map_err(DaemonError::from)?
         {
             return Err(Unmoved::ClaimMoved);
         }
