@@ -285,7 +285,10 @@ pub(super) async fn run(
             .map_err(|error| format!("harness catalogue sync failed: {error}"))?,
         );
         // The sessions are reconciled, and nothing can ask, answer or place a file before Mode 2 opens.
-        permissions.recover().await;
+        permissions
+            .recover()
+            .await
+            .map_err(|error| format!("permission card recovery failed: {error}"))?;
         akort_daemon_harness::turn_attachments::sweep(&daemon).await;
         #[cfg(unix)]
         tracing::info!(

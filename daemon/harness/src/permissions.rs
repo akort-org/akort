@@ -40,7 +40,7 @@ impl PermissionHub {
     }
 
     /// Closes every card that no session can take an answer for. Runs once boot has reconciled the sessions.
-    pub async fn recover(&self) {
+    pub async fn recover(&self) -> Result<(), String> {
         let closed = self
             .daemon
             .host(|tx| {
@@ -72,20 +72,22 @@ impl PermissionHub {
             })
             .await;
         match flatten(closed) {
-            Ok(0) => {}
+            Ok(0) => Ok(()),
             Ok(closed) => {
                 tracing::warn!(
                     code = "permission_cards_orphaned",
                     closed,
                     "closed permission cards whose session cannot take an answer"
                 );
+                Ok(())
             }
             Err(reason) => {
                 tracing::error!(
                     code = "permission_recover_failed",
-                    reason,
+                    %reason,
                     "orphaned permission cards were not closed"
                 );
+                Err(reason)
             }
         }
     }

@@ -82,7 +82,10 @@ async fn recovery_keeps_the_cards_of_a_live_session_only() {
         drop(rig.waiting(bash("open")).await);
         ts::seed(&rig.daemon, ts::handle(&session(), harness_state)).await;
 
-        PermissionHub::new(rig.daemon.clone()).recover().await;
+        PermissionHub::new(rig.daemon.clone())
+            .recover()
+            .await
+            .expect("recover");
         let live = harness_state == HandleState::Warm;
         assert_eq!(rig.open_cards(), usize::from(live), "{harness_state:?}");
         let owed = rig.outstanding().await.len();
@@ -106,6 +109,98 @@ async fn recovery_closes_the_card_of_a_held_antigravity_session() {
     drop(rig.waiting(bash("open")).await);
     ts::seed(&rig.daemon, ts::handle(&held, HandleState::RecoveryHold)).await;
     // The agent's other, warm session does not keep the card alive.
-    rig.hub.recover().await;
+    rig.hub.recover().await.expect("recover");
     assert_eq!(rig.open_cards(), 0);
+}
+
+#[tokio::test]
+async fn recovery_returns_err_when_transaction_fails() {
+    let rig = Rig::asking("permit-recover-fence-err").await;
+    drop(rig.waiting(bash("open")).await);
+    rig.tx(|tx| {
+        tx.sql
+            .execute_batch("DROP TABLE session_handles")
+            .expect("drop session_handles");
+        Ok(())
+    })
+    .await;
+    assert!(
+        rig.hub.recover().await.is_err(),
+        "unreadable fence must fail recovery"
+    );
+    assert_eq!(rig.open_cards(), 1);
+
+    let rig = Rig::asking("permit-recover-savepoint-err").await;
+    drop(rig.waiting(bash("open")).await);
+    ts::seed(&rig.daemon, ts::handle(&session(), HandleState::Closed)).await;
+    let bad_id = crate::state::ref_id(&rig.cards()[0].r#ref);
+    rig.tx(move |tx| {
+        tx.sql
+            .execute_batch(&format!(
+                "CREATE TRIGGER rollback_card BEFORE UPDATE ON entities \
+                 WHEN NEW.kind = 'requests' AND NEW.id = '{bad_id}' \
+                 BEGIN SELECT RAISE(ROLLBACK, 'gone'); END;"
+            ))
+            .expect("install rollback trigger");
+        Ok(())
+    })
+    .await;
+    assert!(
+        rig.hub.recover().await.is_err(),
+        "broken savepoint must fail recovery"
+    );
+    assert_eq!(rig.open_cards(), 1);
+
+    let rig = Rig::asking("permit-recover-host-err").await;
+    drop(rig.waiting(bash("open")).await);
+    rig.daemon.shutdown();
+    assert!(
+        rig.hub.recover().await.is_err(),
+        "stopped host must fail recovery"
+    );
+}
+
+#[tokio::test]
+async fn recovery_returns_ok_and_closes_other_cards_when_one_card_cannot_close() {
+    let rig = Rig::asking("permit-recover-one-bad-card").await;
+    drop(rig.waiting(bash("first")).await);
+    drop(rig.waiting(bash("second")).await);
+    ts::seed(&rig.daemon, ts::handle(&session(), HandleState::Closed)).await;
+    let mut ids: Vec<String> = rig
+        .cards()
+        .iter()
+        .map(|card| crate::state::ref_id(&card.r#ref))
+        .collect();
+    ids.sort();
+    assert_eq!(ids.len(), 2);
+    let (bad_id, good_id) = (ids[0].clone(), ids[1].clone());
+    let trigger_id = bad_id.clone();
+    rig.tx(move |tx| {
+        tx.sql
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_one_card BEFORE UPDATE ON entities \
+                 WHEN NEW.kind = 'requests' AND NEW.id = '{trigger_id}' \
+                 BEGIN SELECT RAISE(ABORT, 'card close fault'); END;"
+            ))
+            .expect("install abort trigger");
+        Ok(())
+    })
+    .await;
+
+    rig.hub
+        .recover()
+        .await
+        .expect("one card that cannot close must not fail recovery");
+    assert_eq!(rig.open_cards(), 1);
+    let cards = rig.cards();
+    let bad = cards
+        .iter()
+        .find(|card| crate::state::ref_id(&card.r#ref) == bad_id)
+        .expect("bad card");
+    let good = cards
+        .iter()
+        .find(|card| crate::state::ref_id(&card.r#ref) == good_id)
+        .expect("good card");
+    assert!(bad.resolution.is_none(), "faulted card stays open");
+    assert!(good.resolution.is_some(), "healthy card is closed");
 }
