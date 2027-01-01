@@ -5179,6 +5179,7 @@ async fn real_t3_userdata_readonly_e2e_migration_and_continuation() {
                 harness_key: "claude".into(),
                 model_key: "claude-sonnet".into(),
                 label: "Claude Sonnet".into(),
+                discovered_at: Some(akort_daemon_kernel::clock::ts(tx.now)),
                 ..Default::default()
             });
             tx.put(v1::Account {
