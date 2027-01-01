@@ -22,6 +22,8 @@ mod choices;
 mod drafts;
 mod effort_chip;
 mod mode;
+#[cfg(test)]
+mod submit_tests;
 mod worktree;
 
 use drafts::{ThreadDraft, keep_failed_draft};
@@ -46,6 +48,7 @@ pub(super) struct NewThreadState {
     pub(super) pending_focus: bool,
     pub(super) selected_project_id: Option<String>,
     worktree: WorktreeForm,
+    waiting_visible_draft: Option<String>,
     pub(super) env_index: usize,
     pub(super) route_index: usize,
     /// Kept when the route changes; one its model does not publish is marked and blocks the launch.
@@ -217,6 +220,7 @@ pub(super) fn sync_new_thread_lifecycle(
             state.selected_project_id =
                 requested_id.or_else(|| projects.first().map(|p| p.id.clone()));
             state.worktree = WorktreeForm::default();
+            state.waiting_visible_draft = None;
             state.env_index = 0;
             state.route_index = 0;
             state.effort = None;
@@ -242,6 +246,7 @@ pub(super) fn sync_new_thread_lifecycle(
         state.selected_project_id = None;
         state.selected_folders.clear();
         state.worktree = WorktreeForm::default();
+        state.waiting_visible_draft = None;
         state.error = None;
     }
 }
@@ -320,17 +325,56 @@ fn submit_prompt(
             .new_thread
             .error = None;
     }
+    let input_for_cb = new_thread_input(cx);
+    let visible_draft_at_submit = if resumed {
+        let saved = {
+            let store = cx.default_global::<OverlayUiStore>();
+            store
+                .sessions
+                .entry(session_id)
+                .or_default()
+                .new_thread
+                .waiting_visible_draft
+                .take()
+        };
+        match saved {
+            Some(saved) => saved,
+            None => {
+                tracing::warn!(
+                    code = "new_thread_missing_waiting_draft",
+                    "resumed new-thread launch had no saved visible draft; using submitted prompt"
+                );
+                prompt.clone()
+            }
+        }
+    } else {
+        let store = cx.default_global::<OverlayUiStore>();
+        store
+            .sessions
+            .entry(session_id)
+            .or_default()
+            .new_thread
+            .waiting_visible_draft = None;
+        input_for_cb.read(cx).text().to_owned()
+    };
     let policy = match worktree::launch(session, &project.id, &target_folders, &prompt, resumed, cx)
     {
         Launch::Send(policy) => policy,
-        Launch::Wait => return cx.notify(),
+        Launch::Wait => {
+            let store = cx.default_global::<OverlayUiStore>();
+            store
+                .sessions
+                .entry(session_id)
+                .or_default()
+                .new_thread
+                .waiting_visible_draft = Some(visible_draft_at_submit);
+            return cx.notify();
+        }
         Launch::Refuse(reason) => return set_error(reason, cx),
     };
 
-    let input_for_cb = new_thread_input(cx);
-    let visible_draft_at_submit = input_for_cb.read(cx).text().to_owned();
     let draft = ThreadDraft {
-        prompt: visible_draft_at_submit.clone(),
+        prompt: prompt.clone(),
         project_id: Some(project.id.clone()),
         worktree: worktree_form(session_id, cx).choice(),
         env_index: env_idx,
