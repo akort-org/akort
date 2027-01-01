@@ -231,13 +231,17 @@ impl PermissionBroker for ScriptedBroker {
         })
     }
 
-    fn outstanding<'a>(&'a self, agent_id: &'a str, _: i64) -> Io<'a, Vec<OutstandingAsk>> {
-        assert_eq!(agent_id, "a1");
+    fn outstanding<'a>(
+        &'a self,
+        agent_id: &'a str,
+        session_gen: i64,
+    ) -> Io<'a, Vec<OutstandingAsk>> {
         Box::pin(async move {
             let cards = self.cards.lock();
             cards
                 .values()
-                .filter(|card| !card.delivered)
+                .filter(|card| card.key.agent_id == agent_id)
+                .filter(|card| card.key.session_gen == session_gen && !card.delivered)
                 .map(|card| OutstandingAsk {
                     key: card.key.clone(),
                     stream_seq: None,
@@ -370,10 +374,15 @@ impl FakeHost {
         });
     }
 
-    pub(super) fn asks_for(&self, session_id: &str, ask: &Value) {
+    /// The host holds `ask` open for the session, without an event.
+    pub(super) fn holds_for(&self, session_id: &str, ask: &Value) {
         let mut stored = ask.clone();
         stored["sessionID"] = json!(session_id);
         self.set(|state| state.open.push(stored));
+    }
+
+    pub(super) fn asks_for(&self, session_id: &str, ask: &Value) {
+        self.holds_for(session_id, ask);
         self.emit_for(session_id, "permission.asked", ask.clone());
     }
 
@@ -387,8 +396,7 @@ impl FakeHost {
     }
 
     pub(super) fn asks(&self, ask: &Value) {
-        self.set(|state| state.open.push(ask.clone()));
-        self.emit("permission.asked", ask.clone());
+        self.asks_for(&self.root_session_id(), ask);
     }
 
     /// The host closes a request, as it does with the others of a message when one is rejected.
@@ -521,10 +529,7 @@ impl FakeHost {
                 let open: Vec<Value> = state
                     .open
                     .iter()
-                    .filter(|ask| match ask["sessionID"].as_str() {
-                        Some(owner) => owner == *sid,
-                        None => root_id == Some(*sid),
-                    })
+                    .filter(|ask| ask["sessionID"] == *sid)
                     .cloned()
                     .collect();
                 (status, json!({ "data": open }))
@@ -532,19 +537,7 @@ impl FakeHost {
             ("GET", ["permission", "request"]) => {
                 let state = self.state.borrow();
                 let status = state.host_list_status.unwrap_or(state.list_status);
-                let root_id = state.session["id"].clone();
-                let open: Vec<Value> = state
-                    .open
-                    .iter()
-                    .map(|ask| {
-                        let mut item = ask.clone();
-                        if item["sessionID"].is_null() {
-                            item["sessionID"] = root_id.clone();
-                        }
-                        item
-                    })
-                    .collect();
-                (status, json!({ "data": open }))
+                (status, json!({ "data": state.open }))
             }
             ("POST", ["session", sid, "permission", id, "reply"]) => {
                 self.reply(sid, id, body).await
@@ -801,11 +794,10 @@ pub(super) fn ask_ref(id: &str) -> String {
     json!(id).to_string()
 }
 
-/// A request as OpenCode 2.6.7 sends it, in the event and in the list.
+/// A request as OpenCode 2.6.7 sends it, in the event and in the list; the fake host adds its `sessionID`.
 pub(super) fn ask(id: &str, action: &str, resources: &[&str]) -> Value {
     json!({
         "id": id,
-        "sessionID": "ses",
         "action": action,
         "resources": resources,
         "source": { "type": "tool", "messageID": "msg_1", "id": "call_1" },

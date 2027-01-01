@@ -91,10 +91,9 @@ async fn an_ask_nobody_adopted_is_rejected_with_the_next_turn() {
     let broker = ScriptedBroker::new();
     let mut rig = Rig::new(Some(broker.clone())).await;
     rig.stop_daemon();
-    rig.host.set(|state| {
-        state.open.push(ask("per_1", "shell", &["ls"]));
-        state.deliver = false;
-    });
+    let root = rig.host.root_session_id();
+    rig.host.holds_for(&root, &ask("per_1", "shell", &["ls"]));
+    rig.host.set(|state| state.deliver = false);
     let lists = rig.host.state.borrow().lists;
     rig.reattach().await.unwrap();
     rig.host
@@ -117,10 +116,9 @@ async fn a_new_event_stream_finds_the_asks_the_old_one_missed() {
     rig.log
         .until(|seen| matches!(seen, Seen::Settled(TurnOutcome::Failed(_))))
         .await;
-    rig.host.set(|state| {
-        state.open.push(ask("per_1", "shell", &["ls"]));
-        state.deliver = false;
-    });
+    let root = rig.host.root_session_id();
+    rig.host.holds_for(&root, &ask("per_1", "shell", &["ls"]));
+    rig.host.set(|state| state.deliver = false);
     rig.deliver("next").await;
     rig.host
         .until("the reject", |state| !state.replies.is_empty())

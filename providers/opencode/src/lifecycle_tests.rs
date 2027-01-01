@@ -324,8 +324,10 @@ impl ServeBackend for SharedBackend {
 #[tokio::test]
 async fn t37_a_sandboxed_shared_host_refuses_one_agents_folders_and_the_free_account_its_login() {
     let env = TestEnv::new("opencode-t37-shared");
-    env.register_auth("opencode-free", br#"{"openai":{"type":"api","key":"sk"}}"#)
-        .await;
+    for account in ["acct", "opencode-free"] {
+        env.register_auth(account, br#"{"openai":{"type":"api","key":"sk"}}"#)
+            .await;
+    }
     let backend = Arc::new(SharedBackend(AtomicBool::new(false)));
     let app = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
     let mut spec = env.spec();
