@@ -124,7 +124,7 @@ fn nothing_names_a_removed_import() {
         );
 
         let before = events(tx).len();
-        remove(tx, named(MISSIONS, MISSION)).expect("removed");
+        stored(tx, |tx| remove(tx, named(MISSIONS, MISSION))).expect("removed");
         assert_eq!(places_naming(tx, &ids), BTreeSet::new());
 
         let deleted = events(tx).split_off(before);

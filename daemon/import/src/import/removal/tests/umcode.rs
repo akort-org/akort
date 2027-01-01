@@ -54,7 +54,7 @@ fn row(id: &str) -> Option<v1::Ref> {
 fn imported(check: impl FnOnce(&mut Tx, &[v1::Ref])) {
     with_tx(|tx| {
         let threads = vec![("t", Some(loaded(&["hi"], 120, Some(full_tree()))))];
-        let created = commit(tx, SourceKind::T3Code, threads)
+        let created = stored(tx, |tx| commit(tx, SourceKind::T3Code, threads))
             .expect("commit")
             .created;
         for (kind, id) in [
@@ -78,6 +78,12 @@ fn remove(tx: &mut Tx, copy: v1::Ref) -> Decision {
         copy_ref: Some(copy),
     };
     remove_import(tx, &request)
+}
+
+/// Runs `body` in a savepoint of its own, which writes the internal entries it changed before the commit does.
+fn stored<R>(tx: &mut Tx, body: impl FnOnce(&mut Tx) -> R) -> R {
+    let done = tx.savepoint(|tx| Ok::<_, DaemonError>(body(tx)));
+    done.expect("usable").expect("stored")
 }
 
 /// Runs `body` and undoes everything it did.

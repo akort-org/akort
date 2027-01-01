@@ -461,7 +461,7 @@ pub async fn open_turn(daemon: &AkortDaemon, agent: &str) {
     assert_eq!((state, settled), (running, false), "{report:?}");
 }
 
-/// Starts the turn that a mission's goal left in the outbox.
+/// Starts the turn that a mission's goal or a review request left in the outbox.
 pub async fn start_goal_turn(daemon: &AkortDaemon, agent: &str) {
     let state = || daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").state);
     assert_eq!(state(), Some(v1::AgentState::Waiting as i32));

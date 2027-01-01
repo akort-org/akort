@@ -16,10 +16,10 @@ const KEPT: &str = "design/screens/kept.akd";
 const EDITED: &str = "design/screens/edited.akd";
 const DESIGNS: [(&str, &str); 3] = [
     ("design/akdesign.toml", "name = \"demo\"\n"),
-    (KEPT, "frame \"Kept\" id=\"home\" w=100 h=100 {\n}\n"),
-    (EDITED, "frame \"Before\" id=\"home\" w=100 h=100 {\n}\n"),
+    (KEPT, "artboard \"Kept\" id=\"home\" w=100 h=100 {\n}\n"),
+    (EDITED, "artboard \"Before\" id=\"home\" w=100 h=100 {\n}\n"),
 ];
-const AFTER: &str = "frame \"After!\" id=\"home\" w=100 h=100 {\n}\n";
+const AFTER: &str = "artboard \"After!\" id=\"home\" w=100 h=100 {\n}\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Review {

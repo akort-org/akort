@@ -12,7 +12,7 @@ use super::support::Workspace;
 const PAGE: &str = "design/screens/home.akd";
 const FILES: [(&str, &str); 2] = [
     ("design/akdesign.toml", "name = \"demo\"\n"),
-    (PAGE, "frame \"Home\" id=\"home\" w=100 h=100 {\n}\n"),
+    (PAGE, "artboard \"Home\" id=\"home\" w=100 h=100 {\n}\n"),
 ];
 
 async fn first_token(workspace: &Workspace) -> String {
