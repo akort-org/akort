@@ -164,10 +164,9 @@ impl Host {
     pub fn new() -> Self {
         let only = ONE_HOST.lock();
         let repo = Repo::new();
-        let adapter = Arc::new(FakeAdapter::new(
-            ids::HARNESS_CLAUDE,
-            RuntimeClass::PerSessionSubprocess,
-        ));
+        let adapter = FakeAdapter::new(ids::HARNESS_CLAUDE, RuntimeClass::PerSessionSubprocess)
+            .with_readable_attachments();
+        let adapter = Arc::new(adapter);
         let mut host = Self {
             process: None,
             adapter,
@@ -291,7 +290,32 @@ impl Host {
 
     fn check_deadline(&self, deadline: Instant, what: &str) {
         let is_early = Instant::now() < deadline;
-        assert!(is_early, "no {what}; provider: {:?}", self.adapter.calls());
+        assert!(
+            is_early,
+            "no {what}; not delivered: {:#?}; provider: {:?}",
+            self.undelivered(),
+            self.adapter.calls()
+        );
+    }
+
+    /// What the threads say about messages that did not reach the provider, each with its agent.
+    fn undelivered(&self) -> Vec<(String, String)> {
+        let threads = self.daemon().read(|state| {
+            let agents = state.rows::<v1::Agent>().iter();
+            let threads = agents.map(|(id, agent)| (id.clone(), agent.thread_id.clone()));
+            threads.collect::<Vec<_>>()
+        });
+        let mut found = Vec::new();
+        for (agent, thread) in threads {
+            let rows = self.daemon().transcript_rows(&thread).expect("rows");
+            let labels = rows.into_iter().filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
+                _ => None,
+            });
+            let refused = labels.filter(|label| label.starts_with("Not delivered"));
+            found.extend(refused.map(|label| (agent.clone(), label)));
+        }
+        found
     }
 
     /// The first turn the provider got for this agent whose text holds `text`, once there is one.

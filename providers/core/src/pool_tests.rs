@@ -206,6 +206,15 @@ fn an_adapter_that_says_nothing_cannot_open_attachments() {
     assert!(refused.contains("bare"), "{refused}");
 }
 
+#[test]
+fn a_fake_refuses_attachments_unless_it_is_told_to_read_them() {
+    let launch = in_process_launch("s".into(), &bare_binding());
+    let fake = || FakeAdapter::new("claude", RuntimeClass::PerSessionSubprocess);
+    assert!(fake().attachments_readable(&launch).is_err());
+    let reader = fake().with_readable_attachments();
+    assert_eq!(reader.attachments_readable(&launch), Ok(()));
+}
+
 /// Implements only the required methods, and counts them.
 #[derive(Default)]
 struct BareObserver(std::sync::atomic::AtomicU32);

@@ -71,6 +71,7 @@ pub struct FakeAdapter {
     class: RuntimeClass,
     state: Mutex<FakeState>,
     observer: Option<Arc<dyn TurnObserver>>,
+    reads_attachments: bool,
 }
 
 impl FakeAdapter {
@@ -97,7 +98,14 @@ impl FakeAdapter {
                 cancel_provider: None,
             }),
             observer: None,
+            reads_attachments: false,
         }
+    }
+
+    /// Its agents can open attachments; without this, a turn with files is refused.
+    pub fn with_readable_attachments(mut self) -> Self {
+        self.reads_attachments = true;
+        self
     }
 
     pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
@@ -475,6 +483,12 @@ impl RuntimeAdapter for FakeAdapter {
                 .clone()
                 .unwrap_or(Err(PoolError::Unsupported("steer_turn")))
         })
+    }
+
+    fn attachments_readable(&self, _launch: &SessionLaunch) -> Result<(), String> {
+        self.reads_attachments
+            .then_some(())
+            .ok_or_else(|| "this fake's agents cannot open attachments".to_owned())
     }
 
     fn probe<'a>(&'a self, target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
