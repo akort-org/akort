@@ -247,9 +247,7 @@ macro_rules! call_all {
             let mut sent = Vec::new();
             $($(
                 {
-                    let request = v1::$req {
-                        ..Default::default()
-                    };
+                    let request = v1::$req::default();
                     sent.push((
                         grpc_path(stringify!($method)).unwrap(),
                         request.encode_to_vec(),

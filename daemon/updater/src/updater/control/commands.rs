@@ -122,7 +122,7 @@ pub fn check_for_update(
                     committed_rev: state.revision,
                     cancel_epoch,
                     verified,
-                    candidate,
+                    candidate: Box::new(candidate),
                     overrides,
                 });
             }

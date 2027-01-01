@@ -286,7 +286,7 @@ pub enum PostCommitJob {
         committed_rev: u64,
         cancel_epoch: u64,
         verified: Box<VerifiedManifest>,
-        candidate: PersistedCandidate,
+        candidate: Box<PersistedCandidate>,
         overrides: UpdaterRuntimeOverrides,
     },
 }

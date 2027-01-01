@@ -38,7 +38,7 @@ pub fn format_bytes_used_gb(bytes: u64) -> String {
 /// Formats a limit in GiB, omitting `.0` for whole numbers, such as `26` or `28.1`.
 pub fn format_bytes_limit_gb(bytes: u64) -> String {
     let tenths = bytes_to_tenths_gb(bytes);
-    if tenths % 10 == 0 {
+    if tenths.is_multiple_of(10) {
         format!("{}", tenths / 10)
     } else {
         format!("{}.{}", tenths / 10, tenths % 10)

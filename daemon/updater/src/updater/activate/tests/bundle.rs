@@ -43,13 +43,10 @@ async fn a_staged_bundle_is_deleted_whatever_the_decision() {
 
 #[tokio::test]
 async fn an_uncommitted_swap_is_undone_from_every_rename() {
-    for renamed in 0..BUNDLE_BINARIES.len() {
+    for (renamed, binary) in BUNDLE_BINARIES.into_iter().enumerate() {
         let point = ActivationFaultPoint::AfterMemberSwap(renamed);
         let (fx, fence) = crashed_at("settle-swap", point).await;
-        assert_eq!(
-            fx.installed(BUNDLE_BINARIES[renamed]),
-            Some(new_binary(BUNDLE_BINARIES[renamed]))
-        );
+        assert_eq!(fx.installed(binary), Some(new_binary(binary)));
         settle_bundle(&fence, CommitDecision::NotCommitted).expect("settle");
         fx.assert_all_old();
         assert_settled(&fx);

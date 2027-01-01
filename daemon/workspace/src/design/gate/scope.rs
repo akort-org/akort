@@ -33,22 +33,6 @@ fn locks(state: &DaemonState) -> impl Iterator<Item = &v1::FileLock> {
     state.rows::<v1::FileLock>().values()
 }
 
-/// How often this thread walked all file locks.
-#[cfg(test)]
-pub(super) mod walks {
-    use std::cell::Cell;
-
-    thread_local!(static WALKS: Cell<usize> = const { Cell::new(0) });
-
-    pub(super) fn count() {
-        WALKS.set(WALKS.get() + 1);
-    }
-
-    pub(in super::super) fn take() -> usize {
-        WALKS.take()
-    }
-}
-
 /// True when `grant` (canonical exact file or `/`-marked directory) covers `scope` (exact file or `/`-marked directory).
 pub fn scope_covers(grant: &str, scope: &str) -> bool {
     if grant == scope {
@@ -169,4 +153,20 @@ pub(super) fn in_ui_scope(
         .chain(declared_files(state, node))
         .any(|path| is_ui_scope(path))
         || locks_in_ui_scope(state, node)
+}
+
+/// How often this thread walked all file locks.
+#[cfg(test)]
+pub(super) mod walks {
+    use std::cell::Cell;
+
+    thread_local!(static WALKS: Cell<usize> = const { Cell::new(0) });
+
+    pub(super) fn count() {
+        WALKS.set(WALKS.get() + 1);
+    }
+
+    pub(in super::super) fn take() -> usize {
+        WALKS.take()
+    }
 }

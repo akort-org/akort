@@ -334,7 +334,7 @@ pub(crate) fn prepare_post_commit_dispatcher(daemon: &AkortDaemon) -> PostCommit
                     return;
                 }
                 let recorded = match outcome {
-                    Ok(StageOutcome::Staged(_)) => Some(Ok(candidate)),
+                    Ok(StageOutcome::Staged(_)) => Some(Ok(*candidate)),
                     Ok(StageOutcome::OptedOut) => None,
                     Err(err) => Some(Err(err.to_string())),
                 };

@@ -330,7 +330,7 @@ fn t11_random_changes_over_five_projects_keep_the_rules_and_end() {
                 }
                 1 => {
                     let max = (1 + dice.roll(30)) * GIB;
-                    let high = (dice.roll(3) == 0).then(|| max / 2);
+                    let high = (dice.roll(3) == 0).then_some(max / 2);
                     let wish = ProjectLimit {
                         max_bytes: Some(max),
                         high_bytes: high,

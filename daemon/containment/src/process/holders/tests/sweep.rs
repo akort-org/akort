@@ -77,7 +77,7 @@ fn a_sweep_leaves_a_live_holder_alone() {
         acquire(tx, "a", None)
     });
     let before = lease_of(&state, "a");
-    run(&mut state, |tx| sweep_holders(tx));
+    run(&mut state, sweep_holders);
     assert_eq!(lease_of(&state, "a"), before);
 }
 

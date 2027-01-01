@@ -40,7 +40,7 @@ async fn the_row_is_committed_before_the_launch_and_stays_after_it() {
     let unit = rig.spawn("p-1").unwrap();
     permit.started();
     rig.quiet().await;
-    assert_eq!(rig.host.rows(), [row.clone()]);
+    assert_eq!(rig.host.rows(), std::slice::from_ref(&row));
     assert_eq!(
         (row.kind, row.unit.as_deref()),
         (ScopeKind::Session, Some(unit.as_str()))

@@ -2,6 +2,7 @@
 //! The folders that a verdict may depend on, as one value that a page token can bind.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::path::{Path, PathBuf};
 
 use akort_daemon_kernel::clock::fnv64;
@@ -107,9 +108,10 @@ impl FolderView {
                 continue;
             };
             let key = (mission_id.to_owned(), project_id.to_owned());
-            if !view.launch.contains_key(&key) {
-                let folder = launch_folder(state, sql, configured, project_id, mission_id)?;
-                view.launch.insert(key, folder);
+            if let Entry::Vacant(entry) = view.launch.entry(key) {
+                entry.insert(launch_folder(
+                    state, sql, configured, project_id, mission_id,
+                )?);
             }
         }
         Ok(view)
