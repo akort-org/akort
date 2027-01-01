@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 4
+layer-exceptions.akort-daemon-containment = "lease fences and lease holders are still decided in containment's process module"
+layer-exceptions.akort-provider-types = "turn attempts, handoff replay and adapter descriptors are defined beside the adapters"
+tonic-exception = "MCP server admission and rotation writes fail with a tonic::Status"
+
 [lints]
 workspace = true
 

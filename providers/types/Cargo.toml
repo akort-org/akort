@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 5
+layer-exceptions.akort-daemon-kernel = "the provider catalog and session types are defined in the store crate"
+layer-exceptions.akort-daemon-authz = "LaunchSpec carries CanonicalRole, which authz defines"
+
 [lints]
 workspace = true
 

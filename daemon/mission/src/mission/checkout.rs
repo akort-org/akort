@@ -183,7 +183,12 @@ fn ready_folder(tx: &mut Tx, owner: &str, agent_id: &str) -> ClaimGate {
     let Some(checkout) = checkout_of(tx.state(), owner).filter(|it| !it.adopted) else {
         return ClaimGate::Ready;
     };
-    match std::fs::symlink_metadata(&checkout.path) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the claim looks once whether the worktree was deleted, and then has it created again"
+    )]
+    let found = std::fs::symlink_metadata(&checkout.path);
+    match found {
         Ok(_) => ClaimGate::Ready,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             replace_folder(tx, owner, agent_id);

@@ -1,5 +1,8 @@
 //! Mission, agent and scheduler domain logic.
 
+// Tests may read files and the clock; clippy.toml bans both for decisions.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[doc(hidden)]
 pub mod dispatch_gate;
 #[doc(hidden)]

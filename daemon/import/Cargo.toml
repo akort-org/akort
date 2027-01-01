@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 4
+layer-exceptions.akort-host-fs = "inspects git checkouts on disk and normalizes folder names while it decides"
+
 [lints]
 workspace = true
 

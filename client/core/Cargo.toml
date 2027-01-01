@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 8
+tonic-exception = "ClientError is made from tonic::Status"
+
 [lints]
 workspace = true
 

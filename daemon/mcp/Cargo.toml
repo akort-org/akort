@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 7
+layer-exceptions.akort-daemon-containment = "the pool of external MCP servers sandboxes, starts and stops their processes itself"
+layer-exceptions.akort-provider-types = "the MCP socket name, protocol version and session header are defined beside the adapters"
+
 [lints]
 workspace = true
 

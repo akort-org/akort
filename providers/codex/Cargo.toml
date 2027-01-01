@@ -7,6 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 5
+layer-exceptions.akort-daemon-kernel = "its login file, catalog, usage and signal types are defined in the store crate"
+layer-exceptions.akort-daemon-authz = "picks the tools of a session by CanonicalRole, which authz defines"
+layer-exceptions.akort-daemon-routing = "routing's account rules verify the account home at launch"
+
 [lints]
 workspace = true
 

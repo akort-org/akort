@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 6
+layer-exceptions.akort-daemon-mcp = "mints the MCP tokens of agents, builds the preamble of a first turn and sends usage advisories"
+tonic-exception = "discovery and permission writes fail with a tonic::Status"
+
 [lints]
 workspace = true
 

@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 9
+layer-exceptions.akort-host-fs = "the worktree offer and the import plan inspect folders on the local disk"
+
 [lints]
 workspace = true
 

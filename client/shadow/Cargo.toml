@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 8
+tonic-exception = "checks endpoint addresses with tonic's Uri parser"
+
 [lints]
 workspace = true
 

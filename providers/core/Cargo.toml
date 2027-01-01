@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 5
+layer-exceptions.akort-daemon-kernel = "session, login file and catalog types, bearer redaction and the TLS setup are in the store crate"
+layer-exceptions.akort-daemon-authz = "tells read-only roles apart by CanonicalRole, which authz defines"
+
 [lints]
 workspace = true
 

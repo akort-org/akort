@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 5
+layer-exceptions.akort-daemon-kernel = "its catalog, usage and secret reference types and the TLS setup are in the store crate"
+
 [lints]
 workspace = true
 

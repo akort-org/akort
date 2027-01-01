@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 3
+layer-exceptions.akort-daemon-kernel = "the vault trait, mesh clock, quarantine states and file helpers are defined in the store crate"
+
 [lints]
 workspace = true
 

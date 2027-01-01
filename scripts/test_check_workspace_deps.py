@@ -25,8 +25,16 @@ class CheckWorkspaceDeps(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
-    def crate(self, name, text=""):
-        self.write(name, f'{text}\n[package]\nname = "crate-{Path(name).name}"\n')
+    def crate(self, name, text="", akort="layer = 1"):
+        package = f'[package]\nname = "crate-{Path(name).name}"\n[package.metadata.akort]\n{akort}\n'
+        self.write(name, f"{text}\n{package}")
+
+    def layers(self, a, b, text="[dependencies]\nb.workspace = true"):
+        """Crate `a` depends on crate `b`; both are given by their akort metadata."""
+        shared = 'b = { path = "b" }\ntonic = "0.14"\nserde = "1"\n'
+        self.write("", f'[workspace]\nmembers = ["a", "b"]\n[workspace.dependencies]\n{shared}')
+        self.crate("a", text, a)
+        self.crate("b", akort=b)
 
     def run_main(self, root=None):
         out, err = io.StringIO(), io.StringIO()
@@ -35,7 +43,7 @@ class CheckWorkspaceDeps(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def assert_violations(self, *expected):
-        violations, _, _ = check_workspace_deps.check(self.root)
+        violations, _ = check_workspace_deps.check(self.root)
         self.assertEqual([(v.crate, v.section, v.dependency) for v in violations], list(expected))
         code, _, err = self.run_main()
         self.assertEqual(code, 1 if expected else 0, err)
@@ -52,7 +60,7 @@ class CheckWorkspaceDeps(unittest.TestCase):
     def test_real_checkout_passes(self):
         code, out, err = self.run_main(SCRIPT.parent.parent)
         self.assertEqual(code, 0, err)
-        self.assertRegex(out, r"ok, [1-9]\d* members, [1-9]\d* dependency entries")
+        self.assertRegex(out, r"ok, [1-9]\d* members, [1-9]\d* dependency entries, [1-9]\d* edges, \d+ exceptions, ")
 
     def test_inline_entries_fail_in_every_form(self):
         forms = {
@@ -105,7 +113,8 @@ class CheckWorkspaceDeps(unittest.TestCase):
         self.assert_violations(("crate-one", "dependencies", "serde"), ("crate-two", "dependencies", "serde"))
 
     def test_root_package_is_checked(self):
-        self.write("", ROOT_MANIFEST + '[package]\nname = "top"\n[dependencies]\nserde = "1"\n')
+        package = '[package]\nname = "top"\nmetadata.akort.layer = 0\n'
+        self.write("", ROOT_MANIFEST + package + '[dependencies]\nserde = "1"\n')
         self.crate("a")
         self.assert_violations(("top", "dependencies", "serde"))
 
@@ -126,6 +135,92 @@ class CheckWorkspaceDeps(unittest.TestCase):
             ("crate-b", "target.'cfg(unix)'.dev-dependencies", "libc"),
         )
         self.assertIn("4 violation(s). Fix: declare", self.run_main()[2])
+
+    def test_unlisted_edge_fails(self):
+        for a, b in ((1, 2), (4, 3), (5, 4), (6, 7), (7, 5), (9, 3), (8, 0)):
+            with self.subTest(f"{a} on {b}"):
+                self.layers(f"layer = {a}", f"layer = {b}")
+                self.assert_violations(("crate-a", "dependencies", "b"))
+                self.assertIn(f"layer {a} (", self.run_main()[2])
+                self.assertIn("1 violation(s). Layers: ", self.run_main()[2])
+                self.layers(f'layer = {a}\nlayer-exceptions.b = "moves later"', f"layer = {b}")
+                self.assert_violations()
+                self.assertIn(" 1 edges, 1 exceptions, 0 tonic exceptions", self.run_main()[1])
+        for a, b in ((1, 1), (4, 2), (6, 5), (7, 6), (9, 8), (0, 9)):
+            with self.subTest(f"{a} on {b}"):
+                self.layers(f"layer = {a}", f"layer = {b}")
+                self.assert_violations()
+                self.assertIn(" 1 edges, 0 exceptions, 0 tonic exceptions", self.run_main()[1])
+
+    def test_stale_exception_fails(self):
+        stale = ("crate-a", "package.metadata.akort.layer-exceptions", "b")
+        listed = 'layer = 4\nlayer-exceptions.b = "moves later"'
+        self.layers(listed, "layer = 3", text="")
+        self.assert_violations(stale)
+        self.layers(listed, "layer = 2")
+        self.assert_violations(stale)
+        self.layers(listed, "layer = 3", "[dev-dependencies]\nb.workspace = true")
+        self.assert_violations(stale)
+
+    def test_missing_layer_fails(self):
+        for akort in ("", "layer = 10", "layer = true", "layer = 1.0", 'layer = "1"'):
+            with self.subTest(akort):
+                self.layers("layer = 1", akort)
+                self.assert_violations(("crate-b", "package.metadata.akort", "layer"))
+        self.write("b", '[package]\nname = "crate-b"\n')
+        self.assert_violations(("crate-b", "package.metadata.akort", "layer"))
+
+    def test_metadata_is_checked(self):
+        forbidden = ("crate-a", "dependencies", "b")
+        self.layers('layer = 4\nlayer-exception.b = "a typo"', "layer = 3")
+        self.assert_violations(("crate-a", "package.metadata.akort", "layer-exception"), forbidden)
+        for reason in ('""', '" "', "true"):
+            with self.subTest(reason):
+                self.layers(f"layer = 4\nlayer-exceptions.b = {reason}", "layer = 3")
+                self.assert_violations(("crate-a", "package.metadata.akort.layer-exceptions", "b"))
+        self.layers('layer = 4\nlayer-exceptions = ["b"]', "layer = 3")
+        self.assert_broken("layer-exceptions is not a table")
+
+    def test_renamed_dependency_counts(self):
+        self.layers("layer = 4", "layer = 3", "[dependencies]\nshort.workspace = true\nrpc.workspace = true")
+        shared = 'short = { path = "./b", package = "crate-b" }\nrpc = { package = "tonic", version = "0.14" }\n'
+        self.write("", f'[workspace]\nmembers = ["a", "b"]\n[workspace.dependencies]\n{shared}')
+        self.assert_violations(("crate-a", "dependencies", "short"), ("crate-a", "dependencies", "rpc"))
+
+    def test_per_target_dependency_counts(self):
+        text = "[target.'cfg(unix)'.dependencies]\nb.workspace = true\ntonic.workspace = true"
+        section = "target.'cfg(unix)'.dependencies"
+        self.layers("layer = 4", "layer = 3", text)
+        self.assert_violations(("crate-a", section, "b"), ("crate-a", section, "tonic"))
+        self.layers('layer = 4\nlayer-exceptions.b = "later"\ntonic-exception = "later"', "layer = 3", text)
+        self.assertIn(" 1 edges, 1 exceptions, 1 tonic exceptions", self.run_main()[1])
+
+    def test_dev_dependency_does_not_count(self):
+        for kind in ("dev-dependencies", "build-dependencies", "target.'cfg(unix)'.dev-dependencies"):
+            with self.subTest(kind):
+                self.layers("layer = 4", "layer = 3", f"[{kind}]\nb.workspace = true\ntonic.workspace = true")
+                self.assert_violations()
+                self.assertIn(" 2 dependency entries, 0 edges, ", self.run_main()[1])
+
+    def test_tonic_needs_a_reason_outside_doors(self):
+        uses = "[dependencies]\ntonic.workspace = true"
+        setting = ("crate-a", "package.metadata.akort", "tonic-exception")
+        self.layers("layer = 4", "layer = 1", uses)
+        self.assert_violations(("crate-a", "dependencies", "tonic"))
+        self.layers('layer = 4\ntonic-exception = ""', "layer = 1", uses)
+        self.assert_violations(setting)
+        self.layers('layer = 4\ntonic-exception = "its errors are tonic::Status"', "layer = 1", uses)
+        self.assert_violations()
+        self.assertIn(" 0 edges, 0 exceptions, 1 tonic exceptions", self.run_main()[1])
+        self.layers("layer = 7", "layer = 1", uses)
+        self.assert_violations()
+        for akort, text in (("layer = 7", uses), ("layer = 4", "")):
+            with self.subTest(f"stale, {akort}"):
+                self.layers(f'{akort}\ntonic-exception = "stale"', "layer = 1", text)
+                self.assert_violations(setting)
+        for name in ("akort-rpc", "akort-client-grpc"):
+            self.write("a", f'{uses}\n[package]\nname = "{name}"\nmetadata.akort.layer = 1\n')
+            self.assert_violations()
 
     def test_broken_input(self):
         self.assert_broken(str(self.root / "a/Cargo.toml"))

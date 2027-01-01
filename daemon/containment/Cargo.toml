@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.akort]
+layer = 3
+layer-exceptions.akort-daemon-kernel = "decides leases and keeps session and cgroup scope rows inside the store's transaction"
+
 [lints]
 workspace = true
 
