@@ -42,6 +42,29 @@ fn put_root_pin(tx: &mut Tx, harness: &str, model: &str) {
     });
 }
 
+/// A strict role's dispatch on a complete route, so that only the executed model can be refused.
+fn strict_governance(agent_id: &str) -> DispatchedGovernance {
+    let route = v1::RouteTarget {
+        harness_key: "codex".into(),
+        model_key: "gpt-5".into(),
+        pool_key: "pool-1".into(),
+        ..Default::default()
+    };
+    DispatchedGovernance {
+        policy: EffectivePolicy::default_for(&route.model_key),
+        mission_id: MISSION.into(),
+        agent_id: agent_id.into(),
+        plan_node_id: None,
+        role: "reviewer".into(),
+        adapter_key: route.harness_key.clone(),
+        route,
+        account_id: "acct-1".into(),
+        credential_epoch: None,
+        endpoint_fingerprint: None,
+        chain_entry: ChainEntry::Standard,
+    }
+}
+
 fn root_cmd(tx: &Tx) -> Option<v1::CommandMeta> {
     Some(v1::CommandMeta {
         target: Some(v1::Target {
@@ -251,26 +274,8 @@ async fn completed_turn_gives_one_and_failed_cancelled_not_run_refused_or_outage
 
     let rig = FinishedRig::new("fin-refused-model").await;
     let attempt = rig.begin_turn("turn-mismatch", 1).await;
-    let route = v1::RouteTarget {
-        harness_key: "codex".into(),
-        model_key: "gpt-5".into(),
-        ..Default::default()
-    };
-    let gov = DispatchedGovernance {
-        policy: EffectivePolicy::default_for(&route.model_key),
-        mission_id: MISSION.into(),
-        agent_id: ROOT.into(),
-        plan_node_id: None,
-        role: "reviewer".into(),
-        adapter_key: route.harness_key.clone(),
-        route,
-        account_id: "acct-1".into(),
-        credential_epoch: None,
-        endpoint_fingerprint: None,
-        chain_entry: ChainEntry::Standard,
-    };
     rig.ledger
-        .record_dispatched_governance(&attempt.intent_key, gov);
+        .record_dispatched_governance(&attempt.intent_key, strict_governance(ROOT));
     let sample = UsageSample {
         call: Some(CallUsage {
             call_key: "call-1".into(),

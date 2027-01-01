@@ -113,27 +113,6 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-fn strict_governance() -> DispatchedGovernance {
-    let route = v1::RouteTarget {
-        harness_key: "codex".into(),
-        model_key: "gpt-5".into(),
-        ..Default::default()
-    };
-    DispatchedGovernance {
-        policy: EffectivePolicy::default_for(&route.model_key),
-        mission_id: MISSION.into(),
-        agent_id: CHILD.into(),
-        plan_node_id: None,
-        role: "reviewer".into(),
-        adapter_key: route.harness_key.clone(),
-        route,
-        account_id: "acct-1".into(),
-        credential_epoch: None,
-        endpoint_fingerprint: None,
-        chain_entry: ChainEntry::Standard,
-    }
-}
-
 #[tokio::test]
 async fn a_turn_that_did_not_complete_fails_the_child_and_tells_its_lead_why() {
     for case in cases() {
@@ -160,7 +139,7 @@ async fn a_turn_that_did_not_complete_fails_the_child_and_tells_its_lead_why() {
         }
         if let Some(model) = case.executed_model {
             rig.ledger
-                .record_dispatched_governance(&attempt.intent_key, strict_governance());
+                .record_dispatched_governance(&attempt.intent_key, strict_governance(CHILD));
             let sample = UsageSample {
                 call: Some(CallUsage {
                     call_key: "call-1".into(),

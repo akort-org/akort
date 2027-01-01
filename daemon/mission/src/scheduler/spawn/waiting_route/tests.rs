@@ -179,8 +179,14 @@ fn model(tx: &Tx, agent_id: &str) -> Option<String> {
     pin.route.as_ref().map(|route| route.model_key.clone())
 }
 
+/// An account event retries each waiter in a savepoint, which already writes the staged Send to the outbox.
 fn sent(tx: &Tx, agent_id: &str) -> bool {
-    tx.has_staged_outbox_for(("agents", agent_id), &[OUTBOX_KIND_SEND])
+    let sql = "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2)";
+    let written: bool = tx
+        .sql
+        .query_row(sql, params![OUTBOX_KIND_SEND, agent_id], |row| row.get(0))
+        .expect("outbox");
+    written || tx.has_staged_outbox_for(("agents", agent_id), &[OUTBOX_KIND_SEND])
 }
 
 fn assert_waits(tx: &Tx, agent_id: &str) {
@@ -441,6 +447,7 @@ fn only_a_missing_account_exhausts_a_route_source() {
     });
 }
 
+/// A credential hold waits for any account whatever state its agent is left in.
 #[test]
 fn waiters_are_listed_oldest_first_without_the_fenced_ones() {
     world(|tx| {
@@ -466,7 +473,7 @@ fn waiters_are_listed_oldest_first_without_the_fenced_ones() {
             set_agent_state(tx, &id, held_state).expect("state");
             held.push(id);
         }
-        let expected = [&held[1], &held[0], &waiter];
+        let expected = [&held[2], &held[1], &held[0], &waiter];
         for (ordinal, id) in (100..).zip(expected) {
             tx.internal().agents.get_mut(id).expect("meta").ordinal = ordinal;
         }
