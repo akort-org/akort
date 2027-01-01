@@ -29,6 +29,7 @@ pub(crate) use akort_ui_session::project_index::{
 pub(crate) use rows::{ContentMemo, RailContent, Shared};
 pub(crate) use scroll::RailScroll;
 pub(crate) use section::render_projects_section;
+pub(crate) use thread_menu::{cancel_rename_if_active, is_row_focused};
 pub(crate) use tiles::render_folded_project_tiles;
 
 #[derive(Debug, Clone, PartialEq)]

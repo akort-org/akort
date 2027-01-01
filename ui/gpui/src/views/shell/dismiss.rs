@@ -81,7 +81,12 @@ impl RootView {
                 return;
             }
             Some(TopLayer::Layer(target)) => target,
-            None => return,
+            None => {
+                self.session.update(cx, |_, cx| {
+                    crate::views::sidebar::cancel_rename_if_active(window, cx);
+                });
+                return;
+            }
         };
         match target {
             DismissTarget::CommandPalette => self.close_command_palette(window, cx),

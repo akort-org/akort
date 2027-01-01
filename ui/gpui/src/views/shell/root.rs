@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use crate::views::command_center::keys::{self as center_keys, CenterUi};
-use crate::views::{overlays, popout};
+use crate::views::{overlays, popout, sidebar};
 use akort_ui_chat::coordinator::{CoordinatorUiState, coordinator_composer_focus_handle};
 use akort_ui_design::design_inspector::open;
 use akort_ui_kit::layout::{LayoutMode, mode_for, portrait_fraction_from_pointer_y};
@@ -336,13 +336,15 @@ impl Render for RootView {
         let focused = window.focused(cx);
         let on_coordinator =
             !model.full_page_open() && same_mission && focused.as_ref() == Some(&coordinator_focus);
+        let on_rail_row = !model.full_page_open() && sidebar::is_row_focused(focused.as_ref(), cx);
+        let keeps_focus = on_coordinator || on_rail_row;
 
         let overlay_involved =
-            self.sync_overlay_focus(surface_transitioned, on_coordinator, window, cx);
+            self.sync_overlay_focus(surface_transitioned, keeps_focus, window, cx);
         if !overlay_involved
             && (focused.is_none() || surface_transitioned)
             && focused.as_ref() != Some(&self.focus)
-            && !on_coordinator
+            && !keeps_focus
         {
             self.prior_focus = None;
             self.focus.focus(window, cx);

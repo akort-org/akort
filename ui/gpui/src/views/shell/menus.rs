@@ -2,7 +2,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, div, px,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 
 use akort_ui_kit::components;
@@ -238,6 +238,9 @@ pub(super) fn render_shell_dropdowns(
         .child(
             placed(Rect::new(menu_x, layout.chrome.h + 4.0, MENU_W, menu_h))
                 .debug_selector(|| "thread-menu".to_owned())
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .child(menu),
         )
         .into_any_element()

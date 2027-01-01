@@ -477,6 +477,7 @@ fn portrait_keeps_the_way_back_and_uses_the_drawer(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_project_draft_survives_navigation_and_marks_its_row(cx: &mut TestAppContext) {
     let mut shell = Shell::open(cx);
+    shell.resize(1920.0, 1800.0);
     let sid = shell.session.entity_id();
     shell.act(|s, cx| s.open_project_settings(PROJECT_ATLAS.to_owned(), cx));
     assert!(shell.has("project-settings-page"));

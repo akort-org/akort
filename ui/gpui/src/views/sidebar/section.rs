@@ -193,7 +193,7 @@ fn render_mission_row(
             .border_1()
             .border_color(theme::BORDER_PRIMARY)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key.as_str() == "escape" {
                     cx.stop_propagation();
                     thread_menu::cancel_rename(window, cx);

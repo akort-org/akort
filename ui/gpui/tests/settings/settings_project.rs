@@ -79,7 +79,7 @@ impl Page {
             session,
             vcx,
         };
-        page.resize(1512.0, 1800.0);
+        page.resize(1920.0, 1800.0);
         page.pump_until("the project list", |page| {
             page.session
                 .read_with(&page.vcx, |s, _| s.snapshot.projects_hydrated)

@@ -63,6 +63,14 @@ fn menu_focus(cx: &mut App) -> FocusHandle {
     handle
 }
 
+pub(crate) fn is_row_focused(focused: Option<&FocusHandle>, cx: &App) -> bool {
+    let Some(focused) = focused else {
+        return false;
+    };
+    cx.try_global::<ThreadMenuUi>()
+        .is_some_and(|ui| ui.row_focuses.values().any(|handle| handle == focused))
+}
+
 pub(crate) fn renaming_thread_id(cx: &App) -> Option<String> {
     cx.try_global::<ThreadMenuUi>()
         .and_then(|ui| ui.renaming.as_ref().map(|r| r.thread_id.clone()))
@@ -166,6 +174,17 @@ pub(super) fn cancel_rename(window: &mut Window, cx: &mut Context<DesktopSession
         window.focus(&handle, cx);
     }
     cx.notify();
+}
+
+pub(crate) fn cancel_rename_if_active(
+    window: &mut Window,
+    cx: &mut Context<DesktopSession>,
+) -> bool {
+    if renaming_thread_id(cx).is_none() {
+        return false;
+    }
+    cancel_rename(window, cx);
+    true
 }
 
 fn close_rename(cx: &mut App) {
@@ -301,6 +320,7 @@ pub(super) fn render_thread_menu(
     let card = components::l5_surface()
         .id("rail-thread-menu")
         .debug_selector(|| "rail-thread-menu".to_owned())
+        .occlude()
         .track_focus(&focus)
         .flex()
         .flex_col()
@@ -363,6 +383,7 @@ pub(super) fn render_thread_menu(
 
     let backdrop = div()
         .id("rail-thread-menu-backdrop")
+        .occlude()
         .w(px(10000.0))
         .h(px(10000.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
