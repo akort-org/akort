@@ -57,6 +57,12 @@ struct Held {
     login: &'static str,
 }
 
+/// The one account a provider offers without a login.
+pub(crate) struct Keyless {
+    pub(crate) account_id: &'static str,
+    pub(crate) label: &'static str,
+}
+
 struct DemoProvider {
     provider_key: &'static str,
     harness_key: &'static str,
@@ -70,6 +76,8 @@ struct DemoProvider {
     hooks: v1::ProviderHooks,
     /// `None` for a provider that every machine can use.
     held: Option<Held>,
+    /// `None` for a provider whose every account signs in.
+    keyless: Option<Keyless>,
     turn_support: [CapabilitySupport; 9],
     turn_notes: &'static [(&'static str, &'static str)],
 }
@@ -87,6 +95,7 @@ static PROVIDERS: [DemoProvider; 5] = [
         rgb: [0x2E2311, 0x4D3A1B, 0xFCD34D],
         hooks: CLI_ACCOUNT,
         held: None,
+        keyless: None,
         turn_support: [S, S, S, S, S, S, S, S, U],
         turn_notes: &[(
             "low_memory",
@@ -104,6 +113,7 @@ static PROVIDERS: [DemoProvider; 5] = [
         rgb: [0x11342C, 0x1D5245, 0x6EE7B7],
         hooks: CLI_ACCOUNT,
         held: None,
+        keyless: None,
         turn_support: [S, S, S, S, S, S, S, S, S],
         turn_notes: &[(
             "low_memory",
@@ -127,6 +137,7 @@ static PROVIDERS: [DemoProvider; 5] = [
             reason: "Akort needs a working bubblewrap (bwrap) to keep Antigravity apart from the login in this computer's keyring. Install bubblewrap, then start Akort again. If it is already installed, Akort's log says why it does not work.",
             login: "this computer cannot keep it apart from the login in its keyring",
         }),
+        keyless: None,
         turn_support: [S, S, S, S, P, S, S, P, S],
         turn_notes: &[(
             "low_memory",
@@ -144,6 +155,10 @@ static PROVIDERS: [DemoProvider; 5] = [
         rgb: [0x162B4D, 0x4B7BF5, 0x93C5FD],
         hooks: CLI_ACCOUNT,
         held: None,
+        keyless: Some(Keyless {
+            account_id: "opencode-free",
+            label: "OpenCode free models",
+        }),
         turn_support: [S, S, P, S, S, P, P, P, S],
         turn_notes: &[(
             "low_memory",
@@ -164,6 +179,7 @@ static PROVIDERS: [DemoProvider; 5] = [
             ..NO_HOOKS
         },
         held: None,
+        keyless: None,
         turn_support: [S, S, P, P, P, S, U, P, S],
         turn_notes: &[
             ("tools", "Reported by the local server."),
@@ -245,7 +261,10 @@ impl DemoProvider {
             login_blocker: self
                 .held_in(w)
                 .map_or_else(String::new, |held| held.reason.to_owned()),
-            ..Default::default()
+            keyless_label: self
+                .keyless
+                .as_ref()
+                .map_or_else(String::new, |entry| entry.label.to_owned()),
         }
     }
 }
@@ -291,6 +310,32 @@ pub(crate) fn admit_new_source(
         return Err(issue(v1::IssueCode::InvalidArgument));
     }
     crate::source_rules::admit_address(source)
+}
+
+/// The daemon's `admit_keyless_add`: the provider's keyless account, or `None` when the request asks for another kind.
+pub(crate) fn admit_keyless(
+    request: &v1::AddAccountSourceRequest,
+    source: &v1::AccountSource,
+) -> Result<Option<&'static Keyless>, Rejection> {
+    if !request.keyless {
+        return Ok(None);
+    }
+    let invalid = || issue(v1::IssueCode::InvalidArgument);
+    let entry = PROVIDERS
+        .iter()
+        .find(|provider| provider.provider_key == source.harness_key)
+        .and_then(|provider| provider.keyless.as_ref())
+        .ok_or_else(invalid)?;
+    let imports = request
+        .import_source_path
+        .as_deref()
+        .is_some_and(|path| !path.is_empty());
+    let is_local = source.kind == Some(v1::AccountSourceKind::Local as i32);
+    let id = source.r#ref.as_ref().map_or("", |r| r.id.as_str());
+    if imports || !is_local || (!id.is_empty() && id != entry.account_id) {
+        return Err(invalid());
+    }
+    Ok(Some(entry))
 }
 
 /// The logins the demo host's computer holds; no file is read.

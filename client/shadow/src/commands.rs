@@ -590,6 +590,14 @@ impl World {
         Some(r)
     }
 
+    /// The daemon's `owner_busy`: an open turn or another running node; a Running owner whose turn has closed is free.
+    fn owner_busy(&self, owner: &str, node_id: &str) -> bool {
+        let in_turn = self.agents.get(owner).is_some_and(|rec| {
+            state_of(&rec.agent) == Some(v1::AgentState::Running) && !rec.turn_settled
+        });
+        !owner.is_empty() && (in_turn || self.owns_other_running_node(owner, node_id))
+    }
+
     /// Mirrors daemon `grants::bump_scope`: a lock-scope change advances ownership, evidence and structure.
     fn bump_scope(&mut self, node_id: &str) -> u64 {
         let Some(rec) = self.nodes.get_mut(node_id) else {
@@ -2399,11 +2407,7 @@ impl Shared {
                     {
                         return false;
                     }
-                    let owner_running = w
-                        .agents
-                        .get(&rec.node.owner)
-                        .is_some_and(|a| state_of(&a.agent) == Some(v1::AgentState::Running));
-                    if owner_running {
+                    if w.owner_busy(&rec.node.owner, id) {
                         return false;
                     }
                     w.edges
@@ -2426,10 +2430,15 @@ impl Shared {
                 if w.agents.get(&owner).is_some_and(|a| {
                     matches!(
                         state_of(&a.agent),
-                        Some(v1::AgentState::Queued | v1::AgentState::Waiting)
+                        Some(
+                            v1::AgentState::Queued
+                                | v1::AgentState::Waiting
+                                | v1::AgentState::Running
+                        )
                     )
                 }) {
                     w.update_agent(&owner, |a| {
+                        a.turn_settled = false;
                         a.agent.state = Some(v1::AgentState::Running as i32);
                     });
                 }

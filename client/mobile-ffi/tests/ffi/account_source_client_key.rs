@@ -44,7 +44,7 @@ fn cliproxy_input(
         priority: 0,
         enabled: true,
         base_url: Some("https://proxy.example:8443".to_owned()),
-        secret_ref: Some(format!("vault:akort/account/{harness_key}/{id}/secret")),
+        secret_ref: Some(format!("vault:akort/account/{harness_key}/{id}/api-key")),
         upstream_identity: format!("u-{id}"),
         refresh_owner: MobileAccountRefreshOwner::CliProxy,
         home_path: None,

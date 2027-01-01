@@ -639,26 +639,7 @@ impl TempRepo {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("akort-seam-{tag}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).expect("repo dir");
-        let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .args([
-                    "-c",
-                    "user.email=seam@akort.test",
-                    "-c",
-                    "user.name=seam",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&dir)
-                .output()
-                .expect("run git");
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-        };
-        git(&["init", "-q", "-b", "main"]);
-        std::fs::write(dir.join("README.md"), "seam\n").expect("readme");
-        git(&["add", "-A"]);
-        git(&["commit", "-q", "-m", "init"]);
+        common::init_git_repo(&dir);
         Self(common::strip_windows_verbatim(
             &std::fs::canonicalize(&dir).expect("canonical repo"),
         ))
@@ -3448,7 +3429,11 @@ async fn create_mission_and_create_thread_parity() {
     );
     assert!(seen.child_accepted);
     assert_eq!(seen.child_role, "worker");
-    assert_eq!(seen.child_state, Some(v1::AgentState::Running as i32));
+    assert_eq!(
+        seen.child_state,
+        Some(v1::AgentState::Waiting as i32),
+        "a child without a task waits for its first message"
+    );
     assert_eq!(seen.child_pool, POOL_CODEX_ATLAS);
     assert!(seen.child2_accepted);
     assert_eq!(seen.child2_pool, POOL_CLAUDE);
@@ -5314,7 +5299,11 @@ async fn run_ready_mission_scoping_and_archived_rejection_parity() {
     let seen = each_backend!(run_ready_scope_scenario);
     assert_eq!(seen.search_run_ready, (v1::ReceiptPhase::Accepted, 1));
     assert!(seen.live_node_rev_unchanged);
-    assert_eq!(seen.live_run_ready, (v1::ReceiptPhase::Accepted, 1));
+    assert_eq!(
+        seen.live_run_ready,
+        (v1::ReceiptPhase::Accepted, 2),
+        "the refresh interval, and the map view, whose Running owner has closed its turn"
+    );
     assert_eq!(
         seen.archived_run_ready,
         (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
@@ -5972,9 +5961,11 @@ async fn send_before_runtime_ack(b: Backend) -> PendingSend {
 async fn send_before_runtime_ack_is_accepted_pending_in_shadow_and_daemon() {
     let seen = parity(send_before_runtime_ack).await;
     assert_eq!(seen.send_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.state_before, Some(v1::AgentState::Done as i32));
     assert_eq!(
-        seen.state_after, seen.state_before,
-        "no Running before the ack"
+        seen.state_after,
+        Some(v1::AgentState::Waiting as i32),
+        "the message reopens the agent, which is not Running before the ack"
     );
     assert_eq!(seen.second_send_phase, v1::ReceiptPhase::Rejected);
     assert_eq!(seen.second_send_issue, Some(v1::IssueCode::GateBlocked));

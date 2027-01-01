@@ -194,6 +194,30 @@ pub fn strip_windows_verbatim(path: &std::path::Path) -> std::path::PathBuf {
     akort_proto::strip_windows_verbatim_drive(path.to_str().expect("utf8 path")).into()
 }
 
+/// Makes `dir` a git repository with one commit.
+pub fn init_git_repo(dir: &std::path::Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=seam@akort.test",
+                "-c",
+                "user.name=seam",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "seam\n").expect("readme");
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+}
+
 pub struct TempDir(pub std::path::PathBuf);
 
 impl TempDir {
@@ -203,6 +227,13 @@ impl TempDir {
         Self(strip_windows_verbatim(
             &std::fs::canonicalize(&dir).expect("canonical temp dir"),
         ))
+    }
+
+    /// A folder that can host isolated missions.
+    pub fn git_repo(tag: &str) -> Self {
+        let dir = Self::new(tag);
+        init_git_repo(&dir.0);
+        dir
     }
 
     pub fn path_str(&self) -> String {

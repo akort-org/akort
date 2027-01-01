@@ -118,6 +118,36 @@ async fn provider_endpoint_with_a_key_is_stored_when_the_key_is_its_own() {
 }
 
 #[tokio::test]
+async fn provider_keyless_account_gets_the_hosts_id_and_only_where_it_is_offered() {
+    let seen = parity(|b| async move {
+        let mut answers = Vec::new();
+        for provider in ["opencode", "codex"] {
+            let source = v1::AccountSource {
+                r#ref: None,
+                harness_key: provider.into(),
+                home_path: None,
+                ..local_source("unused", std::path::Path::new("/unused"))
+            };
+            let request = v1::AddAccountSourceRequest {
+                meta: m(env(), 0),
+                source: Some(source),
+                keyless: true,
+                ..Default::default()
+            };
+            answers.push(w4(within(b.client.add_account_source(request)).await));
+        }
+        b.close();
+        answers
+    })
+    .await;
+    let added = seen[0].as_ref().expect("a receipt");
+    assert_eq!(added.phase, v1::ReceiptPhase::Completed);
+    let id = added.result.as_ref().map(|(_, id, _)| id.as_str());
+    assert_eq!(id, Some("opencode-free"));
+    assert_eq!(seen[1].as_ref().expect("a receipt").issue, INVALID);
+}
+
+#[tokio::test]
 async fn provider_without_import_answers_with_a_rejected_receipt() {
     let seen = parity(|b| async move {
         let mut answers = Vec::new();

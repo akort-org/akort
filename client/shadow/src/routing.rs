@@ -979,6 +979,16 @@ impl Shared {
             }
             let (route, account) = w.spawn_route(&req.parent_id, &req.role_key, &req.route_ref)?;
             validate_route(&route, &parent.agent.execution_environment_id)?;
+            let has_task = req.task_ref.as_ref().is_some_and(|r| !r.id.is_empty())
+                || req
+                    .task_text
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty());
+            // As in the daemon: a child without a task has nothing to run yet, so it waits with its turn settled.
+            let state = match has_task {
+                true => v1::AgentState::Running,
+                false => v1::AgentState::Waiting,
+            };
             let id = w.next_id("agent");
             let ordinal = w.seq;
             let agent = v1::Agent {
@@ -987,7 +997,7 @@ impl Shared {
                 thread_id: format!("thread-{id}"),
                 title: format!("{} {}", req.role_key, ordinal),
                 role_key: req.role_key.clone(),
-                state: Some(v1::AgentState::Running as i32),
+                state: Some(state as i32),
                 overlay: None,
                 pin_ref: None,
                 stage_ref: req.stages_ref.clone(),
@@ -1006,7 +1016,7 @@ impl Shared {
                     recovery_paused: false,
                     explicit_stop: false,
                     turn_generation: 1,
-                    turn_settled: false,
+                    turn_settled: !has_task,
                     context_generation: 0,
                 },
             );

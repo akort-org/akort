@@ -212,6 +212,19 @@ pub(super) fn promote_next_queued_send(
     true
 }
 
+/// The daemon's `reopen` for a message: an ended agent waits again before its turn starts; a Stopped one stays stopped.
+fn reopen_for_message(w: &mut World, agent_id: &str) {
+    let ended = matches!(
+        state_of(&w.agents[agent_id].agent),
+        Some(v1::AgentState::Done | v1::AgentState::Failed)
+    );
+    if ended {
+        w.update_agent(agent_id, |rec| {
+            rec.agent.state = Some(v1::AgentState::Waiting as i32);
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_owner_turn(
     w: &mut World,
@@ -223,6 +236,7 @@ fn dispatch_owner_turn(
     attachments: Vec<v1::Attachment>,
     citations: Vec<v1::MessageCitation>,
 ) -> Outcome {
+    reopen_for_message(w, agent_id);
     let turn = w.next_id("turn");
     let r = w.append_transcript_full(thread, &turn, "owner", text.clone(), attachments, citations);
     maybe_auto_title_mission(w, mission_id, &text);

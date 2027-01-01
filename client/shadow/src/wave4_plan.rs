@@ -1325,6 +1325,13 @@ impl World {
         })
     }
 
+    /// Whether `agent_id` was given another node than `node_id` that is not done yet.
+    pub(crate) fn owns_other_running_node(&self, agent_id: &str, node_id: &str) -> bool {
+        self.nodes.iter().any(|(id, other)| {
+            id != node_id && other.node.owner == agent_id && other.launched && !other.done
+        })
+    }
+
     /// The daemon's `adoptable_agent`: a running in-mission ad-hoc agent or depth-1 lead.
     fn adoptable_agent(
         &self,
@@ -1349,9 +1356,6 @@ impl World {
             .nodes
             .values()
             .any(|other| other.node.owner == agent_id && !other.done);
-        let owns_other_running_node = self.nodes.iter().any(|(id, other)| {
-            id != node_id && other.node.owner == agent_id && other.launched && !other.done
-        });
         let in_wave = agent.wave_id.as_deref().is_some_and(|w| !w.is_empty());
         let ad_hoc = agent.parent_id.is_some() && !in_wave && !owns_any_live_node;
         let eligible = match agent.role_key.as_str() {
@@ -1366,7 +1370,7 @@ impl World {
         if agent.state != Some(v1::AgentState::Running as i32) {
             return Err(issue(v1::IssueCode::GateBlocked));
         }
-        if owns_other_running_node {
+        if self.owns_other_running_node(agent_id, node_id) {
             return Err(revision_conflict(0));
         }
         Ok(())

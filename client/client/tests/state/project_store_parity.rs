@@ -257,8 +257,8 @@ async fn run_parity_scenario(use_grpc: bool) -> ParityReport {
     store.start();
     until(&store, live_env).await;
 
-    let (ra, rb) = (TempDir::new("repo-a"), TempDir::new("repo-b"));
-    let (outside, unattached) = (TempDir::new("outside"), TempDir::new("unattached"));
+    let (ra, rb) = (TempDir::git_repo("repo-a"), TempDir::new("repo-b"));
+    let (outside, unattached) = (TempDir::new("outside"), TempDir::git_repo("unattached"));
     std::fs::create_dir_all(ra.0.join("public")).unwrap();
     std::fs::write(ra.0.join("public/favicon.png"), b"png-data").unwrap();
     std::fs::write(outside.0.join("secret.svg"), b"<svg>nope</svg>").unwrap();

@@ -1280,12 +1280,14 @@ impl Shared {
                     .as_ref()
                     .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
                 providers::admit_new_source(w, source, request.import_source_path.is_some())?;
-                let id = match source_id(source) {
-                    "" => uuid::Uuid::now_v7().to_string(),
-                    id => id.to_owned(),
+                let keyless = providers::admit_keyless(&request, source)?;
+                let id = match (source_id(source), keyless) {
+                    ("", Some(entry)) => entry.account_id.to_owned(),
+                    ("", None) => uuid::Uuid::now_v7().to_string(),
+                    (id, _) => id.to_owned(),
                 };
                 named_login::admit_added_source(w, source, &id)?;
-                let effective = if needs_shadow_home {
+                let mut effective = if needs_shadow_home {
                     let mut derived = source.clone();
                     derived.home_path =
                         Some(account_home_path(ACCOUNTS_ROOT, &source.harness_key, &id));
@@ -1293,6 +1295,9 @@ impl Shared {
                 } else {
                     source.clone()
                 };
+                if let Some(entry) = keyless.filter(|_| effective.label.is_empty()) {
+                    effective.label = entry.label.to_owned();
+                }
                 let binding = Binding::checked(&effective, &id)?;
                 let row = stored_source(&effective, &binding, &id, 1);
                 let result = source_ref(&row);
