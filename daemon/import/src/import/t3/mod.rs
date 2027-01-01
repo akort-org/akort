@@ -25,6 +25,7 @@ pub(super) mod tests;
 mod threads;
 mod todos;
 mod turns;
+mod warm;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -32,7 +33,7 @@ use std::path::Path;
 use rusqlite::{Transaction, TransactionBehavior};
 
 pub(super) use self::agents::MAX_CHILD_TURN_BYTES;
-use self::assemble::{Fork, Selection, Source, list, list_and_load};
+use self::assemble::{Fork, Selection, Source, Surveyed};
 pub(super) use self::assemble::{MAX_AGENTS, turn_share};
 use self::family::Family;
 use self::fork_db::{ForkDb, open_fork};
@@ -48,7 +49,7 @@ use self::threads::read_candidates;
 use self::threads::sql::V2_THREADS;
 pub(super) use self::threads::{messages_text, shown_count};
 pub(super) use self::turns::bounded_turn;
-use super::snapshots::{LoadedThreadTurns, MigrationPlan, thread_key};
+use super::snapshots::{Feed, MigrationPlan, thread_key};
 use super::source::SourceKind;
 use super::umcode::{OVER_LIMIT, SkippedMarker};
 use super::worktree_collapse::collapse_t3_projects;
@@ -78,34 +79,28 @@ const CORE_TABLES: [&str; 5] = [
     "orchestration_v2_projection_messages",
 ];
 
-pub(super) struct Scanned {
-    pub plan: MigrationPlan,
-    pub version: String,
-    /// One entry per selected path.
-    pub loaded: BTreeMap<String, LoadedThreadTurns>,
-}
-
-/// Lists every thread and loads the selected ones in one pass over the databases.
+/// Gives `feed` the scan, then the selected threads, in one pass over the databases.
 pub(super) fn scan(
     root: &Path,
     is_dir: bool,
     state_dir: &Path,
-    thread_source_paths: &[String],
-    max_messages_per_thread: usize,
-) -> Result<Scanned, Rejection> {
-    let selection = select(thread_source_paths, max_messages_per_thread)?;
-    let read = read_source(root, is_dir, state_dir, |tx, cx| {
-        let version = version(tx, cx.schema)?;
-        let raw_projects = read_projects(tx, cx.schema)?;
+    feed: &mut Feed<'_>,
+) -> Result<(), Rejection> {
+    let request = feed.request();
+    // Refuses a malformed selection before anything is opened.
+    ids_of(request.thread_source_paths)?;
+    read_source(root, is_dir, state_dir, |reading, cx| {
+        let version = version(reading.tx, cx.schema)?;
+        let raw_projects = read_projects(reading.tx, cx.schema)?;
         let named = raw_projects.iter().flat_map(|project| &project.folders);
         let folders = named.cloned().collect();
         let (projects, project_remap) = collapse_t3_projects(raw_projects);
         let candidates = read_candidates(cx, &project_remap)?;
-        let (listing, loaded) = if selection.ids.is_empty() {
-            (list(cx, candidates)?, Vec::new())
-        } else {
-            list_and_load(cx, candidates, &selection)?
-        };
+        let surveyed = Surveyed::read(cx, candidates)?;
+        if request.thread_source_paths.is_empty() {
+            surveyed.report_cuts(cx);
+        }
+        let listing = surveyed.listing();
         let mut plan = MigrationPlan {
             flavor: SourceKind::T3Code,
             projects,
@@ -121,54 +116,54 @@ pub(super) fn scan(
         if !cx.family.is_complete() {
             plan.markers.push(family_marker());
         }
-        let left = (listing.left, listing.fork_failed);
-        Ok((plan, project_remap, left, loaded, version))
-    })?;
-    let (mut plan, project_remap, (left, fork_failed), loaded, version) = read.out;
-    let opened = read.opened;
-    if left > 0 {
-        let root = root.to_str().ok_or_else(invalid)?;
-        plan.markers.push(SkippedMarker {
-            source_path: format!("{root}{OVER_LIMIT}{left}"),
-            item_kind: "notice",
-            title: format!("{left} or more threads were over an import limit and left out"),
-        });
-    }
-    // The digest covers this marker, so a role lookup that failed in the load must not add it.
-    if read.fork_unopened || fork_failed {
-        plan.markers.push(fork_marker());
-    }
-
-    if is_dir {
-        settings::read_settings(&opened.dir, &project_remap, &mut plan);
-    }
-    Ok(Scanned {
-        plan,
-        version,
-        loaded: by_path(thread_source_paths, loaded, read.fork_unread),
-    })
-}
-
-fn select(thread_source_paths: &[String], max_messages: usize) -> Result<Selection<'_>, Rejection> {
-    let ids = thread_source_paths.iter().map(|path| thread_key(path));
-    Ok(Selection {
-        ids: ids.collect::<Result<_, _>>()?,
-        max_messages,
-    })
-}
-
-/// The commit compares the notices with what the preview showed.
-fn by_path(
-    thread_source_paths: &[String],
-    mut loaded: Vec<LoadedThreadTurns>,
-    fork_unread: bool,
-) -> BTreeMap<String, LoadedThreadTurns> {
-    if fork_unread {
-        for turns in &mut loaded {
-            turns.notices.push(fork_marker());
+        if listing.left > 0 {
+            let (root, left) = (root.to_str().ok_or_else(invalid)?, listing.left);
+            plan.markers.push(SkippedMarker {
+                source_path: format!("{root}{OVER_LIMIT}{left}"),
+                item_kind: "notice",
+                title: format!("{left} or more threads were over an import limit and left out"),
+            });
         }
-    }
-    thread_source_paths.iter().cloned().zip(loaded).collect()
+        // The digest covers this marker, so a role lookup that fails in the load must not add it.
+        if reading.fork_unopened || listing.fork_failed {
+            plan.markers.push(fork_marker());
+        }
+        if is_dir {
+            settings::read_settings(&reading.opened.dir, &project_remap, &mut plan);
+        }
+
+        reading.verify_unchanged()?;
+        let paths = feed.scanned(plan, &version)?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let selection = Selection {
+            ids: ids_of(&paths)?,
+            max_messages: request.max_messages_per_thread,
+        };
+        let mut loader = surveyed.loader(cx, &selection);
+        let fed = feed.threads(
+            &paths,
+            &mut |path| loader.load(thread_key(path)?).map(Some),
+            |batch| {
+                reading.verify_unchanged()?;
+                if reading.is_fork_unread(cx) {
+                    // The commit compares the notices with what the preview showed.
+                    for turns in batch.turns.values_mut() {
+                        turns.notices.push(fork_marker());
+                    }
+                }
+                Ok(())
+            },
+        );
+        loader.warn();
+        fed
+    })
+}
+
+fn ids_of(thread_source_paths: &[String]) -> Result<Vec<&str>, Rejection> {
+    let paths = thread_source_paths.iter();
+    paths.map(|path| thread_key(path)).collect()
 }
 
 fn fork_marker() -> SkippedMarker {
@@ -188,22 +183,38 @@ fn family_marker() -> SkippedMarker {
     }
 }
 
-struct ReadSource<T> {
-    opened: OpenedSqlite,
-    out: T,
+/// Both databases while their read transactions are open.
+struct Reading<'r> {
+    tx: &'r Transaction<'r>,
+    opened: &'r OpenedSqlite,
+    fork: &'r ForkDb,
     /// The fork database exists or may exist, but could not be opened.
     fork_unopened: bool,
-    /// Like `fork_unopened`, or a read of it failed.
-    fork_unread: bool,
 }
 
-/// Opens both databases and runs `read` inside one read transaction on each.
+impl Reading<'_> {
+    fn verify_unchanged(&self) -> Result<(), Rejection> {
+        self.opened.verify_unchanged()?;
+        if let ForkDb::Ready(fork) = self.fork {
+            fork.sqlite.verify_unchanged()?;
+        }
+        Ok(())
+    }
+
+    /// Like `fork_unopened`, or a read of it failed so far.
+    fn is_fork_unread(&self, cx: &Source<'_>) -> bool {
+        let fork = cx.fork.as_ref();
+        self.fork_unopened || fork.is_some_and(|fork| fork.reader.failed_any())
+    }
+}
+
+/// Opens both databases and runs `read` inside one read transaction on each; they must be the same after it.
 fn read_source<T>(
     root: &Path,
     is_dir: bool,
     state_dir: &Path,
-    read: impl FnOnce(&Transaction<'_>, &Source<'_>) -> Result<T, Rejection>,
-) -> Result<ReadSource<T>, Rejection> {
+    read: impl FnOnce(&Reading<'_>, &Source<'_>) -> Result<T, Rejection>,
+) -> Result<T, Rejection> {
     let opened = open_sqlite_readonly(root, is_dir, state_dir)?;
     let fork = if is_dir {
         open_fork(&opened.dir, state_dir)?
@@ -216,6 +227,7 @@ fn read_source<T>(
     if !CORE_TABLES.iter().any(|t| schema.has_table(t)) {
         return Err(invalid());
     }
+    warm::warm(&opened, &tx, &schema);
     let main = Reader::new(&tx);
     // The fork connection is still in the read transaction that probed its shape.
     let fork_reader = match &fork {
@@ -233,24 +245,17 @@ fn read_source<T>(
         fork: fork_view,
         family: &family,
     };
-    let out = read(&tx, &cx)?;
-
     let no_state_dir = !is_dir && schema.has_table(V2_THREADS);
     if no_state_dir {
         tracing::warn!(reason = "umcode_no_state_dir");
     }
-    let fork_unopened = no_state_dir || matches!(fork, ForkDb::Unreadable);
-    let fork_unread = fork_unopened || fork_reader.is_some_and(|(reader, _)| reader.failed_any());
-    drop(main);
-    drop(tx);
-    opened.verify_unchanged()?;
-    if let ForkDb::Ready(fork) = &fork {
-        fork.sqlite.verify_unchanged()?;
-    }
-    Ok(ReadSource {
-        opened,
-        out,
-        fork_unopened,
-        fork_unread,
-    })
+    let reading = Reading {
+        tx: &tx,
+        opened: &opened,
+        fork: &fork,
+        fork_unopened: no_state_dir || matches!(fork, ForkDb::Unreadable),
+    };
+    let out = read(&reading, &cx)?;
+    reading.verify_unchanged()?;
+    Ok(out)
 }

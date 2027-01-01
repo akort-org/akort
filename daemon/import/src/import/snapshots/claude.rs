@@ -15,16 +15,16 @@ use serde_json::Value;
 
 use super::super::source::{SourceKind, contained_path, content_text};
 use super::super::worktree_collapse::resolve_thread_workspaces;
-use super::dir::{Dir, Entry, Loaded, has, load_bounded, read_bounded_line, same_file, split};
+use super::dir::{Dir, Entry, Loaded, has, load_bounded, read_bounded_line, same_file};
 use super::header::{HeadLine, HeadRecords, ReadBudget};
 use super::mcp::{parse_mcp_server, push_mcp_server};
-use super::nest::{Child, ChildFormat, ChildMap, Recheck, load_trees};
+use super::nest::{Child, ChildFormat, ChildMap, Recheck};
 use super::plan::project_key_from_cwd;
 use super::session::{RawTurns, SessionFile, non_empty_str};
+use super::stream::{Feed, SessionFormat, SessionRoot, with_sessions};
 use super::types::{LoadedThreadTurns, MigrationPlan, SessionHeader};
 use super::{
     MAX_JSONL_LINE_BYTES, MAX_JSONL_TAIL_BYTES, MAX_RECORD_BYTES, SessionScan, is_denylisted_path,
-    thread_key,
 };
 use crate::error::{Rejection, invalid};
 use head::{Class, First, classify, is_subagent_path, message_of, role_of};
@@ -167,58 +167,38 @@ fn extract_claude_config(bytes: &[u8], is_settings: bool, plan: &mut MigrationPl
     }
 }
 
-pub(super) fn load_threads_turns(
-    root: &Path,
-    is_dir: bool,
-    thread_source_paths: &[String],
-    children: &ChildMap,
-    max_messages_per_thread: usize,
-) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-    let mut out = BTreeMap::new();
-    let budget = ReadBudget::for_scan();
-    if !is_dir {
-        let (parent, name) = split(root)?;
-        let dir = Dir::open(parent)?;
-        for requested in thread_source_paths {
-            if thread_key(requested)? == name {
-                let file = SessionFile::open(&dir, name)?;
-                let turns = load_session(&file, name, &budget, max_messages_per_thread)?;
-                out.insert(requested.clone(), turns);
-            }
-        }
-        return Ok(out);
-    }
-
-    let dir = Dir::open(root)?;
-    for requested in thread_source_paths {
-        let rel = thread_key(requested)?;
-        if let Ok(file) = SessionFile::open(&dir, rel) {
-            let turns = load_session(&file, rel, &budget, max_messages_per_thread)?;
-            out.insert(requested.clone(), turns);
-        }
-    }
-    load_trees(SourceKind::ClaudeCode, &dir, children, &Agents, &mut out);
-    Ok(out)
-}
-
-/// Header and turns of one opened file, so that the folder belongs to the turns.
-fn load_session(
-    file: &SessionFile,
-    rel_path: &str,
-    budget: &ReadBudget,
-    max_messages_per_thread: usize,
-) -> Result<LoadedThreadTurns, Rejection> {
-    let found = classify(file, rel_path, is_subagent_path(rel_path), None, budget);
-    let session = match found.map(|found| found.class) {
-        Some(Class::Root { thread, .. }) => Some(SessionHeader::from(*thread)),
-        _ => None,
-    };
-    let turns = stream_turns(file, MAX_JSONL_TAIL_BYTES, max_messages_per_thread)?;
-    Ok(turns.into_loaded(session))
+/// Loads the sessions in `paths` and hands them to `feed`.
+pub(super) fn feed_threads(
+    source: &SessionRoot<'_>,
+    paths: &[String],
+    feed: &mut Feed<'_>,
+) -> Result<(), Rejection> {
+    with_sessions(&Agents, source, paths, |load| {
+        feed.threads(paths, load, |_| Ok(()))
+    })
 }
 
 /// Reads the agent files that a scan found.
 struct Agents;
+
+impl SessionFormat for Agents {
+    const SOURCE: SourceKind = SourceKind::ClaudeCode;
+
+    fn load_root(
+        file: &SessionFile,
+        rel_path: &str,
+        budget: &ReadBudget,
+        max_messages: usize,
+    ) -> Result<LoadedThreadTurns, Rejection> {
+        let found = classify(file, rel_path, is_subagent_path(rel_path), None, budget);
+        let session = match found.map(|found| found.class) {
+            Some(Class::Root { thread, .. }) => Some(SessionHeader::from(*thread)),
+            _ => None,
+        };
+        let turns = stream_turns(file, MAX_JSONL_TAIL_BYTES, max_messages)?;
+        Ok(turns.into_loaded(session))
+    }
+}
 
 impl ChildFormat for Agents {
     fn recheck(&self, records: &mut HeadRecords<'_>, child: &Child) -> Recheck {

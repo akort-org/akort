@@ -54,33 +54,44 @@ pub(super) struct Selection<'a> {
 }
 
 /// Every listed thread with its share, which ignores any selection.
-struct Surveyed {
+pub(super) struct Surveyed {
     survey: Survey,
     shares: Shares,
     fork_failed: bool,
 }
 
+/// Loads threads of one survey one by one; each has its share of all threads selected at the start.
+pub(super) struct SelectedLoader<'c> {
+    surveyed: &'c Surveyed,
+    index: HashMap<&'c str, usize>,
+    loader: Loader<'c>,
+}
+
 /// Preview: the threads with something to import, each with the counts commit will write.
+#[cfg(test)]
 pub(super) fn list(cx: &Source<'_>, candidates: Candidates) -> Result<Listing, Rejection> {
     let surveyed = Surveyed::read(cx, candidates)?;
-    let missions = surveyed.survey.missions.iter();
-    budget::report_cuts(cx.main.report(), missions.zip(&surveyed.shares.missions));
-    Ok(surveyed.into_listing())
+    surveyed.report_cuts(cx);
+    Ok(surveyed.listing())
 }
 
 /// Commit: what `list` returns and one entry per selected id, empty for a thread not listed.
+#[cfg(test)]
 pub(super) fn list_and_load(
     cx: &Source<'_>,
     candidates: Candidates,
     selection: &Selection<'_>,
 ) -> Result<(Listing, Vec<LoadedThreadTurns>), Rejection> {
     let surveyed = Surveyed::read(cx, candidates)?;
-    let loaded = surveyed.load(cx, selection)?;
-    Ok((surveyed.into_listing(), loaded))
+    let mut loader = surveyed.loader(cx, selection);
+    let loaded = selection.ids.iter().map(|id| loader.load(id));
+    let loaded = loaded.collect::<Result<_, _>>();
+    loader.warn();
+    Ok((surveyed.listing(), loaded?))
 }
 
 impl Surveyed {
-    fn read(cx: &Source<'_>, candidates: Candidates) -> Result<Self, Rejection> {
+    pub(super) fn read(cx: &Source<'_>, candidates: Candidates) -> Result<Self, Rejection> {
         let mut survey = survey(cx, candidates)?;
         let shares = share(&mut survey.missions);
         let fork = cx.fork.as_ref();
@@ -91,41 +102,42 @@ impl Surveyed {
         })
     }
 
-    fn load(
-        &self,
-        cx: &Source<'_>,
+    /// Reports what the limits cut from all listed threads.
+    pub(super) fn report_cuts(&self, cx: &Source<'_>) {
+        let missions = self.survey.missions.iter();
+        budget::report_cuts(cx.main.report(), missions.zip(&self.shares.missions));
+    }
+
+    /// Reports the cuts of the selected threads only.
+    pub(super) fn loader<'c>(
+        &'c self,
+        cx: &'c Source<'c>,
         selection: &Selection<'_>,
-    ) -> Result<Vec<LoadedThreadTurns>, Rejection> {
-        let Selection { ids, max_messages } = selection;
+    ) -> SelectedLoader<'c> {
         let missions = &self.survey.missions;
         let index: HashMap<&str, usize> = missions
             .iter()
             .enumerate()
             .map(|(at, mission)| (mission.thread.thread_id.as_str(), at))
             .collect();
-        let selected = ids.iter().filter_map(|id| index.get(id));
+        let selected = selection.ids.iter().filter_map(|id| index.get(id));
         let selected = selected.map(|&at| (&missions[at], &self.shares.missions[at]));
         budget::report_cuts(cx.main.report(), selected);
 
         let root = TurnShare {
-            turns: *max_messages,
-            bytes: MAX_IMPORT_ROOT_BYTES / ids.len().max(1),
+            turns: selection.max_messages,
+            bytes: MAX_IMPORT_ROOT_BYTES / selection.ids.len().max(1),
         };
-        let mut loader = Loader::new(cx, self.shares.turns, root);
-        let loaded = ids
-            .iter()
-            .map(|id| match index.get(id) {
-                Some(&at) => loader.load(&missions[at], &self.shares.missions[at]),
-                None => Ok(LoadedThreadTurns::default()),
-            })
-            .collect();
-        loader.warn();
-        loaded
+        SelectedLoader {
+            surveyed: self,
+            index,
+            loader: Loader::new(cx, self.shares.turns, root),
+        }
     }
 
-    fn into_listing(self) -> Listing {
-        let threads = self.survey.missions.into_iter().map(|mission| {
-            let mut thread = mission.thread;
+    pub(super) fn listing(&self) -> Listing {
+        let threads = self.survey.missions.iter().map(|mission| {
+            let mut thread = mission.thread.clone();
             if !thread.outline.is_empty() {
                 thread.detail = tree_detail(&thread.outline, thread.message_count, &thread);
             }
@@ -136,5 +148,22 @@ impl Surveyed {
             left: self.survey.left,
             fork_failed: self.fork_failed,
         }
+    }
+}
+
+impl SelectedLoader<'_> {
+    /// Empty for a thread that is not listed.
+    pub(super) fn load(&mut self, id: &str) -> Result<LoadedThreadTurns, Rejection> {
+        let Some(&at) = self.index.get(id) else {
+            return Ok(LoadedThreadTurns::default());
+        };
+        let surveyed = self.surveyed;
+        let (mission, share) = (&surveyed.survey.missions[at], &surveyed.shares.missions[at]);
+        self.loader.load(mission, share)
+    }
+
+    /// Logs once what all loads left out.
+    pub(super) fn warn(&self) {
+        self.loader.warn();
     }
 }

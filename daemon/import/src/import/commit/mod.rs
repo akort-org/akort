@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Snapshot commit: item eligibility and projects, then threads, MCP servers and preferences.
 
+pub(super) mod batch;
 pub(super) mod mcp;
 mod plan;
 #[cfg(test)]
@@ -8,21 +9,23 @@ mod tests;
 mod threads;
 pub(super) mod tree;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use akort_daemon_workspace::harness::workspace::{DIR_BINDING_KIND, IMPORTED_WORKSPACE_KIND};
 use akort_proto::v1;
 
 use super::consistency::{check_preview, has_drifted, is_reloaded_otherwise};
 use super::preview::{
-    committed_thread_identities, find_existing_project_for_root, project_display_name,
-    project_lookup_workspace_id, record_and_find_owned, rooted_plan_project_root,
-    rootless_workspace_id, verify_snapshot_existing_copy,
+    OwnedThreads, committed_thread_identities, find_existing_project_for_root,
+    project_display_name, project_lookup_workspace_id, record_and_find_owned,
+    rooted_plan_project_root, rootless_workspace_id, verify_snapshot_existing_copy,
 };
 use super::source::{Scan, ScannedItem, SourceKind};
 use super::store::{self, ImportRow, State};
 use super::worktree_collapse::{is_classified_elsewhere, leads_elsewhere};
-use super::{PROJECTS, WorkspaceClassification, drifted, manifest_ref, save};
+use super::{
+    MCP_SERVERS, MISSIONS, PROJECTS, WorkspaceClassification, drifted, manifest_ref, save,
+};
 use crate::clock::ts;
 use crate::docs::{REPO_BINDING_KIND, bind_repo};
 use crate::error::{Rejection, invalid};
@@ -48,6 +51,38 @@ impl<'a> CommitItems<'a> {
     }
 }
 
+fn covers(scope: Option<&HashSet<&str>>, source_path: &str) -> bool {
+    scope.is_none_or(|scope| scope.contains(source_path))
+}
+
+/// What one transaction of a commit was given, and how far its checks look.
+#[derive(Clone, Copy)]
+struct Loads<'a> {
+    turns: &'a BTreeMap<String, LoadedThreadTurns>,
+    /// The items this transaction may write; `None` for everything left.
+    scope: Option<&'a HashSet<&'a str>>,
+    /// The threads that must be in `turns`; `None` for every one still to be written.
+    loaded: Option<&'a [String]>,
+    /// Checks every item still to be written, also outside `scope`.
+    checks_all: bool,
+    /// State entities that earlier batches of this run wrote.
+    entities: usize,
+}
+
+struct Checked {
+    /// By item index; only what this transaction writes.
+    eligible: Vec<bool>,
+    /// State entities of the trees this transaction writes.
+    entities: usize,
+}
+
+fn item_index(row: &ImportRow) -> HashMap<String, usize> {
+    let items = row.record.items.iter().enumerate();
+    items
+        .map(|(index, item)| (item.source_path.clone(), index))
+        .collect()
+}
+
 pub(super) fn source_display_name(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::T3Code => "T3 Code",
@@ -64,7 +99,6 @@ fn ensure_fallback_project(
     kind: SourceKind,
     cached: &mut Option<String>,
     created: &mut Vec<v1::Ref>,
-    created_projects: &mut Vec<v1::Ref>,
 ) -> String {
     if let Some(id) = cached.as_ref() {
         return id.clone();
@@ -91,8 +125,7 @@ fn ensure_fallback_project(
         created_at: Some(ts(tx.now)),
         settings: None,
     });
-    created.push(project_ref.clone());
-    created_projects.push(project_ref);
+    created.push(project_ref);
     *cached = Some(id.clone());
     id
 }
@@ -103,7 +136,77 @@ fn is_left_out(item: &v1::ImportItem) -> bool {
         || item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
 }
 
-/// Materializes real projects, continuable missions, external MCP servers, and preferences atomically.
+/// Every check of a commit that is not about one written row; runs before the first write of a transaction.
+fn check_commit(
+    tx: &Tx,
+    row: &ImportRow,
+    plan: &MigrationPlan,
+    owned: &OwnedThreads,
+    loads: Loads<'_>,
+    workspace_kinds: &BTreeMap<String, WorkspaceClassification>,
+    keep_both: bool,
+) -> Result<Checked, Rejection> {
+    let copied = store::copied_item_paths(tx.sql(), row.kind)?;
+    // What Umcode owns is not written, so a change in it stops nothing; nor does one in what a batch wrote.
+    let is_pending = |item: &v1::ImportItem| {
+        item.copy_ref.is_none() && !is_left_out(item) && !owned.contains(&item.source_path)
+    };
+    let items = &row.record.items;
+    let mut eligible: Vec<bool> = items
+        .iter()
+        .map(|item| {
+            if !is_pending(item) {
+                return Ok(false);
+            }
+            if let Some(root) = rooted_plan_project_root(plan, &item.source_path) {
+                // The lookup reads folders, so a batch does it for its own projects only.
+                return Ok(covers(loads.scope, &item.source_path)
+                    && (keep_both || find_existing_project_for_root(tx, root)?.is_none()));
+            }
+            Ok(keep_both || !copied.contains(&item.source_path))
+        })
+        .collect::<Result<_, Rejection>>()?;
+    if row.kind == SourceKind::T3Code {
+        let selected = |index: usize, _: &v1::ImportItem| eligible[index];
+        check_preview(items, selected, plan, loads.turns)?;
+    }
+    let is_checked = |item: &&v1::ImportItem| {
+        is_pending(item) && (loads.checks_all || covers(loads.scope, &item.source_path))
+    };
+    let selected = || items.iter().filter(is_checked);
+    let paths: HashSet<&str> = selected().map(|item| item.source_path.as_str()).collect();
+    let loaded: HashSet<&str> = match loads.loaded {
+        Some(loaded) => {
+            let loaded = loaded.iter().map(String::as_str);
+            loaded.filter(|path| paths.contains(path)).collect()
+        }
+        None => paths.clone(),
+    };
+    if has_drifted(selected(), plan)
+        || is_reloaded_otherwise(&loaded, plan, loads.turns)
+        || is_classified_elsewhere(&paths, plan, workspace_kinds)
+        || leads_elsewhere(&paths, plan, loads.turns)
+    {
+        return Err(drifted(row));
+    }
+    for (flag, item) in eligible.iter_mut().zip(items) {
+        *flag &= covers(loads.scope, &item.source_path);
+    }
+    let index = item_index(row);
+    let due = CommitItems {
+        plan,
+        item_index_by_path: &index,
+        eligible_flags: &eligible,
+        keep_both,
+    };
+    let trees = due
+        .eligible_threads()
+        .filter_map(|(_, thread)| loads.turns.get(&thread.source_path)?.tree.as_deref());
+    let entities = tree::check_trees(row.kind, loads.entities, trees)?;
+    Ok(Checked { eligible, entities })
+}
+
+/// Writes everything no batch wrote: projects, continuable missions, external MCP servers and preferences.
 pub(super) fn commit_snapshot(
     tx: &mut Tx,
     mut row: ImportRow,
@@ -114,17 +217,9 @@ pub(super) fn commit_snapshot(
     keep_both: bool,
 ) -> Decision {
     let plan = scan.migration.as_ref().ok_or_else(invalid)?;
-    let copied = store::copied_item_paths(tx.sql(), row.kind)?;
     let same_source_copied = store::copied_item_paths_for_source(tx.sql(), row.kind, &row.path)?;
     let committed_threads = committed_thread_identities(tx, row.kind)?;
     let owned = record_and_find_owned(tx, plan, &committed_threads, Some(&row.record.items))?;
-    let item_index_by_path: HashMap<String, usize> = row
-        .record
-        .items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| (item.source_path.clone(), index))
-        .collect();
     let scanned_by_path: HashMap<&str, &ScannedItem> = scan
         .items
         .iter()
@@ -151,63 +246,97 @@ pub(super) fn commit_snapshot(
             )
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
-    let eligible_flags: Vec<bool> = row
-        .record
-        .items
-        .iter()
-        .map(|item| {
-            if is_left_out(item) || owned.contains(&item.source_path) {
-                return Ok(false);
-            }
-            if keep_both {
-                return Ok(true);
-            }
-            if let Some(root) = rooted_plan_project_root(plan, &item.source_path) {
-                return Ok(find_existing_project_for_root(tx, root)?.is_none());
-            }
-            Ok(!copied.contains(&item.source_path))
-        })
-        .collect::<Result<Vec<_>, Rejection>>()?;
-    if row.kind == SourceKind::T3Code {
-        let selected = |index: usize, _: &v1::ImportItem| eligible_flags[index];
-        check_preview(&row.record.items, selected, plan, admitted_turns)?;
-    }
-    // What Umcode owns is not written, so a change in it stops nothing.
-    let is_written =
-        |item: &&v1::ImportItem| !is_left_out(item) && !owned.contains(&item.source_path);
-    let selected = || row.record.items.iter().filter(is_written);
-    let paths = selected().map(|item| item.source_path.as_str()).collect();
-    if has_drifted(selected(), plan)
-        || is_reloaded_otherwise(&paths, plan, admitted_turns)
-        || is_classified_elsewhere(&paths, plan, workspace_kinds)
-        || leads_elsewhere(&paths, plan, admitted_turns)
-    {
-        return Err(drifted(&row));
-    }
+    let loads = Loads {
+        turns: admitted_turns,
+        scope: None,
+        loaded: None,
+        checks_all: true,
+        entities: 0,
+    };
+    let checked = check_commit(tx, &row, plan, &owned, loads, workspace_kinds, keep_both)?;
+    let item_index_by_path = item_index(&row);
     let items = CommitItems {
         plan,
         item_index_by_path: &item_index_by_path,
-        eligible_flags: &eligible_flags,
+        eligible_flags: &checked.eligible,
         keep_both,
     };
-    let trees = items
-        .eligible_threads()
-        .filter_map(|(_, thread)| admitted_turns.get(&thread.source_path)?.tree.as_deref());
-    tree::check_trees(row.kind, trees)?;
 
-    for item in &mut row.record.items {
+    let unwritten = row.record.items.iter_mut();
+    for item in unwritten.filter(|item| item.copy_ref.is_none()) {
         item.disposition = Some(v1::ImportItemDisposition::Skipped as i32);
-        item.copy_ref = None;
         item.verified_existing_copy = None;
     }
 
-    let mut project_ids: HashMap<String, String> = HashMap::new();
-    let mut created_projects: Vec<v1::Ref> = Vec::new();
+    let project_ids = commit_projects(tx, &mut row, items, None, workspace_kinds)?;
+    threads::commit_threads(tx, &mut row, items, admitted_turns, &project_ids)?;
+    mcp::commit_mcp_servers(tx, &mut row, items)?;
+    mcp::commit_preferences(tx, &mut row, items)?;
 
+    for (idx, item) in row.record.items.iter_mut().enumerate() {
+        if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
+            && already_copied_flags[idx]
+        {
+            item.verified_existing_copy = Some(true);
+        }
+    }
+
+    let primary = primary_ref(&row, items);
+    let accepted = save(tx, &row, from)?;
+    Ok(Accepted::completed(accepted.revision, primary))
+}
+
+/// The newest mission of the import, whichever transaction wrote it, else its first project or MCP server.
+fn primary_ref(row: &ImportRow, items: CommitItems<'_>) -> Option<v1::Ref> {
+    let missions = items.plan.threads.iter().filter_map(|thread| {
+        let index = *items.item_index_by_path.get(&thread.source_path)?;
+        let copy = row.record.items[index].copy_ref.as_ref();
+        copy.filter(|copy| copy.kind == MISSIONS)
+    });
+    let created = |kind: &str| row.record.created.iter().find(|made| made.kind == kind);
+    missions
+        .chain(created(MISSIONS))
+        .next()
+        .or_else(|| created(PROJECTS))
+        .or_else(|| created(MCP_SERVERS))
+        .cloned()
+        .or_else(|| manifest_ref(row))
+}
+
+/// Creates or finds the project of every project item in scope, and returns their ids by project key.
+fn commit_projects(
+    tx: &mut Tx,
+    row: &mut ImportRow,
+    items: CommitItems<'_>,
+    scope: Option<&HashSet<&str>>,
+    workspace_kinds: &BTreeMap<String, WorkspaceClassification>,
+) -> Result<HashMap<String, String>, Rejection> {
+    let CommitItems {
+        plan,
+        item_index_by_path,
+        eligible_flags,
+        keep_both,
+    } = items;
+    let mut project_ids: HashMap<String, String> = HashMap::new();
     for proj in &plan.projects {
         let Some(&idx) = item_index_by_path.get(&proj.source_path) else {
             continue;
         };
+        if !covers(scope, &proj.source_path) {
+            continue;
+        }
+        if let Some(copy) = &row.record.items[idx].copy_ref {
+            if tx.get::<v1::Project>(&copy.id).is_some() {
+                project_ids.insert(proj.project_key.clone(), copy.id.clone());
+                continue;
+            }
+            tracing::warn!(
+                reason = "import_project_gone",
+                import = %row.id,
+                project = %copy.id,
+                "a project that this import wrote is gone; its threads go to another one"
+            );
+        }
         if eligible_flags[idx] {
             let lookup_id = project_lookup_workspace_id(row.kind, proj);
             if !keep_both
@@ -257,7 +386,6 @@ pub(super) fn commit_snapshot(
                 settings: None,
             });
             row.record.created.push(project_ref.clone());
-            created_projects.push(project_ref.clone());
             project_ids.insert(proj.project_key.clone(), id);
             row.record.items[idx].copy_ref = Some(project_ref);
             row.record.items[idx].disposition = Some(v1::ImportItemDisposition::Imported as i32);
@@ -272,32 +400,5 @@ pub(super) fn commit_snapshot(
             }
         }
     }
-
-    let created_missions = threads::commit_threads(
-        tx,
-        &mut row,
-        items,
-        admitted_turns,
-        &project_ids,
-        &mut created_projects,
-    )?;
-    let created_mcp_servers = mcp::commit_mcp_servers(tx, &mut row, items)?;
-    mcp::commit_preferences(tx, &mut row, items)?;
-
-    for (idx, item) in row.record.items.iter_mut().enumerate() {
-        if item.disposition == Some(v1::ImportItemDisposition::Skipped as i32)
-            && already_copied_flags[idx]
-        {
-            item.verified_existing_copy = Some(true);
-        }
-    }
-
-    let primary = created_missions
-        .first()
-        .or_else(|| created_projects.first())
-        .or_else(|| created_mcp_servers.first())
-        .cloned()
-        .or_else(|| manifest_ref(&row));
-    let accepted = save(tx, &row, from)?;
-    Ok(Accepted::completed(accepted.revision, primary))
+    Ok(project_ids)
 }

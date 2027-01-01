@@ -21,12 +21,13 @@ pub(super) use super::codex_toml::toml_mcp_servers;
 use super::dir::{Dir, DirEntry, Entry, Loaded, has, load_bounded, read_bounded_line, split};
 use super::header::ReadBudget;
 use super::mcp::{parse_mcp_server, push_mcp_server};
-use super::nest::{ChildMap, Nest, NodeKind, SessionNode, load_trees};
+use super::nest::{ChildMap, Nest, NodeKind, SessionNode};
 use super::session::{SessionFile, non_empty_str};
+use super::stream::{Feed, SessionFormat, SessionRoot, with_sessions};
 use super::types::{LoadedThreadTurns, MigrationPlan, SessionHeader};
 use super::{
     MAX_CODEX_INDEX_BYTES, MAX_DEPTH, MAX_JSONL_LINE_BYTES, MAX_JSONL_TAIL_BYTES,
-    MAX_PREVIEW_CODEX_SESSIONS, MAX_RECORD_BYTES, SessionScan, thread_key,
+    MAX_PREVIEW_CODEX_SESSIONS, MAX_RECORD_BYTES, SessionScan,
 };
 use crate::error::Rejection;
 use rollout::{Rollout, RolloutFormat, newest_turns};
@@ -259,59 +260,62 @@ fn read_session_index(file: fs::File, out: &mut Index) {
     }
 }
 
-pub(super) fn load_threads_turns(
-    root: &Path,
-    is_dir: bool,
-    thread_source_paths: &[String],
-    children: &ChildMap,
-    max_messages_per_thread: usize,
-) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-    let budget = ReadBudget::for_scan();
-    let mut out = BTreeMap::new();
-    if !is_dir {
-        let (parent, name) = split(root)?;
-        let dir = Dir::open(parent)?;
-        for requested in thread_source_paths {
-            if thread_key(requested)? == name {
-                let file = SessionFile::open(&dir, name)?;
-                let loaded = load_session(&file, name, &budget, max_messages_per_thread)?;
-                out.insert(requested.clone(), loaded);
-            }
-        }
-        return Ok(out);
-    }
-
-    let dir = Dir::open(root)?;
-    for requested in thread_source_paths {
-        let rel = thread_key(requested)?;
-        if let Ok(file) = SessionFile::open(&dir, rel) {
-            let loaded = load_session(&file, rel, &budget, max_messages_per_thread)?;
-            out.insert(requested.clone(), loaded);
-        }
-    }
-    load_trees(SourceKind::Codex, &dir, children, &RolloutFormat, &mut out);
-    Ok(out)
+/// Loads the sessions in `paths` and hands them to `feed`.
+pub(super) fn feed_threads(
+    source: &SessionRoot<'_>,
+    paths: &[String],
+    feed: &mut Feed<'_>,
+) -> Result<(), Rejection> {
+    with_sessions(&RolloutFormat, source, paths, |load| {
+        feed.threads(paths, load, |_| Ok(()))
+    })
 }
 
-/// Header and turns of one opened file, so that the folder belongs to the turns.
-fn load_session(
-    file: &SessionFile,
-    rel_path: &str,
-    budget: &ReadBudget,
-    max_messages_per_thread: usize,
-) -> Result<LoadedThreadTurns, Rejection> {
-    let found = Found {
-        rel_path: rel_path.to_owned(),
-        mtime_ns: 0,
+#[cfg(test)]
+fn load_threads_turns(
+    root: &Path,
+    is_dir: bool,
+    paths: &[String],
+    children: &ChildMap,
+    max_messages: usize,
+) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
+    let source = SessionRoot {
+        root,
+        is_dir,
+        children,
+        max_messages,
     };
-    let session = match Rollout::read(file, &found, budget, &Index::new()) {
-        Rollout::Node {
-            kind: NodeKind::Root { thread, .. },
-            ..
-        } => Some(SessionHeader::from(*thread)),
-        // The commit refuses a selected thread without a session as drifted.
-        Rollout::Node { .. } | Rollout::Empty | Rollout::Unread => None,
-    };
-    let turns = newest_turns(file, MAX_JSONL_TAIL_BYTES, max_messages_per_thread)?;
-    Ok(turns.into_loaded(session))
+    with_sessions(&RolloutFormat, &source, paths, |load| {
+        let loaded = paths.iter().filter_map(|path| {
+            let turns = load(path).transpose()?;
+            Some(turns.map(|turns| (path.clone(), turns)))
+        });
+        loaded.collect()
+    })
+}
+
+impl SessionFormat for RolloutFormat {
+    const SOURCE: SourceKind = SourceKind::Codex;
+
+    fn load_root(
+        file: &SessionFile,
+        rel_path: &str,
+        budget: &ReadBudget,
+        max_messages: usize,
+    ) -> Result<LoadedThreadTurns, Rejection> {
+        let found = Found {
+            rel_path: rel_path.to_owned(),
+            mtime_ns: 0,
+        };
+        let session = match Rollout::read(file, &found, budget, &Index::new()) {
+            Rollout::Node {
+                kind: NodeKind::Root { thread, .. },
+                ..
+            } => Some(SessionHeader::from(*thread)),
+            // The commit refuses a selected thread without a session as drifted.
+            Rollout::Node { .. } | Rollout::Empty | Rollout::Unread => None,
+        };
+        let turns = newest_turns(file, MAX_JSONL_TAIL_BYTES, max_messages)?;
+        Ok(turns.into_loaded(session))
+    }
 }

@@ -71,16 +71,18 @@ fn import_source_name(kind: SourceKind) -> &'static str {
     }
 }
 
-/// Rejects a malformed tree or an import over the state budget; runs before the first write.
+/// Rejects a malformed tree, or one run over the state budget with what it has `written`; returns what `trees` add.
 pub(super) fn check_trees<'a>(
     kind: SourceKind,
+    written: usize,
     trees: impl Iterator<Item = &'a LoadedTree>,
-) -> Result<(), Rejection> {
-    let mut entities = 0usize;
+) -> Result<usize, Rejection> {
+    let mut added = 0usize;
     for tree in trees {
         tree.check()?;
-        entities += tree.state_entities();
+        added += tree.state_entities();
     }
+    let entities = written + added;
     if entities > MAX_STATE_ENTITIES {
         let reason = if kind == SourceKind::T3Code {
             "umcode_state_budget"
@@ -90,7 +92,7 @@ pub(super) fn check_trees<'a>(
         tracing::error!(reason, entities, limit = MAX_STATE_ENTITIES);
         return Err(invalid());
     }
-    Ok(())
+    Ok(added)
 }
 
 /// The last scrub before a row is written; text that cannot be proven clean is replaced and counted.

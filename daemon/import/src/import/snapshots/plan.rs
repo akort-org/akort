@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Snapshot plan finalization, item capping, digesting, and workspace path normalization.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 
@@ -107,6 +108,10 @@ pub(super) fn finalize_plan(
             },
         )
     });
+
+    // After the limit, so the order never decides what is kept; equal times keep the order of the source.
+    plan.threads
+        .sort_by_cached_key(|thread| Reverse(thread_updated_at_ms(thread)));
 
     plan.mcp_servers.retain(|server| {
         push_item(

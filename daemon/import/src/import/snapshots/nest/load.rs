@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Opens the kept child files again and turns them into the agents of a loaded tree.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 use super::{Child, ChildMap, Identity, Nested, count};
@@ -43,8 +44,9 @@ pub(in crate::import::snapshots) trait ChildFormat {
     ) -> Result<RawTurns, Rejection>;
 }
 
-/// Adds the agent tree to every loaded root that has children; `dir` is the root of the source.
-pub(in crate::import::snapshots) fn load_trees(
+/// Loads the trees of all `loaded` roots at once.
+#[cfg(test)]
+pub(super) fn load_trees(
     source: SourceKind,
     dir: &Dir,
     children: &ChildMap,
@@ -54,6 +56,7 @@ pub(in crate::import::snapshots) fn load_trees(
     load_trees_within(MAX_LOAD_BYTES, source, dir, children, format, loaded);
 }
 
+#[cfg(test)]
 pub(super) fn load_trees_within(
     max_bytes: u64,
     source: SourceKind,
@@ -62,39 +65,19 @@ pub(super) fn load_trees_within(
     format: &impl ChildFormat,
     loaded: &mut BTreeMap<String, LoadedThreadTurns>,
 ) {
-    let selected = loaded.keys().filter_map(|path| children.roots.get(path));
-    let selected: Vec<&Child> = selected.flat_map(|nested| &nested.children).collect();
-    // Over all kept children, not only the selected ones, as for Umcode.
-    let all = children.roots.values().map(|nested| nested.children.len());
-    let share = turn_share(all.sum());
-    let mut loader = Loader {
-        source,
-        dir,
-        format,
-        budget: ReadBudget::new(max_bytes),
-        identity_bytes: selected.iter().map(|child| child.head.identity_bytes).sum(),
-        files_left: selected.len(),
-        max_turns: share.turns,
-        max_bytes: share.bytes,
-        totals: Totals::default(),
-    };
+    let selected = loaded.keys().map(String::as_str);
+    let mut loader = TreeLoader::within(max_bytes, source, dir, children, format, selected);
     for (path, turns) in loaded.iter_mut() {
-        let Some(nested) = children.roots.get(path) else {
-            continue;
-        };
-        let changed_before = loader.totals.changed;
-        turns.tree = Some(Box::new(loader.tree(nested)));
-        if loader.totals.changed > changed_before {
-            // The commit refuses a selected thread without a session as drifted.
-            turns.session = None;
-        }
+        loader.add(path, turns);
     }
-    loader.totals.report(source);
+    loader.report();
 }
 
-struct Loader<'a, F> {
+/// Adds agent trees to loaded roots; its budget covers all selected roots, however they are batched.
+pub(in crate::import::snapshots) struct TreeLoader<'a, F> {
     source: SourceKind,
     dir: &'a Dir,
+    children: &'a ChildMap,
     format: &'a F,
     /// For identities and transcripts together.
     budget: ReadBudget,
@@ -113,7 +96,64 @@ enum Read {
     Changed,
 }
 
-impl<F: ChildFormat> Loader<'_, F> {
+impl<'a, F: ChildFormat> TreeLoader<'a, F> {
+    /// `dir` is the root of the source, `selected` every root that will be added.
+    pub(in crate::import::snapshots) fn new<'p>(
+        source: SourceKind,
+        dir: &'a Dir,
+        children: &'a ChildMap,
+        format: &'a F,
+        selected: impl Iterator<Item = &'p str>,
+    ) -> Self {
+        Self::within(MAX_LOAD_BYTES, source, dir, children, format, selected)
+    }
+
+    fn within<'p>(
+        max_bytes: u64,
+        source: SourceKind,
+        dir: &'a Dir,
+        children: &'a ChildMap,
+        format: &'a F,
+        selected: impl Iterator<Item = &'p str>,
+    ) -> Self {
+        let selected = selected.filter_map(|path| children.roots.get(path));
+        let selected: Vec<&Child> = selected.flat_map(|nested| &nested.children).collect();
+        // Over all kept children, not only the selected ones, as for Umcode.
+        let all = children.roots.values().map(|nested| nested.children.len());
+        let share = turn_share(all.sum());
+        Self {
+            source,
+            dir,
+            children,
+            format,
+            budget: ReadBudget::new(max_bytes),
+            identity_bytes: selected.iter().map(|child| child.head.identity_bytes).sum(),
+            files_left: selected.len(),
+            max_turns: share.turns,
+            max_bytes: share.bytes,
+            totals: Totals::default(),
+        }
+    }
+
+    /// Adds the tree of the root `path` when it has children.
+    pub(in crate::import::snapshots) fn add(&mut self, path: &str, turns: &mut LoadedThreadTurns) {
+        let children = self.children;
+        let Some(nested) = children.roots.get(path) else {
+            return;
+        };
+        let changed_before = self.totals.changed;
+        turns.tree = Some(Box::new(self.tree(nested)));
+        if self.totals.changed > changed_before {
+            // The commit refuses a selected thread without a session as drifted.
+            turns.session = None;
+        }
+    }
+
+    /// Logs once what all added trees left out.
+    pub(in crate::import::snapshots) fn report(&self) {
+        self.totals.report(self.source);
+    }
+
     fn tree(&mut self, nested: &Nested) -> LoadedTree {
         // Where the children of each child go: to its agent, or past it when it was dropped.
         let mut slots: Vec<AgentSlot> = Vec::with_capacity(nested.children.len());

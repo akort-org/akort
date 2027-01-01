@@ -10,6 +10,7 @@ mod mcp;
 mod nest;
 mod plan;
 mod session;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod time;
@@ -18,6 +19,7 @@ mod types;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Component, Path};
 
 use super::source::{
@@ -26,12 +28,14 @@ use super::source::{
 use super::t3;
 use crate::error::{Rejection, invalid};
 use nest::ChildMap;
-use plan::finalize_plan;
+use stream::SessionRoot;
 
 pub(super) use dir::{Dir, Entry, Loaded, load_bounded, same_file, split};
 pub(super) use mcp::parse_mcp_server;
 pub(super) use plan::{canonical_or_trimmed_cwd, project_key_from_cwd};
 pub(super) use session::{non_empty_str, scrubbed_turn};
+pub(in crate::import) use stream::Feed;
+pub use stream::{LoadedBatch, StreamRequest, Streamed};
 pub(super) use title::{clip_clean, scrub_title};
 pub use types::{
     LoadedThreadTurns, MigrationMcpServer, MigrationMcpTransport, MigrationPlan, MigrationProject,
@@ -67,17 +71,6 @@ struct SessionScan {
     children: ChildMap,
 }
 
-impl SessionScan {
-    /// A scan that looked for no subagents.
-    fn flat(plan: MigrationPlan, version: &str) -> Self {
-        Self {
-            plan,
-            version: version.to_owned(),
-            children: ChildMap::default(),
-        }
-    }
-}
-
 /// A credential-bearing name: `secrets`, `.credentials.json`, `auth.json`, `.env`, `.env.*`, `*.key`, `*.pem`.
 pub(crate) fn is_denylisted_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -102,7 +95,7 @@ pub(super) fn scan(kind: SourceKind, raw: &str, state_dir: &Path) -> Result<Scan
     scan_and_load_snapshot(kind, raw, state_dir, &[], 0).map(|(scan, _)| scan)
 }
 
-/// A scan and the turns of the selected threads; T3 Code databases are read once for both.
+/// A scan and the turns of all selected threads at once.
 pub fn scan_and_load_snapshot(
     kind: SourceKind,
     raw: &str,
@@ -110,6 +103,32 @@ pub fn scan_and_load_snapshot(
     thread_source_paths: &[String],
     max_messages_per_thread: usize,
 ) -> Result<(Scan, BTreeMap<String, LoadedThreadTurns>), Rejection> {
+    let request = StreamRequest {
+        thread_source_paths,
+        max_messages_per_thread,
+        first_batch: usize::MAX,
+        later_batches: usize::MAX,
+    };
+    let mut scan = None;
+    let mut loaded = BTreeMap::new();
+    stream_snapshot(kind, raw, state_dir, &request, &mut |part| {
+        match part {
+            Streamed::Scan(found) => scan = Some(*found),
+            Streamed::Threads(batch) => loaded.extend(batch.turns),
+        }
+        ControlFlow::Continue(())
+    })?;
+    Ok((scan.ok_or_else(invalid)?, loaded))
+}
+
+/// Gives `emit` the scan and then the selected threads in batches; T3 Code databases are read once for both.
+pub fn stream_snapshot(
+    kind: SourceKind,
+    raw: &str,
+    state_dir: &Path,
+    request: &StreamRequest<'_>,
+    emit: &mut dyn FnMut(Streamed) -> ControlFlow<()>,
+) -> Result<(), Rejection> {
     #[cfg(any(test, feature = "test-support"))]
     super::source::hooks::record_scan(raw);
     let given = Path::new(raw);
@@ -121,57 +140,23 @@ pub fn scan_and_load_snapshot(
     if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
         return Err(invalid());
     }
-    let (dev, ino) = root_identity(&root, meta.is_dir())?;
-    let path = path_string(&root)?;
+    let mut feed = Feed {
+        identity: root_identity(&root, meta.is_dir())?,
+        path: path_string(&root)?,
+        request,
+        emit,
+    };
     let mut budget = MAX_ENTRIES;
-    let mut loaded = BTreeMap::new();
-    let SessionScan {
-        plan,
-        version,
-        children,
-    } = match kind {
-        SourceKind::T3Code => {
-            let (paths, max) = (thread_source_paths, max_messages_per_thread);
-            let scanned = t3::scan(&root, meta.is_dir(), state_dir, paths, max)?;
-            loaded = scanned.loaded;
-            SessionScan::flat(scanned.plan, &scanned.version)
-        }
+    let scanned = match kind {
+        SourceKind::T3Code => return t3::scan(&root, meta.is_dir(), state_dir, &mut feed),
         SourceKind::ClaudeCode => claude::scan(&root, meta.is_dir(), state_dir, &mut budget)?,
         SourceKind::Codex => codex::scan(&root, meta.is_dir(), &mut budget)?,
         SourceKind::Repo | SourceKind::Dir | SourceKind::Session => return Err(invalid()),
     };
-    let (plan, items, digest) = finalize_plan(&path, plan, &version);
-    if items.is_empty() {
-        return Err(invalid());
-    }
-    if kind != SourceKind::T3Code {
-        #[cfg(any(test, feature = "test-support"))]
-        super::source::hooks::before_open();
-        loaded = load_snapshot_threads_turns(
-            kind,
-            Path::new(&path),
-            state_dir,
-            thread_source_paths,
-            &children,
-            max_messages_per_thread,
-        )?;
-    }
-    let scan = Scan {
-        path,
-        resolved_workspace_root: None,
-        resolved_fingerprint: None,
-        fingerprint: Fingerprint {
-            dev,
-            ino,
-            mtime_ns: 0,
-            size: 0,
-            digest,
-        },
-        turns: Vec::new(),
-        items,
-        migration: Some(plan),
-    };
-    Ok((scan, loaded))
+    let paths = feed.scanned(scanned.plan, &scanned.version)?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::source::hooks::before_open();
+    feed_sessions(kind, &root, state_dir, &scanned.children, &paths, &mut feed)
 }
 
 /// Live-safe root check: verifies canonical containment and root inode without rejecting WAL sidecars.
@@ -221,7 +206,8 @@ pub(super) fn thread_key(source_path: &str) -> Result<&str, Rejection> {
     source_path.strip_prefix("thread:").ok_or_else(invalid)
 }
 
-/// Bounded message reader for Claude Code and Codex, which read their files again after the scan.
+/// The load of Claude Code and Codex on its own, all threads at once.
+#[cfg(test)]
 fn load_snapshot_threads_turns(
     kind: SourceKind,
     source_root: &Path,
@@ -230,8 +216,40 @@ fn load_snapshot_threads_turns(
     children: &ChildMap,
     max_messages_per_thread: usize,
 ) -> Result<BTreeMap<String, LoadedThreadTurns>, Rejection> {
-    if thread_source_paths.is_empty() {
-        return Ok(BTreeMap::new());
+    let request = StreamRequest {
+        thread_source_paths,
+        max_messages_per_thread,
+        first_batch: usize::MAX,
+        later_batches: usize::MAX,
+    };
+    let mut loaded = BTreeMap::new();
+    let mut feed = Feed {
+        path: path_string(source_root)?,
+        identity: (0, 0),
+        request: &request,
+        emit: &mut |part| {
+            if let Streamed::Threads(batch) = part {
+                loaded.extend(batch.turns);
+            }
+            ControlFlow::Continue(())
+        },
+    };
+    let paths = thread_source_paths;
+    feed_sessions(kind, source_root, state_dir, children, paths, &mut feed)?;
+    Ok(loaded)
+}
+
+/// Bounded message reader for Claude Code and Codex, which read their files again after the scan.
+fn feed_sessions(
+    kind: SourceKind,
+    source_root: &Path,
+    state_dir: &Path,
+    children: &ChildMap,
+    paths: &[String],
+    feed: &mut Feed<'_>,
+) -> Result<(), Rejection> {
+    if paths.is_empty() {
+        return Ok(());
     }
     if is_denylisted_path(source_root) {
         return Err(invalid());
@@ -241,21 +259,15 @@ fn load_snapshot_threads_turns(
     if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
         return Err(invalid());
     }
+    let source = SessionRoot {
+        root: &root,
+        is_dir: meta.is_dir(),
+        children,
+        max_messages: feed.request().max_messages_per_thread,
+    };
     match kind {
-        SourceKind::ClaudeCode => claude::load_threads_turns(
-            &root,
-            meta.is_dir(),
-            thread_source_paths,
-            children,
-            max_messages_per_thread,
-        ),
-        SourceKind::Codex => codex::load_threads_turns(
-            &root,
-            meta.is_dir(),
-            thread_source_paths,
-            children,
-            max_messages_per_thread,
-        ),
+        SourceKind::ClaudeCode => claude::feed_threads(&source, paths, feed),
+        SourceKind::Codex => codex::feed_threads(&source, paths, feed),
         SourceKind::T3Code | SourceKind::Repo | SourceKind::Dir | SourceKind::Session => {
             Err(invalid())
         }

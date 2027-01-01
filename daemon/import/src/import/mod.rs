@@ -34,6 +34,7 @@ pub use crate::import_scope::{
 };
 use crate::import_scope::{ImportOrigin, encode_import_origin, import_origin_key};
 use crate::storage::{Accepted, Decision, Tx};
+pub use commit::batch::BatchedCommit;
 use commit::{commit_snapshot, source_display_name};
 use preview::{
     committed_thread_identities, duplicates, find_owned_items, preview_snapshot,
@@ -41,6 +42,7 @@ use preview::{
 };
 #[doc(hidden)]
 pub use removal::remove_import;
+pub use snapshots::{LoadedBatch, StreamRequest, Streamed, stream_snapshot};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use source::hooks;
@@ -467,21 +469,8 @@ pub fn commit_import(
     let mut row = load_manifest(tx, request.manifest_ref.as_ref())?;
     let from = advance(&mut row, &request.meta, State::Committed)?;
     let scan = fence(&row, admitted.scan)?;
-    if let Some(commit_mission) = requested_mission(&request.meta) {
-        match row.record.mission_id.as_deref() {
-            Some(preview_mission) if preview_mission != commit_mission => {
-                return Err(invalid());
-            }
-            Some(_) => {}
-            None => row.record.mission_id = Some(commit_mission),
-        }
-    }
-    if let Some(ref mid) = row.record.mission_id
-        && tx.get::<v1::Mission>(mid).is_none()
-    {
-        return Err(not_found());
-    }
-    let keep_both = row.record.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth as i32);
+    row.record.mission_id = commit_mission(tx, &row, &request.meta)?;
+    let keep_both = keeps_both(&row);
     if row.kind.is_snapshot() {
         return commit_snapshot(
             tx,
@@ -527,9 +516,35 @@ pub fn commit_import(
     Ok(Accepted::completed(accepted.revision, Some(copy)))
 }
 
+/// The mission that preview and commit scope the import to; it must exist, and both must name the same.
+fn commit_mission(
+    tx: &Tx,
+    row: &ImportRow,
+    meta: &Option<v1::CommandMeta>,
+) -> Result<Option<String>, Rejection> {
+    let previewed = row.record.mission_id.clone();
+    let mission = match (previewed, requested_mission(meta)) {
+        (Some(previewed), Some(requested)) if previewed != requested => return Err(invalid()),
+        (previewed, requested) => previewed.or(requested),
+    };
+    if let Some(id) = &mission
+        && tx.get::<v1::Mission>(id).is_none()
+    {
+        return Err(not_found());
+    }
+    Ok(mission)
+}
+
+fn keeps_both(row: &ImportRow) -> bool {
+    row.record.duplicate_policy == Some(v1::DuplicatePolicy::KeepBoth as i32)
+}
+
 #[doc(hidden)]
 pub fn cancel_import(tx: &mut Tx, request: &v1::CancelImportRequest) -> Decision {
     let mut row = load_manifest(tx, request.manifest_ref.as_ref())?;
+    if row.state == State::Staged && !row.record.created.is_empty() {
+        return commit::batch::settle_cancelled(tx, row, &request.meta);
+    }
     let from = advance(&mut row, &request.meta, State::Cancelled)?;
     save(tx, &row, from)
 }
@@ -581,15 +596,13 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
             stale(row)
         }
     })?;
+    if row.kind.is_snapshot() {
+        fence_snapshot(row, &scan)?;
+        return Ok(scan);
+    }
     let Some(expected) = row.record.fingerprint.as_ref() else {
         return Err(stale(row));
     };
-    if row.kind.is_snapshot() {
-        if scan.path != row.path || !source::unchanged(row.kind, &scan.path, expected) {
-            return Err(stale(row));
-        }
-        return Ok(scan);
-    }
     if scan.path != row.path
         || !expected.same_source(row.kind, &scan.fingerprint)
         || !source::unchanged(row.kind, &scan.path, &scan.fingerprint)
@@ -628,16 +641,21 @@ fn fence(row: &ImportRow, scan: Result<Scan, Rejection>) -> Result<Scan, Rejecti
     Ok(scan)
 }
 
-/// The one place that writes and deletes the origins of an import's threads and projects.
+/// Live-safe root containment fence, for the final decision and every batch before it.
+fn fence_snapshot(row: &ImportRow, scan: &Scan) -> Result<(), Rejection> {
+    let expected = row.record.fingerprint.as_ref();
+    let is_same = scan.path == row.path
+        && expected.is_some_and(|expected| source::unchanged(row.kind, &scan.path, expected));
+    if is_same { Ok(()) } else { Err(stale(row)) }
+}
+
+/// Moves the row; the origins of what a batch wrote before are written again with the same value.
 fn save(tx: &mut Tx, row: &ImportRow, from: State) -> Decision {
     store::update(tx.sql(), row, from, tx.now.timestamp_millis())?;
     match row.state {
         State::Committed => {
-            let origin = ImportOrigin {
-                import_id: row.id.clone(),
-                creator: row.actor.clone(),
-            };
-            write_origins(tx, row, &origin)?;
+            let origin = origin_of(row);
+            write_origins(tx, row, &row.record.created, &origin)?;
             record_committed(tx, row, origin);
         }
         State::Removed => delete_origins(tx, row)?,
@@ -655,8 +673,15 @@ fn origin_key(created: &v1::Ref) -> Option<String> {
         .then(|| import_origin_key(&created.kind, &created.id))
 }
 
-fn origin_keys(row: &ImportRow) -> Result<String, Rejection> {
-    let keys: Vec<String> = row.record.created.iter().filter_map(origin_key).collect();
+fn origin_of(row: &ImportRow) -> ImportOrigin {
+    ImportOrigin {
+        import_id: row.id.clone(),
+        creator: row.actor.clone(),
+    }
+}
+
+fn origin_keys(row: &ImportRow, created: &[v1::Ref]) -> Result<String, Rejection> {
+    let keys: Vec<String> = created.iter().filter_map(origin_key).collect();
     serde_json::to_string(&keys).map_err(|error| origins_failed(row, error))
 }
 
@@ -666,13 +691,18 @@ fn origins_failed(row: &ImportRow, error: impl std::fmt::Display) -> Rejection {
 }
 
 /// One statement for any number of threads, which all share one value.
-fn write_origins(tx: &Tx, row: &ImportRow, origin: &ImportOrigin) -> Result<(), Rejection> {
+fn write_origins(
+    tx: &Tx,
+    row: &ImportRow,
+    created: &[v1::Ref],
+    origin: &ImportOrigin,
+) -> Result<(), Rejection> {
     let value = encode_import_origin(origin).map_err(|error| origins_failed(row, error))?;
     tx.sql()
         .execute(
             "INSERT INTO meta (key, value) SELECT value, ?2 FROM json_each(?1) WHERE TRUE
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            [origin_keys(row)?, value],
+            [origin_keys(row, created)?, value],
         )
         .map_err(|error| origins_failed(row, error))?;
     Ok(())
@@ -682,7 +712,7 @@ fn delete_origins(tx: &Tx, row: &ImportRow) -> Result<(), Rejection> {
     tx.sql()
         .execute(
             "DELETE FROM meta WHERE key IN (SELECT value FROM json_each(?1))",
-            [origin_keys(row)?],
+            [origin_keys(row, &row.record.created)?],
         )
         .map_err(|error| origins_failed(row, error))?;
     Ok(())

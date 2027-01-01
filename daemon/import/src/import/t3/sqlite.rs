@@ -23,6 +23,9 @@ use crate::import::snapshots::{Dir, Entry, T3_DB, same_file, split};
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// SQLite's default of 2 MB drops inner pages between the rows of one thread and reads them again.
 const PAGE_CACHE_KIB: i64 = 32 * 1024;
+/// A twin reads each page once, so a large cache would only take memory.
+const TWIN_CACHE_KIB: i64 = 2 * 1024;
+const TWIN_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 const SHM_RETRIES: u32 = 10;
 const SHM_RETRY_DELAY: Duration = Duration::from_millis(50);
 
@@ -103,6 +106,36 @@ impl OpenedSqlite {
             return Err(invalid());
         }
         Ok(())
+    }
+
+    /// What other threads need to open the same file; None for a private copy.
+    pub(super) fn twin(&self) -> Option<Twin<'_>> {
+        self._copy.is_none().then_some(Twin {
+            file: &self.file,
+            db_path: &self.db_path,
+            immutable: self.unlocked.is_some(),
+        })
+    }
+}
+
+/// Opens the file of an `OpenedSqlite` again; its read transaction must stay open, as that keeps the WAL in place.
+pub(super) struct Twin<'a> {
+    file: &'a fs::File,
+    db_path: &'a Path,
+    immutable: bool,
+}
+
+impl Twin<'_> {
+    pub(super) fn connect(&self) -> Result<Connection, Rejection> {
+        let mut conn = connect(&sqlite_uri(self.db_path, self.immutable)?)?;
+        if !same_file(self.file, self.db_path) {
+            return Err(invalid());
+        }
+        conn.busy_timeout(TWIN_BUSY_TIMEOUT).map_err(sql_failed)?;
+        load_schema_from_shm(&mut conn).map_err(sql_failed)?;
+        conn.pragma_update(None, "cache_size", -TWIN_CACHE_KIB)
+            .map_err(sql_failed)?;
+        Ok(conn)
     }
 }
 

@@ -39,15 +39,18 @@ struct Left {
     prs_invalid: u32,
 }
 
+/// False for a thread without a message or an agent, which is not imported.
+pub(super) fn has_content(loaded: &LoadedThreadTurns) -> bool {
+    !loaded.turns.is_empty() || loaded.tree.is_some()
+}
+
 pub(super) fn commit_threads(
     tx: &mut Tx,
     row: &mut ImportRow,
     items: CommitItems<'_>,
     admitted_turns: &BTreeMap<String, LoadedThreadTurns>,
     project_ids: &HashMap<String, String>,
-    created_projects: &mut Vec<v1::Ref>,
-) -> Result<Vec<v1::Ref>, Rejection> {
-    let mut created_missions: Vec<v1::Ref> = Vec::new();
+) -> Result<(), Rejection> {
     let mut fallback_project_id: Option<String> = None;
     let mut stored_prs = StoredPrs::load(tx);
     let mut scrub = Scrubber::default();
@@ -55,7 +58,7 @@ pub(super) fn commit_threads(
     for (idx, thread) in items.eligible_threads() {
         let loaded = admitted_turns
             .get(&thread.source_path)
-            .filter(|loaded| !loaded.turns.is_empty() || loaded.tree.is_some());
+            .filter(|loaded| has_content(loaded));
         let Some(loaded) = loaded else {
             left.empty += 1;
             row.record.items[idx].detail = Some(EMPTY.to_owned());
@@ -106,7 +109,6 @@ pub(super) fn commit_threads(
                 row.kind,
                 &mut fallback_project_id,
                 &mut row.record.created,
-                created_projects,
             )
         };
         let mission_ref = put_mission(
@@ -119,7 +121,6 @@ pub(super) fn commit_threads(
             &mut scrub,
         )?;
 
-        created_missions.push(mission_ref.clone());
         let item = &mut row.record.items[idx];
         item.copy_ref = Some(mission_ref);
         item.disposition = Some(v1::ImportItemDisposition::Imported as i32);
@@ -144,7 +145,7 @@ pub(super) fn commit_threads(
         );
     }
     report(row.kind, &left, scrub.redacted);
-    Ok(created_missions)
+    Ok(())
 }
 
 fn report(kind: SourceKind, left: &Left, redacted: u32) {

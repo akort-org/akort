@@ -18,7 +18,9 @@ use super::types::{MigrationPlan, MigrationThread};
 use super::{MAX_DEPTH, MAX_DETAIL_BYTES};
 use crate::import::commit::tree::MAX_STATE_ENTITIES;
 
-pub(super) use load::{ChildFormat, Recheck, load_trees};
+#[cfg(test)]
+use load::load_trees;
+pub(super) use load::{ChildFormat, Recheck, TreeLoader};
 
 const MANAGED_NOTICE: &str = "notice:umcode_managed_sessions";
 

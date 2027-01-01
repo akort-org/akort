@@ -272,14 +272,14 @@ pub(super) fn find_by_copy(
         .ok_or_else(not_found)
 }
 
-/// Item source paths that committed imports of exactly `kind` still hold a copy of.
+/// Item source paths that imports of exactly `kind` still hold a copy of, those of an unfinished commit included.
 pub(super) fn copied_item_paths(
     sql: &Connection,
     kind: SourceKind,
 ) -> Result<std::collections::HashSet<String>, Rejection> {
     Ok(query(
         sql,
-        "WHERE state = 'committed' AND source_kind = ?1",
+        "WHERE state IN ('staged', 'committed') AND source_kind = ?1",
         [kind.as_str()],
     )
     .map_err(storage_failed)?
@@ -298,7 +298,7 @@ pub(super) fn copied_item_paths_for_source(
 ) -> Result<std::collections::HashSet<String>, Rejection> {
     Ok(query(
         sql,
-        "WHERE state = 'committed' AND source_kind = ?1 AND source_path = ?2",
+        "WHERE state IN ('staged', 'committed') AND source_kind = ?1 AND source_path = ?2",
         [kind.as_str(), source_root],
     )
     .map_err(storage_failed)?
@@ -524,9 +524,13 @@ mod tests {
                     },
                 };
                 insert(sql, &row, 1)?;
+                assert!(copied_item_paths(sql, kind)?.is_empty(), "previewed only");
+                let own = std::collections::HashSet::from([format!("item-{name}")]);
                 for state in [State::Staged, State::Committed] {
                     let from = std::mem::replace(&mut row.state, state);
                     update(sql, &row, from, 1)?;
+                    assert_eq!(copied_item_paths(sql, kind)?, own, "{state:?}");
+                    assert_eq!(copied_item_paths_for_source(sql, kind, "/src")?, own);
                 }
             }
             for (kind, name) in KINDS {
