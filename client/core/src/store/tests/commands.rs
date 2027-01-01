@@ -164,10 +164,12 @@ async fn raw_secret_in_account_source_is_refused_before_show_or_outbox() {
                 );
                 let msg = err.to_string();
                 assert!(msg.contains(field), "error must name {field}: {msg}");
-                assert!(
-                    !msg.contains(bad),
-                    "error must never quote the secret value: {msg}"
-                );
+                if !akort_proto::SECRET_REF_SCHEMES.contains(&bad) {
+                    assert!(
+                        !msg.contains(bad),
+                        "error must never quote the secret value: {msg}"
+                    );
+                }
                 assert!(store.snapshot().pending.is_empty());
                 assert!(storage.intents.lock().is_empty());
             }

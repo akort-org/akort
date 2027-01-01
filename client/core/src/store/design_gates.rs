@@ -197,24 +197,27 @@ impl State {
             return None;
         }
         let PagedList { rows, complete, .. } = listed;
-        let count = rows.len();
         let mut admitted = BTreeMap::new();
+        let mut refused = false;
         for row in rows {
             let checked = admit(row, mission_id);
             match self.view.note_rejection(checked) {
                 Ok((node_id, gate, need)) => {
                     admitted.insert(node_id, (gate, need));
                 }
-                Err(error) => tracing::warn!(
-                    code = "design_gate_row_refused",
-                    %error,
-                    mission_id,
-                    "a listed design gate is malformed and not shown"
-                ),
+                Err(error) => {
+                    refused = true;
+                    tracing::warn!(
+                        code = "design_gate_row_refused",
+                        %error,
+                        mission_id,
+                        "a listed design gate is malformed and not shown"
+                    );
+                }
             }
         }
         let read = DesignGatesRead {
-            cut: !complete || admitted.len() < count,
+            cut: !complete || refused,
             stale: false,
         };
         // A list that was asked for later is already shown.

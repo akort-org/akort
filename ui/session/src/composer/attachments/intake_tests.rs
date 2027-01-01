@@ -170,17 +170,25 @@ fn rejected_files_are_reported_and_the_rest_still_lands(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_drop_past_the_limit_keeps_what_fits_and_says_so(cx: &mut TestAppContext) {
     let temp = TestDir::new();
-    let a = file(temp.path(), "a.svg", SVG);
+    let names: Vec<String> = (0..MAX_STAGED_ATTACHMENTS + 3)
+        .map(|n| format!("{n}.svg"))
+        .collect();
+    let files: Vec<PathBuf> = names
+        .iter()
+        .map(|name| file(temp.path(), name, SVG))
+        .collect();
     let session = test_session(cx, false);
-    let many = vec![&a; MAX_STAGED_ATTACHMENTS + 3];
-    drop_files(&session, "thread-a", &many, cx);
+    drop_files(&session, "thread-a", &files.iter().collect::<Vec<_>>(), cx);
     cx.run_until_parked();
     assert_eq!(staged_names("thread-a", cx).len(), MAX_STAGED_ATTACHMENTS);
     assert!(reading_names("thread-a", cx).is_empty());
     let shown = toasts(&session, cx);
     assert_eq!(shown.len(), 3, "each file that did not fit is named");
-    for (_, detail) in shown {
-        assert_eq!(detail, "a.svg: attachment limit of 8 reached");
+    for ((_, detail), name) in shown.into_iter().zip(&names[MAX_STAGED_ATTACHMENTS..]) {
+        assert_eq!(
+            detail,
+            format!("{name}: attachment limit of {MAX_STAGED_ATTACHMENTS} reached")
+        );
     }
 }
 
