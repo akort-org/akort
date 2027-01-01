@@ -7,7 +7,6 @@ mod tables;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
 use akort_proto::v1;
 use rusqlite::Connection;
 
@@ -67,9 +66,6 @@ impl<'a> Footprint<'a> {
             }
             if kind == AGENTS {
                 footprint.ids.insert(Cow::Owned(format!("thread-{id}")));
-                footprint
-                    .own_meta
-                    .insert(format!("{MIGRATED_THREAD_META_PREFIX}{id}"));
             }
         }
         footprint

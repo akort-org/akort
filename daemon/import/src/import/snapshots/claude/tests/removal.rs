@@ -4,7 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
+use akort_daemon_kernel::imported_threads::all_origins;
+use akort_daemon_kernel::session::MigratedThreadMeta;
 use akort_proto::v1;
 
 use super::*;
@@ -43,15 +44,8 @@ fn on_store(state_dir: &Path, test: impl FnOnce(Commit<'_>)) {
     store.expect("open store").shutdown();
 }
 
-fn migrated(tx: &Tx) -> Vec<(String, serde_json::Value)> {
-    let query = "SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1";
-    let mut found = tx.sql().prepare(query).expect("prepare");
-    let found = found.query_map([MIGRATED_THREAD_META_PREFIX], |row| {
-        let (key, value): (String, String) = (row.get(0)?, row.get(1)?);
-        Ok((key, serde_json::from_str(&value).expect("json")))
-    });
-    let found: Result<_, _> = found.expect("query").collect();
-    found.expect("rows")
+fn migrated(tx: &Tx) -> Vec<(String, MigratedThreadMeta)> {
+    all_origins(tx.sql()).expect("origins")
 }
 
 fn transcripts(tx: &Tx) -> i64 {
@@ -117,8 +111,8 @@ fn a_nested_import_is_removed_with_all_its_agents() {
             }
             let origins = migrated(tx);
             assert_eq!(origins.len(), 3);
-            for (key, origin) in &origins {
-                assert_eq!(origin["source_flavor"], "claude_code", "{key}");
+            for (agent, origin) in &origins {
+                assert_eq!(origin.source_flavor, "claude_code", "{agent}");
             }
             assert_eq!(tx.rows::<v1::ActivityEvent>().len(), 1);
         });

@@ -1,9 +1,12 @@
 use std::path::PathBuf;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, params_from_iter};
 
 use crate::error::DaemonError;
+pub use crate::imported_threads::{
+    delete_migrated_thread_meta, read_migrated_thread_meta, write_migrated_thread_meta,
+};
 use crate::storage::Tx;
 use crate::usage::SampleSession;
 
@@ -264,7 +267,6 @@ pub fn session_process_id(key: &SessionKey) -> String {
     )
 }
 
-pub const MIGRATED_THREAD_META_PREFIX: &str = "migrated_thread:";
 #[doc(hidden)]
 pub const RETRY_ATTEMPT_PREFIX: &str = "retry:";
 #[doc(hidden)]
@@ -281,44 +283,6 @@ pub struct MigratedThreadMeta {
     #[serde(default)]
     pub native_session_id: Option<String>,
     pub imported_through_ordinal: u64,
-}
-
-pub fn migrated_thread_meta_key(agent_id: &str) -> String {
-    format!("{MIGRATED_THREAD_META_PREFIX}{agent_id}")
-}
-
-pub fn read_migrated_thread_meta(
-    sql: &rusqlite::Connection,
-    agent_id: &str,
-) -> Option<MigratedThreadMeta> {
-    let key = migrated_thread_meta_key(agent_id);
-    let raw = crate::storage::read_meta(sql, &key).ok()??;
-    serde_json::from_str(&raw).ok()
-}
-
-pub fn write_migrated_thread_meta(
-    sql: &rusqlite::Connection,
-    agent_id: &str,
-    meta: &MigratedThreadMeta,
-) -> Result<(), rusqlite::Error> {
-    let key = migrated_thread_meta_key(agent_id);
-    let encoded = serde_json::to_string(meta)
-        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-    sql.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2)
-         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        params![key, encoded],
-    )?;
-    Ok(())
-}
-
-pub fn delete_migrated_thread_meta(
-    sql: &rusqlite::Connection,
-    agent_id: &str,
-) -> Result<(), rusqlite::Error> {
-    let key = migrated_thread_meta_key(agent_id);
-    sql.execute("DELETE FROM meta WHERE key = ?1", params![key])?;
-    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

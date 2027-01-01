@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use akort_daemon_kernel::session::{MIGRATED_THREAD_META_PREFIX, MigratedThreadMeta};
+use akort_daemon_kernel::imported_threads::origin_of;
 use akort_daemon_workspace::harness::workspace::DIR_BINDING_KIND;
 use akort_proto::v1;
 use prost::Message;
@@ -180,26 +180,14 @@ pub(super) fn extra_transcripts(
 
 /// `imported_through_ordinal` of every created agent whose migration record is still there.
 fn imported_turns(tx: &Tx, created: &[v1::Ref]) -> Result<HashMap<String, u64>, Rejection> {
-    let keys: Vec<String> = ids_of(created, AGENTS)
-        .map(|agent| format!("{MIGRATED_THREAD_META_PREFIX}{agent}"))
-        .collect();
-    let mut turns = HashMap::with_capacity(keys.len());
-    if keys.is_empty() {
-        return Ok(turns);
+    let mut turns = HashMap::new();
+    for agent in ids_of(created, AGENTS) {
+        let origin = origin_of(tx.sql(), agent)
+            .map_err(|error| unreadable("imported_threads", error.into()))?;
+        if let Some(origin) = origin {
+            turns.insert(agent.to_owned(), origin.imported_through_ordinal);
+        }
     }
-    let query = "SELECT key, value FROM meta WHERE key IN (SELECT value FROM json_each(?1))";
-    serde_json::to_string(&keys)
-        .map_err(DaemonError::from)
-        .and_then(|keys| {
-            each_row(tx.sql(), query, [keys], |row| {
-                let key: String = row.get(0)?;
-                let origin: MigratedThreadMeta = serde_json::from_str(&row.get::<_, String>(1)?)?;
-                let agent = &key[MIGRATED_THREAD_META_PREFIX.len()..];
-                turns.insert(agent.to_owned(), origin.imported_through_ordinal);
-                Ok(())
-            })
-        })
-        .map_err(|error| unreadable("meta", error))?;
     Ok(turns)
 }
 

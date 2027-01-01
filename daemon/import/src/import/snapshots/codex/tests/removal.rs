@@ -46,9 +46,11 @@ fn count(tx: &Tx, query: &str, value: &str) -> i64 {
     found.expect("count")
 }
 
-/// Rows of the `meta` table that name `id`.
-fn meta_naming(tx: &Tx, id: &str) -> i64 {
-    let query = "SELECT COUNT(*) FROM meta WHERE instr(key, ?1) OR instr(value, ?1)";
+/// Rows of `meta` and of the origin tables that name `id`.
+fn origins_naming(tx: &Tx, id: &str) -> i64 {
+    let query = "SELECT (SELECT COUNT(*) FROM meta WHERE instr(key, ?1) OR instr(value, ?1))
+         + (SELECT COUNT(*) FROM imported_threads WHERE agent_id = ?1)
+         + (SELECT COUNT(*) FROM imported_sessions WHERE agent_id = ?1)";
     count(tx, query, id)
 }
 
@@ -105,7 +107,7 @@ fn a_nested_import_is_written_as_a_tree_and_removed_without_a_trace() {
             }
             ids = agents.keys().cloned().collect();
             for id in &ids {
-                assert!(meta_naming(tx, id) > 0, "the search finds {id}");
+                assert!(origins_naming(tx, id) > 0, "the search finds {id}");
             }
             assert!(transcript_rows(tx) > 0);
             assert_eq!(tx.rows::<v1::ActivityEvent>().len(), 1);
@@ -136,7 +138,7 @@ fn a_nested_import_is_written_as_a_tree_and_removed_without_a_trace() {
             assert!(tx.internal_ref().agents.is_empty());
             assert_eq!(transcript_rows(tx), 0);
             for id in &ids {
-                assert_eq!(meta_naming(tx, id), 0, "{id}");
+                assert_eq!(origins_naming(tx, id), 0, "{id}");
             }
         });
     });

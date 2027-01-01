@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
+use akort_daemon_kernel::session::read_migrated_thread_meta;
 use prost::Message;
 
 use super::*;
@@ -314,9 +314,8 @@ pub(super) fn transcript_with_labels(
 }
 
 pub(super) fn origin(tx: &Tx, agent: &v1::Agent) -> serde_json::Value {
-    let key = format!("{MIGRATED_THREAD_META_PREFIX}{}", id_of(agent));
-    let raw = crate::storage::read_meta(tx.sql(), &key).expect("read");
-    serde_json::from_str(&raw.expect("meta")).expect("json")
+    let origin = read_migrated_thread_meta(tx.sql(), id_of(agent)).expect("origin");
+    serde_json::to_value(origin).expect("json")
 }
 
 /// Flushes the transaction and returns `(kind, id, project_id)` of every event, in order.

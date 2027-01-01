@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use akort_daemon_kernel::identity::Actor;
+use akort_daemon_kernel::session::MigratedThreadMeta;
 use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_daemon_runtime::fixture::ids;
 use akort_daemon_runtime::server::AkortService;
@@ -2979,6 +2980,12 @@ fn meta_value(daemon: &AkortDaemon, key: &str) -> Option<String> {
     .ok()
 }
 
+fn origin_of(daemon: &AkortDaemon, agent_id: &str) -> Option<MigratedThreadMeta> {
+    let conn = rusqlite::Connection::open_with_flags(daemon.database_path(), ledger())
+        .expect("open ledger");
+    akort_daemon_kernel::imported_threads::origin_of(&conn, agent_id).expect("origin")
+}
+
 async fn stage_selected(
     daemon: &AkortDaemon,
     actor: &Actor,
@@ -4386,8 +4393,8 @@ async fn snapshot_cancel_remove_and_visibility_stay_scoped() {
     let mission_ref2 = committed2.result.expect("second mission ref");
     let root_id2 = mission_root_id(&daemon, &mission_ref2.id);
     assert!(
-        meta_value(&daemon, &format!("migrated_thread:{root_id2}")).is_some(),
-        "migrated thread meta recorded before removal"
+        origin_of(&daemon, &root_id2).is_some(),
+        "the origin is recorded before removal"
     );
     assert!(daemon.read(|s| s.get::<v1::McpServer>("t3-stdio-2").is_some()));
 
@@ -4400,7 +4407,7 @@ async fn snapshot_cancel_remove_and_visibility_stay_scoped() {
     assert_eq!(project_count(&daemon), before_second_projects);
     assert!(daemon.read(|s| s.get::<v1::Agent>(&root_id2).is_none()));
     assert!(thread_texts(&daemon, &format!("thread-{root_id2}")).is_empty());
-    assert!(meta_value(&daemon, &format!("migrated_thread:{root_id2}")).is_none());
+    assert!(origin_of(&daemon, &root_id2).is_none());
     assert!(daemon.read(|s| s.get::<v1::McpServer>("t3-stdio-2").is_none()));
     assert!(meta_value(&daemon, "mcp_server_config:t3-stdio-2").is_none());
     assert!(source.path().join("statev2.sqlite").is_file());
@@ -4686,10 +4693,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
     assert_eq!(m1_texts[1], "Migration plan ready.");
     assert_eq!(m1_texts[2], UNSCRUBBED_PLACEHOLDER);
     assert!(m1_texts[3].starts_with("Imported from Umcode; nothing was resumed. Agents: 2."));
-    let mig_meta: akort_daemon_kernel::session::MigratedThreadMeta = serde_json::from_str(
-        &meta_value(&daemon, &format!("migrated_thread:{}", m1.root_id)).expect("mig meta"),
-    )
-    .expect("parse mig meta");
+    let mig_meta = origin_of(&daemon, &m1.root_id).expect("root origin");
     assert_eq!(
         mig_meta.native_session_id.as_deref(),
         Some("native-sess-42")
@@ -4724,9 +4728,7 @@ INSERT INTO orchestration_v2_projection_messages VALUES
         let texts = thread_texts(&daemon, &child.thread_id);
         assert_eq!((texts.len(), texts[0].as_str()), (2, text));
         let child_id = &child.r#ref.as_ref().expect("child ref").id;
-        let meta = meta_value(&daemon, &format!("migrated_thread:{child_id}")).expect("child meta");
-        let meta: akort_daemon_kernel::session::MigratedThreadMeta =
-            serde_json::from_str(&meta).expect("parse child meta");
+        let meta = origin_of(&daemon, child_id).expect("child origin");
         assert_eq!(meta.source_thread_id, source);
         assert_eq!(meta.imported_through_ordinal, 2);
     }

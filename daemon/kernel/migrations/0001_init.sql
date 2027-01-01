@@ -428,14 +428,6 @@ CREATE TABLE project_tracked_folders (
   PRIMARY KEY (project_id, ordinal), UNIQUE (project_id, folder_path));
 CREATE INDEX project_tracked_folders_project_ordinal_idx ON project_tracked_folders (project_id, ordinal);
 
--- The CHECK mirrors `akort_proto::is_repo_root_path`.
-CREATE TABLE project_repo_bindings (
-  project_id TEXT PRIMARY KEY,
-  repo_root TEXT NOT NULL CHECK (length(CAST(repo_root AS BLOB)) BETWEEN 1 AND 4096 AND instr(CAST(repo_root AS BLOB), x'00') = 0
-    AND ((substr(repo_root, 1, 1) = '/' AND substr(repo_root, 1, 4) NOT IN ('//?/', '//./')) OR (length(repo_root) >= 3
-    AND substr(repo_root, 1, 1) GLOB '[A-Za-z]' AND substr(repo_root, 2, 1) = ':' AND substr(repo_root, 3, 1) IN ('/', '\')))),
-  updated_at TEXT NOT NULL);
-
 CREATE TABLE project_docs (
   doc_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, rel_path TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('overview', 'domain', 'invariant', 'decision', 'runbook', 'external')), title TEXT NOT NULL,

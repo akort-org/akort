@@ -4,6 +4,8 @@ mod cases;
 
 use std::collections::BTreeSet;
 
+use akort_daemon_kernel::session::{MigratedThreadMeta, write_migrated_thread_meta};
+
 use super::*;
 use crate::error::DaemonError;
 use crate::import::store::UMCODE_SESSION_META_PREFIX;
@@ -132,7 +134,15 @@ fn put_import(tx: &mut Tx) {
         lane_id: NODE.into(),
         ..Default::default()
     });
-    set_meta(tx.sql(), &format!("migrated_thread:{AGENT}"), "{}").expect("meta");
+    let origin = MigratedThreadMeta {
+        source_flavor: "t3_code".into(),
+        source_thread_id: "t".into(),
+        source_provider: None,
+        source_model: None,
+        native_session_id: Some("native-t".into()),
+        imported_through_ordinal: 1,
+    };
+    write_migrated_thread_meta(tx.sql(), AGENT, &origin).expect("origin");
 }
 
 fn count(tx: &Tx) -> u64 {
@@ -367,7 +377,6 @@ fn composite_meta_keys_block() {
             format!("adopt.owner_epoch.{NODE}"),
             format!("design.native_root.14:{MISSION}:1:n:1"),
             format!("browser.popup_grant.{hexed}.00.00"),
-            format!("migrated_thread:{AGENT}:later"),
             format!("import.umcode_sessions:{AGENT}"),
         ] {
             let found = count_after(tx, |tx| set_meta(tx.sql(), &key, "1").expect("meta"));

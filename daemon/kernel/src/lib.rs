@@ -12,6 +12,8 @@ pub mod fsutil;
 pub mod identity;
 #[doc(hidden)]
 pub mod import_scope;
+#[doc(hidden)]
+pub mod imported_threads;
 pub mod ipc;
 #[doc(hidden)]
 pub mod ledger;

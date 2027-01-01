@@ -1,3 +1,4 @@
+use akort_daemon_kernel::imported_threads::{CopiedSession, CopiedThread, write_origin};
 use akort_daemon_mission::harness::session_store::test_support::{
     MIGRATION_REPLAY_MAX_BYTES, MIGRATION_REPLAY_MAX_TOKENS,
 };
@@ -177,10 +178,6 @@ async fn transcript_replay_honours_bounds_and_skips_undelivered_wakes() {
 async fn migrated_thread_meta_round_trips_and_deletes() {
     let dir = TempDir::new("store-migrated-meta");
     let daemon = open(&dir, clock());
-    assert_eq!(
-        migrated_thread_meta_key("agent-9"),
-        "migrated_thread:agent-9"
-    );
     let meta = MigratedThreadMeta {
         source_flavor: "t3code".into(),
         source_thread_id: "thread-abc".into(),
@@ -203,6 +200,59 @@ async fn migrated_thread_meta_round_trips_and_deletes() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn ordinal_zero_is_the_session_the_replay_header_names() {
+    let dir = TempDir::new("store-migrated-sessions");
+    let daemon = open(&dir, clock());
+    let k = key("a1", "codex", "acct");
+    delivery_rig(&daemon, &k).await;
+    apply(&daemon, move |tx| {
+        for (ordinal, turn_id) in [(1, "mig-1"), (2, "turn-new-1")] {
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", &format!("tx-{ordinal}"), 1)),
+                thread_id: "th".into(),
+                turn_id: turn_id.into(),
+                ordinal,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: "u".into(),
+                    text: "Carry on".into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
+        let session = |session_id| CopiedSession {
+            provider: Some("codex"),
+            session_id,
+        };
+        let thread = CopiedThread {
+            source: "t3_code",
+            thread_id: "src-thread-1",
+            provider: Some("codex"),
+            model: None,
+            imported_through: 1,
+            sessions: &[session("session-in-use"), session("session-before")],
+        };
+        write_origin(tx.sql(), "a1", &thread)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let attempt = TurnAttempt {
+        intent_key: "send-1".into(),
+        turn_id: "turn-new-1".into(),
+        turn_generation: 1,
+    };
+    let delivery = apply(&daemon, move |tx| prepare_delivery(tx, &k, &attempt))
+        .await
+        .unwrap();
+    let replay = delivery.replay.expect("replay");
+    let header = replay.summary.expect("header");
+    assert!(header.contains("native session session-in-use"), "{header}");
+    assert!(!header.contains("session-before"), "{header}");
 }
 
 #[tokio::test]

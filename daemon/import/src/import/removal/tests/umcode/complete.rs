@@ -108,6 +108,8 @@ fn nothing_names_a_removed_import() {
         let places = places_naming(tx, &ids);
         let expected = [
             "entities",
+            "imported_sessions",
+            "imported_threads",
             "memory",
             "meta",
             "project_settings",
@@ -212,6 +214,20 @@ fn flat_imports_of_every_tool_are_removed_with_all_their_missions() {
             assert_eq!(places_naming(tx, &ids), BTreeSet::new(), "{kind:?}");
         });
     }
+}
+
+#[test]
+fn undo_of_a_fresh_import_still_succeeds() {
+    imported(|tx, created| {
+        let agents = ids_of(created, AGENTS).count() as i64;
+        assert_eq!(count(tx, "imported_threads"), agents);
+        assert_eq!(count(tx, "imported_sessions"), 1, "only the root has one");
+        assert_eq!(refusal_after(tx, |_| ()), None);
+        remove(tx, named(MISSIONS, MISSION)).expect("removed");
+        for table in ["imported_threads", "imported_sessions"] {
+            assert_eq!(count(tx, table), 0, "{table}");
+        }
+    });
 }
 
 #[test]

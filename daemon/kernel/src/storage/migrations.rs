@@ -16,6 +16,10 @@ use crate::fsutil::strip_windows_verbatim;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../../migrations/0001_init.sql")),
     (2, include_str!("../../migrations/0002_resource_limits.sql")),
+    (
+        3,
+        include_str!("../../migrations/0003_projects_and_imports.sql"),
+    ),
 ];
 
 /// The newest schema version this binary ships; a database recording anything newer fails closed.
@@ -208,6 +212,9 @@ mod tests {
         "ALTER TABLE a ADD COLUMN y INTEGER; INSERT INTO a VALUES (1, 2);",
     );
 
+    /// The checksum of `0001_init.sql` at commit ee065385, the last with schema 2.
+    const SCHEMA_2_FIRST_FILE: &str = "a6d8e1c06c594de1";
+
     fn versions(conn: &Connection) -> Vec<(i64, String)> {
         conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")
             .expect("prepare")
@@ -340,6 +347,25 @@ mod tests {
         assert_eq!(tables, 0);
         apply(&mut conn, &[FIRST, SECOND]).expect("a corrected version 2");
         assert_eq!(rows(&conn), 1);
+    }
+
+    #[test]
+    fn a_schema_2_database_is_refused_with_the_reset_text() {
+        let mut conn = Connection::open_in_memory().expect("open");
+        apply(&mut conn, &MIGRATIONS[..2]).expect("two files");
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = ?1 WHERE version = 1",
+            [SCHEMA_2_FIRST_FILE],
+        )
+        .expect("the predecessor's record");
+        let before = versions(&conn);
+        assert_eq!(before.len(), 2);
+        let error = migrate_schema(&mut conn).expect_err("refused").to_string();
+        assert!(
+            error.contains("reset the local Akort state directory"),
+            "{error}"
+        );
+        assert_eq!(versions(&conn), before, "nothing was applied");
     }
 
     #[test]

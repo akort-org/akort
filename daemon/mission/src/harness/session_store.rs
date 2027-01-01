@@ -10,11 +10,10 @@ use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
 use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
 pub use crate::session::{
     Admission, Busy, CheckpointRef, DispatchBlock, Fence, HANDOFF_CHECKPOINT_PREFIX, HandleState,
-    HoldReason, LaunchMarker, MIGRATED_THREAD_META_PREFIX, MigratedThreadMeta,
-    RETIRE_CHECKPOINT_PREFIX, SESSION_PROCESS_PREFIX, SessionHandle, StoreError, StrayProcess,
-    TurnFence, admission, admission_for, delete_migrated_thread_meta, list, list_for_agent, load,
-    migrated_thread_meta_key, read_migrated_thread_meta, session_process_id,
-    write_migrated_thread_meta,
+    HoldReason, LaunchMarker, MigratedThreadMeta, RETIRE_CHECKPOINT_PREFIX, SESSION_PROCESS_PREFIX,
+    SessionHandle, StoreError, StrayProcess, TurnFence, admission, admission_for,
+    delete_migrated_thread_meta, list, list_for_agent, load, read_migrated_thread_meta,
+    session_process_id, write_migrated_thread_meta,
 };
 pub(crate) use crate::session::{
     COLUMNS, FRESH_ATTEMPT_PREFIX, HandoffProof, KEY_FILTER, RETIRE_CARRIED_PREFIX,

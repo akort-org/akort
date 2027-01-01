@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use akort_daemon_kernel::imported_threads::all_origins;
 use akort_daemon_kernel::session::MigratedThreadMeta;
 use akort_proto::v1;
 
@@ -418,27 +419,17 @@ pub(super) fn committed_thread_identities(
     tx: &Tx,
     kind: SourceKind,
 ) -> Result<CommittedThreadIdentities, Rejection> {
-    let prefix = akort_daemon_kernel::session::MIGRATED_THREAD_META_PREFIX;
-    let pattern = format!("{prefix}%");
-    let mut stmt = tx
-        .sql()
-        .prepare("SELECT key, value FROM meta WHERE key LIKE ?1")
-        .map_err(|_| unsupported())?;
-    let rows = stmt
-        .query_map(rusqlite::params![pattern], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|_| unsupported())?;
+    let origins: Vec<(String, MigratedThreadMeta)> = all_origins(tx.sql()).map_err(|error| {
+        tracing::error!(
+            reason = "import_origins_unreadable",
+            %error,
+            "the origins of copied threads cannot be read; the import is refused"
+        );
+        unsupported()
+    })?;
     let mut identities = CommittedThreadIdentities::default();
-    for row in rows {
-        let (key, raw) = row.map_err(|_| unsupported())?;
-        let Some(agent_id) = key.strip_prefix(prefix) else {
-            continue;
-        };
-        let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
-            continue;
-        };
-        let Ok(meta) = serde_json::from_str::<MigratedThreadMeta>(&raw) else {
+    for (agent_id, meta) in origins {
+        let Some(agent) = tx.get::<v1::Agent>(&agent_id) else {
             continue;
         };
         let native = meta.native_session_id.filter(|id| !id.is_empty());

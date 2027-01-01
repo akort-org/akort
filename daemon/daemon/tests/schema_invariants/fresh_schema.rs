@@ -53,6 +53,8 @@ async fn a_fresh_db_has_every_ledger_table_and_index() {
         "dispatch_tombstones",
         "credential_accounts",
         "resource_scopes",
+        "imported_threads",
+        "imported_sessions",
     ] {
         assert!(has_object(&conn, "table", table), "missing table {table}");
     }
@@ -73,6 +75,8 @@ async fn a_fresh_db_has_every_ledger_table_and_index() {
         "dispatch_worktrees_state_idx",
         "resource_scopes_agent_idx",
         "resource_scopes_attempt_idx",
+        "imported_threads_source_idx",
+        "imported_sessions_session_idx",
     ] {
         assert!(has_object(&conn, "index", index), "missing index {index}");
     }

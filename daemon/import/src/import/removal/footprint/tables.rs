@@ -70,6 +70,8 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
     ("guardrail_events", History),
     ("handoff_packets", any(&["thread_id"])),
     ("import_sessions", History),
+    ("imported_sessions", Owned),
+    ("imported_threads", Owned),
     ("inference_slot_leases", History),
     ("lane_completion_witnesses", any(&["plan_id", "node_id"])),
     ("mesh_peer_pins", Unrelated),
