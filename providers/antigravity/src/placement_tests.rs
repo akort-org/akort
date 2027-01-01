@@ -129,6 +129,16 @@ fn alive(record: &HostRecord) -> bool {
     ProcfsHost.inspect(record.pid, &record.start_identity) == Liveness::Alive
 }
 
+/// An ended child still counts as alive until it is reaped, which the runtime does on its own once its handle is gone.
+async fn reaped(record: &HostRecord) -> bool {
+    let gone = async {
+        while alive(record) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, gone).await.is_ok()
+}
+
 #[tokio::test]
 async fn two_agents_of_one_account_get_two_hosts_in_two_slices() {
     let world = World::new();
@@ -204,7 +214,7 @@ async fn an_older_shared_host_is_found_again_and_ends_with_its_last_session() {
     assert!(alive(&shared), "b still uses it");
     let ended = runtime.terminate(&b).await;
     assert_eq!(ended, Ok(TerminateOutcome::NotRunning));
-    assert!(!alive(&shared));
+    assert!(reaped(&shared).await, "the host outlived its last session");
 }
 
 #[tokio::test]
