@@ -58,7 +58,7 @@ PLATFORMS = {
             akort-client akort-browser-host akort-design-host akort-evals akort-daemon
         """,
         omitted={"akort-desktop": "its window library needs windres"},
-        needs={"akort-desktop": "x86_64-w64-mingw32-windres"},
+        needs={"akort-desktop": "x86_64-w64-mingw32-gcc"},
         leaving={
             "akort-daemon-import": "goes away in stage 3",
             "akort-client-shadow": "goes away in stage 3",

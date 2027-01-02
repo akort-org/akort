@@ -3,7 +3,7 @@ import unittest
 
 import test_check_apple as common
 
-WINDRES = "x86_64-w64-mingw32-windres"
+WINDRES = "x86_64-w64-mingw32-gcc"
 LEAVING = ("akort-daemon-import", "akort-client-shadow")
 CHECKED = 28
 DAEMONS = "containment", "kernel", "updater", "workspace", "mesh"

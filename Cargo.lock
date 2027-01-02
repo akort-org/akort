@@ -1086,10 +1086,16 @@ dependencies = [
 name = "akort-import-readers"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-import-format",
+ "akort-proto",
  "akort-redact",
  "chrono",
+ "rusqlite",
  "rustix",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
  "winapi-util",
  "windows-sys 0.61.2",
 ]
@@ -1233,7 +1239,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "tokio",
  "tracing",
  "uuid",
