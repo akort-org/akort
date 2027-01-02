@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Type-checks the code of another platform on this Linux computer, without that platform's SDK.
+
+A type check proves no behaviour. Crate names as arguments check only those.
+
+Exit codes: 0 all checked, 1 a check failed or ran out of time, 2 a tool or the target is missing,
+128 and the signal's number after an interrupt.
+
+Accepted limits: the last check may end just after its deadline and still count, because it has then done
+its work. An interrupt while the last line is printed may be lost, because every check has run by then.
+"""
+
+import json
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+TOTAL_LIMIT = 1800
+CRATE_LIMIT = 600
+EMPTY_LIMIT = 10
+TIMED_OUT = "timed out"
+STOPS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+# By the name this program is called with. Crates in `with_c`, and the omitted ones, need zig as C compiler.
+PLATFORMS = {
+    "check-apple": SimpleNamespace(
+        target="aarch64-apple-darwin",
+        required=("akort-tray", "akort-daemon-containment"),
+        plain="akort-tray akort-host-fs akort-shim akort-mcp-bridge akort-ui-kit",
+        with_c="""
+            akort-daemon-containment akort-daemon-kernel akort-daemon-updater akort-daemon-workspace akort-daemon-lanes
+            akort-providers akort-daemon-plan-engine akort-provider-antigravity akort-provider-claude
+            akort-provider-codex akort-provider-opencode akort-daemon-runtime akort-daemon-harness akort-demo
+            akort-daemon akort-ui-chat akort-ui-session akort-ui-settings akort-gpui
+        """,
+        omitted={
+            "akort-desktop": "its window library needs Metal shaders compiled on an Apple host",
+            "akort-daemon-routing": "only its unit tests (no mknodat on macOS); akort-daemon has its library checked",
+        },
+    )
+}
+
+
+class Failed(Exception):
+    """Ends the run; its arguments are the exit code and the message."""
+
+
+def say(text):
+    print(f"{Path(sys.argv[0]).name}: {text}", file=sys.stderr, flush=True)
+
+
+def has_ended(leader):
+    """Does not collect the process, so its number and its group's stay ours."""
+    return os.waitid(os.P_PID, leader, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+
+
+def in_group(process, leader):
+    try:
+        return os.getpgid(process) == leader
+    except ProcessLookupError:
+        return False
+
+
+def end_group(leader):
+    deadline = time.monotonic() + EMPTY_LIMIT
+    while True:
+        os.killpg(leader, signal.SIGKILL)
+        processes = {int(name) for name in os.listdir("/proc") if name.isdigit()} - {leader}
+        if has_ended(leader) and not any(in_group(process, leader) for process in processes):
+            return
+        if time.monotonic() >= deadline:
+            raise Failed(1, f"group {leader} still has processes {EMPTY_LIMIT}s after KILL")
+        time.sleep(0.02)
+
+
+def wait_for_end(leader, deadline):
+    """Returns whether it ended in time. STOPS and SIGCHLD are blocked everywhere and only arrive here."""
+    while not has_ended(leader):
+        woken = signal.sigtimedwait(STOPS | {signal.SIGCHLD}, max(0, deadline - time.monotonic()))
+        if woken is None:
+            return False
+        if woken.si_signo in STOPS:
+            raise Failed(128 + woken.si_signo, "stopped by a signal")
+    return True
+
+
+def run(name, command, total_deadline, capture=True):
+    """Returns what went wrong, empty if nothing did, and the captured output."""
+    now = time.monotonic()
+    if now >= total_deadline:
+        raise Failed(1, f"total time limit ({TOTAL_LIMIT}s) reached before {name}")
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as file:
+        actions = [(os.POSIX_SPAWN_DUP2, file.fileno(), 1)] if capture else []
+        leader = os.posix_spawnp(command[0], command, os.environ, file_actions=actions, setsid=True, setsigmask=())
+        try:
+            in_time = wait_for_end(leader, min(total_deadline, now + CRATE_LIMIT))
+        finally:
+            end_group(leader)
+            code = os.waitstatus_to_exitcode(os.waitpid(leader, 0)[1])
+        if not in_time:
+            return TIMED_OUT, ""
+        file.seek(0)
+        return f"exit {code}" if code else "", file.read()
+
+
+def compiler_errors(output):
+    """(crate, text) of each error with a place in the code, from cargo's JSON; a broken record voids all."""
+    try:
+        entries = [json.loads(line) for line in output.splitlines()]
+        reported = [entry for entry in entries if entry["reason"] == "compiler-message"]
+        found = [(entry["target"]["name"], entry["message"]) for entry in reported]
+        return [(crate, text["message"]) for crate, text in found if text["level"] == "error" and text["spans"]]
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def check_listed(crate, command, deadline):
+    """Returns whether all is right, and what to say."""
+    problem, _ = run(crate, command, deadline, capture=False)
+    return not problem, problem or f"checked {crate}"
+
+
+def check_omitted(crate, command, deadline):
+    problem, output = run(crate, [*command, "--message-format=json"], deadline)
+    if not problem:
+        return False, "omitted crate compiles; move it to the checked list"
+    errors = compiler_errors(output)
+    if problem == "exit 101" and errors:
+        return True, f"{crate} still does not compile: {len(errors)} error(s), first in {errors[0][0]}: {errors[0][1]}"
+    return False, f"no answer for {crate} ({problem})"
+
+
+def check(platform, names):
+    tools = dict.fromkeys(platform.plain.split(), "cargo") | dict.fromkeys(platform.with_c.split(), "cargo-zigbuild")
+    for crate in (*platform.required, *names):
+        if crate not in tools:
+            raise Failed(1, f"{crate} is not on the lists of checked crates: {platform.omitted.get(crate, 'unknown')}")
+    for tool in ("cargo", "cargo-zigbuild", "zig", "protoc", "rustup"):
+        if not shutil.which(tool):
+            raise Failed(2, f"missing tool: {tool}")
+    deadline = time.monotonic() + TOTAL_LIMIT
+    problem, installed = run("rustup", ["rustup", "target", "list", "--installed"], deadline)
+    if problem:
+        raise Failed(1 if problem == TIMED_OUT else 2, f"rustup target list: {problem}")
+    if platform.target not in installed.split():
+        raise Failed(2, f"missing rustup target: {platform.target}")
+
+    failed = False
+    for crate in names or [*tools, *platform.omitted]:
+        tool, check_one = tools.get(crate, "cargo-zigbuild"), check_listed if crate in tools else check_omitted
+        say(f"checking {crate} ({tool})")
+        command = [tool, "check", "--locked", "--target", platform.target, "-p", crate, "--all-targets"]
+        right, text = check_one(crate, command, deadline)
+        say(text if right else f"FAIL {crate}: {text}")
+        failed = failed or not right
+    if stops := signal.sigpending() & STOPS:
+        raise Failed(128 + min(stops), "stopped by a signal")
+    return 1 if failed else 0
+
+
+def main():
+    platform = PLATFORMS[Path(sys.argv[0]).name]
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOPS | {signal.SIGCHLD})
+    for name in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        os.environ.pop(name, None)
+    os.chdir(ROOT)
+    try:
+        return check(platform, sys.argv[1:])
+    except Failed as error:
+        code, message = error.args
+        say(message)
+        return code
+    except OSError as error:
+        say(f"the run broke: {error}")
+        return 1
+    finally:
+        reasons = "; ".join(f"{crate}: {reason}" for crate, reason in platform.omitted.items())
+        print(f"OMITTED for {platform.target}: {reasons}", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

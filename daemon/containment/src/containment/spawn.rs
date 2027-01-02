@@ -343,7 +343,7 @@ fn spawn_uncontained(
     let (outer, prefix_env) = placed::outer_argv(prefix, placed::Release::OwnStep, spec);
     #[cfg(not(target_os = "linux"))]
     let (outer, prefix_env) = match prefix {
-        None => (spec.supervisor.clone(), Vec::new()),
+        None => (spec.supervisor.clone(), Vec::<(OsString, OsString)>::new()),
         Some(_) => {
             return Err(ContainmentError::ContainmentUnavailable {
                 reason: "memory groups need Linux".into(),
