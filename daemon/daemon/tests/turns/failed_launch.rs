@@ -370,7 +370,7 @@ async fn a_turn_that_akort_ended_says_why_once_after_the_agents_words_and_after_
         );
         assert_usable(&d, &rig, &thread).await;
         rig.settle(&thread.agent).await;
-        assert_eq!(markers(&d, &thread.thread), [sentence.clone()]);
+        assert_eq!(markers(&d, &thread.thread), std::slice::from_ref(&sentence));
 
         drop((bridge, rig));
         common::shutdown(d);

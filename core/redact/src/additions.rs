@@ -258,6 +258,14 @@ impl<'a> Names<'a> {
         })
     }
 
+    /// `Cookie:read=x`: a header that holds a pair is one, whatever word its value begins with.
+    fn is_header_line(&self, key: Key<'_>, value: usize) -> bool {
+        let header = |name: &&str| key.name.eq_ignore_ascii_case(name);
+        key.sign == Sign::Colon
+            && WHOLE_LINE_HEADERS.iter().any(header)
+            && self.text[value..line_end(self.bytes, value)].contains('=')
+    }
+
     fn value(&mut self, key: Key<'_>) {
         // A name holds no sign and no line end, so nobody knows which quote opens.
         if key.name.contains([':', '=', '\n']) {
@@ -279,7 +287,7 @@ impl<'a> Names<'a> {
             && (first == b':'
                 || rest.starts_with("//")
                 || (is_quote(first) && self.ends_a_quoted_text(key.start, value))
-                || is_ordinary_value(key.name, rest))
+                || (is_ordinary_value(key.name, rest) && !self.is_header_line(key, value)))
         {
             return;
         }

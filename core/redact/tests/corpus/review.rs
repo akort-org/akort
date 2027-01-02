@@ -102,6 +102,7 @@ macro_rules! cases {
 
 cases! {
     header_authorization_without_a_space: "  Authorization:Digest a=made, b=up" => "  Authorization:[redacted]", true;
+    header_whose_cookie_is_called_like_a_verb: "Cookie:read=made-up-value" => "Cookie:[redacted]", true;
     header_in_a_command: "curl -H \"Cookie:session_id=made; b=up\" x" => "curl -H \"Cookie:[redacted]", true;
     header_in_a_command_with_a_space: "curl -H 'Cookie: made=1; b=up' x" => "curl -H 'Cookie: [redacted]", true;
 
