@@ -18,19 +18,18 @@ done < "$work/names"
 
 {
   printf 'Certified candidate release for %s\n\n' "$GITHUB_SHA"
+  if [ -f "$scripts/notes/${tag}.md" ]; then
+    cat "$scripts/notes/${tag}.md"
+    printf '\n'
+  fi
   python3 "$scripts/inventory.py" notice --apple-signing="$APPLE_SIGNING"
 } > "$work/notes.md"
 
-prerelease=false
-case "${VERSION%%+*}" in
-  *-*) prerelease=true ;;
-esac
-
-if gh release view "$tag" >/dev/null 2>&1; then
-  # Marked first, so a prerelease never becomes releases/latest while its files upload.
-  gh release edit "$tag" --prerelease="$prerelease" --notes-file "$work/notes.md"
-  gh release upload "$tag" "${files[@]}" --clobber
-else
-  gh release create "$tag" "${files[@]}" --verify-tag --prerelease="$prerelease" \
-    --title "Akort ${VERSION}" --notes-file "$work/notes.md"
-fi
+python3 "$scripts/release_assets.py" \
+  --repository "$GITHUB_REPOSITORY" \
+  --tag "$tag" \
+  --version "$VERSION" \
+  --sha "$GITHUB_SHA" \
+  --title "Akort ${VERSION}" \
+  --notes-file "$work/notes.md" \
+  "${files[@]}"

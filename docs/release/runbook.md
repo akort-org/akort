@@ -129,10 +129,11 @@ A version with a suffix, such as `0.1.0-rc.1`, is published as a prerelease. `re
 
 ## The first release, v0.1.0
 
-1. Publish `v0.1.0-rc.1` and `v0.1.0-rc.2`. Before that, tests 1–38 and 40–44 of the Wave D test matrix must be green. Both must contain Wave B's L13 (shim protocol 2) and L1 (its Claude client).
-2. On one Linux and one Mac machine, make a **fresh install** of rc.1. Start a Claude agent and let it finish one turn. On macOS, first turn on the setting for uncontained local agents; without it macOS refuses the agent.
-3. Set the manifest URL to the one of rc.2, and update. All five programs must show the new version, and the same agent must go on. This is test 39.
-4. Only when that worked on both machines: tag `v0.1.0`, let the candidate build, install it fresh on both, then promote it.
+1. In GitHub (**Settings → Rules → Rulesets**), add a tag ruleset for `v*` that forbids updating (moving) or deleting matching tags. This is the owner's to set before the first public release: the publishing script checks the tag right before it publishes, and only a GitHub tag ruleset closes the moment in between.
+2. Publish `v0.1.0-rc.1` and `v0.1.0-rc.2`. Before that, tests 1–38 and 40–44 of the Wave D test matrix must be green. Both must contain Wave B's L13 (shim protocol 2) and L1 (its Claude client).
+3. On one Linux and one Mac machine, make a **fresh install** of rc.1. Start a Claude agent and let it finish one turn. On macOS, first turn on the setting for uncontained local agents; without it macOS refuses the agent.
+4. Set the manifest URL to the one of rc.2, and update. All five programs must show the new version, and the same agent must go on. This is test 39.
+5. Only when that worked on both machines: tag `v0.1.0`, let the candidate build, install it fresh on both, then promote it.
 
 Before you update your own development host, stop it and move `~/.local/state/akort` aside. The new version cannot read the old database. Imported threads can be imported again; work created only in Akort is not carried over.
 
@@ -160,7 +161,7 @@ Nothing is published before promotion, so a failed candidate run does no harm.
 | Inventory mismatch while assembling | A build produced too few or too many files. The message lists them. |
 | Windows | Ignore it for the release. |
 | Verification during promotion | Nothing was published by this job. Check the three values, the selected tag and `AKORT_APPLE_SIGNING`. If all are right, the files are not the certified ones: do not promote, and build a new candidate. |
-| Publishing on GitHub | Re-run the failed job. It uploads the same verified files again. |
+| Publishing on GitHub | Re-run the failed job. If a draft was left behind, it deletes that draft by id and publishes a complete release from scratch; if the release is already public with the same files and marks, it succeeds without changing anything; if it is public with other files, publish a new version. |
 | Upload to TestFlight | The GitHub release is already public and stays valid. Re-run only this job. If Apple says that the build number exists, the build has already arrived. |
 
 A code fix always needs a new commit, a green CI run and a new version, such as `rc.2`. Never move a tag that was published.
