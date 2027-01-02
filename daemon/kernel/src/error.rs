@@ -13,12 +13,6 @@ pub enum DaemonError {
     Json(#[from] serde_json::Error),
     #[error("transport: {0}")]
     Transport(#[from] tonic::transport::Error),
-    #[error("migration {version} checksum mismatch: recorded {recorded}, shipped {shipped}")]
-    MigrationChecksum {
-        version: i64,
-        recorded: String,
-        shipped: String,
-    },
     #[error("state directory belongs to environment {found}, not {expected}")]
     IdentityMismatch { expected: String, found: String },
     #[error(

@@ -135,9 +135,11 @@ fn check_recorded(
         let shipped = digest_hex(&[sql.as_bytes()]);
         match recorded_checksum(conn, *version)? {
             Some(recorded) if recorded == shipped => {}
-            recorded if *version == 1 => {
+            None if *version != 1 => {}
+            recorded => {
                 tracing::warn!(
                     path,
+                    version,
                     ?recorded,
                     shipped,
                     "refusing an incompatible database"
@@ -146,14 +148,6 @@ fn check_recorded(
                     "{path} was made by an incompatible pre-release Akort, or is not an Akort database; reset the local Akort state directory that holds it to start fresh"
                 )));
             }
-            Some(recorded) => {
-                return Err(DaemonError::MigrationChecksum {
-                    version: *version,
-                    recorded,
-                    shipped,
-                });
-            }
-            None => {}
         }
     }
     let latest = migrations.last().map_or(0, |(version, _)| *version);
@@ -304,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_later_migration_is_a_checksum_mismatch() {
+    fn a_changed_later_migration_asks_for_a_reset_too() {
         let mut conn = Connection::open_in_memory().expect("open");
         apply(&mut conn, &[FIRST, SECOND]).expect("both");
         conn.execute(
@@ -313,18 +307,14 @@ mod tests {
         )
         .expect("a newer version");
         let changed = (2, "CREATE TABLE b (x INTEGER);");
+        let before = versions(&conn);
         let error = apply(&mut conn, &[FIRST, changed]).expect_err("changed");
-        let DaemonError::MigrationChecksum {
-            version,
-            recorded: found,
-            shipped,
-        } = error
-        else {
-            panic!("{error}");
-        };
-        assert_eq!(version, 2);
-        assert_eq!((2, found), recorded(&[SECOND])[0]);
-        assert_eq!((2, shipped), recorded(&[changed])[0]);
+        let error = error.to_string();
+        assert!(
+            error.contains("reset the local Akort state directory"),
+            "{error}"
+        );
+        assert_eq!(versions(&conn), before, "nothing was applied");
     }
 
     #[test]

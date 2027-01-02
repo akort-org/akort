@@ -103,8 +103,11 @@ fn a_database_of_another_program_is_refused_untouched() {
             let dir = Dir::new("refuse-foreign");
             dir.write(journal_mode, &script);
             let error = dir.refused();
-            let named = error.to_lowercase().contains("not an akort database");
-            assert!(named, "{journal_mode} {script}: {error}");
+            let foreign = "not an Akort database: it has content but records no schema version";
+            assert!(
+                error.contains(foreign),
+                "{journal_mode} {script}: {error}"
+            );
         }
     }
 }
@@ -134,6 +137,28 @@ fn a_pre_release_database_is_refused_untouched_and_asks_for_a_reset() {
             dir.assert_asks_for_a_reset();
         }
     }
+}
+
+#[test]
+fn every_changed_schema_file_asks_for_a_reset_and_is_left_untouched() {
+    let mut variants = 0;
+    for version in 1..=LATEST_SCHEMA_VERSION {
+        let dir = Dir::new("refuse-changed-file");
+        drop(Store::open_preflight(&dir.0, None).expect("a fresh database"));
+        let sql = Connection::open(dir.database()).expect("open");
+        let changed = sql
+            .execute(
+                "UPDATE schema_migrations SET checksum = 'other' WHERE version = ?1",
+                [version],
+            )
+            .expect("an older file's checksum");
+        assert_eq!(changed, 1, "version {version} is recorded");
+        sql.close().expect("close");
+        dir.assert_asks_for_a_reset();
+        variants += 1;
+    }
+    assert_eq!(variants, 3, "the shipped schema files");
+    println!("variants: {variants}");
 }
 
 #[test]
