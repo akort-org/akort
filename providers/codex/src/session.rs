@@ -384,6 +384,24 @@ impl CodexAppServer {
             .reattach(&host_slot(&key.account_key, &key.agent_id), binding)
             .await?;
         let conn = target.instance.handle.conn.clone();
+        // Codex may have unloaded an idle conversation since the look-up; the call below would load it anew, with its settings.
+        // One with a running turn stays loaded, and is taken up in any case, so that its turn can be followed and stopped.
+        let thread_id = target.external_session_id.as_str();
+        if let Some(worktree) = &target.instance.handle.worktree
+            && project::ensure_no_settings_count(&conn, worktree)
+                .await
+                .is_err()
+            && project::runs_a_turn(&conn, thread_id).await == Some(false)
+        {
+            let bindings = target.instance.handle.bindings();
+            return Err(match bindings.unbind(binding, Some(thread_id)) {
+                Ok(()) => ReattachRefused::Absent,
+                Err(error) => {
+                    tracing::warn!(code = "codex_binding_not_dropped", ?key, %error, "a conversation that may not be taken up stays bound");
+                    ReattachRefused::Mismatch
+                }
+            });
+        }
         let counted = self.counted_before(key, &target.external_session_id).await;
         let effort = match target.instance.handle.bindings().open_record(binding) {
             Ok(record) => record.effort,

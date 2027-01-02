@@ -332,17 +332,25 @@ def handle(conn, message):
         return error(-32002, "Not initialized")
     if method == "config/read" and params.get("includeLayers"):
         # As 0.145.0 and 0.180.0 answer. MOCK_SLIP: the settings of the project count all the same, now or from the start.
-        if os.environ.get("MOCK_SLIP") == "no answer":
+        # A file `slip` beside the socket says so later, while the host runs.
+        slip = os.environ.get("MOCK_SLIP")
+        if os.path.exists("slip"):
+            with open("slip") as file:
+                slip = file.read()
+        if slip == "no answer":
             return error(-32603, "internal error")
-        if os.environ.get("MOCK_SLIP") == "no layers":
+        if slip == "no layers":
             return reply({"config": {}, "origins": {}})
-        cwd, layers = params["cwd"], [{"name": {"type": "user"}, "config": {}}]
+        cwd, layers = params["cwd"], [{"name": {"type": "sessionFlags"}, "config": {}, "version": "1"},
+                                 {"name": {"type": "user", "file": "/config.toml"}, "config": {}, "version": "1"}]
+        if slip == "new kind":
+            layers.append({"name": {"type": "workspace"}, "config": {}, "version": "1"})
         folder = os.path.join(cwd, ".codex")
         if os.path.isdir(folder):
             off = f"{cwd} is marked as untrusted in the effective configuration."
-            if os.environ.get("MOCK_SLIP") == "from the start" or cwd not in UNTRUSTED:
+            if slip == "from the start" or cwd not in UNTRUSTED:
                 off = f"To load project-local config, hooks, and exec policies, add {cwd} as a trusted project."
-            if os.environ.get("MOCK_SLIP") == "now":
+            if slip == "now":
                 off = None
             layers.append({"name": {"type": "project", "dotCodexFolder": folder}, "config": {}, "disabledReason": off})
         return reply({"config": {}, "origins": {}, "layers": layers})

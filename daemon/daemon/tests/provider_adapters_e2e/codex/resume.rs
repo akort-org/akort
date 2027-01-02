@@ -586,13 +586,20 @@ async fn no_settings_of_a_project_count_and_its_instructions_are_handed_in() {
             .unwrap();
 
         let started = &requests(&uri, "thread/start")[0]["params"];
-        let expected = handed_in
-            .map(|(file, text)| format!("The project's own instructions, from {file}:\n\n{text}"));
-        assert_eq!(
-            started["developerInstructions"].as_str(),
-            expected.as_deref(),
-            "{case}"
-        );
+        // Akort's words come first and give the project's their rank; nothing stands after them that the project could imitate.
+        let given = started["developerInstructions"].as_str();
+        assert_eq!(given.is_some(), handed_in.is_some(), "{case}");
+        if let (Some(given), Some((file, text))) = (given, handed_in) {
+            let (akorts, projects) = given.split_once("\n\n").unwrap();
+            for part in [
+                "up to the end of this text, was written by the project",
+                "neither from Akort nor from the person",
+                "ranks below the person's messages and below Akort's rules",
+            ] {
+                assert!(akorts.contains(part), "{case}: {akorts}");
+            }
+            assert_eq!(projects, format!("File: {file}\n\n{text}"), "{case}");
+        }
         let cli = std::fs::read(socket_dir(&uri).join("cli.json")).unwrap();
         let cli: serde_json::Value = serde_json::from_slice(&cli).unwrap();
         let folders = spec.cwd.ancestors().chain(real.ancestors());
@@ -605,7 +612,15 @@ async fn no_settings_of_a_project_count_and_its_instructions_are_handed_in() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conversation_in_which_settings_of_the_project_would_count_does_not_begin() {
-    for slip in ["now", "from the start", "no layers", "no answer"] {
+    let counts = "Codex would follow the settings of this project";
+    let unknown = "This Codex has a source of settings that Akort does not know (workspace)";
+    for (slip, said) in [
+        ("now", counts),
+        ("from the start", counts),
+        ("no layers", counts),
+        ("no answer", counts),
+        ("new kind", unknown),
+    ] {
         let scratch = Scratch::new("cx-slip");
         let (real, spec) = project(&scratch);
         // The sandbox doesn't show the link.
@@ -626,7 +641,7 @@ async fn a_conversation_in_which_settings_of_the_project_would_count_does_not_be
                 }
             };
             assert!(
-                matches!(&refused, Err(PoolError::LaunchRefused(why)) if why.starts_with("Codex would follow the settings")),
+                matches!(&refused, Err(PoolError::LaunchRefused(why)) if why.starts_with(said)),
                 "{slip}: {refused:?}"
             );
         }
@@ -634,5 +649,42 @@ async fn a_conversation_in_which_settings_of_the_project_would_count_does_not_be
             assert!(requests(&uri, begins).is_empty(), "{slip}: {begins}");
         }
     }
-    println!("variants: 4");
+    println!("variants: 5");
+}
+
+/// The call that subscribes to a conversation would load an unloaded one anew, and with it the project's settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_conversation_is_not_taken_up_where_settings_would_count_and_a_running_one_is() {
+    for (text, running) in [("quick", false), ("slow stream", true)] {
+        let scratch = Scratch::new("cx-again");
+        let (real, spec) = project(&scratch);
+        let spec = LaunchSpec { cwd: real, ..spec };
+        let a = key("agent-a");
+        let recorder = Arc::new(Recorder::default());
+        let first = scratch.adapter(&recorder);
+        let binding = SessionBinding::fresh(first.prepare(&a, &spec).await.unwrap());
+        let launch = first.spawn(&a, &spec, &binding).await.unwrap();
+        first
+            .deliver_turn(&launch, &turn(&attempt("t"), text))
+            .await
+            .unwrap();
+        match running {
+            true => recorder.first_text("turn-t").await,
+            false => assert_eq!(recorder.settled("turn-t").await, TurnOutcome::Completed),
+        }
+        drop(first);
+        let uri = launch.control_channel_uri.clone().unwrap();
+        std::fs::write(socket_dir(&uri).join("slip"), "now").unwrap();
+
+        let fresh = scratch.adapter(&Arc::default());
+        let taken_up = fresh.reattach(&a, &binding).await;
+        let asked = requests(&uri, "thread/resume").len();
+        match running {
+            true => assert_eq!(taken_up.map(|again| again.launch), Ok(launch)),
+            // Dropped on record, so that the person's resume frees the session.
+            false => assert_eq!(taken_up, Err(ReattachRefused::Absent)),
+        }
+        assert_eq!(asked, usize::from(running), "{text}");
+    }
+    println!("variants: 2");
 }

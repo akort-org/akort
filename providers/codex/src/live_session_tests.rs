@@ -18,7 +18,7 @@ async fn serve(listener: tokio::net::UnixListener, turns: mpsc::UnboundedSender<
         let mut events = Vec::new();
         let answer = match request["method"].as_str().unwrap() {
             "thread/loaded/list" => json!({ "data": ["thr-old"] }),
-            "config/read" => json!({ "layers": [] }),
+            "config/read" => json!({ "layers": [{ "name": { "type": "sessionFlags" } }] }),
             "thread/start" => json!({ "thread": { "id": "thr-new" } }),
             "thread/resume" => json!({ "thread": { "id": params["threadId"] } }),
             "turn/start" => {
