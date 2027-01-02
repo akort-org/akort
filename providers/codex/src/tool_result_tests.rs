@@ -116,6 +116,7 @@ async fn reported(messages: Vec<Inbound>) -> Vec<(String, Seen)> {
         orphan_bytes_max: 1024,
         thread_id: "thread".into(),
         book: Mutex::new(Book::default()),
+        own_turns: Arc::default(),
     });
     let inbox = Inbox::new(Arc::new(Notify::new()));
     for message in messages {

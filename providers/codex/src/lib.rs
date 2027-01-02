@@ -8,6 +8,7 @@ mod launched;
 mod launcher;
 mod lifecycle;
 mod models;
+mod own_work;
 pub mod provider;
 mod session;
 /// The byte stream under the control socket; `codex app-server --listen` only serves unix sockets.
@@ -26,6 +27,7 @@ use events::{changed_lines, provider_signal, retry_hint};
 use host::{HostRecord, PinnedHome, unbind_over_teardown_conn, write_durably};
 use launched::{checkout_mounts, host_start};
 use lifecycle::report_retired;
+use own_work::Unclaimed;
 #[cfg(all(test, unix))]
 use session::{Book, thread_config};
 use session::{Core, Delivered, Session};
@@ -40,7 +42,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 

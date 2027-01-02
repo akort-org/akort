@@ -9,7 +9,9 @@ the new turn id first; `fail:KIND` ends the turn failed with a codex error (usag
 overload); `reject:KIND` refuses turn/start with that error as structured data; `burst` first streams
 16 x 8 KiB deltas without pauses and holds `turn/steer` replies until the burst finishes; `status:X`
 ends the turn with status X. A resumed thread replays its latest usage snapshot unless MOCK_RESUME_REPLAY=0;
-`status:X` turns finish within one step; `aside` sends a message whole, without deltas. turn/steer echoes
+`status:X` turns finish within one step; `aside` sends a message whole, without deltas; `late` answers
+turn/start only after the turn is over; `busy` and `linger` make the host go on by itself afterwards (see own_turn).
+turn/steer echoes
 `steer<text>` into the running turn. `hangup` closes the client socket without replying while the
 host keeps running; MOCK_IGNORE_SIGTERM ignores SIGTERM. `CALL_MCP:TOOL:JSON` starts the thread's
 `mcp_servers.akort` server (`-c` overrides, then the thread's `config`) and runs initialize, tools/list
@@ -76,6 +78,7 @@ class Thread:
         self.total = {}
         self.usage = None
         self.status = {}
+        self.lingering = None
 
     def json(self):
         return {
@@ -193,7 +196,38 @@ async def call_mcp(thread, turn_id, words):
                 log.write(json.dumps({"threadId": thread.id, "turnId": turn_id, "result": result}) + "\n")
 
 
-async def run_turn(thread, turn_id, text, burst_done=None):
+def own_turn(thread):
+    """Begins a turn that nobody asked for, as 0.180.0 does for a goal, and returns its id: its first item is not a userMessage."""
+    turn_id = str(uuid.uuid4())
+    ids = {"threadId": thread.id, "turnId": turn_id}
+    notify(thread, "turn/started", {"threadId": thread.id, "turn": {"id": turn_id, "status": "inProgress", "items": []}})
+    for item_id, delta in ((f"own-{turn_id}", True), (f"whole-{turn_id}", False)):
+        item = {"type": "agentMessage", "id": item_id, "text": "nobody asked"}
+        notify(thread, "item/started", dict(ids, item=item, startedAtMs=0))
+        if delta:
+            notify(thread, "item/agentMessage/delta", dict(ids, itemId=item_id, delta="nobody asked"))
+        notify(thread, "item/completed", dict(ids, item=item, completedAtMs=0))
+    notify(thread, "thread/tokenUsage/updated", dict(ids, tokenUsage={"last": {"totalTokens": 14}, "total": {"totalTokens": 56}}))
+    return turn_id
+
+
+def end_own_turn(thread, turn_id):
+    notify(thread, "turn/completed", {"threadId": thread.id, "turn": {"id": turn_id, "status": "completed", "items": [], "error": None}})
+
+
+def join_own_turn(thread, text, client_id):
+    """A message that comes while codex's own turn runs joins it, as in 0.180.0, and is answered there."""
+    turn_id, thread.lingering = thread.lingering, None
+    ids = {"threadId": thread.id, "turnId": turn_id}
+    asked = {"type": "userMessage", "id": f"ask-{turn_id}", "clientId": client_id, "content": [{"type": "text", "text": text}]}
+    notify(thread, "item/started", dict(ids, item=asked, startedAtMs=0))
+    for i, word in enumerate(text.split()):
+        notify(thread, "item/agentMessage/delta", dict(ids, itemId=f"msg-{turn_id}", delta=f"{word}#{i} "))
+    end_own_turn(thread, turn_id)
+    return turn_id
+
+
+async def run_turn(thread, turn_id, text, client_id, burst_done=None):
     started = time.monotonic()
     words = text.split() or ["empty"]
     await call_mcp(thread, turn_id, words)
@@ -213,6 +247,9 @@ async def run_turn(thread, turn_id, text, burst_done=None):
             pause = None
     thread.status[turn_id] = "inProgress"
     notify(thread, "turn/started", {"threadId": thread.id, "turn": {"id": turn_id, "status": "inProgress", "items": []}})
+    asked = {"type": "userMessage", "id": f"ask-{turn_id}", "clientId": client_id, "content": [{"type": "text", "text": text}]}
+    notify(thread, "item/started", {"threadId": thread.id, "turnId": turn_id, "item": asked, "startedAtMs": 0})
+    notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": asked, "completedAtMs": 0})
     try:
         if "tool" in words:
             item = {"type": "commandExecution", "id": f"cmd-{turn_id}", "command": "echo hi", "cwd": thread.cwd,
@@ -265,6 +302,11 @@ async def run_turn(thread, turn_id, text, burst_done=None):
     turn = {"id": turn_id, "status": status, "items": [], "error": error,
             "durationMs": int((time.monotonic() - started) * 1000)}
     notify(thread, "turn/completed", {"threadId": thread.id, "turn": turn})
+    if "busy" in words:
+        for _ in range(5):
+            end_own_turn(thread, own_turn(thread))
+    if "linger" in words:
+        thread.lingering = own_turn(thread)
 
 
 def handle(conn, message):
@@ -366,10 +408,20 @@ def handle(conn, message):
             return error(-32602, "invalid params: input rejected")
         if "hangup" in text.split():
             raise ConnectionError("hangup")
-        reply({"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
         words = text.split()
+        client_id = params.get("clientUserMessageId")
+        joined = thread.lingering is not None
+        if joined:
+            turn_id = join_own_turn(thread, text, client_id)
+        answer = {"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}}
+        if "late" not in words:
+            reply(answer)
+        if joined:
+            return
         burst_done = asyncio.Event() if "burst" in words else None
-        task = asyncio.get_running_loop().create_task(run_turn(thread, turn_id, text, burst_done))
+        task = asyncio.get_running_loop().create_task(run_turn(thread, turn_id, text, client_id, burst_done))
+        if "late" in words:
+            task.add_done_callback(lambda _: reply(answer))
         task.pinned = "pinned" in words
         task.burst_done = burst_done
         if burst_done is not None:

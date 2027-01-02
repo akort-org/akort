@@ -33,6 +33,7 @@ pub(super) struct Core {
     pub(super) orphan_bytes_max: usize,
     pub(super) thread_id: String,
     pub(super) book: Mutex<Book>,
+    pub(super) own_turns: Arc<AtomicU32>,
 }
 
 /// One codex thread bound to an akort session, keyed in [`CodexAppServer`] by its `session_bind_token`.
@@ -280,6 +281,7 @@ impl CodexAppServer {
             orphan_bytes_max: launcher.config.ingress().spill,
             thread_id,
             book: Mutex::new(Book::default()),
+            own_turns: instance.handle.conn.own_turns.clone(),
         });
         let pump = tokio::spawn(pump(core.clone(), events.clone(), self.observer.clone()));
         let session = Arc::new(Session {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::test_support::short_root;
 use crate::tests::uncontained;
+use crate::tool_result_tests::{Recorder, Seen, attempt};
 use akort_daemon_kernel::test_support::{TempDir, key};
 use std::os::unix::fs::PermissionsExt;
 
@@ -484,4 +485,150 @@ async fn git_works_in_a_linked_worktree_inside_the_real_sandbox() {
     assert!(status.success(), "{status:?}: {errors}");
     let log = std::fs::read_to_string(linked.join("log")).unwrap();
     assert!(log.contains("second") && log.contains("first"), "{log}");
+}
+
+/// The fields of every warning, one line each.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{field}={value:?} "));
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().push(fields.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// One session, what its observer hears, and the warnings of codex's own turns.
+struct Talk {
+    rig: Rig,
+    launch: SessionLaunch,
+    seen: mpsc::UnboundedReceiver<(String, Seen)>,
+    warnings: Warnings,
+    _second: tracing::Dispatch,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+impl Talk {
+    async fn new() -> Self {
+        let warnings = Warnings::default();
+        // With one live dispatcher, a parallel test without a subscriber could cache the callsite as disabled.
+        let _second = tracing::Dispatch::new(warnings.clone());
+        let _default = tracing::subscriber::set_default(warnings.clone());
+        let mut rig = Rig::new();
+        let (heard, seen) = mpsc::unbounded_channel();
+        rig.app = rig.restarted().with_observer(Arc::new(Recorder(heard)));
+        let (_, launch) = rig.open(&rig.spec(None)).await;
+        Self {
+            rig,
+            launch,
+            seen,
+            warnings,
+            _second,
+            _default,
+        }
+    }
+
+    /// Sends `text` and returns all that the chat shows until its turn is settled.
+    async fn say(&mut self, name: &str, text: &str) -> String {
+        let turn = TurnRequest {
+            attempt: attempt(name),
+            thread_id: "thread".into(),
+            text: text.into(),
+            replay: None,
+        };
+        bounded(self.rig.app.deliver_turn(&self.launch, &turn))
+            .await
+            .unwrap();
+        let mut shown = String::new();
+        loop {
+            let (intent_key, seen) = bounded(self.seen.recv()).await.unwrap();
+            assert_eq!(intent_key, name, "{seen:?}");
+            match seen {
+                Seen::Text(text) => shown.push_str(&text),
+                Seen::Settled(outcome) => {
+                    assert_eq!(outcome, TurnOutcome::Completed);
+                    return shown;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn own_turns(&self) -> u32 {
+        let sessions = self.rig.app.sessions.lock();
+        let session = &sessions[&self.launch.session_bind_token];
+        session.core.own_turns.load(Ordering::Relaxed)
+    }
+
+    fn warned(&self) -> Vec<String> {
+        let lines = self.warnings.0.lock().clone();
+        lines
+            .into_iter()
+            .filter(|line| line.contains("codex_turn_nobody_asked_for"))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn turns_that_codex_starts_by_itself_are_warned_of_and_never_shown() {
+    let mut talk = Talk::new().await;
+    assert_eq!(talk.say("first", "busy one").await, "busy#0 one#1 ");
+    assert_eq!(talk.say("second", "and two").await, "and#0 two#1 ");
+    assert_eq!(talk.own_turns(), 5);
+    let warned = talk.warned();
+    assert_eq!(warned.len(), 3, "the first, then each doubling: {warned:?}");
+    for (line, turns) in warned.iter().zip([1, 2, 4]) {
+        let conversation = format!("conversation={} ", talk.launch.external_session_id);
+        for part in [
+            "agent_id=a1 ",
+            &conversation,
+            &format!("turns={turns} "),
+            "tokens=14 ",
+        ] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+        assert!(!line.contains("nobody asked"), "no text: {line}");
+    }
+    assert!(talk.seen.try_recv().is_err(), "nothing else is shown");
+}
+
+#[tokio::test]
+async fn our_turn_whose_answer_comes_after_its_end_is_not_counted_as_codexs_own() {
+    let mut talk = Talk::new().await;
+    assert_eq!(talk.say("first", "late one").await, "late#0 one#1 ");
+    assert_eq!((talk.own_turns(), talk.warned()), (0, Vec::new()));
+}
+
+#[tokio::test]
+async fn a_message_of_ours_that_joins_codexs_own_turn_is_answered_and_not_counted() {
+    let mut talk = Talk::new().await;
+    assert_eq!(talk.say("first", "linger one").await, "linger#0 one#1 ");
+    let shown = talk.say("second", "it joins").await;
+    assert!(shown.ends_with("it#0 joins#1 "), "{shown:?}");
+    assert_eq!((talk.own_turns(), talk.warned()), (0, Vec::new()));
 }

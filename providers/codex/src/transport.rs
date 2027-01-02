@@ -328,6 +328,8 @@ pub(super) struct Conn {
     timeout: Duration,
     pub(super) tasks: Mutex<Vec<JoinHandle<()>>>,
     version: Mutex<Option<Version>>,
+    /// Turns that codex started by itself since this connection began, in all its conversations.
+    pub(super) own_turns: Arc<AtomicU32>,
     ingress: Ingress,
     /// Set once the connection is closed: both socket halves stop and are dropped, so the host sees the end.
     halt: tokio::sync::watch::Sender<bool>,
@@ -356,6 +358,7 @@ impl Conn {
             timeout,
             tasks: Mutex::new(Vec::new()),
             version: Mutex::new(None),
+            own_turns: Arc::default(),
             ingress,
             halt: tokio::sync::watch::channel(false).0,
             space: Arc::new(Notify::new()),

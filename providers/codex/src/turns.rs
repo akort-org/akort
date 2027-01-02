@@ -234,9 +234,11 @@ pub(super) async fn pump(
     let mut turns: HashMap<String, LiveTurn> = HashMap::new();
     let mut orphans: VecDeque<(String, Value, usize)> = VecDeque::new();
     let mut orphan_bytes = 0usize;
+    let mut unclaimed = Unclaimed::default();
     while let Some(message) = inbound.recv().await {
         match message {
             Inbound::Claim(turn_id, attempt, origin) => {
+                unclaimed.claimed(&turn_id);
                 turns.insert(turn_id.clone(), LiveTurn::new(attempt, origin));
                 let (held, kept): (VecDeque<_>, VecDeque<_>) =
                     orphans.drain(..).partition(|(id, ..)| *id == turn_id);
@@ -256,6 +258,7 @@ pub(super) async fn pump(
                 if turns.contains_key(&turn_id) {
                     apply(&core, &mut turns, &turn_id, &event, observer).await;
                 } else {
+                    unclaimed.saw(&core, &turn_id, &event);
                     orphan_bytes += size;
                     orphans.push_back((turn_id, event, size));
                     while orphans.len() > ORPHAN_EVENTS_KEPT || orphan_bytes > core.orphan_bytes_max

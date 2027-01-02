@@ -96,6 +96,7 @@ async fn settles_after_close(liveness: Liveness, remote: bool) -> Vec<TurnOutcom
         }),
         thread_id: "thread".into(),
         book: Mutex::new(Book::default()),
+        own_turns: Arc::default(),
     });
     let inbox = Inbox::new(Arc::new(Notify::new()));
     let attempt = TurnAttempt {
@@ -277,6 +278,7 @@ async fn unclaimed_turn_events_are_held_only_up_to_their_byte_bound() {
         host: None,
         thread_id: "thread".into(),
         book: Mutex::new(Book::default()),
+        own_turns: Arc::default(),
     });
     let inbox = Inbox::new(Arc::new(Notify::new()));
     let delta = |text: &str| {
