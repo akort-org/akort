@@ -161,7 +161,7 @@ pub(super) fn settle_in_tx(
     Ok(Settled::Settled)
 }
 
-/// Says in the thread that a failed turn left nothing there, whatever its settle or model check decided.
+/// Says in the thread that a failed turn left nothing there, or why Akort ended it, whatever its settle or model check decided.
 pub(super) fn mark_unanswered(
     tx: &mut Tx,
     agent_id: &str,
@@ -170,7 +170,11 @@ pub(super) fn mark_unanswered(
 ) -> Result<(), Rejection> {
     match unanswered_reason(tx, agent_id, terminal) {
         Some(reason) => {
-            crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, &reason)
+            let label = match &terminal.unanswered {
+                Some(Unanswered::Ended(_)) => reason,
+                _ => format!("Not answered: {reason}"),
+            };
+            crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, &label)
         }
         None => Ok(()),
     }
@@ -198,10 +202,11 @@ fn failure_reason(tx: &Tx, agent_id: &str, terminal: &Terminal) -> Option<String
     })
 }
 
-/// Why a failed turn left nothing in the thread; `None` for any other turn.
+/// Why a failed turn left nothing in the thread, or why Akort ended it; `None` for any other turn.
 fn unanswered_reason(tx: &Tx, agent_id: &str, terminal: &Terminal) -> Option<String> {
     let harness = || harness_name(tx, agent_id);
     Some(match terminal.unanswered.as_ref()? {
+        Unanswered::Ended(why) => why.to_string(),
         Unanswered::NotRun(why) => why.to_string(),
         Unanswered::Failed {
             http_status: Some(status),

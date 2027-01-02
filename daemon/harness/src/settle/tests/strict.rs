@@ -329,6 +329,8 @@ async fn f559_a_held_strict_turn_past_the_attempt_cap_never_blocks_its_producer(
 #[tokio::test]
 async fn a_strict_turn_that_fails_silently_is_still_blocked_and_says_so() {
     let not_run = NotRun::SessionOver("claude");
+    let ended = Ended::PermissionRequestLost("OpenCode");
+    let mut variants = 0;
     for (name, outcome, expected) in [
         (
             "strict-failed",
@@ -339,6 +341,11 @@ async fn a_strict_turn_that_fails_silently_is_still_blocked_and_says_so() {
             "strict-not-run",
             TurnOutcome::NotRun(not_run.clone()),
             format!("Not answered: {not_run}"),
+        ),
+        (
+            "strict-ended",
+            TurnOutcome::Ended(ended.clone()),
+            ended.to_string(),
         ),
     ] {
         let (rig, attempt) = rig(name).await;
@@ -351,8 +358,9 @@ async fn a_strict_turn_that_fails_silently_is_still_blocked_and_says_so() {
         );
         assert_eq!(rig.guardrails().await, 1);
         assert_eq!(rig.state(), Some(v1::AgentState::Failed));
-        let labels: Vec<_> = rig
-            .rows(&attempt)
+        let rows = rig.rows(&attempt);
+        assert!(!format!("{rows:?}").contains("sk-secret"), "{rows:?}");
+        let labels: Vec<_> = rows
             .into_iter()
             .filter_map(|item| match item.body {
                 Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
@@ -360,7 +368,10 @@ async fn a_strict_turn_that_fails_silently_is_still_blocked_and_says_so() {
             })
             .collect();
         assert_eq!(labels, [expected]);
+        variants += 1;
     }
+    assert_eq!(variants, 3);
+    println!("variants: {variants}");
 }
 
 /// A strict turn that streamed output, then closed on an outage after reporting `model` (or nothing).

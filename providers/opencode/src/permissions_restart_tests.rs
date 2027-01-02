@@ -136,7 +136,7 @@ async fn a_turn_whose_asks_cannot_be_listed_fails() {
     rig.reattach().await.unwrap();
     rig.adopt("t").await;
     rig.log
-        .until(|seen| matches!(seen, Seen::Settled(TurnOutcome::Failed(_))))
+        .until(|seen| matches!(seen, Seen::Settled(TurnOutcome::Ended(_))))
         .await;
     assert_eq!(rig.host.state.borrow().interrupts, 1);
 }

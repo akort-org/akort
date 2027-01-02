@@ -738,25 +738,19 @@ pub(super) fn mark_route_held(tx: &mut Tx, agent_id: &str, reason: &str) -> Resu
     put_marker(tx, &agent, turn_id, marker_id, label)
 }
 
-/// Tells the Owner, in the thread, that a message's turn ended before the agent wrote anything.
+/// Tells the Owner, in the thread, that a message's turn ended before the agent wrote anything, or why Akort ended it.
 pub fn mark_unanswered(
     tx: &mut Tx,
     agent_id: &str,
     turn_id: &str,
-    reason: &str,
+    label: &str,
 ) -> Result<(), Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(());
     };
     let marker_id = tx.next_id("marker");
-    let reason = truncate_utf8(reason, MAX_UNDELIVERED_REASON);
-    put_marker(
-        tx,
-        &agent,
-        turn_id.to_owned(),
-        marker_id,
-        format!("Not answered: {reason}"),
-    )
+    let label = truncate_utf8(label, MAX_UNDELIVERED_REASON).to_owned();
+    put_marker(tx, &agent, turn_id.to_owned(), marker_id, label)
 }
 
 const MAX_UNDELIVERED_REASON: usize = 512;

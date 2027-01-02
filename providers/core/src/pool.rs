@@ -9,8 +9,8 @@ use akort_daemon_containment::process::ProcessHost;
 use akort_daemon_kernel::Io;
 pub use akort_daemon_kernel::redact::{bearer_spans, is_bearer_char, redact_bearers};
 pub use akort_daemon_kernel::session::{
-    NotRun, PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding, SessionKey,
-    SessionLaunch, StrayProcess, new_bind_token, process_group_token,
+    Ended, NotRun, PoolError, Prepared, QuotaWindowSample, RuntimeClass, SessionBinding,
+    SessionKey, SessionLaunch, StrayProcess, new_bind_token, process_group_token,
 };
 pub use akort_provider_types::launch::{
     AccountStamp, ENV_AGENT_ROLE, HandoffReplay, LaunchSpec, LaunchTicket, ReplayMessage,

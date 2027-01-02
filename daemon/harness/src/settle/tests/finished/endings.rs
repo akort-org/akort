@@ -102,6 +102,14 @@ fn cases() -> Vec<Case> {
             "the codex session ended before it took the message",
         ),
         Case {
+            text: Some("half an answer"),
+            ..case(
+                "ended by akort after text",
+                TurnOutcome::Ended(Ended::PermissionRequestLost("OpenCode")),
+                "A permission request of OpenCode got lost, so Akort ended the turn. Look at what the agent already did before you send the message again.",
+            )
+        },
+        Case {
             executed_model: Some("substituted-model"),
             settled: Settled::MismatchBlocked,
             ..case(
@@ -115,6 +123,7 @@ fn cases() -> Vec<Case> {
 
 #[tokio::test]
 async fn a_turn_that_did_not_complete_fails_the_child_and_tells_its_lead_why() {
+    let mut variants = 0;
     for case in cases() {
         let rig = FinishedRig::new("fin-child-failed").await;
         put_child(&rig, "codex", "turn-child").await;
@@ -155,7 +164,10 @@ async fn a_turn_that_did_not_complete_fails_the_child_and_tells_its_lead_why() {
         let expected = vec![(attempt.intent_key.clone(), case.settled)];
         assert_eq!(report.terminals, expected, "{}", case.name);
         assert_failed_once(&rig, case.reason, case.name);
+        variants += 1;
     }
+    assert_eq!(variants, 6);
+    println!("variants: {variants}");
 }
 
 #[tokio::test]

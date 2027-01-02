@@ -370,11 +370,17 @@ impl TurnLedger {
             TurnOutcome::NotRun(reason) => {
                 tracing::warn!(agent_id, ?attempt, %reason, "the runtime never started");
             }
+            TurnOutcome::Ended(why) => {
+                tracing::warn!(agent_id, ?attempt, %why, "akort ended the turn");
+            }
             TurnOutcome::Completed | TurnOutcome::Cancelled => {}
         }
-        let ends = entry.started && entry.terminal.is_none();
+        if entry.terminal.is_some() {
+            tracing::warn!(agent_id, ?attempt, "the turn already ended; ignored");
+            return;
+        }
         entry.terminal = Some(outcome);
-        if ends {
+        if entry.started {
             self.inner.mark_ended(entry);
         }
     }

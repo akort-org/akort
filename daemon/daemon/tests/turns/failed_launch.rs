@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_harness::settle::{Settled, SettlementBridge};
-use akort_daemon_kernel::session::{HandleState, NotRun, PoolError, SessionKey, StrayProcess};
+use akort_daemon_harness::transcript::TranscriptBridge;
+use akort_daemon_kernel::session::{
+    Ended, HandleState, NotRun, PoolError, SessionKey, StrayProcess,
+};
 use akort_daemon_mission::harness::session_store as store;
 use akort_daemon_runtime::daemon::AkortDaemon;
 use akort_daemon_runtime::fixture::ids;
@@ -15,7 +18,7 @@ use parking_lot::Mutex;
 
 use super::chat_ux_trio_r2_recheck::Rig;
 use super::send_auto_pin::{Thread, connect_only, create, markers, send};
-use crate::common::{self, TestDir, assert_accepted, clock};
+use crate::common::{self, TestDir, assert_accepted, clock, entity, meta, owner};
 
 /// Stands for whatever a provider or program may have written.
 const SECRET: &str = "sk-secret";
@@ -334,21 +337,104 @@ async fn a_turn_whose_program_never_started_says_so_once() {
     .await;
 }
 
+/// Nothing of the sentence comes from a provider: [`Ended`] has no place for it.
+#[tokio::test]
+async fn a_turn_that_akort_ended_says_why_once_after_the_agents_words_and_after_a_restart() {
+    let mut variants = 0;
+    for program in ["Claude Code", "OpenCode"] {
+        let dir = TestDir::new("failed-launch-ended");
+        let d = common::open_seeded(&dir, clock());
+        let thread = claude_thread(&d).await;
+        let rig = Rig::new(&d);
+        assert_usable(&d, &rig, &thread).await;
+        let attempt = open_attempt(&d, &thread);
+        let ticket = rig.3.ticket(&attempt.intent_key).unwrap();
+        TranscriptBridge::new(rig.3.clone())
+            .on_text(&thread.agent, &attempt, "half an answer")
+            .await;
+        let why = Ended::PermissionRequestLost(program);
+        let bridge = SettlementBridge::new(rig.3.clone());
+        let ends = |outcome| bridge.on_turn_settled(&thread.agent, &attempt, outcome);
+        ends(TurnOutcome::Ended(why.clone())).await;
+        // The provider ends it at the same moment, before the first end is written.
+        ends(TurnOutcome::Cancelled).await;
+        assert_eq!(ticket.wait().await, Some(Settled::Settled));
+        ends(TurnOutcome::Ended(why.clone())).await;
+        let sentence = why.to_string();
+        assert!(sentence.contains(program) && !sentence.contains("Not answered"));
+        let said = || words(&d, &thread.thread);
+        assert!(
+            said().ends_with(&["half an answer".to_owned(), sentence.clone()]),
+            "{:?}",
+            said()
+        );
+        assert_usable(&d, &rig, &thread).await;
+        rig.settle(&thread.agent).await;
+        assert_eq!(markers(&d, &thread.thread), [sentence.clone()]);
+
+        drop((bridge, rig));
+        common::shutdown(d);
+        let d = common::open_seeded(&dir, clock());
+        assert_eq!(markers(&d, &thread.thread), [sentence], "after a restart");
+        common::shutdown(d);
+        variants += 1;
+    }
+    assert_eq!(variants, 2);
+    println!("variants: {variants}");
+}
+
+#[tokio::test]
+async fn a_turn_the_person_stopped_never_says_that_akort_ended_it() {
+    let dir = TestDir::new("failed-launch-stopped");
+    let d = common::open_seeded(&dir, clock());
+    let thread = claude_thread(&d).await;
+    let rig = Rig::new(&d);
+    assert_usable(&d, &rig, &thread).await;
+    let attempt = open_attempt(&d, &thread);
+    let ticket = rig.3.ticket(&attempt.intent_key).unwrap();
+    let stop = v1::StopAgentRequest {
+        meta: meta(entity(&thread.agent), 0),
+        turn_id: String::new(),
+    };
+    assert_accepted(&d.submit(&owner(), stop).await.unwrap());
+    let why = Ended::PermissionRequestLost("OpenCode");
+    SettlementBridge::new(rig.3.clone())
+        .on_turn_settled(&thread.agent, &attempt, TurnOutcome::Ended(why.clone()))
+        .await;
+    assert_eq!(ticket.wait().await, Some(Settled::Dropped));
+    assert!(!words(&d, &thread.thread).contains(&why.to_string()));
+}
+
+/// Every text and every marker of the thread, in order.
+fn words(d: &AkortDaemon, thread: &str) -> Vec<String> {
+    let rows = d.transcript_rows(thread).expect("rows");
+    let words = rows.into_iter().filter_map(|item| match item.body {
+        Some(v1::transcript_item::Body::Text(text)) => Some(text.text),
+        Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
+        _ => None,
+    });
+    words.collect()
+}
+
+fn open_attempt(d: &AkortDaemon, thread: &Thread) -> TurnAttempt {
+    let active = d.read(|s| {
+        let meta = &s.internal.agents[&thread.agent];
+        meta.active_attempt.clone().expect("an open turn")
+    });
+    TurnAttempt {
+        intent_key: active.intent_key,
+        turn_id: active.turn_id,
+        turn_generation: active.turn_generation,
+    }
+}
+
 async fn unanswered(name: &str, outcome: TurnOutcome, reason: &str) {
     let dir = TestDir::new(&format!("failed-launch-{name}"));
     let d = common::open_seeded(&dir, clock());
     let thread = claude_thread(&d).await;
     let rig = Rig::new(&d);
     assert_usable(&d, &rig, &thread).await;
-    let active = d.read(|s| {
-        let meta = &s.internal.agents[&thread.agent];
-        meta.active_attempt.clone().expect("an open turn")
-    });
-    let attempt = TurnAttempt {
-        intent_key: active.intent_key,
-        turn_id: active.turn_id,
-        turn_generation: active.turn_generation,
-    };
+    let attempt = open_attempt(&d, &thread);
     let ticket = rig.3.ticket(&attempt.intent_key).unwrap();
     SettlementBridge::new(rig.3.clone())
         .on_turn_settled(&thread.agent, &attempt, outcome)

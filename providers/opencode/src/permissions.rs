@@ -1,6 +1,7 @@
 //! OpenCode's permission asks: read from its events and its list of open requests, decided by the broker, answered over HTTP.
 
 use akort_providers::permission::{AskKey, PermissionAsk, Recorded, ToolEffect, Verdict};
+use akort_providers::pool::Ended;
 
 use super::session::RootResolution;
 use super::*;
@@ -434,9 +435,7 @@ impl Shared {
         );
         match owner_of(slot, None) {
             Owner::Turn(attempt) | Owner::Unsure(attempt, _) => {
-                let what = format!("opencode did not list its permission requests: {reason}");
-                self.end_blocked(session_id, slot, Some(&attempt), what)
-                    .await;
+                self.end_blocked(session_id, slot, Some(&attempt)).await;
             }
             Owner::Later | Owner::Nobody => slot.permissions.note_unlisted(),
         }
@@ -638,8 +637,7 @@ impl Shared {
             reason = %failure,
             "opencode did not take the answer to its ask; ending the turn"
         );
-        let what = format!("opencode did not get the answer to a permission request: {failure}");
-        self.end_blocked(root_session_id, slot, key.map(|key| &key.attempt), what)
+        self.end_blocked(root_session_id, slot, key.map(|key| &key.attempt))
             .await;
     }
 
@@ -664,13 +662,13 @@ impl Shared {
         session_id: &str,
         slot: &SessionSlot,
         attempt: Option<&TurnAttempt>,
-        reason: String,
     ) {
         // Held until the interrupt is sent, so that it cannot hit the next turn.
         let _delivering = slot.delivering.lock().await;
         let effect = match attempt {
             Some(attempt) => {
-                let failed = slot.settle_attempt(attempt, TurnOutcome::Failed(reason), None);
+                let ended = TurnOutcome::Ended(Ended::PermissionRequestLost("OpenCode"));
+                let failed = slot.settle_attempt(attempt, ended, None);
                 if failed.is_none() {
                     return;
                 }

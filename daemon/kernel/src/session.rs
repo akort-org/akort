@@ -175,6 +175,15 @@ pub enum NotRun {
     KeptFailing(String),
 }
 
+/// Why Akort itself ended a turn, in whole sentences for the thread: like [`NotRun`], never what a provider or program wrote.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Ended {
+    #[error(
+        "A permission request of {0} got lost, so Akort ended the turn. Look at what the agent already did before you send the message again."
+    )]
+    PermissionRequestLost(&'static str),
+}
+
 /// A process a failed launch may have left running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StrayProcess {

@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
-use super::pool::{NotRun, TurnAttempt, TurnOutcome};
+use super::pool::{Ended, NotRun, TurnAttempt, TurnOutcome};
 use super::transcript::{Cursor, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::daemon::AkortDaemon;
 use crate::error::{DaemonError, Rejection};
@@ -208,13 +208,14 @@ struct Terminal {
     usage: Vec<UsageSample>,
     watermark: Option<Watermark>,
     signal: Option<ProviderSignal>,
-    /// Set when the turn failed and left nothing in the thread.
+    /// Set when the turn failed and left nothing in the thread, or when Akort ended it.
     unanswered: Option<Unanswered>,
     completed: bool,
 }
 
-/// Why a failed turn left nothing; the provider's own words stay in the log.
+/// Why a failed turn left nothing, or why Akort ended it; the provider's own words stay in the log.
 enum Unanswered {
+    Ended(Ended),
     NotRun(NotRun),
     Failed { http_status: Option<u16> },
 }
@@ -422,6 +423,7 @@ fn terminal_of(entry: &Entry) -> Terminal {
         signal: entry.signal.clone(),
         completed: matches!(entry.terminal, Some(TurnOutcome::Completed)),
         unanswered: match &entry.terminal {
+            Some(TurnOutcome::Ended(why)) => Some(Unanswered::Ended(why.clone())),
             _ if entry.cursor.rows != 0 || !entry.pending.is_empty() => None,
             Some(TurnOutcome::Failed(_)) => Some(Unanswered::Failed {
                 http_status: entry.signal.as_ref().and_then(|signal| signal.http_status),

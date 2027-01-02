@@ -1,13 +1,15 @@
 //! OpenCode's asks while one daemon runs.
 
 use akort_providers::permission::{ToolEffect, Verdict};
+use akort_providers::pool::Ended;
 
 use super::permissions::{effect_of, paths_of};
 use super::permissions_test_support::*;
 use super::*;
 
-fn settled_as_failed(seen: &Seen) -> bool {
-    matches!(seen, Seen::Settled(TurnOutcome::Failed(_)))
+/// The turn ended, and the thread says that Akort ended it and why.
+fn ended_by_akort(seen: &Seen) -> bool {
+    *seen == Seen::Settled(TurnOutcome::Ended(Ended::PermissionRequestLost("OpenCode")))
 }
 
 #[tokio::test]
@@ -161,12 +163,13 @@ async fn a_reply_the_host_could_not_take_is_sent_again() {
             .until(|seen| *seen == Seen::Delivered(ask_ref("per_1")))
             .await;
         assert_eq!(rig.host.replies().len(), 2, "{script:?}");
-        assert_eq!(rig.log.count(settled_as_failed), 0);
+        assert_eq!(rig.log.count(|seen| matches!(seen, Seen::Settled(_))), 0);
     }
 }
 
 #[tokio::test]
 async fn a_reply_the_host_never_takes_fails_the_turn_and_is_not_delivered() {
+    let mut variants = 0;
     for script in [vec![500, 500, 500], vec![400]] {
         let broker = ScriptedBroker::new();
         let rig = Rig::running(Some(broker.clone()), "t").await;
@@ -175,12 +178,15 @@ async fn a_reply_the_host_never_takes_fails_the_turn_and_is_not_delivered() {
         rig.host.asks(&ask("per_1", "shell", &["ls"]));
         rig.heard("asked").await;
         broker.answer("per_1", Verdict::Allow);
-        rig.log.until(settled_as_failed).await;
+        rig.log.until(ended_by_akort).await;
         assert_eq!(rig.host.state.borrow().interrupts, 1);
         assert_eq!(rig.host.replies().len(), script.len());
         assert_eq!(rig.log.delivered(), 0);
         rig.no_open_asks().await;
+        variants += 1;
     }
+    assert_eq!(variants, 2);
+    println!("variants: {variants}");
 }
 
 #[tokio::test]
@@ -195,7 +201,7 @@ async fn a_reply_to_a_request_the_host_dropped_closes_the_card() {
         .until(|seen| *seen == Seen::Cancelled(ask_ref("per_1")))
         .await;
     assert_eq!(rig.log.delivered(), 0);
-    assert_eq!(rig.log.count(settled_as_failed), 0);
+    assert_eq!(rig.log.count(|seen| matches!(seen, Seen::Settled(_))), 0);
 }
 
 #[test]
@@ -391,6 +397,7 @@ async fn transient_5xx_on_parent_lookup_retries_and_routes_the_ask() {
 
 #[tokio::test]
 async fn failed_host_or_child_list_cancels_no_card() {
+    let mut variants = 0;
     for (host_status, child_status) in [(500, None), (404, Some(500))] {
         let broker = ScriptedBroker::new();
         let rig = Rig::running(Some(broker.clone()), "t").await;
@@ -407,13 +414,16 @@ async fn failed_host_or_child_list_cancels_no_card() {
         });
         let slot = rig.adapter.slot(&root).unwrap();
         rig.adapter.shared.reconcile(&root, &slot);
-        rig.log.until(settled_as_failed).await;
+        rig.log.until(ended_by_akort).await;
         assert_eq!(
             rig.log
                 .count(|seen| *seen == Seen::Cancelled(ask_ref("per_child"))),
             0
         );
+        variants += 1;
     }
+    assert_eq!(variants, 2);
+    println!("variants: {variants}");
 }
 
 #[tokio::test]

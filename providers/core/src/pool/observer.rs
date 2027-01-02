@@ -142,6 +142,8 @@ pub enum TurnOutcome {
     Failed(String),
     /// The turn was handed over, but the program that should have read it never started.
     NotRun(NotRun),
+    /// Akort ended the turn. The thread says why, also after words of the agent.
+    Ended(Ended),
 }
 
 /// One user turn handed to a warm session.
