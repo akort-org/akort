@@ -1,23 +1,48 @@
 use std::sync::Arc;
 
+use akort_daemon_kernel::error::DaemonError;
 use akort_daemon_mesh::coord_tunnel::CoordConfig;
 
-use super::StartupError;
 use super::args::Args;
+use super::{StartupError, in_trial};
+
+/// What `spawn_candidate_preflight` puts around the arguments of the running akortd: one in front, four behind.
+const TRIAL_ARGS: usize = 5;
+const UNPLACED: &str = "its start arguments or its environment";
+
+/// Ends an update's preflight over the arguments of the running akortd without showing any of them.
+fn refused_start(what: &str) -> StartupError {
+    StartupError::Usage(format!("akortd: this version refuses {what} (not shown)"))
+}
+
+/// The same for the argument that was taken last, by its place among those the running akortd was started with.
+pub(super) fn refused_at(taken: usize, all: usize) -> StartupError {
+    let given = all.saturating_sub(TRIAL_ARGS);
+    match taken.saturating_sub(1).min(given) {
+        place if place > 0 && taken < all => {
+            refused_start(&format!("start argument {place} of {given}"))
+        }
+        _ => refused_start(UNPLACED),
+    }
+}
 
 /// Every config check that needs no state, run before any directory, lock, key, token or socket exists.
 pub(super) fn validate_startup_config(args: &Args) -> Result<CoordConfig, StartupError> {
+    let refused = |message: String| match in_trial() {
+        true => refused_start(UNPLACED),
+        false => StartupError::Failed(message),
+    };
     let coord = args
         .coord
         .config()
-        .map_err(|error| StartupError::Failed(format!("akortd: cannot start Mode 2: {error}")))?;
+        .map_err(|error| refused(format!("akortd: cannot start Mode 2: {error}")))?;
     #[cfg(feature = "dev-insecure-plaintext")]
     let allow_plaintext = args.allow_insecure_plaintext_remote;
     #[cfg(not(feature = "dev-insecure-plaintext"))]
     let allow_plaintext = false;
     if let Some(addr) = args.listen {
         akort_daemon_runtime::daemon::validate_plaintext_listener(addr, allow_plaintext)
-            .map_err(|error| StartupError::Failed(format!("akortd: {error}")))?;
+            .map_err(|error| refused(format!("akortd: {error}")))?;
     }
     Ok(coord)
 }
@@ -51,7 +76,12 @@ pub(super) fn run_update_preflight(
         &args.state_dir,
         args.environment_id.as_deref(),
     )
-    .map_err(|error| failed(&error))?;
+    .map_err(|error| match &error {
+        DaemonError::IdentityMismatch { .. } if in_trial() => {
+            failed(&"the computer's id it was started with does not fit the database (not shown)")
+        }
+        _ => failed(&error),
+    })?;
     akort_daemon_updater::updater::control::check_saved_state(&args.state_dir)
         .map_err(|error| failed(&error))?;
     fence()?;

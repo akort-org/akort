@@ -259,3 +259,48 @@ async fn hibernate_for_update_waits_only_on_per_session_and_skips_hosted_turns()
     runtime.daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_update_preflight_gets_the_arguments_of_the_next_start() {
+    use akort_daemon_updater::updater::activate::{
+        ActivationRuntimeHooks, CANDIDATE_PREFLIGHT_ARG, UpdateLockPhase, acquire_update_lock,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_state_dir("same-args");
+    let (runtime, _) = update_runtime(&dir, &dir.join("akortd"));
+    let mut state = lock_state(&dir.join("akortd"));
+    state.phase = UpdateLockPhase::Preflight;
+    let guard = acquire_update_lock(&dir, state).expect("update lock");
+
+    let candidate = dir.join("candidate");
+    std::fs::write(
+        &candidate,
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" >\"$0.args\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runtime
+        .run_candidate_preflight(&candidate, &dir, "upd-1")
+        .await
+        .expect("the stand-in passes");
+
+    let received = std::fs::read_to_string(dir.join("candidate.args")).unwrap();
+    let received: Vec<&str> = received.split_terminator('\0').collect();
+    let next = successor("akortd".as_ref(), None, None);
+    let next: Vec<&str> = next.get_args().map(|arg| arg.to_str().unwrap()).collect();
+    assert!(!next.is_empty(), "this test runs by its name");
+    let own = [
+        "--state-dir",
+        dir.to_str().unwrap(),
+        PREFLIGHT_UPDATE_ID_ARG,
+        "upd-1",
+    ];
+    assert_eq!(
+        received,
+        [&[CANDIDATE_PREFLIGHT_ARG][..], &next, &own].concat()
+    );
+    guard.clear().expect("clear");
+    runtime.daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

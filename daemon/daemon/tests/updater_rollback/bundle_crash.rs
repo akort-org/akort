@@ -1,9 +1,11 @@
 //! Crashes around the five renames and the commit marker, each followed by a real boot over a real database.
 
+use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
 
 use akort_daemon_updater::updater::activate::{CommitDecision, settle_bundle_with_faults};
 
+use super::archives::refused_by;
 use super::*;
 
 /// Both install locks, as a booting akortd takes them to settle an interrupted update.
@@ -244,4 +246,85 @@ async fn a_half_written_commit_marker_never_leaves_binaries_and_database_on_diff
             "{case:?}: the new database is kept"
         );
     }
+}
+
+const GONE_FLAG: &str = "--a-flag-that-went=/srv/secret-name";
+
+/// The real akortd in the fixture's folder. Its name is how Linux reports a replaced `akortd`, so it takes the script at
+/// `akortd` for itself, and the 800 MB are neither staged nor hashed.
+fn real_akortd_as_installed(fx: &Fixture) -> PathBuf {
+    let path = fx.bin_dir().join("akortd (deleted)");
+    if std::fs::hard_link(AKORTD, &path).is_err() {
+        std::fs::copy(AKORTD, &path).expect("copy akortd from another file system");
+    }
+    path
+}
+
+/// A predecessor that answers `--image-id` and writes down what it is started with.
+fn recording_predecessor() -> Bundle {
+    let script = "#!/bin/sh\n[ \"$1\" = --image-id ] && { echo '1.0.0 old'; exit 0; }\nprintf '%s\\0' \"$@\" >\"${0%/*}/../started.args\"\n";
+    Bundle::predecessor().with(DAEMON_BINARY_NAME, script)
+}
+
+#[tokio::test]
+async fn an_update_killed_before_its_trial_is_undone_by_a_new_akortd_that_refuses_an_argument() {
+    let _serial = SERIAL.lock().await;
+    let (old, new) = (recording_predecessor(), Bundle::candidate());
+    let fx = Fixture::with_bundles("crash-refused", "upd-crash-refused", old, new);
+    let before = seed_predecessor(&fx.db(), "upd-crash-refused");
+    crash_updating(&fx, ActivationFaultPoint::AfterSwap).await;
+    fx.assert_all_new();
+    let akortd = real_akortd_as_installed(&fx);
+    let state_dir = fx.state_dir.to_str().expect("utf8");
+    let start = [GONE_FLAG, "--state-dir", state_dir];
+    let started = fx.root.0.join("started.args");
+
+    let own = [PREFLIGHT_UPDATE_ID_ARG, "upd-crash-refused"];
+    let trial = [&["--update-preflight"][..], &start, &own].concat();
+    let trial: Vec<&OsStr> = trial.into_iter().map(OsStr::new).collect();
+    let (code, stderr) = refused_by(&akortd, &trial).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    fx.assert_all_new();
+    fx.assert_swapping_with_old_saved();
+    assert!(!started.exists(), "a trial settles nothing");
+
+    let (code, stderr) = refused_by(&akortd, &[OsStr::new("--help")]).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    fx.assert_all_new();
+    fx.assert_swapping_with_old_saved();
+    assert!(!started.exists(), "a question for help settles nothing");
+
+    let (code, stderr) = refused_by(&akortd, &start.map(OsStr::new)).await;
+    assert_eq!(code, Some(0), "the old akortd ran: {stderr}");
+    let got = std::fs::read_to_string(&started).expect("the old akortd was started");
+    assert_eq!(got.split_terminator('\0').collect::<Vec<_>>(), start);
+    std::fs::remove_file(&akortd).expect("remove the real akortd");
+    fx.assert_all_old();
+    fx.assert_settled();
+    assert_booted_rolled_back(&fx, &before);
+}
+
+#[tokio::test]
+async fn a_refused_argument_without_an_interrupted_update_changes_no_file() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::with_bundles(
+        "only-refused",
+        "upd-only-refused",
+        recording_predecessor(),
+        Bundle::candidate(),
+    );
+    seed_predecessor(&fx.db(), "upd-only-refused");
+    let akortd = real_akortd_as_installed(&fx);
+    let files = || [fx.bin_dir(), &fx.state_dir, &fx.root.0].map(listing);
+    let before = files();
+    let start = [
+        OsStr::new(GONE_FLAG),
+        "--state-dir".as_ref(),
+        fx.state_dir.as_os_str(),
+    ];
+    let (code, stderr) = refused_by(&akortd, &start).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.starts_with("unknown argument"), "{stderr}");
+    assert_eq!(files(), before, "not even a lock file");
+    fx.assert_all_old();
 }

@@ -9,20 +9,21 @@ use akort_daemon_harness::provider_wiring::production;
 #[cfg(test)]
 use akort_daemon_runtime::daemon::{AkortDaemon, DaemonConfig};
 use akort_daemon_updater::updater::activate::{
-    IMAGE_ID_ARG, IMAGE_REEXEC_ENV, installed_path, own_image_id,
+    CANDIDATE_PREFLIGHT_ARG, IMAGE_ID_ARG, IMAGE_REEXEC_ENV, PREFLIGHT_UPDATE_ID_ARG,
+    installed_path, own_image_id,
 };
 use akort_providers::registry::ProviderRegistry;
 #[cfg(test)]
 use base64::Engine;
 
-use self::args::{Args, MCP_BRIDGE_ENV, absolute_user_home, parse, provider_settings};
+use self::args::{Args, MCP_BRIDGE_ENV, USAGE, absolute_user_home, parse, provider_settings};
 use self::mcp_setup::{normalize_bridge, sibling_bridge};
-use self::preflight::{run_update_preflight, watch_supervisor_stdin};
+use self::preflight::{refused_at, run_update_preflight, watch_supervisor_stdin};
 use self::run::run;
 #[cfg(unix)]
 use self::shims::require_shim;
 use self::tray_host::{HANDOVER_ENV, TrayHost, TrayOptions};
-use self::update_runtime::{InstallStart, Installed, enter_installation};
+use self::update_runtime::{InstallStart, Installed, enter_installation, has_unsettled_update};
 
 #[path = "akortd/args.rs"]
 mod args;
@@ -68,7 +69,7 @@ fn main() -> ExitCode {
         println!("{}", own_image_id());
         return ExitCode::SUCCESS;
     }
-    if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
+    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("__lane-shim")) {
         return akort_daemon_lanes::mesh::lane_process::shim_main(std::env::args().skip(2));
     }
     tracing_subscriber::fmt()
@@ -78,7 +79,9 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    if std::env::args().nth(1).as_deref() == Some(akort_daemon_workspace::design::mcp::SUBCOMMAND) {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(OsStr::new(akort_daemon_workspace::design::mcp::SUBCOMMAND))
+    {
         return akort_daemon_workspace::design::mcp::main(std::env::args_os().skip(2));
     }
     writer_exit::arm();
@@ -107,8 +110,26 @@ fn start() -> Result<ExitCode, StartupError> {
         .map_err(|error| {
             StartupError::Failed(format!("akortd: cannot locate the akortd binary: {error}"))
         })?;
-    let args = parse(std::env::args().skip(1), |name| std::env::var_os(name))
-        .map_err(StartupError::Usage)?;
+    let enter = || {
+        let reexecs = std::env::var_os(IMAGE_REEXEC_ENV);
+        enter_installation(install_path.clone(), &own_image_id(), reexecs.as_deref())
+            .map_err(|error| StartupError::Failed(format!("akortd: {error}")))
+    };
+    let hand_over = |count| reexec(&install_path, std::env::var_os(HANDOVER_ENV), Some(count));
+    let args = match read_args() {
+        Ok(args) => args,
+        // A question for help changes no program.
+        Err(StartupError::Usage(help)) if help == USAGE => return Err(StartupError::Usage(help)),
+        // The update's own preflight leaves the folder to the akortd that runs it.
+        Err(refused) if in_trial() || !has_unsettled_update(&install_path) => return Err(refused),
+        // An update that died before its preflight may have left this akortd here, and the old one knows the arguments.
+        Err(refused) => {
+            return match enter()? {
+                InstallStart::Continue(_) => Err(refused),
+                InstallStart::Reexecute { count } => Ok(hand_over(count)),
+            };
+        }
+    };
     // It takes no install lock, because the akortd that runs it holds them all.
     if args.update_preflight {
         // Refused here too, so an update to an akortd that could not start is never committed.
@@ -117,16 +138,10 @@ fn start() -> Result<ExitCode, StartupError> {
             .map_err(StartupError::Usage)?;
         return preflight_update(&args).map(|()| ExitCode::SUCCESS);
     }
-    let reexecs = std::env::var_os(IMAGE_REEXEC_ENV);
     // Before the shim is looked up, which settling an interrupted update may put back.
-    let entered = enter_installation(install_path.clone(), &own_image_id(), reexecs.as_deref())
-        .map_err(|error| StartupError::Failed(format!("akortd: {error}")))?;
-    let installed = match entered {
+    let installed = match enter()? {
         InstallStart::Continue(installed) => installed,
-        InstallStart::Reexecute { count } => {
-            let desktops = std::env::var_os(HANDOVER_ENV);
-            return Ok(reexec(&install_path, desktops, Some(count)));
-        }
+        InstallStart::Reexecute { count } => return Ok(hand_over(count)),
     };
     #[cfg(unix)]
     let args =
@@ -144,6 +159,27 @@ fn start() -> Result<ExitCode, StartupError> {
     Ok(match outcome? {
         None => ExitCode::SUCCESS,
         Some(binary) => reexec(&binary, desktops, None),
+    })
+}
+
+fn read_args() -> Result<Args, StartupError> {
+    let argv: Vec<OsString> = start_args().collect();
+    let trial = in_trial();
+    // `std::env::args()` would panic on an argument that isn't UTF-8 and print it whole.
+    let text = |(index, arg): (usize, &OsString)| arg.to_str().map(str::to_owned).ok_or(index + 1);
+    let texts: Result<Vec<String>, usize> = argv.iter().enumerate().map(text).collect();
+    let texts = texts.map_err(|place| match trial {
+        true => refused_at(place, argv.len()),
+        false => StartupError::Usage(format!(
+            "akortd: start argument {place} of {} is not valid UTF-8 (not shown)",
+            argv.len()
+        )),
+    })?;
+    let taken = std::cell::Cell::new(0);
+    let counted = texts.into_iter().inspect(|_| taken.set(taken.get() + 1));
+    parse(counted, |name| std::env::var_os(name)).map_err(|message| match trial {
+        true => refused_at(taken.get(), argv.len()),
+        false => StartupError::Usage(message),
     })
 }
 
@@ -238,6 +274,18 @@ fn serve_with_tray(
     (outcome, tray.desktops_to_hand_over())
 }
 
+/// What this akortd was started with, for its successor and for the preflight that stands in for it.
+fn start_args() -> impl Iterator<Item = OsString> {
+    std::env::args_os().skip(1)
+}
+
+/// Whether an update runs this as its preflight, by the places where `spawn_candidate_preflight` puts its own arguments.
+fn in_trial() -> bool {
+    let argv: Vec<OsString> = start_args().collect();
+    matches!(argv.as_slice(), [first, .., state, _, id, _]
+        if first == CANDIDATE_PREFLIGHT_ARG && state == "--state-dir" && id == PREFLIGHT_UPDATE_ID_ARG)
+}
+
 /// `image_reexecs` is set only when the installed image differs from this one; any other successor counts from 0 again.
 fn successor(
     binary: &std::path::Path,
@@ -245,7 +293,7 @@ fn successor(
     image_reexecs: Option<u32>,
 ) -> std::process::Command {
     let mut command = std::process::Command::new(binary);
-    command.args(std::env::args_os().skip(1));
+    command.args(start_args());
     match desktops {
         Some(desktops) => command.env(HANDOVER_ENV, desktops),
         None => command.env_remove(HANDOVER_ENV),

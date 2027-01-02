@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+
 use super::*;
 
 /// The fixture's root folder, as a launcher installed in its `bin` spells it.
@@ -276,6 +278,220 @@ async fn a_candidate_that_cannot_use_its_shim_is_rolled_back_before_the_commit()
             .expect("lock")
             .is_none()
     );
+}
+
+/// The real akortd; its error output lands in the fixture's `preflight.err`, and what it got, each ended by NUL, in `preflight.args`.
+fn logging_candidate() -> Bundle {
+    let launcher = format!(
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" >\"{BESIDE_BIN}/preflight.args\"\nexec '{AKORTD}' \"$@\" 2>\"{BESIDE_BIN}/preflight.err\"\n"
+    );
+    Bundle::candidate().with(DAEMON_BINARY_NAME, launcher)
+}
+
+#[tokio::test]
+async fn a_candidate_that_no_longer_knows_an_argument_is_rolled_back_before_the_commit() {
+    let _serial = SERIAL.lock().await;
+    let (old, new) = (Bundle::predecessor(), logging_candidate());
+    let fx = Fixture::with_bundles("gone-flag", "upd-gone-flag", old, new);
+    let before = seed_predecessor(&fx.db(), "upd-gone-flag");
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass)
+        .with_start_args(["--seed-atlas", "--a-flag-that-went=/srv/secret-name"]);
+
+    let error = run_activation(&fx.plan, &hooks)
+        .await
+        .expect_err("the preflight refuses the argument");
+    assert!(error.to_string().contains("exit status: 2"), "{error}");
+    let stderr = std::fs::read_to_string(fx.root.0.join("preflight.err")).expect("stderr");
+    assert!(
+        stderr.contains("start argument 2 of 2 (not shown)"),
+        "{stderr}"
+    );
+    let record = updater_state(&fx.db());
+    assert_eq!(record["phase"], v1::UpdatePhase::RolledBack as i32);
+    for shown in [stderr, error.to_string(), record.to_string()] {
+        for hidden in ["secret-name", "a-flag-that-went"] {
+            assert!(!shown.contains(hidden), "{shown}");
+        }
+    }
+    assert!(
+        !hooks.calls().contains(&"launch".to_owned()),
+        "never launched"
+    );
+    fx.assert_all_old();
+    fx.assert_settled();
+    assert_predecessor_restored(&fx, &before);
+    assert!(
+        read_update_lock_state(&fx.state_dir)
+            .expect("lock")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn an_update_preflight_acts_on_no_argument() {
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::with_bundles(
+        "all-args",
+        "upd-all-args",
+        Bundle::predecessor(),
+        logging_candidate(),
+    );
+    let before = seed_predecessor(&fx.db(), "upd-all-args");
+    let taken = || std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let (plain, tls) = (taken(), taken());
+    let [plain, tls] = [&plain, &tls].map(|held| held.local_addr().expect("address"));
+    let ca = fx.root.0.join("ca.pem");
+    let cert = rcgen::generate_simple_self_signed(vec!["relay.example".to_owned()]).expect("cert");
+    std::fs::write(&ca, cert.cert.pem()).expect("ca");
+    let (absent, ca) = (fx.root.0.join("absent"), ca.display());
+    let gone = absent.display();
+    let key = URL_SAFE_NO_PAD.encode([4u8; 32]);
+    // The update's own state folder and id come after these and count.
+    let start = format!(
+        "--state-dir {gone} {PREFLIGHT_UPDATE_ID_ARG} upd-other --listen {plain} --listen-tls {tls} \
+         --environment-id {ENV} --environment-name a_b --allow-uncontained-local-workers \
+         --workspace ws={gone} --mcp-bridge {gone} --mcp-bridge-arg --state-dir \
+         --adapter-bin claude={gone} --route-endpoint acct=https://gpu.example/v1;secret=file:{gone} \
+         --forge-token github=file:{gone} --cgroup-delegated {gone} --egress-trusted 192.0.2.1:443 \
+         --coord-url https://relay.example --coord-ca {ca} --coord-operator-pub {key} \
+         --coord-generic-wake --update-check-interval-secs 60 --tray --desktop-bin {gone} \
+         --desktop-managed"
+    );
+    let start: Vec<&str> = start
+        .split(' ')
+        .map(|arg| if arg == "a_b" { "a b" } else { arg })
+        .collect();
+    let (_, usage) = refusal(&[OsStr::new("--help")]).await;
+    let words = usage.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let flags: BTreeSet<&str> = words.filter(|word| word.starts_with("--")).collect();
+    assert!(flags.len() > 20, "{usage}");
+    let left_out = "--seed-atlas --update-preflight --allow-insecure-plaintext-remote";
+    for flag in flags {
+        assert!(start.contains(&flag) || left_out.contains(flag), "{flag}");
+    }
+
+    let (db, compared) = (fx.db(), Arc::new(AtomicUsize::new(0)));
+    let seen = compared.clone();
+    // The commit that follows adds a row of its own.
+    let hooks = LiveHooks::new(&fx, None, Preflight::Pass)
+        .with_start_args(start.clone())
+        .with_probe(ActivationFaultPoint::AfterPreflight, move || {
+            assert_eq!(predecessor_rows(&read_only(&db)), before);
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+    let outcome = run_activation(&fx.plan, &hooks).await;
+    let stderr = std::fs::read_to_string(fx.root.0.join("preflight.err")).expect("stderr");
+    outcome.unwrap_or_else(|error| panic!("{error}: {stderr}"));
+    assert!(!absent.exists(), "nothing named is created");
+    assert_eq!(compared.load(Ordering::SeqCst), 1, "the rows were compared");
+    let got = std::fs::read_to_string(fx.root.0.join("preflight.args")).expect("arguments");
+    let got: Vec<&str> = got.split_terminator('\0').collect();
+    assert_eq!(got[1..got.len() - 4], start, "the candidate got them all");
+}
+
+/// [`refused_by`] the akortd that was built.
+async fn refusal(args: &[&OsStr]) -> (Option<i32>, String) {
+    refused_by(AKORTD.as_ref(), args).await
+}
+
+/// The exit code and whole error output of this akortd, its stdin held open until it exits.
+pub(super) async fn refused_by(akortd: &Path, args: &[&OsStr]) -> (Option<i32>, String) {
+    let mut child = tokio::process::Command::new(akortd)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run akortd");
+    let supervisor_pipe = child.stdin.take();
+    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .expect("akortd ends in time")
+        .expect("wait");
+    drop(supervisor_pipe);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.code(), stderr)
+}
+
+#[tokio::test]
+async fn an_update_preflight_gives_the_place_of_a_refused_argument_and_never_its_value() {
+    use std::os::unix::ffi::OsStrExt;
+    let _serial = SERIAL.lock().await;
+    let fx = Fixture::new("refused", "upd-refused");
+    seed_predecessor(&fx.db(), "upd-refused");
+    let mut guard = acquire_update_lock(&fx.state_dir, lock_state(&fx, "upd-refused", false))
+        .expect("update lock");
+    guard
+        .update(|state| state.phase = UpdateLockPhase::Preflight)
+        .expect("phase");
+    let unplaced = "refuses its start arguments or its environment (not shown)";
+    // A last flag without its value takes the update's own `--state-dir` for it.
+    let last = "akortd: this version refuses start argument 2 of 2 (not shown)\n";
+    let cases: [(&[u8], &str); 18] = [
+        (b"--tray|--gone=hunter2", "argument 2 of 2"),
+        (b"hunter2|--tray", "argument 1 of 2"),
+        (b"--tray|hunter2 --hunter2 x", "argument 2 of 2"),
+        (b"a=--hunter2", "argument 1 of 1"),
+        (b"--tray|--hunter2|--tray", "argument 2 of 3"),
+        (b"--gone:hunter2", "argument 1 of 1"),
+        (b"\"hunter2\": --hunter2\nhunter2", "argument 1 of 1"),
+        (b"--workspace|hunter2|--tray", "argument 2 of 3"),
+        (b"--environment-name|--hunter2|--gone", "argument 3 of 3"),
+        (
+            b"--environment-name|--preflight-update-id|--gone=hunter2",
+            "argument 3 of 3",
+        ),
+        (b"--tray|--listen", last),
+        (b"--tray|--environment-name", last),
+        (b"--workspace|hunter2\xff", "argument 2 of 2"),
+        (b"--coord-url|http://hunter2.example", unplaced),
+        (b"--desktop-bin|/hunter2", unplaced),
+        (
+            b"--coord-url|https://r.example|--coord-ca|/hunter2",
+            unplaced,
+        ),
+        (b"--listen|192.0.2.77:1", unplaced),
+        (b"--environment-id|hunter2", "does not fit the database"),
+    ];
+    for (start, said) in cases {
+        let mut args = vec![OsStr::new("--update-preflight")];
+        args.extend(start.split(|byte| *byte == b'|').map(OsStr::from_bytes));
+        args.extend([OsStr::new("--state-dir"), fx.state_dir.as_os_str()]);
+        args.extend([PREFLIGHT_UPDATE_ID_ARG, "upd-refused"].map(OsStr::new));
+        let (code, stderr) = refusal(&args).await;
+        let expected = if said.contains("database") { 1 } else { 2 };
+        assert_eq!(code, Some(expected), "{args:?}: {stderr}");
+        assert!(stderr.contains(said), "{args:?}: {stderr}");
+        for hidden in ["hunter2", "192.0.2.77", ENV, "--"] {
+            assert!(!stderr.contains(hidden), "{args:?}: {stderr}");
+        }
+    }
+    guard.clear().expect("clear");
+    println!("variants: {}", cases.len());
+
+    // The word as a value doesn't make a start or a trial by hand the trial of an update.
+    for front in ["--tray", "--update-preflight"] {
+        let args = [
+            front,
+            "--environment-name",
+            PREFLIGHT_UPDATE_ID_ARG,
+            "--gone=value",
+        ];
+        let (code, stderr) = refusal(&args.map(OsStr::new)).await;
+        assert_eq!(code, Some(2), "{stderr}");
+        let said = "unknown argument \"--gone=value\"";
+        assert!(stderr.starts_with(said), "{front}: {stderr}");
+        let (code, stderr) = refusal(&[OsStr::new(front), OsStr::from_bytes(b"hunter2\xff")]).await;
+        assert_eq!(code, Some(2), "no panic: {stderr}");
+        let said = "start argument 2 of 2 is not valid UTF-8 (not shown)";
+        assert!(
+            stderr.contains(said) && !stderr.contains("hunter2"),
+            "{stderr}"
+        );
+    }
+    let (code, stderr) = refusal(&[OsStr::from_bytes(b"hunter2\xff")]).await;
+    assert_eq!(code, Some(2), "no panic: {stderr}");
+    assert!(!stderr.contains("hunter2"), "{stderr}");
 }
 
 fn bare_akortd(root: &Path) -> PathBuf {

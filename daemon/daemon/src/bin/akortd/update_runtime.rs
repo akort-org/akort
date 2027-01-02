@@ -1,11 +1,13 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon_kernel::error::DaemonError;
 use akort_daemon_runtime::daemon::AkortDaemon;
-use akort_daemon_updater::updater::activate::{ImageCheck, InstallFence, check_installed_image};
+use akort_daemon_updater::updater::activate::{
+    ImageCheck, InstallFence, check_installed_image, read_install_journal,
+};
 
 use super::tray_host::TrayHandle;
 
@@ -26,6 +28,12 @@ pub(super) enum InstallStart {
     Reexecute {
         count: u32,
     },
+}
+
+/// Whether the folder of this binary holds the journal of an update; one that cannot be read counts, so that entering names it.
+pub(super) fn has_unsettled_update(path: &std::path::Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| !matches!(read_install_journal(dir), Ok(None)))
 }
 
 /// Boot steps 1 to 4: settles an interrupted update, holds the folder and compares images. Blocks for up to 40 s.
@@ -250,6 +258,10 @@ impl akort_daemon_updater::updater::activate::ActivationRuntimeHooks for UpdateR
 
     fn install_fence(&self) -> Result<Arc<InstallFence>, DaemonError> {
         Ok(self.installed.fence.clone())
+    }
+
+    fn start_args(&self) -> Vec<OsString> {
+        super::start_args().collect()
     }
 }
 

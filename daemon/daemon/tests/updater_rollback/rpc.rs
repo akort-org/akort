@@ -233,6 +233,10 @@ impl ActivationRuntimeHooks for RpcHooks {
         Ok(self.binary.clone())
     }
 
+    fn start_args(&self) -> Vec<std::ffi::OsString> {
+        Vec::new()
+    }
+
     fn fault(&self, point: ActivationFaultPoint) -> FaultAction {
         match point {
             ActivationFaultPoint::AfterRelease => FaultAction::Fail("rpc wiring probe".into()),

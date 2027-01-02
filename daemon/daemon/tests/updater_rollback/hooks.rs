@@ -1,6 +1,7 @@
 //! The predecessor's side of an activation and the booting daemon's side of its recovery.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 
 use rusqlite::config::DbConfig;
 
@@ -53,6 +54,7 @@ pub(super) struct LiveHooks {
     faults: HashMap<ActivationFaultPoint, FaultAction>,
     probes: HashMap<ActivationFaultPoint, Box<dyn Fn() + Send + Sync>>,
     fence: Option<Arc<InstallFence>>,
+    start_args: Vec<OsString>,
     calls: Mutex<Vec<String>>,
     pub(super) snapshot_sha256: Mutex<Option<String>>,
 }
@@ -71,6 +73,7 @@ impl LiveHooks {
             faults: HashMap::new(),
             probes: HashMap::new(),
             fence: None,
+            start_args: Vec::new(),
             calls: Mutex::new(Vec::new()),
             snapshot_sha256: Mutex::new(None),
         }
@@ -94,6 +97,15 @@ impl LiveHooks {
     /// The locks a daemon took at boot; dropping these hooks and every other clone ends its process.
     pub(super) fn with_fence(mut self, fence: Arc<InstallFence>) -> Self {
         self.fence = Some(fence);
+        self
+    }
+
+    /// What the running akortd was started with.
+    pub(super) fn with_start_args<A: Into<OsString>>(
+        mut self,
+        args: impl IntoIterator<Item = A>,
+    ) -> Self {
+        self.start_args = args.into_iter().map(Into::into).collect();
         self
     }
 
@@ -209,6 +221,10 @@ impl ActivationRuntimeHooks for LiveHooks {
         }
     }
 
+    fn start_args(&self) -> Vec<OsString> {
+        self.start_args.clone()
+    }
+
     fn run_candidate_preflight<'a>(
         &'a self,
         candidate: &'a Path,
@@ -247,7 +263,9 @@ impl ActivationRuntimeHooks for LiveHooks {
             let files = listing(state_dir);
             let session_token = std::fs::read(state_dir.join(SESSION_TOKEN_FILE)).ok();
             let receipts = count(&db, "SELECT COUNT(*) FROM receipts");
-            let ran = spawn_candidate_preflight(candidate, state_dir, update_id).await;
+            let ran =
+                spawn_candidate_preflight(candidate, state_dir, update_id, &self.start_args())
+                    .await;
             if self.preflight == Preflight::RefuseAfterMigration {
                 leave_candidate_wal(state_dir)?;
                 return Err(ran.expect_err("the real akortd refuses the database"));

@@ -2,6 +2,7 @@
 //! Rollback-safe daemon activation whose single commit point is `activation_committed` in `akortd.update.lock`.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -59,14 +60,19 @@ pub trait ActivationRuntimeHooks: Send + Sync {
         InstallFence::for_binary(&self.current_binary_path()?)
     }
 
-    /// Runs the candidate's write-free preflight (migrate, load, health check) and fails unless it exits cleanly.
+    /// What the committed candidate will be started with. They may hold paths and names of secrets: never log or store them.
+    fn start_args(&self) -> Vec<OsString>;
+
+    /// Runs the candidate's write-free preflight (arguments, migrate, load, health check) and fails unless it exits cleanly.
     fn run_candidate_preflight<'a>(
         &'a self,
         candidate: &'a Path,
         state_dir: &'a Path,
         update_id: &'a str,
     ) -> HookFuture<'a, ()> {
-        Box::pin(spawn_candidate_preflight(candidate, state_dir, update_id))
+        Box::pin(async move {
+            spawn_candidate_preflight(candidate, state_dir, update_id, &self.start_args()).await
+        })
     }
 
     fn terminate_candidate(&self) -> HookFuture<'_, ()> {
@@ -114,14 +120,16 @@ pub trait BootRecoveryHooks: Send + Sync {
     }
 }
 
-/// Spawns `candidate --update-preflight --state-dir <dir> --preflight-update-id <id>` and requires a zero exit in time.
+/// Spawns `candidate --update-preflight <start_args> --state-dir <dir> --preflight-update-id <id>` and requires a zero exit in time.
 pub async fn spawn_candidate_preflight(
     candidate: &Path,
     state_dir: &Path,
     update_id: &str,
+    start_args: &[OsString],
 ) -> Result<(), DaemonError> {
     let mut child = tokio::process::Command::new(candidate)
         .arg(CANDIDATE_PREFLIGHT_ARG)
+        .args(start_args)
         .arg("--state-dir")
         .arg(state_dir)
         .arg(PREFLIGHT_UPDATE_ID_ARG)

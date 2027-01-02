@@ -235,6 +235,10 @@ impl ActivationRuntimeHooks for FakeRuntime {
         }
     }
 
+    fn start_args(&self) -> Vec<std::ffi::OsString> {
+        Vec::new()
+    }
+
     fn run_candidate_preflight<'a>(
         &'a self,
         candidate: &'a Path,
