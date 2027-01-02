@@ -136,7 +136,7 @@ pub(super) async fn read_stream(
     session
         .last_words
         .send_modify(|words| words.stdout_ended = true);
-    session.close(reason, observer.as_deref()).await;
+    session.close(reason, None, observer.as_deref()).await;
 }
 
 pub(super) async fn handle_event(
@@ -154,6 +154,13 @@ pub(super) async fn handle_event(
     };
     match (str_at(event, "type"), str_at(event, "subtype")) {
         (Some("system"), Some("init")) => {
+            let version = str_at(event, "claude_code_version").unwrap_or("(version unknown)");
+            let needed = lowest_version::CLAUDE_CODE;
+            if !lowest_version::reached(version, needed) {
+                tracing::error!(code = "claude_too_old", session = %session.external_session_id, version, needed, "ending claude: it does not always say which message it answers");
+                let program = PROGRAM;
+                return end_program(session, Ended::TooOld { program, needed }).await;
+            }
             let reported = str_at(event, "session_id");
             if reported != Some(session.external_session_id.as_str()) {
                 tracing::warn!(

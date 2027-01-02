@@ -367,15 +367,21 @@ async fn give_up(session: &Arc<Session>, ask_ref: &str, reason: &str) {
         reason,
         "claude did not get the answer to its ask; closing the session"
     );
+    end_program(session, Ended::PermissionRequestLost(PROGRAM)).await;
+}
+
+/// Ends the open turn, and claude with what it runs in the background.
+pub(super) async fn end_program(session: &Session, why: Ended) {
     let observer = session.permissions.wiring.observer.clone();
     session
-        .close(
-            format!("claude did not get the answer to a permission request: {reason}"),
-            observer.as_deref(),
-        )
+        .close(why.to_string(), Some(why), observer.as_deref())
         .await;
     match &session.transport {
-        SessionTransport::Direct { stdin, .. } => {
+        SessionTransport::Direct { stdin, child } => {
+            // First, because a write that claude does not read holds the lock of its input.
+            if let Err(error) = child.lock().await.start_kill() {
+                tracing::warn!(code = "claude_stop_signal_failed", session = %session.external_session_id, %error, "could not stop claude");
+            }
             stdin.lock().await.take();
         }
         #[cfg(unix)]
@@ -385,7 +391,7 @@ async fn give_up(session: &Arc<Session>, ask_ref: &str, reason: &str) {
                 .send_frame(&akort_shim::ClientFrame::Signal { kind })
                 .await
             {
-                tracing::warn!(code = "claude_stop_signal_failed", session = %session.external_session_id, %error, "could not stop a claude whose input is lost");
+                tracing::warn!(code = "claude_stop_signal_failed", session = %session.external_session_id, %error, "could not stop claude");
             }
         }
     }

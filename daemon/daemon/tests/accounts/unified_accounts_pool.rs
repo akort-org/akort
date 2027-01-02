@@ -3285,9 +3285,10 @@ else
   : >"$store/$session"
 fi
 log_line() {
-  printf '{"type":"system","subtype":"init","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
+  uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
+  printf '{"type":"system","subtype":"init","claude_code_version":"2.1.358","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
   printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}\n' "$session"
-  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"%s","result":"ok"}\n' "$session"
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"%s","user_message_uuids":["%s"],"result":"ok"}\n' "$session" "$uuid"
 }
 while IFS= read -r line; do
   case "$line" in

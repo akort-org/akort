@@ -54,6 +54,7 @@ async fn a_queued_reply_is_confirmed_only_once_it_is_written() {
 
 #[tokio::test]
 async fn a_reply_whose_write_failed_fails_the_turn_before_and_after_the_reattach() {
+    let mut variants = 0;
     for already in [true, false] {
         let broker = ScriptedBroker::new().with_card(&ask(), SEQ, Some(Verdict::Allow));
         let mut told = Told::running(SEQ);
@@ -66,10 +67,13 @@ async fn a_reply_whose_write_failed_fails_the_turn_before_and_after_the_reattach
             rig.shim.failed(&reply_tag(&ask()), WRITE_ERROR).await;
         }
         rig.log
-            .until(|seen| matches!(seen, Seen::Settled(TurnOutcome::Failed(_))))
+            .until(|seen| matches!(seen, Seen::Settled(TurnOutcome::Ended(_))))
             .await;
         assert_eq!(rig.log.delivered(), 0, "already failed: {already}");
+        variants += 1;
     }
+    assert_eq!(variants, 2);
+    println!("variants: {variants}");
 }
 
 #[tokio::test]

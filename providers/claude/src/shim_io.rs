@@ -323,7 +323,7 @@ async fn read_shim_stream(
         words.stdout_ended = true;
         words.stderr_ended = true;
     });
-    session.close(reason, observer.as_deref()).await;
+    session.close(reason, None, observer.as_deref()).await;
     if let Some(seq) = exited_seq {
         let flushed = match &observer {
             Some(observer) => observer.flush_durably(&session.agent_id).await,

@@ -420,11 +420,19 @@ impl Session {
         }
     }
 
-    /// Ends every open turn: claude is gone, or was never there.
-    pub(super) async fn close(&self, reason: String, observer: Option<&dyn TurnObserver>) {
-        let failed = match self.not_started().await {
-            Some(why) => TurnOutcome::NotRun(why),
-            None => TurnOutcome::Failed(reason.clone()),
+    /// Ends every open turn: claude is gone, was never there, or `ended` says why Akort ends it, which waits for no last words.
+    pub(super) async fn close(
+        &self,
+        reason: String,
+        ended: Option<Ended>,
+        observer: Option<&dyn TurnObserver>,
+    ) {
+        let failed = match ended {
+            Some(why) => TurnOutcome::Ended(why),
+            None => match self.not_started().await {
+                Some(why) => TurnOutcome::NotRun(why),
+                None => TurnOutcome::Failed(reason.clone()),
+            },
         };
         let unsettled: Vec<_> = {
             let mut book = self.book.lock();

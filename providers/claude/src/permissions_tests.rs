@@ -175,12 +175,48 @@ async fn a_reply_that_cannot_be_written_fails_the_turn() {
     broker.answer(&ask, Verdict::Allow);
     let (tag, _) = rig.shim.next_stdin().await;
     rig.shim.failed(&tag, "Broken pipe (os error 32)").await;
-    rig.log
-        .until(|seen| matches!(seen, Seen::Settled(TurnOutcome::Failed(_))))
-        .await;
+    let lost = Ended::PermissionRequestLost("Claude Code");
+    ended(&mut rig, lost).await;
+    assert_eq!(rig.log.delivered(), 0);
+}
+
+/// The turn ended with Akort's own sentence, and the program is told to stop.
+async fn ended(rig: &mut Rig, why: Ended) {
+    let end = Seen::Settled(TurnOutcome::Ended(why));
+    rig.log.until(|seen| *seen == end).await;
     let kind = akort_shim::SignalKind::Term;
     assert_eq!(rig.shim.next().await, ClientFrame::Signal { kind });
-    assert_eq!(rig.log.delivered(), 0);
+}
+
+#[tokio::test]
+async fn a_claude_below_the_lowest_version_is_ended_by_name_and_any_later_one_works() {
+    let init = |version: Option<&str>| json!({"type": "system", "subtype": "init", "session_id": "sess", "claude_code_version": version});
+    let mut variants = 0;
+    for old in [
+        Some("2.1.263"),
+        Some("2.0.999"),
+        Some("1.9"),
+        Some("new"),
+        None,
+    ] {
+        let mut rig = Rig::resumed(None, Told::running(0)).await;
+        rig.shim.says(1, &init(old)).await;
+        let (program, needed) = ("Claude Code", "2.1.265");
+        ended(&mut rig, Ended::TooOld { program, needed }).await;
+        assert_eq!(rig.log.all().len(), 1, "{old:?}");
+        variants += 1;
+    }
+    for new in ["2.1.265", "2.1.358", "2.1.1000", "2.2.0", "3.0.0-beta.1"] {
+        let mut rig = Rig::resumed(None, Told::running(0)).await;
+        rig.shim.says(1, &init(Some(new))).await;
+        rig.shim.says(2, &text("hello")).await;
+        let hello = Seen::Text("hello".into());
+        rig.log.until(|seen| *seen == hello).await;
+        assert_eq!(rig.log.all(), [hello], "{new}");
+        variants += 1;
+    }
+    assert_eq!(variants, 10);
+    println!("variants: {variants}");
 }
 
 #[test]

@@ -30,9 +30,9 @@ use akort_daemon_runtime::fixture::at;
 use akort_daemon_workspace::harness::workspace::{LaunchSpecSource, WorkspaceError};
 use akort_proto::v1::{self, ErrorClass};
 use akort_providers::pool::{
-    CancelOutcome, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter, TerminateOutcome,
-    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, terminate_verified,
+    CancelOutcome, Ended, LaunchSpec, ReattachRefused, Reattached, RuntimeAdapter,
+    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
+    TurnReconcile, TurnRequest, terminate_verified,
 };
 use parking_lot::Mutex;
 use tokio::net::UnixListener;
@@ -1113,15 +1113,19 @@ async fn spawn_refuses_permanently_without_bridge_state_dir_or_binary() {
     assert!(rig.launches().is_empty());
 }
 
+/// Answers each message with `events`; `MESSAGE` in them becomes its id.
 fn model_script(events: &[&str]) -> String {
     let mut script = String::from(
-        "#!/bin/sh\nwhile IFS= read -r line; do\ncase \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n",
+        r#"#!/bin/sh
+while IFS= read -r line; do
+case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
+uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
+"#,
     );
     for event in events {
-        script.push_str(&format!(
-            "printf '%s\\n' '{}'\n",
-            event.replace('\'', "'\\''")
-        ));
+        let event = event.replace('\'', "'\\''");
+        let event = event.replace("MESSAGE", r#"'"$uuid"'"#);
+        script.push_str(&format!("printf '%s\\n' '{event}'\n"));
     }
     script.push_str("done\n");
     script
@@ -1152,12 +1156,45 @@ async fn model_usage_after_turn(events: &[&str]) -> Vec<CallUsage> {
         .collect()
 }
 
-const MODEL_USAGE: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}}"#;
+/// The program goes on after its input is closed, so only the kill ends it.
+#[tokio::test]
+async fn a_claude_that_is_too_old_is_ended_also_without_a_shim() {
+    let rig = Rig::new().await;
+    rig.install_script(
+        r#"#!/bin/sh
+read -r line
+printf '%s\n' '{"type":"system","subtype":"init","claude_code_version":"2.1.263"}'
+exec sleep 300
+"#,
+    );
+    let launch = rig
+        .claude
+        .spawn(&key(), &rig.spec, &fresh_binding())
+        .await
+        .unwrap();
+    rig.deliver(&launch, &turn("intent-old", "turn-old", "hello"))
+        .await;
+    rig.recorder.settled("turn-old").await;
+    let why = Ended::TooOld {
+        program: "Claude Code",
+        needed: "2.1.265",
+    };
+    assert_eq!(
+        rig.recorder.take(),
+        [Seen::Settled("turn-old".into(), TurnOutcome::Ended(why))]
+    );
+    assert_eq!(
+        rig.claude.terminate(&launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+}
+
+const MODEL_USAGE: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"user_message_uuids":["MESSAGE"],"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}}"#;
 
 #[tokio::test]
 async fn executed_model_is_the_provider_reported_init_model_not_the_requested_one() {
     let calls = model_usage_after_turn(&[
-        r#"{"type":"system","subtype":"init","model":"claude-served"}"#,
+        r#"{"type":"system","subtype":"init","claude_code_version":"2.1.358","model":"claude-served"}"#,
         MODEL_USAGE,
     ])
     .await;
@@ -1189,7 +1226,7 @@ async fn omitted_model_is_reported_empty_never_the_requested_one() {
 #[tokio::test]
 async fn assistant_model_distinct_from_init_is_also_reported() {
     let calls = model_usage_after_turn(&[
-        r#"{"type":"system","subtype":"init","model":"claude-served"}"#,
+        r#"{"type":"system","subtype":"init","claude_code_version":"2.1.358","model":"claude-served"}"#,
         r#"{"type":"assistant","message":{"role":"assistant","model":"claude-substituted","content":[{"type":"text","text":"hi"}]}}"#,
         MODEL_USAGE,
     ])
@@ -1691,13 +1728,14 @@ n=0
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
   n=$((n + 1))
+  uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
   printf '{"type":"assistant","session_id":"s","message":{"role":"assistant","content":[{"type":"text","text":"turn%s-unflushed"}]}}\n' "$n"
   printf 'turn%s-stderr\n' "$n" >&2
   printf '{"type":"assistant","session_id":"s","message":{"role":"assistant","content":[{"type":"text","text":"turn%s-after-stderr"}]}}\n' "$n"
   gate="${GATE_PREFIX}_${n}"
   while [ -e "$gate" ]; do sleep 0.05; done
   printf '{"type":"assistant","session_id":"s","message":{"role":"assistant","content":[{"type":"text","text":"turn%s-recovered"}]}}\n' "$n"
-  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"s","result":"done","usage":{"input_tokens":1,"output_tokens":1}}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"s","user_message_uuids":["%s"],"result":"done","usage":{"input_tokens":1,"output_tokens":1}}\n' "$uuid"
 done
 "#,
     );

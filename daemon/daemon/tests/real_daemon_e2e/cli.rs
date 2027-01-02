@@ -31,9 +31,10 @@ while IFS= read -r line; do
     printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"models":[{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"}]}}}'
     ;;
   *'"type":"user"'*)
-    printf '{"type":"system","subtype":"init","session_id":"%s","model":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session" "$model"
+    uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
+    printf '{"type":"system","subtype":"init","claude_code_version":"2.1.358","session_id":"%s","model":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session" "$model"
     printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","model":"%s","content":[{"type":"text","text":"fake claude reply"}],"usage":{"input_tokens":3,"output_tokens":2}}}\n' "$session" "$model"
-    printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"%s","result":"done","usage":{"input_tokens":3,"output_tokens":2}}\n' "$session"
+    printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"session_id":"%s","user_message_uuids":["%s"],"result":"done","usage":{"input_tokens":3,"output_tokens":2}}\n' "$session" "$uuid"
     ;;
   esac
 done

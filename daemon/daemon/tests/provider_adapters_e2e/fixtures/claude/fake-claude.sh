@@ -59,12 +59,12 @@ echo "pid $$ session $session" >>"$log"
 usage='"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}'
 
 result() {
-  printf '{"type":"result","subtype":"%s","is_error":%s,"duration_ms":1200,"session_id":"%s","result":"%s",%s}\n' "$1" "$2" "$session" "$3" "$usage"
+  printf '{"type":"result","subtype":"%s","is_error":%s,"duration_ms":1200,"session_id":"%s","user_message_uuids":["%s"],"result":"%s",%s}\n' "$1" "$2" "$session" "$uuid" "$3" "$usage"
 }
 
 # Native SDK shapes: a failed result carries `errors[]` and no `result` text.
 result_errors() {
-  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1200,"session_id":"%s","errors":["%s"],%s}\n' "$session" "$1" "$usage"
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1200,"session_id":"%s","user_message_uuids":["%s"],"errors":["%s"],%s}\n' "$session" "$uuid" "$1" "$usage"
 }
 
 # SDKRateLimitEvent: rate_limit_info.{status,resetsAt,rateLimitType}.
@@ -90,10 +90,12 @@ multi() {
   printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_m1","name":"Task","input":{}}],"usage":{"input_tokens":90000,"cache_read_input_tokens":10000,"output_tokens":20}}}\n' "$session"
   printf '{"type":"assistant","parent_tool_use_id":"toolu_m1","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":180000,"output_tokens":5}}}\n' "$session"
   printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"multi done"}],"usage":{"input_tokens":1000,"cache_creation_input_tokens":2000,"cache_read_input_tokens":105000,"output_tokens":30}}}\n' "$session"
-  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"session_id":"%s","result":"done","usage":{"input_tokens":91000,"cache_creation_input_tokens":2000,"cache_read_input_tokens":115000,"output_tokens":50}}\n' "$session"
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"session_id":"%s","user_message_uuids":["%s"],"result":"done","usage":{"input_tokens":91000,"cache_creation_input_tokens":2000,"cache_read_input_tokens":115000,"output_tokens":50}}\n' "$session" "$uuid"
 }
 
 slow=0
+# The id of the message that is answered: claude repeats it on the result.
+uuid=
 while IFS= read -r line; do
   case "$line" in
   *'"subtype":"interrupt"'*)
@@ -110,9 +112,10 @@ while IFS= read -r line; do
   printf '%s\n' "$line" >>"$store/$session"
   printf 'user %s\n' "$line" >>"$log"
   n=$(wc -l <"$store/$session" | tr -d ' ')
+  uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
   # Keeps the JSON escapes, so quoted prompts still echo as valid JSON.
   text=$(printf '%s' "$line" | sed -nE 's/.*"text":"(([^"\\]|\\.)*)".*/\1/p')
-  printf '{"type":"system","subtype":"init","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
+  printf '{"type":"system","subtype":"init","claude_code_version":"2.1.358","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
   if [ "$text" = MULTI ]; then
     multi
     continue

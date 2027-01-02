@@ -8,6 +8,7 @@ pub mod cli_probe;
 pub mod failure;
 pub mod launch_record;
 pub mod listing;
+pub mod lowest_version;
 pub mod permission;
 pub mod pool;
 pub mod private_dir;

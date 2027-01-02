@@ -42,7 +42,7 @@ use launch::{build_sandbox_spec, launch_args};
 pub use launch::{claude_disallowed_tools, claude_disallowed_tools_arg};
 #[cfg(unix)]
 use permissions::{EarlierReplies, REPLY_TAG_PREFIX, recover};
-use permissions::{Permissions, Wiring, on_control};
+use permissions::{Permissions, Wiring, end_program, on_control};
 #[cfg(unix)]
 use session::{
     EarlierInput, PendingStdinAcks, PendingStdinCloseGuard, PendingStdinMap, Queued, ReaderGate,
@@ -98,12 +98,13 @@ use akort_daemon_kernel::usage::{CallUsage, SampleSession, UsageSample};
 use akort_providers::Observed;
 use akort_providers::agent_endpoint::MCP_SOCKET_FILE;
 use akort_providers::launch_env::ENV_FOLDERS_MANIFEST;
+use akort_providers::lowest_version;
 use akort_providers::permission::PermissionBroker;
 #[cfg(unix)]
 use akort_providers::pool::StrayProcess;
 use akort_providers::pool::role_is_read_only;
 use akort_providers::pool::{
-    LaunchSpec, NotRun, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
+    Ended, LaunchSpec, NotRun, PoolError, Prepared, QuotaWindowSample, ReattachRefused, Reattached,
     RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
     ToolCallEvent, ToolResultEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
     TurnReconcile, TurnRequest, redact_bearers, terminate_verified,
@@ -119,6 +120,8 @@ pub use akort_providers::shim::{EGRESS_SOCKET_FILE, McpBridge};
 pub(crate) use akort_providers::shim::{ensure_shims_dir, resolve_shim_binary};
 
 const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+/// As the thread names it.
+const PROGRAM: &str = "Claude Code";
 #[cfg(unix)]
 const SHIM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the end of a session waits for the last words of what ran it.

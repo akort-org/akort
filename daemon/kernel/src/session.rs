@@ -182,6 +182,13 @@ pub enum Ended {
         "A permission request of {0} got lost, so Akort ended the turn. Look at what the agent already did before you send the message again."
     )]
     PermissionRequestLost(&'static str),
+    #[error(
+        "Akort needs {program} {needed} or newer. The installed one is older, or does not tell its version. Update it, then send the message again."
+    )]
+    TooOld {
+        program: &'static str,
+        needed: &'static str,
+    },
 }
 
 /// A process a failed launch may have left running.
