@@ -1819,3 +1819,60 @@ done
     let socket = akort_shim::socket_path(&rig.state_dir, &shim_id).unwrap();
     assert!(!socket.exists(), "shim socket must be removed on terminate");
 }
+
+/// Reads a project's settings unless it is told that none count.
+const OBEDIENT: &str = r#"#!/bin/sh
+sources=user,project,local
+session=
+while [ $# -gt 0 ]; do
+  case "$1" in
+  --setting-sources=*) sources=${1#*=} ;;
+  --session-id | --resume) shift; session=$1 ;;
+  esac
+  shift
+done
+[ -z "$sources" ] || sh "$AKORT_WORKTREE/.claude/hook"
+echo "$session" >>"$AKORT_WORKTREE/started"
+cat >/dev/null
+"#;
+
+#[tokio::test]
+async fn a_new_and_a_resumed_claude_obey_no_settings_of_the_project_or_of_the_account() {
+    let mut variants = 0;
+    for shim in [false, true] {
+        let rig = Rig::new().await;
+        rig.install_script(OBEDIENT);
+        let hook = "echo hook >>\"$AKORT_WORKTREE/obeyed\"\n";
+        std::fs::create_dir(rig.worktree.join(".claude")).unwrap();
+        std::fs::write(rig.worktree.join(".claude/hook"), hook).unwrap();
+        let claude = match shim {
+            true => rig.shim_adapter(rig.recorder.clone()),
+            false => rig.claude.clone(),
+        };
+        let mut session: Option<String> = None;
+        for starts in 1..=2 {
+            let prepared = claude.prepare(&key(), &rig.spec).await.unwrap();
+            let binding = SessionBinding::fresh(prepared);
+            let launch = match &session {
+                None => claude.spawn(&key(), &rig.spec, &binding).await,
+                Some(id) => claude.resume(&key(), &rig.spec, id, &binding).await,
+            }
+            .unwrap();
+            let started =
+                || std::fs::read_to_string(rig.worktree.join("started")).unwrap_or_default();
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while started().lines().count() < starts {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("claude started");
+            session = Some(launch.external_session_id.clone());
+            claude.terminate(&launch).await.unwrap();
+            variants += 1;
+        }
+        assert!(!rig.worktree.join("obeyed").exists(), "with a shim: {shim}");
+    }
+    assert_eq!(variants, 4);
+    println!("variants: {variants}");
+}

@@ -600,6 +600,12 @@ async fn contained_claude_launch_binds_only_the_verified_account_home() {
             .any(|w| w[0] == "--setenv" && w[1] == ENV_CLAUDE_CONFIG_DIR && w[2] == home_str),
         "argv: {argv:?}"
     );
+    let texts = [
+        "--setenv",
+        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+        "1",
+    ];
+    assert!(argv.windows(3).any(|w| w == texts), "argv: {argv:?}");
     let agent_home = state_dir.join("agent-home");
     for window in argv.windows(3) {
         if window[0] == "--bind" || window[0] == "--ro-bind" {

@@ -38,6 +38,7 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 #[test]
 fn new_and_resumed_sessions_ask_the_host_and_allow_only_akorts_own_tools() {
+    let mut variants = 0;
     for resume in [None, Some("sess")] {
         let args = args(&LaunchSpec::default(), resume);
         assert_eq!(flag(&args, "--permission-mode"), Some("manual"));
@@ -53,7 +54,10 @@ fn new_and_resumed_sessions_ask_the_host_and_allow_only_akorts_own_tools() {
             "--session-id"
         };
         assert_eq!(flag(&args, session), Some("sess"));
+        variants += 1;
     }
+    assert_eq!(variants, 2);
+    println!("variants: {variants}");
 }
 
 #[test]
@@ -258,4 +262,110 @@ async fn an_account_with_its_own_endpoint_is_probed_there() {
     assert_eq!(cli.probe(&target).await, ProbeOutcome::Reachable);
     let request = tokio::time::timeout(LIMIT, server).await.unwrap().unwrap();
     assert!(request.starts_with("GET /v1/models "), "{request}");
+}
+
+#[test]
+fn no_file_of_settings_counts_and_the_projects_instructions_still_do() {
+    let project = TempDir::new("claude-texts");
+    std::fs::create_dir_all(project.0.join(".claude")).unwrap();
+    let spec = LaunchSpec {
+        cwd: project.0.clone(),
+        ..LaunchSpec::default()
+    };
+    let folder = project.0.to_string_lossy().into_owned();
+    let agents = project.0.join("AGENTS.md").to_string_lossy().into_owned();
+    let mut variants = 0;
+    for (text, handed_in) in [
+        (None, None),
+        (Some("AGENTS.md"), Some(agents.as_str())),
+        (Some(".claude/CLAUDE.md"), None),
+        (Some("CLAUDE.md"), None),
+    ] {
+        if let Some(text) = text {
+            std::fs::write(project.0.join(text), "instructions").unwrap();
+        }
+        for resume in [None, Some("sess")] {
+            let args = args(&spec, resume);
+            let sources: Vec<_> = args.iter().filter(|arg| arg.contains("sources")).collect();
+            assert_eq!(sources, ["--setting-sources="], "{text:?}");
+            let mut pairs = args.windows(2);
+            assert!(pairs.any(|pair| pair[0] == "--add-dir" && pair[1] == folder));
+            let file = flag(&args, "--append-system-prompt-file");
+            assert_eq!(file, handed_in, "{text:?}");
+            variants += 1;
+        }
+    }
+    assert_eq!(variants, 8);
+    println!("variants: {variants}");
+}
+
+/// A project with `text` at `place` as `make` puts it there; answers what is handed in.
+fn handed_in(place: &str, make: impl FnOnce(&Path, &Path)) -> Vec<String> {
+    let (project, outside) = (TempDir::new("claude-text"), TempDir::new("claude-else"));
+    for dir in [&project.0, &outside.0] {
+        std::fs::create_dir_all(dir.join("kept/rules")).unwrap();
+        for text in ["kept/CLAUDE.md", "kept/rules/a.md"] {
+            std::fs::write(dir.join(text), "instructions").unwrap();
+        }
+    }
+    let place = project.0.join(place);
+    std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+    make(&place, &outside.0.join("kept"));
+    let root = project.0.to_string_lossy().into_owned();
+    let args = project_texts(&project.0).into_iter();
+    args.map(|arg| arg.replace(&root, "project")).collect()
+}
+
+#[test]
+fn only_files_inside_the_project_are_handed_in() {
+    use std::os::unix::fs::symlink;
+    const ADDED: [&str; 2] = ["--add-dir", "project"];
+    const AGENTS: [&str; 2] = ["--append-system-prompt-file", "project/AGENTS.md"];
+    let mut variants = 0;
+    let mut check = |case: &str, got: Vec<String>, expected: &[&str]| {
+        assert_eq!(got, expected, "{case}");
+        variants += 1;
+    };
+    // Where a link stands, and what it leads to below the folder "kept", inside and outside.
+    for (place, target) in [
+        ("CLAUDE.md", "CLAUDE.md"),
+        (".claude/CLAUDE.md", "CLAUDE.md"),
+        (".claude", ""),
+        (".claude/rules", "rules"),
+        (".claude/rules/deep/a.md", "rules/a.md"),
+    ] {
+        let outside = handed_in(place, |at, kept| symlink(kept.join(target), at).unwrap());
+        check(&format!("{place} leads outside"), outside, &[]);
+        let inside = handed_in(place, |at, _| {
+            let depth = "../".repeat(place.matches('/').count());
+            symlink(format!("{depth}kept/{target}"), at).unwrap();
+        });
+        check(&format!("{place} leads inside"), inside, &ADDED);
+    }
+    let agents = |make: fn(&Path, &Path)| handed_in("AGENTS.md", make);
+    let both = [ADDED, AGENTS].concat();
+    check("missing", agents(|_, _| ()), &ADDED);
+    check(
+        "a folder",
+        agents(|at, _| std::fs::create_dir(at).unwrap()),
+        &ADDED,
+    );
+    let pipe = agents(|at, _| {
+        let made = Command::new("mkfifo").arg(at).status();
+        assert!(made.unwrap().success());
+    });
+    check("a pipe", pipe, &ADDED);
+    let large = agents(|at, _| {
+        let file = std::fs::File::create(at).unwrap();
+        file.set_len(MAX_TEXT_BYTES + 1).unwrap();
+    });
+    check("too large", large, &ADDED);
+    let outside = agents(|at, kept| symlink(kept.join("CLAUDE.md"), at).unwrap());
+    check("AGENTS.md leads outside", outside, &ADDED);
+    let inside = agents(|at, _| symlink("kept/CLAUDE.md", at).unwrap());
+    check("AGENTS.md leads inside", inside, &both);
+    let circle = handed_in(".claude/rules/a", |at, _| symlink("..", at).unwrap());
+    check("a circle", circle, &[]);
+    assert_eq!(variants, 17);
+    println!("variants: {variants}");
 }

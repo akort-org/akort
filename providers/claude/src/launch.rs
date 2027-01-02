@@ -391,6 +391,58 @@ fn ensure_known_effort(spec: &LaunchSpec) -> Result<(), PoolError> {
     }
 }
 
+/// A project's instructions still count: with [`ENV_ADDED_FOLDER_TEXTS`] claude reads `CLAUDE.md` and the rules of an added
+/// folder. Without a `CLAUDE.md` it is `AGENTS.md`, as in claude itself.
+fn project_texts(project: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    let own = ["CLAUDE.md", ".claude/CLAUDE.md", ".claude/rules"];
+    if all_inside(project, &own) {
+        args.push("--add-dir".to_owned());
+        args.push(project.to_string_lossy().into_owned());
+    }
+    let agents = project.join("AGENTS.md");
+    if !own[..2].iter().any(|text| project.join(text).is_file())
+        && all_inside(project, &["AGENTS.md"])
+        && agents.is_file()
+    {
+        args.extend([
+            "--append-system-prompt-file".to_owned(),
+            agents.to_string_lossy().into_owned(),
+        ]);
+    }
+    args
+}
+
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+/// Bounds the look into a folder of rules, a link that leads in a circle included.
+const MAX_TEXTS: usize = 1000;
+
+/// Whether `texts` and all that lies in them are, links resolved, folders or files of a sensible size inside the project; missing ones don't count. Only a program that already runs in the project could swap one before claude reads it.
+fn all_inside(project: &Path, texts: &[&str]) -> bool {
+    let root = project.canonicalize().ok();
+    let mut left: Vec<_> = texts.iter().map(|text| project.join(text)).collect();
+    let mut seen = 0;
+    while let Some(text) = left.pop() {
+        let missing = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        if text.symlink_metadata().is_err_and(missing) {
+            continue;
+        }
+        seen += 1;
+        let real = text.canonicalize().unwrap_or_default();
+        let inside = root.as_ref().is_some_and(|root| real.starts_with(root));
+        let fits = |found: std::fs::Metadata| {
+            found.is_dir() || found.len() <= MAX_TEXT_BYTES && found.is_file()
+        };
+        if !(inside && real.metadata().is_ok_and(fits) && seen + left.len() <= MAX_TEXTS) {
+            tracing::warn!(code = "claude_project_text_refused", path = %text.display(), "the project's instructions are not handed in: not a file or folder inside the project, too large, or too many");
+            return false;
+        }
+        let entries = text.read_dir().into_iter().flatten().flatten();
+        left.extend(entries.take(MAX_TEXTS).map(|entry| entry.path()));
+    }
+    true
+}
+
 pub(super) fn build_sandbox_spec(
     config: &ClaudeConfig,
     key: &SessionKey,
@@ -425,12 +477,14 @@ pub(super) fn build_sandbox_spec(
         .with_scope_join(spec.scope_join.clone())
         .with_rw_path(claude_home)
         .with_extra_env(ENV_CLAUDE_CONFIG_DIR, claude_home.to_string_lossy())
+        .with_extra_env(ENV_ADDED_FOLDER_TEXTS, "1")
 }
 
 fn launch_error(error: ContainmentError) -> PoolError {
     contained_launch_error("claude", error)
 }
 
+const ENV_ADDED_FOLDER_TEXTS: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
 /// The agent's attachments, inside its socket folder.
 const ATTACHMENTS_DIR: &str = "attachments";
 
@@ -491,6 +545,10 @@ pub(super) fn launch_args(
             .to_string_lossy()
             .into_owned(),
     ]);
+    // No file of settings counts, neither the project's nor the one in the account's folder, which an agent can write. Akort's
+    // own settings come with `--settings`.
+    args.push("--setting-sources=".to_owned());
+    args.extend(project_texts(&spec.cwd));
     if let Some(settings) = settings {
         args.extend([
             "--settings".to_owned(),
