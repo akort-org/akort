@@ -1,7 +1,9 @@
 //! Public types, serde codecs, canonical digest bytes, and rejection hints for `commit_dag`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use akort_daemon_kernel::redact::redact_bearers;
 use akort_proto::v1::{self, IssueCode, PlanNodeKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,6 +118,9 @@ pub struct CommitDagInput {
     pub contracts: Vec<CommitDagContractInput>,
     #[serde(default)]
     pub dry_run: bool,
+    /// The owner's words that ask for these steps; skipped when absent to keep request digests stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +135,9 @@ pub struct CommitDagCommitted {
     pub committed_node_ids: Vec<String>,
     pub edge_count: usize,
     pub contract_count: usize,
+    /// Why the quote does not count, so these steps are not marked as asked by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_refused: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +186,7 @@ impl CommitDagCommitted {
         metrics: CommitDagMetrics,
         ready: Vec<String>,
         committed: Vec<String>,
+        quote_refused: Option<&str>,
     ) -> Self {
         Self {
             client_request_id: input.client_request_id.clone(),
@@ -190,6 +199,7 @@ impl CommitDagCommitted {
             committed_node_ids: committed,
             edge_count: input.edges.len(),
             contract_count: input.contracts.len(),
+            quote_refused: quote_refused.map(str::to_owned),
         }
     }
 }
@@ -269,6 +279,8 @@ pub fn canonical_request_bytes(input: &CommitDagInput) -> Result<Vec<u8>, Daemon
         nodes: &'a [CommitDagNodeInput],
         edges: &'a [CommitDagEdgeInput],
         contracts: &'a [CommitDagContractInput],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        quote: Option<Cow<'a, str>>,
     }
     Ok(serde_json::to_vec(&CanonicalRequest {
         mission_id: &input.mission_id,
@@ -277,6 +289,7 @@ pub fn canonical_request_bytes(input: &CommitDagInput) -> Result<Vec<u8>, Daemon
         nodes: &input.nodes,
         edges: &input.edges,
         contracts: &input.contracts,
+        quote: input.quote.as_deref().map(redact_bearers),
     })?)
 }
 

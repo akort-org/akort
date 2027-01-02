@@ -284,7 +284,11 @@ fn plan_manage(access: Access) -> Value {
                         })
                     )
                 },
-                "dry_run": { "type": "boolean" }
+                "dry_run": { "type": "boolean" },
+                "quote": {
+                    "type": "string",
+                    "description": "owner's message asking for the steps; copy the words exactly"
+                }
             }),
         );
     }

@@ -1,5 +1,6 @@
 //! What a new mission stores about its folder, and what holds its goal back.
 
+use akort_daemon_kernel::identity::ActorKind;
 use chrono::{TimeZone, Utc};
 use rusqlite::params;
 
@@ -166,4 +167,22 @@ fn a_refused_admission_writes_nothing() {
         assert_eq!(tx.rows::<v1::Mission>().len(), 1);
         Ok(())
     });
+}
+
+#[test]
+fn the_goal_is_recorded_as_the_owners_words_only_when_the_owner_sends_it() {
+    static OWNER: ActorKind = ActorKind::Owner;
+    for (sender, recorded) in [(Some(&OWNER), 1), (None, 0)] {
+        world(|tx| {
+            tx.sender = sender;
+            let goal = "build the login page";
+            let (mission_id, _) = create(tx, &request(v1::WorktreePolicy::SharedCheckout, goal))?;
+            let count = "SELECT COUNT(*) FROM asked_messages WHERE mission_id = ?1 AND body = ?2";
+            let rows = tx
+                .sql
+                .query_row(count, params![mission_id, goal], |row| row.get::<_, i64>(0));
+            assert_eq!(rows.expect("count"), recorded);
+            Ok(())
+        });
+    }
 }

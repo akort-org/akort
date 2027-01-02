@@ -64,6 +64,7 @@ async fn execute<C: Command + Default>(
     let ledger = CommandEnvelope {
         method: C::METHOD,
         actor: actor.principal.clone(),
+        sender: actor.kind.clone(),
         device: actor.device.clone(),
         request_id: identity.request_id,
         target: Some(identity.target.clone()),

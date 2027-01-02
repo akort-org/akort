@@ -313,6 +313,7 @@ async fn a_committed_set_mcp_server_receipt_replays_before_config_validation() {
     let envelope = crate::storage::CommandEnvelope {
         method: v1::SetMcpServerRequest::METHOD,
         actor: owner.principal.clone(),
+        sender: owner.kind.clone(),
         device: owner.device.clone(),
         request_id: meta.client_request_id.clone(),
         target: meta.target.clone(),

@@ -15,6 +15,7 @@ use super::staged::{Flushed, Staged};
 use super::tx::{RollbackHooks, Tx};
 use super::wake::Wakes;
 use crate::error::DaemonError;
+use crate::identity::ActorKind;
 use crate::state::DaemonState;
 
 /// What a decision returns when it accepts a command.
@@ -59,6 +60,8 @@ pub type Decision = Result<Accepted, crate::error::Rejection>;
 pub struct CommandEnvelope {
     pub method: &'static str,
     pub actor: String,
+    /// The kind of `actor`, as authenticated; required, so no caller counts as the owner by omission.
+    pub sender: ActorKind,
     pub device: String,
     pub request_id: String,
     pub target: Option<v1::Target>,
@@ -212,6 +215,7 @@ impl Writer {
             now,
             env: &self.env,
             actor: &envelope.actor,
+            sender: Some(&envelope.sender),
             device: &envelope.device,
             request_id: Some(&envelope.request_id),
             next_cursor: self.head + 1,
@@ -362,6 +366,7 @@ impl Writer {
             now,
             env: &self.env,
             actor: "host",
+            sender: None,
             device: "host",
             request_id: None,
             next_cursor: self.head + 1,
@@ -448,6 +453,7 @@ impl Writer {
             now: self.clock.now(),
             env: &self.env,
             actor: "commit-check",
+            sender: None,
             device: "commit-check",
             request_id: None,
             next_cursor: self.head + 1,

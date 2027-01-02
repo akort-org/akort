@@ -4,7 +4,7 @@ use akort_proto::v1;
 use akort_proto::v1::AgentState;
 
 use super::checkout_policy::{self, NewAgent};
-use super::{auto_pin, delivery, person_work, title};
+use super::{auto_pin, delivery, owner_words, person_work, title};
 use crate::error::{Rejection, invalid, not_found};
 use crate::harness::workspace::WorkspaceResolver;
 use crate::ledger::{bump, enum_field, expect_revision, required, revision, target};
@@ -263,6 +263,7 @@ fn create_mission_with_workspaces(
     assigned.request(tx);
     if !goal.is_empty() {
         delivery::dispatch_goal(tx, &root_id, request, goal)?;
+        owner_words::record(tx, &mission_id, None, goal)?;
     } else if let Some(route) = &request.initial_route {
         scheduler::pin_initial_route(tx, &root_id, route)?;
     } else if !auto_pin::pin_best_route(tx, &root_id, None, None)? {

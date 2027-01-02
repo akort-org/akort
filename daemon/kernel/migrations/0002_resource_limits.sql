@@ -39,3 +39,14 @@ CREATE TABLE resource_scopes (
 
 CREATE INDEX resource_scopes_agent_idx ON resource_scopes (agent_id, ended_at) WHERE agent_id IS NOT NULL;
 CREATE INDEX resource_scopes_attempt_idx ON resource_scopes (attempt_id, generation, command_index) WHERE attempt_id IS NOT NULL;
+
+-- The owner's own words in a mission; request_id is the plan change that quoted them. Whoever adds a deletion of missions must delete these rows too.
+CREATE TABLE asked_messages (
+  item_id TEXT NOT NULL PRIMARY KEY CHECK (length(CAST(item_id AS BLOB)) > 0),
+  mission_id TEXT NOT NULL CHECK (length(CAST(mission_id AS BLOB)) > 0),
+  message_id TEXT CHECK (message_id IS NULL OR length(CAST(message_id AS BLOB)) > 0),
+  is_comment INTEGER NOT NULL CHECK (is_comment IN (0, 1)),
+  body TEXT NOT NULL CHECK (length(CAST(body AS BLOB)) > 0),
+  request_id TEXT CHECK (request_id IS NULL OR length(CAST(request_id AS BLOB)) > 0)
+) STRICT;
+CREATE INDEX asked_messages_mission_idx ON asked_messages (mission_id);

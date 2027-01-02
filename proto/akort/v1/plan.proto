@@ -145,6 +145,12 @@ enum ReconcileStateKind {
   RECONCILE_STATE_KIND_RECONCILED = 4;
 }
 
+// An absent or UNSPECIFIED PlanNode.origin is an extra step: nobody proved that the owner asked for it.
+enum PlanNodeOrigin {
+  PLAN_NODE_ORIGIN_UNSPECIFIED = 0;
+  PLAN_NODE_ORIGIN_ASKED = 1;
+}
+
 message PlanNode {
   string id = 1;
   uint64 revision = 2;
@@ -163,6 +169,9 @@ message PlanNode {
   uint64 evidence_revision = 15;
   uint64 ownership_version = 16;
   optional bool requires_pr = 17;
+  optional PlanNodeOrigin origin = 18;
+  // The owner's message that was quoted; absent when the owner changed the plan directly.
+  optional string asked_item_id = 19;
 }
 
 message Edge {

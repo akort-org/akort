@@ -21,6 +21,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "edges",
     "contracts",
     "dry_run",
+    "quote",
 ];
 
 fn parse_array<T: DeserializeOwned>(
@@ -59,7 +60,7 @@ fn bound_accepted_payload(mut ok: CommitDagCommitted) -> Value {
     let mut committed_truncated = false;
     let mut ready_truncated = false;
     let build = |ok: &CommitDagCommitted, ct: bool, rt: bool| {
-        json!({
+        let mut payload = json!({
             "client_request_id": ok.client_request_id,
             "phase": "accepted",
             "mission_id": ok.mission_id,
@@ -73,7 +74,11 @@ fn bound_accepted_payload(mut ok: CommitDagCommitted) -> Value {
             "committed_node_ids_truncated": ct,
             "edge_count": ok.edge_count,
             "contract_count": ok.contract_count,
-        })
+        });
+        if let Some(reason) = &ok.quote_refused {
+            payload["quote_refused"] = json!(reason);
+        }
+        payload
     };
     let mut payload = build(&ok, committed_truncated, ready_truncated);
     while serde_json::to_string(&payload)
@@ -203,6 +208,7 @@ pub(super) async fn dispatch_commit_dag(
         edges,
         contracts,
         dry_run,
+        quote: opt_str(args, "quote")?.map(str::to_owned),
     };
     match daemon
         .commit_dag(actor, input)
@@ -607,6 +613,63 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn an_agent_hears_why_its_quote_did_not_count() {
+        let (daemon, dir) = open_daemon("commit-dag-quote");
+        let role = "coordinator";
+        let agent =
+            super::super::test_support::live_agent(&daemon, ids::AGENT_COORDINATOR, role).await;
+        let committed = dispatch_builtin_tool(
+            &daemon,
+            &agent,
+            "akort.plan_manage",
+            json!({
+                "action": "commit_dag",
+                "mission_id": ids::MISSION_LIVE,
+                "expected_revision": plan_revision(&daemon, ids::MISSION_LIVE),
+                "client_request_id": akort_proto::new_request_id(),
+                "nodes": [{ "id": "cd-quote", "title": "Q", "kind": "lane", "owned_files": ["quote/q.rs"] }],
+                "quote": "words the owner never said"
+            }),
+        )
+        .await
+        .expect("commit");
+        assert!(!committed.is_error, "{}", committed.payload);
+        let reason = committed.payload["quote_refused"].as_str().expect("reason");
+        assert!(
+            reason.contains("not in a message the owner wrote"),
+            "{reason}"
+        );
+        let origin = daemon.read(|s| s.get::<v1::PlanNode>("cd-quote").expect("step").origin);
+        assert_eq!(origin, None);
+
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_answer_says_why_a_quote_did_not_count() {
+        let mut committed = CommitDagCommitted {
+            client_request_id: "req".into(),
+            mission_id: "m".into(),
+            revision: 1,
+            dry_run: false,
+            replayed: false,
+            metrics: CommitDagMetrics::default(),
+            ready_node_ids: Vec::new(),
+            committed_node_ids: Vec::new(),
+            edge_count: 0,
+            contract_count: 0,
+            quote_refused: None,
+        };
+        let payload = bound_accepted_payload(committed.clone());
+        assert!(payload.get("quote_refused").is_none());
+        committed.quote_refused = Some("too short".into());
+        let payload = bound_accepted_payload(committed);
+        assert_eq!(payload["phase"], "accepted");
+        assert_eq!(payload["quote_refused"], "too short");
+    }
+
     #[test]
     fn bound_rejected_payload_caps_oversized_detail_and_preserves_next_step() {
         let input = CommitDagInput {
@@ -618,6 +681,7 @@ mod tests {
             edges: Vec::new(),
             contracts: Vec::new(),
             dry_run: true,
+            quote: None,
         };
         let huge_detail = format!("{}é\"\\", "x".repeat(40 * 1024));
         let rej =

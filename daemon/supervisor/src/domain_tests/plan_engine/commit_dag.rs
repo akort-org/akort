@@ -72,6 +72,7 @@ async fn atomic_commit_handoff_and_durable_outcome_replay_across_reopen() {
         ],
         contracts: vec![contract("sub_api", "a-b", 1), contract("a_api", "a", 1)],
         dry_run: false,
+        quote: None,
     };
     let CommitDagOutcome::Accepted(committed) = daemon
         .commit_dag(&owner, ordered_prefix.clone())
@@ -146,6 +147,7 @@ async fn atomic_commit_handoff_and_durable_outcome_replay_across_reopen() {
         edges: vec![],
         contracts: vec![],
         dry_run: false,
+        quote: None,
     };
     let CommitDagOutcome::Rejected(bad_rej) =
         daemon.commit_dag(&owner, bad.clone()).await.expect("bad")

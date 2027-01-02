@@ -1294,6 +1294,7 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
             seed.kind,
             PlanNodeKind::Lane | PlanNodeKind::Hotfix
         )),
+        ..Default::default()
     });
     tx.internal().nodes.insert(
         seed.id.to_owned(),

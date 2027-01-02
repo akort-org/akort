@@ -361,6 +361,7 @@ pub fn run_detached<R>(
         now,
         env,
         actor: "host",
+        sender: None,
         device: "host",
         request_id: None,
         next_cursor: 1,

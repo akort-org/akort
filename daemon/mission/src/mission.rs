@@ -39,6 +39,8 @@ mod intents;
 mod interrupted_turn;
 mod outbox_decode;
 mod owner_recovery;
+#[doc(hidden)]
+pub mod owner_words;
 mod pause;
 #[doc(hidden)]
 pub mod person_work;

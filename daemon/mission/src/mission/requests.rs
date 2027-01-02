@@ -5,7 +5,7 @@ use super::blockers;
 use super::browser_grants::{
     BROWSER_NO_TAB_ATTACHED_CATEGORY, BROWSER_POPUP_TAB_ACTION_PREFIX, grant_popup_tab_for_answer,
 };
-use super::person_work;
+use super::{owner_words, person_work};
 use crate::error::{Rejection, conflict_with, invalid, issue, not_found};
 use crate::ledger::{enum_field, expect_revision, meta, mission_of_agent, revision};
 use crate::storage::{Accepted, Decision, Tx};
@@ -116,6 +116,12 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
         }
         (None, None) => "no answer".to_owned(),
     };
+    let typed = match &answer.answer {
+        Some(v1::request_answer::Answer::CustomRef(r)) if r.kind == CUSTOM_ANSWER_KIND => {
+            Some(r.id.clone())
+        }
+        _ => None,
+    };
     let request_id = &request.request_id;
     let notice = blockers::Notice {
         key: format!("request_answer:{request_id}"),
@@ -123,6 +129,9 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     };
     let result = blockers::close_request(tx, owner_request, answer, notice)?;
     if let Some(mission_id) = mission_id.as_deref() {
+        if let Some(text) = &typed {
+            owner_words::record(tx, mission_id, None, text)?;
+        }
         person_work::stamp(tx, mission_id)?;
     }
     Ok(Accepted::completed(revision(&result), result))

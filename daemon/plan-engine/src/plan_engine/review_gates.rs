@@ -5,6 +5,7 @@ use akort_proto::v1::{CheckStatus, CodeKind, IssueCode, PlanNodeKind, TriageDisp
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension};
 
+use super::origin::Mark;
 use super::pipelining::tip::TipAdmission;
 use super::pipelining::{gate, hooks, launch};
 use super::{add_edge, add_node, check_evidence_ref, live_node, node_target, put_node};
@@ -424,17 +425,14 @@ pub fn triage_finding(tx: &mut Tx, request: &v1::TriageFindingRequest) -> Decisi
                 .map(|meta| (meta.mission_id.clone(), meta.repo_id.clone()))
                 .ok_or_else(not_found)?;
             let hotfix_id = tx.next_id("hotfix");
-            add_node(
-                tx,
-                &mission_id.0,
-                &mission_id.1,
-                v1::PlanNode {
-                    id: hotfix_id.clone(),
-                    kind: Some(PlanNodeKind::Hotfix as i32),
-                    owner: request.assignee.clone().unwrap_or_default(),
-                    ..Default::default()
-                },
-            )?;
+            let mut hotfix = v1::PlanNode {
+                id: hotfix_id.clone(),
+                kind: Some(PlanNodeKind::Hotfix as i32),
+                owner: request.assignee.clone().unwrap_or_default(),
+                ..Default::default()
+            };
+            Mark::of(&live_node(tx, &finding.lane_id)?).stamp(&mut hotfix);
+            add_node(tx, &mission_id.0, &mission_id.1, hotfix)?;
             add_edge(tx, &hotfix_id, &finding.lane_id, "hotfix")?;
             finding.prerequisite = Some(tx.make_ref("plan_nodes", &hotfix_id, 1));
         }

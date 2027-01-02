@@ -4,7 +4,7 @@ use rusqlite::params;
 
 use super::intents::AgentOutboxPayload;
 use super::threads::{MAX_QUEUE_PREVIEW, non_empty, truncate_utf8};
-use super::{delivery, person_work, queueing};
+use super::{delivery, owner_words, person_work, queueing};
 use crate::error::{invalid, issue, not_found};
 use crate::ledger::{bump, expect_revision, mission_of_agent, revision, target};
 use crate::outbox::{OUTBOX_KIND_SEND, OUTBOX_KIND_STEER};
@@ -101,10 +101,18 @@ pub fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {
                 .ok_or_else(not_found)?;
             let text = queueing::read_replacement(tx, agent, &request.item_id, message)?;
             item.text_preview = truncate_utf8(&text, MAX_QUEUE_PREVIEW).to_owned();
-            item.message_ref = Some(message.clone());
+            let replaced = item.message_ref.replace(message.clone());
+            if let (Some(from), Some(mission_id)) = (replaced, &stored_target.mission_id) {
+                owner_words::follow_edit(tx, mission_id, &from.id, &message.id, &text)?;
+            }
         }
         Edit::SetHeld(held) => item.held = *held,
         Edit::Remove(_) => {
+            if let (Some(message), Some(mission_id)) =
+                (&item.message_ref, &stored_target.mission_id)
+            {
+                owner_words::withdraw(tx, mission_id, &message.id)?;
+            }
             tx.internal().queued_send_meta.remove(&request.item_id);
             tx.remove::<v1::QueueItem>(&request.item_id);
             return Ok(Accepted::completed(revision(&item.r#ref) + 1, None));

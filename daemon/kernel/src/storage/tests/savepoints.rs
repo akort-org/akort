@@ -104,6 +104,7 @@ async fn wake_outbox_notifies_only_after_a_commit() {
     let envelope = |label: &str| CommandEnvelope {
         method: "SendRequest",
         actor: "owner".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "desktop-local".into(),
         request_id: akort_proto::new_request_id(),
         target: None,
@@ -189,6 +190,7 @@ async fn failed_savepoint_undoes_only_its_own_sql_memory_and_events() {
     let envelope = CommandEnvelope {
         method: "SendRequest",
         actor: "agent-1".into(),
+        sender: crate::identity::Actor::agent("token", "agent-1", "coordinator", "m1", 1, 1).kind,
         device: "agent:agent-1".into(),
         request_id: akort_proto::new_request_id(),
         target: None,

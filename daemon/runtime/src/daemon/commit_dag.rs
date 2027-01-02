@@ -68,6 +68,7 @@ impl AkortDaemon {
         let envelope = CommandEnvelope {
             method: COMMIT_DAG_METHOD,
             actor: actor.principal.clone(),
+            sender: actor.kind.clone(),
             device: actor.device.clone(),
             request_id: input.client_request_id.clone(),
             target: Some(target),
@@ -232,6 +233,7 @@ mod tests {
         CommandEnvelope {
             method: plan_engine::commit_dag::COMMIT_DAG_METHOD,
             actor: "owner".into(),
+            sender: ActorKind::Owner,
             device: "device".into(),
             request_id: "req-lost".into(),
             target: None,

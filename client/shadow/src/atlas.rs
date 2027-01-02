@@ -1386,6 +1386,7 @@ fn node(
                 0
             },
             requires_pr: None,
+            ..Default::default()
         },
         mission_id: MISSION_LIVE.to_owned(),
         repo_id: "atlas-app".to_owned(),

@@ -308,6 +308,7 @@ impl Rig {
             edges: Vec::new(),
             contracts: Vec::new(),
             dry_run: false,
+            quote: None,
         };
         let owner = owner();
         let added = within("dag", self.daemon.commit_dag(&owner, input)).await;

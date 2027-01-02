@@ -604,7 +604,16 @@ fn wave3c_contract_extensions() {
     );
     assert_field(&inspection, "review_rounds", 7, Type::Uint32, None);
     assert_field(&inspection, "reviewed_sha", 9, Type::String, None);
-    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 17));
+    let node = message("PlanNode");
+    assert_field(
+        &node,
+        "origin",
+        18,
+        Type::Enum,
+        Some(".akort.v1.PlanNodeOrigin"),
+    );
+    assert_field(&node, "asked_item_id", 19, Type::String, None);
+    assert!(node.field.iter().all(|f| f.number() <= 19));
     let scope = message("LeadScope");
     assert_field(
         &scope,

@@ -14,6 +14,7 @@ pub use types::*;
 use akort_proto::v1::{self, IssueCode};
 use rusqlite::OptionalExtension;
 
+use super::origin::{self, Mark};
 use super::pipelining::{UnlockOn, hooks, store};
 use super::{allocate_edge_storage_key, bump_structure, contracts, grants, lock_key, put_node};
 use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole};
@@ -220,14 +221,21 @@ pub fn evaluate_dry_run(
     now_ms: i64,
 ) -> CommitDagOutcome {
     match validate_commit_dag(sql, state, actor, input, now_ms) {
-        Ok(v) => CommitDagOutcome::Accepted(CommitDagCommitted::from_validated(
-            input,
-            v.current_revision,
-            true,
-            v.eval.metrics.into(),
-            v.ready_node_ids,
-            v.committed_node_ids,
-        )),
+        Ok(v) => {
+            let quote_refused = sql.and_then(|sql| {
+                let quote = input.quote.as_deref();
+                origin::of_request(sql, actor, &input.mission_id, quote, None).1
+            });
+            CommitDagOutcome::Accepted(CommitDagCommitted::from_validated(
+                input,
+                v.current_revision,
+                true,
+                v.eval.metrics.into(),
+                v.ready_node_ids,
+                v.committed_node_ids,
+                quote_refused,
+            ))
+        }
         Err(rejected) => CommitDagOutcome::Rejected(*rejected),
     }
 }
@@ -274,8 +282,26 @@ pub fn execute_commit_dag(
         ActorKind::Agent { agent_id, .. } => agent_id.clone(),
         _ => actor.principal.clone(),
     };
+    let quote = input.quote.as_deref();
+    let (requested, quote_refused) = origin::of_request(
+        tx.sql,
+        actor,
+        &input.mission_id,
+        quote,
+        Some(&input.client_request_id),
+    );
     for cnode in &validated.nodes {
-        let node = v1::PlanNode {
+        let mark = match &requested {
+            Mark::Asked(_) => requested.clone(),
+            Mark::Extra => origin::of_split(
+                tx.state(),
+                actor,
+                &existing_live_ids,
+                &cnode.repo_id,
+                &cnode.owned_files,
+            ),
+        };
+        let mut node = v1::PlanNode {
             id: cnode.id.clone(),
             revision: 1,
             kind: Some(cnode.kind as i32),
@@ -284,6 +310,7 @@ pub fn execute_commit_dag(
             title: Some(cnode.title.clone()),
             ..Default::default()
         };
+        mark.stamp(&mut node);
         tx.internal().nodes.insert(
             cnode.id.clone(),
             NodeMeta {
@@ -412,6 +439,7 @@ pub fn execute_commit_dag(
         metrics,
         validated.ready_node_ids,
         validated.committed_node_ids,
+        quote_refused,
     );
     let dag_ref = tx.make_ref("plan_dags", &input.mission_id, new_revision);
     Ok((Accepted::intent(new_revision, Some(dag_ref)), committed))

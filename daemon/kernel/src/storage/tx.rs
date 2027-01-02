@@ -15,6 +15,7 @@ use super::staged::{Flushed, Staged};
 use crate::activity::Journal;
 use crate::error::DaemonError;
 use crate::event_scope::{EventScope, event_scope};
+use crate::identity::ActorKind;
 use crate::provider_catalog::ProviderCatalog;
 use crate::state::{DaemonState, Entity, InternalState, TableEntity, Tables};
 use crate::transcript::Transcripts;
@@ -88,6 +89,8 @@ pub struct Tx<'a> {
     pub now: DateTime<Utc>,
     pub env: &'a str,
     pub actor: &'a str,
+    /// Who sent the command this transaction runs; `None` for the daemon's own work.
+    pub sender: Option<&'a ActorKind>,
     pub device: &'a str,
     pub request_id: Option<&'a str>,
     pub next_cursor: u64,

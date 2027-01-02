@@ -18,6 +18,7 @@ pub mod contracts;
 pub mod grants;
 mod launch;
 mod nodes;
+mod origin;
 pub mod pipelining;
 mod pr_commands;
 pub(crate) mod pr_order;
@@ -90,5 +91,7 @@ pub use verify::plan_verify_lane;
 
 pub const MAX_GRANT_PATHS: usize = 512;
 
+#[cfg(test)]
+mod origin_tests;
 #[cfg(test)]
 mod run_ready_tests;

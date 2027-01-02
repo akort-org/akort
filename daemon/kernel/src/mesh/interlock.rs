@@ -284,6 +284,7 @@ mod tests {
         let envelope = CommandEnvelope {
             method: "GrantFilesRequest",
             actor: "owner".into(),
+            sender: crate::identity::ActorKind::Owner,
             device: "desktop-local".into(),
             request_id: akort_proto::new_request_id(),
             target: Some(v1::Target {

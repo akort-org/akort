@@ -58,5 +58,6 @@ pub fn valid_dag(mission_id: &str, req_id: &str, dry_run: bool) -> CommitDagInpu
         ],
         contracts: vec![contract("core_api", "seam", 1)],
         dry_run,
+        quote: None,
     }
 }

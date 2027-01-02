@@ -42,6 +42,7 @@ pub(super) const SQL_TABLES: &[(&str, Class<Rows>)] = &[
         live(&["agent_id", "mission_id"], "revoked = 0"),
     ),
     ("archived_plan_nodes", any(&["mission_id", "node_id"])),
+    ("asked_messages", any(&["mission_id"])),
     (
         "browser_tab_policies",
         live(&["actor", "mission_id"], "revoked_at_ms IS NULL"),

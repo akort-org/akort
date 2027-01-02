@@ -11,7 +11,6 @@ use super::citations::{
     validate_send_request_in_tx,
 };
 use super::completion::Cause;
-use super::person_work;
 use super::queueing::{
     claim_item, put_item, read_queued, read_sealed_text, reopen_for_message, send_meta,
 };
@@ -24,6 +23,7 @@ use super::{
     send_intent_key, set_agent_state, steer_intent_key, target, thread_agent, truncate_utf8,
     unsettled_send_or_restart, with_envelope,
 };
+use super::{owner_words, person_work};
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
 use crate::scheduler::{self, credential};
@@ -166,9 +166,15 @@ pub fn clear_context(tx: &mut Tx, request: &v1::ClearContextRequest) -> Decision
 #[doc(hidden)]
 pub fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let accepted = send_in_tx(tx, request)?;
-    let (agent, _) = thread_agent(tx, target(&request.meta)?)?;
+    let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     let mission_id = mission_of_agent(tx.state(), &ref_id(&agent.r#ref));
     if let Some(mission_id) = mission_id.filter(|m| !m.is_empty()) {
+        if owner_words::from_owner(tx) {
+            let message = request.message_ref.as_ref().ok_or_else(invalid)?;
+            let text = read_sealed_text(tx, message, &stored_target)?;
+            owner_words::record(tx, &mission_id, Some(&message.id), &text)?;
+            owner_words::record_comments(tx, &mission_id, &message.id, &request.citations)?;
+        }
         person_work::stamp(tx, &mission_id)?;
     }
     Ok(accepted)

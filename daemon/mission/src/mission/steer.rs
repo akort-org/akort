@@ -13,7 +13,7 @@ use super::start_gate::Start;
 use super::threads::{
     MAX_INLINE_EXCERPT, MAX_QUEUE_PREVIEW, non_empty, thread_agent, truncate_utf8,
 };
-use super::{checkout, citations, person_work, queueing};
+use super::{checkout, citations, owner_words, person_work, queueing};
 use crate::clock::ts;
 use crate::error::{invalid, issue, not_found};
 use crate::ledger::{enum_field, mission_of_agent, target};
@@ -187,6 +187,9 @@ pub fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     }
     tx.put(item);
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty()) {
+        if let Some(own_message) = &draft {
+            owner_words::record(tx, &mission_id, Some(&own_message.id), &full_text)?;
+        }
         person_work::stamp(tx, &mission_id)?;
     }
     Ok(Accepted::intent(turn_generation, result))

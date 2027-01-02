@@ -262,7 +262,20 @@ fn wave4_design_gate_and_adoption() {
         Type::Message,
         Some(".akort.v1.LaneAttestation"),
     );
-    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 17));
+    let node = message("PlanNode");
+    assert_field(
+        &node,
+        "origin",
+        18,
+        Type::Enum,
+        Some(".akort.v1.PlanNodeOrigin"),
+    );
+    assert_field(&node, "asked_item_id", 19, Type::String, None);
+    assert!(node.field.iter().all(|f| f.number() <= 19));
+    assert_enum(
+        "PlanNodeOrigin",
+        &["PLAN_NODE_ORIGIN_UNSPECIFIED", "PLAN_NODE_ORIGIN_ASKED"],
+    );
 }
 
 #[test]

@@ -77,6 +77,7 @@ fn envelope() -> CommandEnvelope {
     CommandEnvelope {
         method: "SendRequest",
         actor: "owner".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "desktop-local".into(),
         request_id: akort_proto::new_request_id(),
         target: None,

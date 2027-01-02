@@ -80,6 +80,7 @@ async fn a_replay_compares_the_command_digest_and_fails_on_an_epoch_past_u64() {
             let first = CommandEnvelope {
                 method: "SendRequest",
                 actor: "principal-a".into(),
+                sender: crate::identity::ActorKind::Owner,
                 device: "device-a".into(),
                 request_id: akort_proto::new_request_id(),
                 target: Some(v1::Target {
@@ -153,6 +154,7 @@ async fn a_replay_compares_the_exact_owner_epoch() {
     let env_one = CommandEnvelope {
         method: "SendRequest",
         actor: "principal-a".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "device-a".into(),
         request_id: rid_one.clone(),
         target: Some(target_one.clone()),
@@ -213,6 +215,7 @@ async fn a_replay_compares_the_exact_owner_epoch() {
     let env_zero = CommandEnvelope {
         method: "SendRequest",
         actor: "principal-a".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "device-a".into(),
         request_id: rid_zero.clone(),
         target: Some(target_zero.clone()),
@@ -269,6 +272,7 @@ async fn a_replay_compares_the_exact_owner_epoch() {
     let env_max = CommandEnvelope {
         method: "SendRequest",
         actor: "principal-a".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "device-a".into(),
         request_id: rid_max,
         target: Some(target_max.clone()),
@@ -345,6 +349,7 @@ async fn an_accepted_receipt_replays_with_its_issue() {
     let envelope = || CommandEnvelope {
         method: "RunReadyRequest",
         actor: "principal".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "device".into(),
         request_id: request_id.clone(),
         target: Some(v1::Target {
@@ -410,6 +415,7 @@ async fn settle_receipt_scopes_updates_to_device_pk() {
         let env = CommandEnvelope {
             method: "SendRequest",
             actor: "principal-shared".into(),
+            sender: crate::identity::ActorKind::Owner,
             device: dev.into(),
             request_id: req_id.clone(),
             target: Some(target.clone()),
@@ -507,6 +513,7 @@ async fn command_with_guard_runs_before_replay_and_rolls_back_on_error() {
     let env = CommandEnvelope {
         method: "SendRequest",
         actor: "agent-1".into(),
+        sender: crate::identity::Actor::agent("token", "agent-1", "coordinator", "m1", 1, 1).kind,
         device: "agent:agent-1".into(),
         request_id: req_id.clone(),
         target: Some(v1::Target {

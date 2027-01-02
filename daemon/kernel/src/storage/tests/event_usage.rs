@@ -46,6 +46,7 @@ async fn every_flush_dates_its_events_and_adds_their_bytes() {
     let envelope = CommandEnvelope {
         method: "SendRequest",
         actor: "owner".into(),
+        sender: crate::identity::ActorKind::Owner,
         device: "desktop-local".into(),
         request_id: akort_proto::new_request_id(),
         target: None,

@@ -619,6 +619,7 @@ mod tests {
         CommandEnvelope {
             method: "GrantFiles",
             actor: "actor".into(),
+            sender: crate::identity::ActorKind::Owner,
             device: device.into(),
             request_id: request_id.into(),
             target: Some(v1::Target {

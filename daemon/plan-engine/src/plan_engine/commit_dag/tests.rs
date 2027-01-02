@@ -241,6 +241,7 @@ fn p1_1_combined_graph_planned_files_and_p2_3_build_contract_validation() {
             edge("c", "a", "contract:ca@>=1"),
         ],
         contracts: vec![contract("bc", "b", 1), contract("ca", "c", 1)],
+        quote: None,
         dry_run: true,
     };
     let CommitDagOutcome::Rejected(r) = evaluate_dry_run(None, &state, &Actor::owner(), &cyc, 0)
@@ -258,6 +259,7 @@ fn p1_1_combined_graph_planned_files_and_p2_3_build_contract_validation() {
         nodes: vec![node("c", PlanNodeKind::Lane, &["src/planned.rs"])],
         edges: vec![],
         contracts: vec![],
+        quote: None,
         dry_run: true,
     };
     let CommitDagOutcome::Rejected(r) = evaluate_dry_run(None, &state, &Actor::owner(), &ov, 0)
@@ -280,6 +282,7 @@ fn p1_1_combined_graph_planned_files_and_p2_3_build_contract_validation() {
         nodes: vec![node("bld", PlanNodeKind::Build, &[])],
         edges: vec![edge("b", "bld", "contract:missing_api@>=1")],
         contracts: vec![],
+        quote: None,
         dry_run: true,
     };
     let CommitDagOutcome::Rejected(r) =
@@ -327,6 +330,7 @@ fn a_stored_edge_without_a_contract_does_not_refuse_new_work() {
         nodes: vec![node("c", PlanNodeKind::Lane, &["src/c.rs"])],
         edges,
         contracts: vec![],
+        quote: None,
         dry_run: true,
     };
     let run = |edges| evaluate_dry_run(None, &state, &Actor::owner(), &input(edges), 0);
@@ -377,6 +381,7 @@ fn a_contract_from_another_node_never_satisfies_a_stored_edge() {
             nodes: vec![node("c", PlanNodeKind::Lane, &["src/c.rs"])],
             edges: vec![],
             contracts: vec![contract("api", publisher, 1)],
+            quote: None,
             dry_run: true,
         };
         evaluate_dry_run(None, &state, &Actor::owner(), &input, 0)
@@ -447,6 +452,7 @@ fn p1_2_injective_edge_keys_and_p1_3_subtree_authz_and_foreign_redaction() {
         nodes: vec![node("mine", PlanNodeKind::Lane, &["src/mine.rs"])],
         edges: vec![edge("foreign-node-in-m1", "mine", "contract:c@>=1")],
         contracts: vec![],
+        quote: None,
         dry_run: true,
     };
     let CommitDagOutcome::Rejected(r) =
@@ -529,6 +535,28 @@ fn canonical_bytes_without_unlock_on_are_unchanged() {
             r#""contract:api@>=1"}"#,
             r#""contract:api@>=1","unlock_on":"code_ready"}"#
         )
+    );
+
+    input.edges[0].unlock_on = None;
+    input.quote = Some("build the login page".into());
+    let quoted = LEGACY_REQUEST.trim_end_matches('}').to_owned();
+    assert_eq!(
+        bytes(&input),
+        quoted + r#","quote":"build the login page"}"#
+    );
+}
+
+#[test]
+fn a_bearer_in_the_quote_is_masked_in_the_request_bytes() {
+    let bearer = "akort-agent:0198b1c0-7d1e-7000-8000-000000000001";
+    let input = CommitDagInput {
+        quote: Some(format!("use {bearer} for it")),
+        ..valid_dag("m1", "req", false)
+    };
+    let bytes = String::from_utf8(canonical_request_bytes(&input).expect("bytes")).expect("utf8");
+    assert!(
+        bytes.contains(r#""quote":"use [redacted] for it""#),
+        "{bytes}"
     );
 }
 
