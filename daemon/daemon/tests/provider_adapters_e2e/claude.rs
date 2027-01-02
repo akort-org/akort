@@ -1156,6 +1156,22 @@ async fn model_usage_after_turn(events: &[&str]) -> Vec<CallUsage> {
         .collect()
 }
 
+/// A strict turn is done only if every model reported for it is allowed.
+#[tokio::test]
+async fn the_models_of_a_turn_claude_began_itself_are_not_those_of_the_message_that_waits() {
+    let calls = model_usage_after_turn(&[
+        r#"{"type":"system","subtype":"init","claude_code_version":"2.1.358","model":"claude-own"}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","model":"claude-own-too","content":[{"type":"text","text":"own"}]}}"#,
+        r#"{"type":"result","subtype":"success","origin":{"kind":"task-notification"},"modelUsage":{"claude-own-helper":{}}}"#,
+        r#"{"type":"system","subtype":"init","claude_code_version":"2.1.358","model":"claude-allowed"}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","model":"claude-allowed","content":[{"type":"text","text":"ours"}]}}"#,
+        MODEL_USAGE,
+    ])
+    .await;
+    let models: Vec<_> = calls.iter().map(|call| call.model_key.as_str()).collect();
+    assert_eq!(models, ["claude-allowed"]);
+}
+
 /// The program goes on after its input is closed, so only the kill ends it.
 #[tokio::test]
 async fn a_claude_that_is_too_old_is_ended_also_without_a_shim() {

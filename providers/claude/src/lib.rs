@@ -45,10 +45,10 @@ use permissions::{EarlierReplies, REPLY_TAG_PREFIX, recover};
 use permissions::{Permissions, Wiring, end_program, on_control};
 #[cfg(unix)]
 use session::{
-    EarlierInput, PendingStdinAcks, PendingStdinCloseGuard, PendingStdinMap, Queued, ReaderGate,
-    ShimExit, ShimStreamEvent, ShimTransport, StdinWaiter,
+    EarlierInput, PendingStdinAcks, PendingStdinCloseGuard, PendingStdinMap, ReaderGate, ShimExit,
+    ShimStreamEvent, ShimTransport, StdinWaiter,
 };
-use session::{Enqueued, Evidence, Session, SessionTransport, TurnBook};
+use session::{Enqueued, Evidence, Queued, Session, SessionTransport, TurnBook};
 use settle::{
     ToolCalls, main_loop_context, note_evidence, note_tool_call, note_turn_models,
     parse_rate_limit_telemetry, report_tool_results, settle, str_at,
@@ -77,6 +77,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::watch;

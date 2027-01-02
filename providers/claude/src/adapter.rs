@@ -389,7 +389,7 @@ impl RuntimeAdapter for ClaudeCli {
     ) -> Io<'a, Result<TurnAccepted, PoolError>> {
         Box::pin(async move {
             let session = self.session(launch)?;
-            let line = user_message(turn);
+            let line = user_message(turn, &session.message_id(&turn.attempt.intent_key));
             let attempt = turn.attempt.clone();
             // Detached so a dropped caller cannot leave a half-written line or an unrecorded delivery.
             tokio::spawn(async move {

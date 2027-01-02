@@ -40,6 +40,37 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Forgets to say which message its first answer is for. A resumed one answers as it should.
+const FORGETFUL: &str = r#"#!/bin/sh
+session=s
+start=
+model=claude-opus-5-5
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session-id) shift; session=$1; start=new ;;
+    --resume) shift; session=$1; start=resumed ;;
+    --model) shift; model=$1 ;;
+  esac
+  shift
+done
+while IFS= read -r line; do
+  case "$line" in
+  *'"type":"user"'*)
+    echo "$session $start" >>"$AKORT_WORKTREE/starts"
+    printf '%s\n' "$line" >>"$AKORT_WORKTREE/messages"
+    uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
+    case "$start" in
+      resumed) text="fake claude reply"; names="\"user_message_uuids\":[\"$uuid\"]," ;;
+      *) text="half of the work"; names= ;;
+    esac
+    printf '{"type":"system","subtype":"init","claude_code_version":"2.1.358","session_id":"%s","model":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session" "$model"
+    printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","model":"%s","content":[{"type":"text","text":"%s"}]}}\n' "$session" "$model" "$text"
+    printf '{"type":"result","subtype":"success","is_error":false,%s"duration_ms":10,"session_id":"%s","result":"done"}\n' "$names" "$session"
+    ;;
+  esac
+done
+"#;
+
 fn bridge_binary() -> PathBuf {
     if let Some(path) = std::env::var_os("AKORT_MCP_BRIDGE_BIN") {
         return PathBuf::from(path);
@@ -149,6 +180,44 @@ async fn cli_provider_replies() {
 async fn cli_provider_in_home_bin() {
     // Where Claude Code's native installer puts it.
     assert_replies(".local/bin").await;
+}
+
+/// Nothing is sent again by itself: the person reads how far claude came, and decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_for_no_message_is_explained_and_the_conversation_goes_on_in_a_new_program() {
+    let sandbox = Sandbox::new();
+    let (_daemon, mut api, thread) = claude_thread(&sandbox, "work", &bridge_binary()).await;
+    let work = sandbox.home().join("work");
+    write_program(&work.join("claude"), FORGETFUL);
+    accepted(&api.send(&thread, "words-of-the-first").await);
+    let why = "without saying which message it is for";
+    api.wait_for_text(&thread.thread, why).await;
+    let rows = api.transcript(&thread.thread).await;
+    let half = rows.iter().position(|row| row == "half of the work");
+    let half = half.unwrap_or_else(|| panic!("what claude wrote is gone: {rows:?}"));
+    assert!(rows[half + 1].contains(why), "{rows:?}");
+    api.settled(&thread).await;
+
+    accepted(&api.send(&thread, "words-of-the-second").await);
+    api.wait_for_text(&thread.thread, REPLY).await;
+    api.settled(&thread).await;
+    let state = api.agent(&thread).await.state;
+    assert_eq!(state, Some(v1::AgentState::Waiting as i32));
+    let rows = api.transcript(&thread.thread).await;
+    assert_eq!(rows.last().map(String::as_str), Some(REPLY), "{rows:?}");
+    let starts = fs::read_to_string(work.join("starts")).expect("starts");
+    let (first, second) = starts.trim_end().split_once('\n').expect("two programs");
+    assert_eq!(
+        first.replace(" new", " resumed"),
+        second,
+        "one conversation"
+    );
+    let messages = fs::read_to_string(work.join("messages")).expect("messages");
+    for words in ["words-of-the-first", "words-of-the-second"] {
+        assert_eq!(messages.matches(words).count(), 1, "{words}");
+    }
+    let rows = api.transcript(&thread.thread).await;
+    assert_eq!(rows.iter().filter(|row| row.contains(why)).count(), 1);
 }
 
 /// The Send must end in something the owner can see, and the daemon must log why at WARN or higher.

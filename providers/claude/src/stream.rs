@@ -1,7 +1,7 @@
 use super::*;
 
 /// The stream-json user message; a replacement session's first turn carries its handoff replay ahead of `text`.
-pub(super) fn user_message(turn: &TurnRequest) -> Vec<u8> {
+pub(super) fn user_message(turn: &TurnRequest, id: &str) -> Vec<u8> {
     let mut content = Vec::new();
     if let Some(replay) = &turn.replay {
         content.push(json!({ "type": "text", "text": render_replay(replay) }));
@@ -9,6 +9,7 @@ pub(super) fn user_message(turn: &TurnRequest) -> Vec<u8> {
     content.push(json!({ "type": "text", "text": turn.text }));
     let mut line = json!({
         "type": "user",
+        "uuid": id,
         "message": { "role": "user", "content": content },
     })
     .to_string()

@@ -288,6 +288,45 @@ fn epoch_to_utc(raw: i64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(seconds, 0)
 }
 
+/// Takes every waiting turn whose message `result` names.
+fn take_named(session: &Session, result: &Value) -> VecDeque<Queued> {
+    let ids = result.get("user_message_uuids").and_then(Value::as_array);
+    let named = |queued: &Queued| {
+        let id = session.message_id(&queued.attempt.intent_key);
+        ids.is_some_and(|ids| ids.iter().any(|named| named.as_str() == Some(&id)))
+    };
+    let mut book = session.book.lock();
+    let (taken, waiting) = std::mem::take(&mut book.queue).into_iter().partition(named);
+    book.queue = waiting;
+    taken
+}
+
+/// A result that names no waiting message: of a turn claude began itself when a command in the background ended, or one nobody can place. It ends no turn of ours. A Stop that hit such a turn is not sent again: the message that waits runs to its end, its requests for permission denied, and then counts as stopped.
+async fn names_none(session: &Session, result: &Value, billed_input: u64) {
+    let waiting = {
+        let mut book = session.book.lock();
+        book.cumulative_input_tokens += billed_input;
+        book.queue.front_mut().map(|front| {
+            // What failed in that turn, and the models it used, say nothing about the message that waits.
+            front.evidence = Evidence::default();
+            front.reported_models.clear();
+            front.cancel_requested
+        })
+    };
+    let origin = result.get("origin").filter(|origin| !origin.is_null());
+    let names = result.get("user_message_uuids").and_then(Value::as_array);
+    let names = names.filter(|ids| !ids.is_empty());
+    let (kind, subtype) = (
+        origin.and_then(|origin| str_at(origin, "kind")),
+        str_at(result, "subtype"),
+    );
+    tracing::warn!(code = "claude_result_of_no_turn", session = %session.external_session_id, subtype, kind, names = names.map_or(0, Vec::len), ?waiting, billed_input, "claude ended a turn that no waiting message began; the chat does not show it");
+    if waiting.is_some() && origin.is_none() && names.is_none() {
+        // Nothing else would ever end the message, a Stop included; an id we don't know is another message's, and ours still gets its own result.
+        end_program(session, Ended::AnswerToNoMessage(PROGRAM)).await;
+    }
+}
+
 pub(super) async fn settle(
     session: &Session,
     event: &Value,
@@ -312,12 +351,15 @@ pub(super) async fn settle(
             call,
         )
     });
-    let (settled, next_cancelled, samples, evidence) = {
+    let mut named = take_named(session, event);
+    let Some(mut settled) = named.pop_front() else {
+        let billed_input = usage.map_or(0, |(billed_input, _)| billed_input);
+        return names_none(session, event, billed_input).await;
+    };
+    // One turn answered them all: a Stop of one ended them all, and its tokens stand with the first.
+    settled.cancel_requested |= named.iter().any(|also| also.cancel_requested);
+    let (next_cancelled, samples, evidence) = {
         let mut book = session.book.lock();
-        let Some(mut settled) = book.queue.pop_front() else {
-            tracing::warn!(session = %session.external_session_id, "claude result with no delivered turn");
-            return;
-        };
         let evidence = std::mem::take(&mut settled.evidence);
         let mut models = std::mem::take(&mut settled.reported_models);
         let session_model = session.model.lock().clone();
@@ -369,7 +411,7 @@ pub(super) async fn settle(
             Vec::new()
         };
         let next_cancelled = book.queue.front().is_some_and(|next| next.cancel_requested);
-        (settled, next_cancelled, samples, evidence)
+        (next_cancelled, samples, evidence)
     };
     if next_cancelled && let Err(error) = send_interrupt(session).await {
         tracing::warn!(session = %session.external_session_id, %error, "could not interrupt a cancelled turn");
@@ -400,9 +442,11 @@ pub(super) async fn settle(
         ),
         (false, false) => TurnOutcome::Completed,
     };
-    observer
-        .on_turn_settled(&session.agent_id, &settled.attempt, outcome)
-        .await;
+    for ended in std::iter::once(settled).chain(named) {
+        observer
+            .on_turn_settled(&session.agent_id, &ended.attempt, outcome.clone())
+            .await;
+    }
 }
 
 const NETWORK_MARKERS: [&str; 7] = [

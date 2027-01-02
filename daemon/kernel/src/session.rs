@@ -183,6 +183,10 @@ pub enum Ended {
     )]
     PermissionRequestLost(&'static str),
     #[error(
+        "{0} gave an answer without saying which message it is for, so Akort ended it. Commands it had started in the background have ended as well, if there were any. Look at what it already did before you send the message again."
+    )]
+    AnswerToNoMessage(&'static str),
+    #[error(
         "Akort needs {program} {needed} or newer. The installed one is older, or does not tell its version. Update it, then send the message again."
     )]
     TooOld {

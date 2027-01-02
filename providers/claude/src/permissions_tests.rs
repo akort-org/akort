@@ -111,7 +111,8 @@ async fn an_answer_after_the_turn_is_not_sent() {
     let mut rig = Rig::resumed(Some(broker.clone()), Told::running(0)).await;
     let ask = first_ask(ALLOW);
     rig.shim.says(1, &ask).await;
-    let result = json!({"type": "result", "subtype": "success", "is_error": false});
+    let ids = [rig.session().message_id(TURN)];
+    let result = json!({"type": "result", "subtype": "success", "user_message_uuids": ids});
     rig.shim.says(2, &result).await;
     rig.log
         .until(|seen| *seen == Seen::Settled(TurnOutcome::Completed))
@@ -215,6 +216,28 @@ async fn a_claude_below_the_lowest_version_is_ended_by_name_and_any_later_one_wo
         variants += 1;
     }
     assert_eq!(variants, 10);
+    println!("variants: {variants}");
+}
+
+/// Nothing else would ever end the message. What claude had written stays.
+#[tokio::test]
+async fn an_answer_that_names_no_message_ends_claude_and_the_turn_says_why() {
+    let mut variants = 0;
+    let unnamed = json!({"type": "result", "subtype": "success", "is_error": false});
+    let mut empty = unnamed.clone();
+    empty["user_message_uuids"] = json!([]);
+    for result in [unnamed, empty] {
+        let mut rig = Rig::resumed(None, Told::running(0)).await;
+        rig.shim.says(1, &text("half of the work")).await;
+        rig.shim.says(2, &result).await;
+        let why = Ended::AnswerToNoMessage("Claude Code");
+        ended(&mut rig, why.clone()).await;
+        let half = Seen::Text("half of the work".into());
+        let end = Seen::Settled(TurnOutcome::Ended(why));
+        assert_eq!(rig.log.all(), [half, end], "{result}");
+        variants += 1;
+    }
+    assert_eq!(variants, 2);
     println!("variants: {variants}");
 }
 

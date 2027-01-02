@@ -10,6 +10,8 @@ use akort_shim::proto::{read_client_frame, write_shim_frame};
 
 use super::*;
 
+mod own_turns;
+
 const TOKEN: &str = "bind:settle";
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -103,6 +105,10 @@ struct Rig {
 
 impl Rig {
     async fn new(delivered: &[&str]) -> Self {
+        Self::launched(1, delivered).await
+    }
+
+    async fn launched(session_gen: i64, delivered: &[&str]) -> Self {
         let id = uuid::Uuid::now_v7().simple().to_string();
         let dir = TempDir(PathBuf::from(format!("/tmp/akst-{}", &id[id.len() - 8..])));
         std::fs::create_dir_all(&dir.0).unwrap();
@@ -142,7 +148,7 @@ impl Rig {
             .collect();
         let session = build_shim_session(
             &ts::key("a1", "claude", "acct"),
-            1,
+            session_gen,
             "sess".into(),
             "/x/claude".into(),
             client,
@@ -203,11 +209,22 @@ impl Rig {
             .expect("handled in time");
     }
 
+    /// `result` as claude gives it for the message of `intent`.
+    fn naming(&self, intent: &str, mut result: Value) -> Value {
+        result["user_message_uuids"] = json!([self.session.message_id(intent)]);
+        result
+    }
+
+    /// The turn "i1", recorded without an id of its message.
     async fn replay(&self, fixture: &str) -> Vec<Seen> {
         for line in fixture.lines() {
-            let line: Value = serde_json::from_str(line).unwrap();
+            let mut line: Value = serde_json::from_str(line).unwrap();
             if line["dir"] == "out" {
-                self.feed(&line["frame"]).await;
+                let mut frame = line["frame"].take();
+                if frame["type"] == "result" {
+                    frame = self.naming("i1", frame);
+                }
+                self.feed(&frame).await;
             }
         }
         self.seen.take()
@@ -373,7 +390,7 @@ async fn unknown_repeated_and_foreign_results_are_not_reported() {
     rig.feed(&result("t1", json!("first"))).await;
     rig.feed(&result("t1", json!("second"))).await;
     rig.feed(&call("late")).await;
-    rig.feed(&done()).await;
+    rig.feed(&rig.naming("i1", done())).await;
     rig.feed(&result("late", json!("of the turn before"))).await;
     assert_eq!(
         rig.seen.take(),
@@ -397,7 +414,7 @@ async fn a_resumed_turn_reports_the_result_of_a_call_from_before_the_restart_onc
     rig.feed(&result("before", json!("again"))).await;
     rig.feed(&call("replayed")).await;
     rig.feed(&result("replayed", json!("y"))).await;
-    rig.feed(&done()).await;
+    rig.feed(&rig.naming("i1", done())).await;
     assert_eq!(
         rig.seen.take(),
         vec![
@@ -416,11 +433,11 @@ async fn failed_with(status: Option<u16>, code: Option<&str>) -> ProviderSignal 
         rig.feed(&json!({"type": "assistant", "error": code, "message": {"content": []}}))
             .await;
     }
-    rig.feed(&json!({
+    let refused = json!({
         "type": "result", "subtype": "success", "is_error": true,
         "api_error_status": status, "result": "refused",
-    }))
-    .await;
+    });
+    rig.feed(&rig.naming("i1", refused)).await;
     let seen = rig.seen.take();
     let [Seen::Signal(signal), end] = seen.as_slice() else {
         panic!("one signal, then the end: {seen:?}");

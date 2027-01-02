@@ -282,6 +282,15 @@ impl ShimTransport {
 }
 
 impl Session {
+    /// The id claude gets with a message and names in its `result`: another one after a relaunch, because claude silently drops an id it has seen, and the same in every build, because a running turn is found by it.
+    pub(super) fn message_id(&self, intent_key: &str) -> String {
+        let ack = runtime_ack_id(&self.external_session_id, intent_key);
+        let digest = Sha256::digest(format!("{}:{ack}", self.permissions.session_gen));
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_custom_bytes(id).into_uuid().to_string()
+    }
+
     /// The turn claude is working on: it takes them in order, so the first one not yet settled.
     pub(super) fn running_attempt(&self) -> Option<TurnAttempt> {
         let book = self.book.lock();
@@ -477,7 +486,7 @@ pub(super) struct TurnBook {
     pub(super) delivered: BTreeMap<String, TurnAccepted>,
     /// Intents whose write began and was never acknowledged; claude may have read them.
     pub(super) unproven: BTreeSet<String>,
-    /// Turns written to stdin and not yet settled; claude answers them in order.
+    /// Turns written to stdin and not yet settled; claude answers them in order, with turns of its own between them.
     pub(super) queue: VecDeque<Queued>,
     pub(super) closed: Option<String>,
     pub(super) cumulative_input_tokens: u64,

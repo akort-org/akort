@@ -88,7 +88,7 @@ pub(super) fn rule(
     Ok(Ruling::AskOwner(session))
 }
 
-/// The session the ask came from, if it is live and still runs the ask's attempt.
+/// The session the ask came from, if it is live and still runs the ask's attempt for the agent's current turn.
 pub(super) fn fence(
     state: &DaemonState,
     sql: &Connection,
@@ -99,8 +99,15 @@ pub(super) fn fence(
         None | Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
     );
     let meta = state.internal.agents.get(&key.agent_id);
+    // A delivered message becomes the agent's turn only once its row settles, so its attempt may be ahead; after a Stop and a Resume it is behind, or has the generation of another turn.
+    let asked = &key.attempt;
+    let over = meta.is_none_or(|meta| {
+        asked.turn_generation < meta.turn_generation
+            || asked.turn_generation == meta.turn_generation && asked.turn_id != meta.turn_id
+    });
     let active = meta.and_then(|meta| meta.active_attempt.as_ref());
-    let Some(active) = active.filter(|active| !ended && card::is_attempt(active, key)) else {
+    let Some(active) = active.filter(|active| !ended && !over && card::is_attempt(active, key))
+    else {
         return Ok(None);
     };
     let session = SessionKey {

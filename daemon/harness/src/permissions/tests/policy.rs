@@ -120,3 +120,82 @@ async fn an_ask_from_an_old_attempt_or_session_is_denied() {
     rig.set_active(None).await;
     assert_eq!(rig.decided(bash("no-turn")).await, over);
 }
+
+fn reopen(rig: &mut Rig) {
+    rig.daemon.shutdown();
+    rig.daemon = ts::open(&rig._dir, ts::clock());
+    rig.hub = PermissionHub::new(rig.daemon.clone());
+}
+
+/// Claude's own result changes nothing here: the stopped message stays the open attempt until its own result.
+#[tokio::test]
+async fn a_stopped_message_gets_neither_a_card_nor_an_allow_after_a_resume() {
+    let mut variants = 0;
+    // The second message was delivered, but the agent had not moved on to its turn yet.
+    for (message, restarted) in [(1, false), (1, true), (2, false), (2, true)] {
+        let mut rig = Rig::asking("permit-resumed").await;
+        rig.set_active(Some(active(message, SESSION_GEN))).await;
+        rig.tx(|tx| {
+            let target = v1::Target {
+                entity_id: Some(AGENT.into()),
+                ..Default::default()
+            };
+            let meta = Some(v1::CommandMeta {
+                target: Some(target),
+                ..Default::default()
+            });
+            let stop = v1::StopAgentRequest {
+                meta: meta.clone(),
+                ..Default::default()
+            };
+            crate::mission::stop_agent(tx, &stop)?;
+            let resume = v1::ResumeAgentRequest {
+                meta,
+                ..Default::default()
+            };
+            crate::mission::resume_agent(tx, &resume).map(drop)
+        })
+        .await;
+        if restarted {
+            reopen(&mut rig);
+        }
+        assert_ne!(rig.state(), Some(AgentState::Stopped));
+        let mut late = bash("late");
+        late.key.attempt = attempt(message);
+        for mode in MODES {
+            rig.set_mode(mode).await;
+            let refused = rig.decided(late.clone()).await;
+            assert_eq!(refused, rules::deny(TURN_OVER), "{message} {mode:?}");
+            variants += 1;
+        }
+        assert!(rig.cards().is_empty());
+    }
+    assert_eq!(variants, 12);
+    println!("variants: {variants}");
+}
+
+#[tokio::test]
+async fn a_current_turn_gets_its_card_however_it_began_and_after_a_restart() {
+    // A delivered message before and after the agent moved on to its turn, and a turn that a steer began anew.
+    for (asking, turn, generation) in [(2, 1, 1), (2, 2, 2), (1, 1, 2)] {
+        let mut rig = Rig::asking("permit-current").await;
+        let mut running = active(2, SESSION_GEN);
+        running.turn_id = attempt(asking).turn_id;
+        rig.set_active(Some(running)).await;
+        rig.tx(move |tx| {
+            let meta = tx.internal().agents.get_mut(AGENT).expect("agent");
+            (meta.turn_id, meta.turn_generation) = (attempt(turn).turn_id, generation);
+            Ok(())
+        })
+        .await;
+        for id in ["before", "after-the-restart"] {
+            let mut ask = bash(id);
+            ask.key.attempt = attempt(2);
+            ask.key.attempt.turn_id = attempt(asking).turn_id;
+            drop(rig.waiting(ask).await);
+            reopen(&mut rig);
+        }
+        rig.hub.recover().await.expect("recover");
+        assert_eq!(rig.open_cards(), 2, "a restart closes none of them");
+    }
+}
