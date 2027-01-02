@@ -15,3 +15,7 @@ workspace = true
 
 [lib]
 doctest = false
+
+[dependencies]
+akort-proto.workspace = true
+akort-redact.workspace = true

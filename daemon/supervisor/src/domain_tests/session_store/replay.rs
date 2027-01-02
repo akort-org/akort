@@ -192,7 +192,10 @@ async fn migrated_thread_meta_round_trips_and_deletes() {
         write_migrated_thread_meta(tx.sql(), "agent-9", &meta_write)?;
         assert_eq!(
             read_migrated_thread_meta(tx.sql(), "agent-9"),
-            Some(meta_write.clone())
+            Some(MigratedThreadMeta {
+                source_provider: Some("claude".into()),
+                ..meta_write
+            })
         );
         delete_migrated_thread_meta(tx.sql(), "agent-9")?;
         assert_eq!(read_migrated_thread_meta(tx.sql(), "agent-9"), None);

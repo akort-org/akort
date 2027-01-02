@@ -14,10 +14,11 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | `core/proto` | `build.rs` compiles the 17 inputs listed in `protos.rs` into OUT_DIR with prost-build. `src/lib.rs` exports the `v1` messages, the descriptor, checked ID/time conversions, limits and citation checks. No tonic stubs, persistence, policy, hand-maintained DTOs or UI. |
 | `core/rpc` | `akort-rpc`: the generated tonic clients and servers under `v1`. `build.rs` reads the same `core/proto/protos.rs` and takes every message from akort-proto. Depends on akort-proto. |
 | `core/host-fs` | `akort-host-fs`: git worktrees, workspace discovery and the desktop state files. Depends on akort-proto. |
-| `core/accounts` | `akort-accounts`: account names and slugs, upstream identity keys, account health, endpoint addresses and the default model rank. Depends on akort-proto. |
+| `core/accounts` | `akort-accounts`: account names and slugs, upstream identity keys, account health, endpoint addresses, the one name of each provider (`provider_name`) and the default model rank. Depends on akort-proto. |
+| `core/import-format` | `akort-import-format`: what every import source gives (folders, chats, messages, plans and todos), the `Reader` trait and `Opaque`, an id in which no secret was found. Depends on akort-proto and akort-redact. |
 | `core/chat-ux` | `akort-chat-ux`: mission title rules, the context-cleared marker and the citation block. Depends on akort-proto. |
 | `core/design` | `akort-design-host`: runs the `akort-design` crate in-process. Canonical design bundles, workspace capture with its source witness, bounded design jobs and the private folder the engine works in. Depends on akort-proto. |
-| `daemon/kernel` | SQLite store, writer and `migrations/`, projected state, local IPC, clock, transcripts and telemetry rows, the mesh connection registry, and the plain provider data (`provider_catalog.rs`, `login_files.rs`). Depends on akort-proto. |
+| `daemon/kernel` | SQLite store, writer and `migrations/`, projected state, local IPC, clock, transcripts and telemetry rows, the mesh connection registry, and the plain provider data (`provider_catalog.rs`, `login_files.rs`). Depends on akort-proto, akort-accounts and akort-redact. |
 | `daemon/containment` | Worker sandbox, egress proxy, process identity, leases and cgroup scopes. Depends on akort-proto and daemon/kernel. |
 | `daemon/authz` | Service-layer authorization, read scopes, agent tokens and the MCP server config types. Depends on akort-proto and daemon/kernel. |
 | `daemon/updater` | Signed update manifest, staging, activation and rollback. Depends on akort-proto and daemon/kernel. |
@@ -31,6 +32,7 @@ Use one `Cargo.toml` with resolver 3, inherited edition `2024`, workspace depend
 | `providers/local-v1` | Local /v1 provider. Depends on providers/core, akort-proto, akort-accounts and daemon/{kernel,containment}. |
 | `providers/opencode` | OpenCode provider. Depends on providers/core, akort-proto, akort-accounts and daemon/{kernel,containment,authz}. |
 | `daemon/workspace` | Projects, project docs index, artifacts, the symlink-safe reader of workspace designs, the `DesignGate` and the `akortd design-mcp` server. Depends on akort-proto, core/design, providers/types and daemon/{kernel,containment,authz}. |
+| `daemon/import-readers` | `akort-import-readers`: one `Reader` per import source, and the folder access they share, which follows no links. Depends on akort-import-format and akort-redact, never on daemon/kernel. |
 | `daemon/import` | Import of existing repos and sessions. Depends on akort-proto, akort-host-fs and daemon/{kernel,authz,workspace}. |
 | `daemon/mission` | Mission, scheduler, handoff, session-handle and scheduled-task decisions. Depends on akort-proto, akort-accounts, akort-chat-ux, providers/types and daemon/{kernel,containment,authz,routing,workspace}. |
 | `daemon/plan-engine` | Plan gates, scope, commit DAG, lane verification and PR sync decisions. Depends on akort-proto and daemon/{kernel,containment,authz,routing,lanes,workspace,mission}. |

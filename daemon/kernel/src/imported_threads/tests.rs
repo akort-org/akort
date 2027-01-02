@@ -121,6 +121,67 @@ fn a_session_held_by_another_source_is_named() {
 }
 
 #[test]
+fn a_provider_has_one_name_whoever_spells_it() {
+    let sql = ledger();
+    for (agent, spelling) in [("a1", "claudeAgent"), ("a2", "claudeCliproxy")] {
+        let session = format!("s-{agent}");
+        let origin = MigratedThreadMeta {
+            source_provider: Some(spelling.into()),
+            ..meta("t3_code", agent, Some(&session))
+        };
+        write(&sql, agent, &origin);
+        let stored = origin_of(&sql, agent).expect("read").expect("origin");
+        assert_eq!(stored.source_provider.as_deref(), Some("claude"));
+        assert_eq!(
+            sessions(&sql, agent),
+            [(0, "claude".to_owned(), session.clone())]
+        );
+        for (provider, expected) in [
+            ("claude", Some(agent)),
+            ("claudeAgent", Some(agent)),
+            ("claudeCliproxy", Some(agent)),
+            ("claude-code", Some(agent)),
+            ("codex", None),
+            (" ", None),
+        ] {
+            let found =
+                held_by_other_source(&sql, "claude_code", provider, &session).expect("read");
+            assert_eq!(found.as_deref(), expected, "{spelling} {provider:?}");
+        }
+    }
+}
+
+#[test]
+fn an_earlier_session_has_the_one_provider_name_too() {
+    let sql = ledger();
+    let spellings = [
+        ("claudeAgent", "claudeCliproxy"),
+        ("claudeCliproxy", "claudeAgent"),
+    ];
+    for (agent, (in_use, earlier)) in ["a1", "a2"].into_iter().zip(spellings) {
+        let [now, before] = ["now", "before"].map(|session| format!("{agent}-{session}"));
+        write_t3(&sql, agent, &[(in_use, &now), (earlier, &before)]);
+        let stored = [
+            (0, "claude".to_owned(), now),
+            (1, "claude".to_owned(), before),
+        ];
+        assert_eq!(sessions(&sql, agent), stored);
+        for (_, _, session) in &stored {
+            for (provider, expected) in [
+                ("claude", Some(agent)),
+                ("claudeAgent", Some(agent)),
+                ("claudeCliproxy", Some(agent)),
+                ("codex", None),
+            ] {
+                let found =
+                    held_by_other_source(&sql, "claude_code", provider, session).expect("read");
+                assert_eq!(found.as_deref(), expected, "{provider} {session}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_second_holder_of_a_session_leaves_the_first_as_it_was() {
     let sql = ledger();
     write_t3(&sql, "a1", &[("codex", "c1"), ("claude", "s1")]);

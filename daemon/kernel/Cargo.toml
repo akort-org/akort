@@ -24,6 +24,7 @@ mesh-test-hooks = []
 test-support = []
 
 [dependencies]
+akort-accounts.workspace = true
 akort-proto.workspace = true
 akort-redact.workspace = true
 bytes.workspace = true

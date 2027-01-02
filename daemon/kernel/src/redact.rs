@@ -5,7 +5,8 @@ pub use akort_redact::is_bearer_char;
 
 use crate::identity::{AGENT_TOKEN_PREFIX, BRIDGE_TOKEN_PREFIX};
 
-const BEARER_PREFIXES: akort_redact::BearerPrefixes<'static> =
+/// The prefixes of Akort's own bearers, for every caller of `akort_redact`.
+pub const BEARER_PREFIXES: akort_redact::BearerPrefixes<'static> =
     akort_redact::BearerPrefixes::new([AGENT_TOKEN_PREFIX, BRIDGE_TOKEN_PREFIX]);
 
 /// `text` with every agent or bridge bearer replaced by `[redacted]`, for any sink that may carry child output.

@@ -1,5 +1,6 @@
 //! Where a copied thread came from: the only writer of `imported_threads` and `imported_sessions`.
 
+use akort_accounts::provider_name;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::session::MigratedThreadMeta;
@@ -58,7 +59,7 @@ pub fn copy_of(
     .optional()
 }
 
-/// The first agent copied from a source other than `source` that holds this session, in use or not.
+/// The first agent copied from a source other than `source` that holds this session, in use or not; any spelling of `provider` finds it.
 pub fn held_by_other_source(
     sql: &Connection,
     source: &str,
@@ -70,7 +71,7 @@ pub fn held_by_other_source(
          JOIN imported_threads t ON t.agent_id = s.agent_id
          WHERE s.provider = ?1 AND s.session_id = ?2 AND t.source <> ?3
          ORDER BY s.agent_id LIMIT 1",
-        [provider, session_id, source],
+        params![provider_name(provider), session_id, source],
         |row| row.get(0),
     )
     .optional()
@@ -103,7 +104,7 @@ pub struct CopiedThread<'a> {
     pub sessions: &'a [CopiedSession<'a>],
 }
 
-/// Replaces the agent's origin inside the caller's transaction; other agents may hold the same sessions.
+/// Replaces the agent's origin inside the caller's transaction; other agents may hold the same sessions. Providers are stored under Akort's own names.
 pub fn write_origin(
     sql: &Connection,
     agent_id: &str,
@@ -119,7 +120,7 @@ pub fn write_origin(
             agent_id,
             thread.source,
             thread.thread_id,
-            thread.provider,
+            thread.provider.and_then(provider_name),
             thread.model,
             through
         ],
@@ -128,7 +129,12 @@ pub fn write_origin(
         sql.execute(
             "INSERT INTO imported_sessions (agent_id, ordinal, provider, session_id)
              VALUES (?1, ?2, ?3, ?4)",
-            params![agent_id, ordinal, session.provider, session.session_id],
+            params![
+                agent_id,
+                ordinal,
+                session.provider.and_then(provider_name),
+                session.session_id
+            ],
         )?;
     }
     Ok(())

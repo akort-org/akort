@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use akort_accounts::default_model_rank;
+use akort_accounts::{default_model_rank, provider_name};
 use akort_proto::v1;
 use akort_proto::v1::{AccountLifecycleStatus, AgentState, IssueCode};
 
@@ -232,32 +232,6 @@ fn connected_harnesses(state: &DaemonState) -> Vec<String> {
     keys
 }
 
-fn canonical_migrated_harness(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let mapped = match lower.as_str() {
-        "claude" | "claudeagent" | "claude-agent" | "claude_agent" | "claude-code"
-        | "claude_code" | "claudecliproxy" | "claude-cliproxy" | "claude_cliproxy"
-        | "anthropic" => "claude",
-        "codex" | "codex_2" | "codex-2" | "codex2" | "openai" => "codex",
-        "antigravity" | "antigravity-acp" | "antigravity_acp" => "antigravity",
-        "cursor" => "cursor",
-        "grok" => "grok",
-        "kiro" => "kiro",
-        "pi" => "pi",
-        "muse-code" | "muse_code" | "musecode" => "muse-code",
-        "local-v1" | "local_v1" | "localv1" | "ollama" | "vllm" => "local-v1",
-        _ if lower.starts_with("opencode") => "opencode",
-        _ if lower.starts_with("claude") => "claude",
-        _ if lower.starts_with("codex") => "codex",
-        _ => return Some(trimmed.to_owned()),
-    };
-    Some(mapped.to_owned())
-}
-
 fn is_connected_harness(state: &DaemonState, harness_key: &str) -> bool {
     state
         .get::<v1::Harness>(harness_key)
@@ -404,7 +378,7 @@ fn best_route(
         Ok(None)
     };
 
-    if let Some(harness_key) = preferred_provider.and_then(canonical_migrated_harness) {
+    if let Some(harness_key) = preferred_provider.and_then(provider_name) {
         let mut routes = candidate_routes(tx, agent_id, &exec_env, &harness_key, preferred_model);
         routes.extend(undiscovered_route(
             tx,
@@ -477,31 +451,4 @@ fn undiscovered_route(
             execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::canonical_migrated_harness;
-
-    #[test]
-    fn canonical_migrated_harness_maps_known_provider_aliases() {
-        for (raw, expected) in [
-            ("claudeAgent", "claude"),
-            ("claudeCliproxy", "claude"),
-            ("claude", "claude"),
-            ("codex", "codex"),
-            ("codex_2", "codex"),
-            ("antigravity", "antigravity"),
-            ("opencode", "opencode"),
-            ("opencode-serve", "opencode"),
-            ("custom-acp", "custom-acp"),
-        ] {
-            assert_eq!(
-                canonical_migrated_harness(raw).as_deref(),
-                Some(expected),
-                "{raw}"
-            );
-        }
-        assert_eq!(canonical_migrated_harness("   "), None);
-    }
 }

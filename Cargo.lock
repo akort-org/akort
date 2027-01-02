@@ -504,6 +504,7 @@ dependencies = [
 name = "akort-daemon-kernel"
 version = "0.1.0"
 dependencies = [
+ "akort-accounts",
  "akort-proto",
  "akort-redact",
  "bytes",
@@ -1076,10 +1077,22 @@ dependencies = [
 [[package]]
 name = "akort-import-format"
 version = "0.1.0"
+dependencies = [
+ "akort-proto",
+ "akort-redact",
+]
 
 [[package]]
 name = "akort-import-readers"
 version = "0.1.0"
+dependencies = [
+ "akort-import-format",
+ "akort-redact",
+ "chrono",
+ "rustix",
+ "winapi-util",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "akort-jobs"
