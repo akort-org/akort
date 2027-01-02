@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import signal
 import struct
 import subprocess
@@ -32,6 +33,10 @@ import time
 import uuid
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+# The folders that `-c projects={"/folder"={trust_level="untrusted"}}` names.
+UNTRUSTED = set()
 
 
 def parse_args():
@@ -45,6 +50,10 @@ def parse_args():
     for i, arg in enumerate(args):
         if arg == "-c":
             key, value = args[i + 1].split("=", 1)
+            if key == "projects":
+                names = re.findall(r'("(?:[^"\\]|\\.)*")=\{trust_level="untrusted"\}', value)
+                UNTRUSTED.update(json.loads(name) for name in names)
+                continue
             overrides[key] = json.loads(value)
     return url[len("unix://"):], overrides
 
@@ -274,6 +283,28 @@ def handle(conn, message):
         return reply({"userAgent": "mock-codex/0.200.0", "codexHome": os.getcwd(), "platformFamily": "unix", "platformOs": "linux"})
     if not conn.initialized:
         return error(-32002, "Not initialized")
+    if method == "config/read" and params.get("includeLayers"):
+        # As 0.145.0 and 0.180.0 answer. MOCK_SLIP: the settings of the project count all the same, now or from the start.
+        if os.environ.get("MOCK_SLIP") == "no answer":
+            return error(-32603, "internal error")
+        if os.environ.get("MOCK_SLIP") == "no layers":
+            return reply({"config": {}, "origins": {}})
+        cwd, layers = params["cwd"], [{"name": {"type": "user"}, "config": {}}]
+        folder = os.path.join(cwd, ".codex")
+        if os.path.isdir(folder):
+            off = f"{cwd} is marked as untrusted in the effective configuration."
+            if os.environ.get("MOCK_SLIP") == "from the start" or cwd not in UNTRUSTED:
+                off = f"To load project-local config, hooks, and exec policies, add {cwd} as a trusted project."
+            if os.environ.get("MOCK_SLIP") == "now":
+                off = None
+            layers.append({"name": {"type": "project", "dotCodexFolder": folder}, "config": {}, "disabledReason": off})
+        return reply({"config": {}, "origins": {}, "layers": layers})
+    if method == "fs/readFile":
+        try:
+            with open(params["path"], "rb") as file:
+                return reply({"dataBase64": base64.b64encode(file.read()).decode()})
+        except OSError as failure:
+            return error(-32603, str(failure))
     if method == "thread/start":
         thread = Thread(str(uuid.uuid4()), params.get("threadSource"), params.get("cwd"), params.get("config"))
         threads[thread.id] = thread
@@ -420,7 +451,8 @@ async def main():
     if os.environ.get("MOCK_IGNORE_SIGTERM"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open("cli.json", "w") as cli:
-        json.dump({"overrides": CLI_CONFIG, "host_env_has_agent_token": "AKORT_AGENT_TOKEN" in os.environ}, cli)
+        json.dump({"overrides": CLI_CONFIG, "host_env_has_agent_token": "AKORT_AGENT_TOKEN" in os.environ,
+                   "untrusted": sorted(UNTRUSTED)}, cli)
     server = await asyncio.start_unix_server(serve, path=SOCKET)
     asyncio.get_running_loop().create_task(watchdog())
     async with server:

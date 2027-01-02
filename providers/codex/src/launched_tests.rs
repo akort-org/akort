@@ -79,7 +79,8 @@ impl Rig {
         let bytes = std::fs::read(meta.join(HOST_FILE)).unwrap();
         let mut record: Value = serde_json::from_slice(&bytes).unwrap();
         let started = record.as_object_mut().unwrap().remove("kept_off");
-        assert_eq!(started, Some(json!(["agents.enabled", "features.goals"])));
+        let all = ["agents.enabled", "features.goals", "trusted projects"];
+        assert_eq!(started, Some(json!(all)));
         if let Some(names) = names {
             record["kept_off"] = json!(names);
         }
@@ -250,9 +251,40 @@ async fn an_idle_host_started_on_other_folders_is_replaced_and_a_busy_one_refuse
     assert_ne!(fenced, new);
 }
 
+#[test]
+fn a_folder_is_named_to_codex_exactly_or_the_launch_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let named = |name: &[u8]| {
+        let folder = Path::new("/gone").join(OsStr::from_bytes(name));
+        crate::session::project::nothing_trusted(&folder)
+    };
+    for (name, written) in [
+        ("a b.c=d", r#""/gone/a b.c=d""#),
+        ("a\"b\\c", r#""/gone/a\"b\\c""#),
+        ("a\nb\u{7f}", r#""/gone/a\nb\u007f""#),
+        ("ä", r#""/gone/ä""#),
+    ] {
+        let off = r#"={trust_level="untrusted"}"#;
+        let all = format!(r#"projects={{"/"{off},"/gone"{off},{written}{off}}}"#);
+        assert_eq!(named(name.as_bytes()), Ok(all), "{name:?}");
+    }
+    for name in [&b"a\xff"[..], b"is marked as untrusted"] {
+        let refused = named(name);
+        assert!(
+            matches!(&refused, Err(PoolError::LaunchRefused(why)) if why.contains("Rename the folder")),
+            "{refused:?}"
+        );
+    }
+    println!("variants: 6");
+}
+
 #[tokio::test]
 async fn a_host_started_with_other_settings_takes_no_further_turn_and_is_replaced() {
-    for names in [None, Some(&["agents.enabled"][..])] {
+    for names in [
+        None,
+        Some(&["agents.enabled"][..]),
+        Some(&["agents.enabled", "features.goals"][..]),
+    ] {
         let rig = Rig::new();
         let spec = rig.spec(None);
         let (_, launch) = rig.open(&spec).await;
@@ -273,7 +305,7 @@ async fn a_host_started_with_other_settings_takes_no_further_turn_and_is_replace
         assert_ne!(new, old, "{names:?}");
         assert!(rig.gone(&old).await);
     }
-    println!("variants: 2");
+    println!("variants: 3");
 }
 
 #[tokio::test]

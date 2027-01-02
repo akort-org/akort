@@ -111,6 +111,8 @@ impl CodexLauncher {
                 ),
             ]);
         }
+        let projects = crate::session::project::nothing_trusted(&context.start.cwd)?;
+        args.extend(["-c".to_owned(), projects]);
         #[cfg(target_os = "linux")]
         let binary = self.config.binary.clone();
         #[cfg(not(target_os = "linux"))]

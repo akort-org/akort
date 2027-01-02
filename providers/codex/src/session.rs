@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) mod project;
+
 pub(super) struct Delivered {
     pub(super) attempt: TurnAttempt,
     pub(super) accepted: TurnAccepted,
@@ -155,6 +157,7 @@ impl CodexAppServer {
         let mcp_config = launcher.thread_mcp_config(key, spec)?;
         let instance = self.bound_host(key, spec, binding).await?;
         instance.handle.check_cwd(&spec.cwd)?;
+        project::ensure_no_settings_count(&instance.handle.conn, &spec.cwd).await?;
         let mut params = json!({ "cwd": spec.cwd, "approvalPolicy": "never" });
         if let Some(model) = &spec.model {
             params["model"] = json!(model);
@@ -172,6 +175,10 @@ impl CodexAppServer {
             None => {
                 params["threadSource"] = json!(bind_tag(&binding.session_bind_token));
                 params["ephemeral"] = json!(false);
+                // A conversation keeps them, also when it is resumed or compacted.
+                if let Some(text) = project::instructions(&instance.handle.conn, &spec.cwd).await {
+                    params["developerInstructions"] = json!(text);
+                }
                 "thread/start"
             }
         };

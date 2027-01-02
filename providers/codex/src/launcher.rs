@@ -18,12 +18,11 @@ const KEPT_OFF: [(&str, &str); 2] = [
     ("features.goals", "/config/features/goals"),
 ];
 
-/// The names of [`KEPT_OFF`], for the record of a host that was started with them.
+/// The names of [`KEPT_OFF`], and that no project is trusted, for the record of a host that was started so.
 pub(super) fn kept_off() -> Vec<String> {
-    KEPT_OFF
-        .iter()
-        .map(|(setting, _)| (*setting).to_owned())
-        .collect()
+    let settings = KEPT_OFF.iter().map(|(setting, _)| *setting);
+    let all = settings.chain(["trusted projects"]);
+    all.map(str::to_owned).collect()
 }
 
 /// The settings of [`KEPT_OFF`] that the host does not confirm as off; nothing else of its answer leaves here.

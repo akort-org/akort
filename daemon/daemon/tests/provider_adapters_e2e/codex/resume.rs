@@ -532,3 +532,107 @@ async fn reattached_usage_baseline_kept() {
 async fn reattached_usage_baseline_kept_without_a_replay() {
     reattach_baseline(false).await;
 }
+
+/// A project with settings of its own, and a link to it: an agent may be given either name.
+fn project(scratch: &Scratch) -> (PathBuf, LaunchSpec) {
+    let real = scratch.0.join("real/my project.v1");
+    std::fs::create_dir_all(real.join(".codex")).unwrap();
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let spec = LaunchSpec {
+        cwd: link,
+        ..scratch.spec()
+    };
+    (real, spec)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_settings_of_a_project_count_and_its_instructions_are_handed_in() {
+    let text = "read the docs first";
+    let long = "x".repeat(40 * 1024);
+    for (case, handed_in) in [
+        ("none", None),
+        ("AGENTS.md", Some(("AGENTS.md", text))),
+        ("a longer one", Some(("AGENTS.md", &long[..32 * 1024]))),
+        ("an override", Some(("AGENTS.override.md", text))),
+        ("a link that stays", Some(("AGENTS.md", text))),
+        ("a link that leads out", None),
+    ] {
+        let scratch = Scratch::new("cx-project");
+        let (real, spec) = project(&scratch);
+        let agents = real.join("AGENTS.md");
+        let link = |to: PathBuf| {
+            std::fs::write(&to, text).unwrap();
+            std::os::unix::fs::symlink(to, &agents).unwrap();
+        };
+        match case {
+            "AGENTS.md" => std::fs::write(&agents, text).unwrap(),
+            "a longer one" => std::fs::write(&agents, &long).unwrap(),
+            "an override" => {
+                std::fs::write(&agents, "not this one").unwrap();
+                std::fs::write(real.join("AGENTS.override.md"), text).unwrap();
+            }
+            "a link that stays" => link(real.join("CLAUDE.md")),
+            "a link that leads out" => link(scratch.0.join("real/outside.md")),
+            _ => {}
+        }
+        let adapter = scratch.adapter(&Arc::default());
+        let prepared = adapter.prepare(&key("agent-a"), &spec).await.unwrap();
+        let uri = prepared.control_channel_uri.clone().unwrap();
+        let binding = SessionBinding::fresh(prepared);
+        adapter
+            .spawn(&key("agent-a"), &spec, &binding)
+            .await
+            .unwrap();
+
+        let started = &requests(&uri, "thread/start")[0]["params"];
+        let expected = handed_in
+            .map(|(file, text)| format!("The project's own instructions, from {file}:\n\n{text}"));
+        assert_eq!(
+            started["developerInstructions"].as_str(),
+            expected.as_deref(),
+            "{case}"
+        );
+        let cli = std::fs::read(socket_dir(&uri).join("cli.json")).unwrap();
+        let cli: serde_json::Value = serde_json::from_slice(&cli).unwrap();
+        let folders = spec.cwd.ancestors().chain(real.ancestors());
+        let folders: std::collections::BTreeSet<_> =
+            folders.map(|folder| folder.display().to_string()).collect();
+        assert_eq!(cli["untrusted"], serde_json::json!(folders), "{case}");
+    }
+    println!("variants: 6");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_conversation_in_which_settings_of_the_project_would_count_does_not_begin() {
+    for slip in ["now", "from the start", "no layers", "no answer"] {
+        let scratch = Scratch::new("cx-slip");
+        let (real, spec) = project(&scratch);
+        // The sandbox doesn't show the link.
+        let spec = LaunchSpec { cwd: real, ..spec };
+        let adapter = scratch.adapter_with(&Arc::default(), |config| {
+            config.env.insert("MOCK_SLIP".into(), slip.into());
+        });
+        let prepared = adapter.prepare(&key("agent-a"), &spec).await.unwrap();
+        let uri = prepared.control_channel_uri.clone().unwrap();
+        let binding = SessionBinding::fresh(prepared);
+        for resumed in [false, true] {
+            let refused = match resumed {
+                false => adapter.spawn(&key("agent-a"), &spec, &binding).await,
+                true => {
+                    adapter
+                        .resume(&key("agent-a"), &spec, "thread-1", &binding)
+                        .await
+                }
+            };
+            assert!(
+                matches!(&refused, Err(PoolError::LaunchRefused(why)) if why.starts_with("Codex would follow the settings")),
+                "{slip}: {refused:?}"
+            );
+        }
+        for begins in ["thread/start", "thread/resume"] {
+            assert!(requests(&uri, begins).is_empty(), "{slip}: {begins}");
+        }
+    }
+    println!("variants: 4");
+}
