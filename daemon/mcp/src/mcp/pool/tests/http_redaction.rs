@@ -294,6 +294,62 @@ async fn redacts_transport_notify_and_session_id_errors() {
 }
 
 #[tokio::test]
+async fn an_object_whose_names_become_the_same_is_hidden_whole() {
+    let both_secret = json!({ "alpha-secret": 1, "beta-secret": 2 });
+    let hidden = json!({ "[redacted]": "[redacted]" });
+    for (third, named, shown) in [
+        ("[redacted] (2)", both_secret.clone(), hidden.clone()),
+        ("(2)", both_secret, hidden.clone()),
+        (
+            "plain-secret",
+            json!({ "alpha-secret": 1, "[redacted]": 2 }),
+            hidden,
+        ),
+        (
+            "prefix[",
+            json!({ "prefix[0": 1, "prefix[1": 2 }),
+            json!({ "[redacted]0": 1, "[redacted]1": 2 }),
+        ),
+    ] {
+        let client = MockHttp::new(move |method, _| match method {
+            "initialize" => Ok(json_ok(1, json!({}), BTreeMap::new())),
+            "notifications/initialized" => Ok(ExternalHttpResponse {
+                status: http::StatusCode::OK,
+                headers: BTreeMap::new(),
+                body: Bytes::new(),
+            }),
+            _ => Ok(json_ok(
+                2,
+                json!({
+                    "isError": true,
+                    "content": [],
+                    "structuredContent": { "named": named.clone(), "plain": { "count": 3 } },
+                }),
+                BTreeMap::new(),
+            )),
+        });
+        let headers = [
+            ("x-a", "alpha-secret"),
+            ("x-b", "beta-secret"),
+            ("x-c", third),
+        ];
+        let headers = headers.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut worker = connect_worker(BTreeMap::from(headers), client)
+            .await
+            .expect("connect");
+        let result = worker
+            .rpc("tools/call", json!({}), Duration::from_secs(5))
+            .await
+            .expect("an error result");
+        assert_eq!(
+            result["structuredContent"],
+            json!({ "named": shown, "plain": { "count": 3 } }),
+            "{third}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn redacts_is_error_result_including_nested_and_leaves_normal_result_untouched() {
     let token = "abc123";
     let bearer = format!("Bearer {token}");
@@ -364,11 +420,10 @@ async fn redacts_is_error_result_including_nested_and_leaves_normal_result_untou
         json!("saw [redacted] and [redacted]")
     );
     assert_eq!(err_res["_meta"], json!({ "[redacted]": 1 }));
-    let named = err_res["structuredContent"]["named"]
-        .as_object()
-        .expect("named");
-    let names: Vec<&str> = named.keys().map(String::as_str).collect();
-    assert_eq!(names, ["[redacted]", "[redacted] (2)"]);
+    assert_eq!(
+        err_res["structuredContent"]["named"],
+        json!({ "[redacted]": "[redacted]" })
+    );
 
     let ok_res = worker
         .rpc("tools/call", json!({}), Duration::from_secs(5))

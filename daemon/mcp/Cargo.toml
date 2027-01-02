@@ -34,6 +34,7 @@ akort-daemon-runtime.workspace = true
 akort-daemon-workspace.workspace = true
 akort-proto.workspace = true
 akort-provider-types.workspace = true
+akort-redact.workspace = true
 axum.workspace = true
 bytes.workspace = true
 hex.workspace = true

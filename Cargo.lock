@@ -505,6 +505,7 @@ name = "akort-daemon-kernel"
 version = "0.1.0"
 dependencies = [
  "akort-proto",
+ "akort-redact",
  "bytes",
  "chrono",
  "hex",
@@ -570,6 +571,7 @@ dependencies = [
  "akort-daemon-workspace",
  "akort-proto",
  "akort-provider-types",
+ "akort-redact",
  "akort-rpc",
  "axum",
  "bytes",
@@ -999,6 +1001,7 @@ dependencies = [
  "akort-daemon-runtime",
  "akort-daemon-workspace",
  "akort-proto",
+ "akort-redact",
  "axum",
  "bytes",
  "hex",
@@ -1355,6 +1358,9 @@ dependencies = [
 [[package]]
 name = "akort-redact"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "akort-rpc"

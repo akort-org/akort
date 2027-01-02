@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use akort_redact::{KnownValues, REDACTED};
 use bytes::Bytes;
 use http::Method;
 use serde_json::{Value, json};
@@ -11,10 +12,6 @@ use super::config::ExternalPoolConfig;
 use super::transport::{ExternalHttpClient, ExternalHttpRequest, is_plain_http_url};
 use super::{MCP_PROTOCOL_VERSION, MCP_SESSION_HEADER};
 use crate::mcp::McpError;
-
-// Shorter header values are redacted only at non-alphanumeric boundaries so ordinary words stay intact.
-const MIN_SUBSTRING_REDACT_LEN: usize = 6;
-const REDACTED: &str = "[redacted]";
 
 pub(super) struct StreamableHttpWorker {
     url: String,
@@ -240,129 +237,63 @@ impl StreamableHttpWorker {
     }
 
     fn redact_value(&self, value: &mut Value) {
-        let needles = self.redaction_needles();
-        if needles.is_empty() {
+        let secrets = self.sent_secrets();
+        if secrets.is_empty() {
             return;
         }
-        redact_json_value(value, &needles, false);
+        redact_json_value(value, &secrets, false);
     }
 
-    fn redaction_needles(&self) -> Vec<&str> {
-        let mut needles = Vec::new();
+    /// What the requests carried: every header value and the session id.
+    fn sent_secrets(&self) -> KnownValues {
+        let mut secrets = KnownValues::default();
         for raw in self
             .headers
             .values()
             .map(String::as_str)
             .chain(self.session_id.as_deref())
         {
-            if !raw.is_empty() {
-                needles.push(raw);
-            }
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                needles.push(trimmed);
-            }
-            if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace)
-                && is_auth_scheme(scheme)
-            {
-                let cred = rest.trim();
-                if !cred.is_empty() && !cred.contains(char::is_whitespace) {
-                    needles.push(cred);
-                }
-            }
+            secrets.add_header_value(raw);
         }
-        needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        needles.dedup();
-        needles
+        secrets
     }
 
     fn redact_text(&self, text: &str) -> String {
-        let needles = self.redaction_needles();
-        redact_str(text, &needles)
+        self.sent_secrets().redact(text).into_owned()
     }
 }
 
 /// Field names are the server's own text only below `structuredContent` and `_meta`; elsewhere they belong to the protocol.
-fn redact_json_value(value: &mut Value, needles: &[&str], names: bool) {
+fn redact_json_value(value: &mut Value, secrets: &KnownValues, names: bool) {
     match value {
-        Value::String(text) => *text = redact_str(text, needles),
+        Value::String(text) => *text = secrets.redact(text).into_owned(),
         Value::Array(items) => {
             for item in items {
-                redact_json_value(item, needles, names);
+                redact_json_value(item, secrets, names);
             }
         }
         Value::Object(map) => {
-            for (name, val) in std::mem::take(map) {
-                let mut val = val;
+            let mut names_collide = false;
+            for (name, mut val) in std::mem::take(map) {
                 redact_json_value(
                     &mut val,
-                    needles,
+                    secrets,
                     names || matches!(name.as_str(), "structuredContent" | "_meta"),
                 );
                 let shown = match names {
-                    true => redact_str(&name, needles),
+                    true => secrets.redact(&name).into_owned(),
                     false => name,
                 };
-                let mut unique = shown.clone();
-                let mut copy = 2;
-                while map.contains_key(&unique) {
-                    unique = format!("{shown} ({copy})");
-                    copy += 1;
-                }
-                map.insert(unique, val);
+                names_collide |= map.insert(shown, val).is_some();
+            }
+            // An invented name that tells the fields apart could itself spell a secret.
+            if names_collide {
+                map.clear();
+                map.insert(REDACTED.to_owned(), REDACTED.into());
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
-}
-
-fn redact_str(text: &str, needles: &[&str]) -> String {
-    if needles.is_empty() || !needles.iter().any(|needle| text.contains(needle)) {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if let Some(needle) = needles
-            .iter()
-            .find(|&&needle| matches_needle(text, i, needle))
-        {
-            out.push_str(REDACTED);
-            i += needle.len();
-        } else if let Some(ch) = text[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn matches_needle(text: &str, at: usize, needle: &str) -> bool {
-    if !text[at..].starts_with(needle) {
-        return false;
-    }
-    if needle.len() >= MIN_SUBSTRING_REDACT_LEN {
-        return true;
-    }
-    let before_ok = text[..at]
-        .chars()
-        .next_back()
-        .is_none_or(|ch| !ch.is_alphanumeric());
-    let after_ok = text[at + needle.len()..]
-        .chars()
-        .next()
-        .is_none_or(|ch| !ch.is_alphanumeric());
-    before_ok && after_ok
-}
-
-fn is_auth_scheme(scheme: &str) -> bool {
-    scheme.eq_ignore_ascii_case("bearer")
-        || scheme.eq_ignore_ascii_case("basic")
-        || scheme.eq_ignore_ascii_case("token")
-        || scheme.eq_ignore_ascii_case("apikey")
-        || scheme.eq_ignore_ascii_case("api-key")
 }
 
 fn parse_sse_jsonrpc_response(body: &[u8], expected_id: u64) -> Result<Value, McpError> {

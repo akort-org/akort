@@ -25,6 +25,7 @@ test-support = []
 
 [dependencies]
 akort-proto.workspace = true
+akort-redact.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 hex.workspace = true

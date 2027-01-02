@@ -1,28 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Secret scrubbing for everything the eval harness writes or surfaces.
 
-pub const REDACTED: &str = "[REDACTED]";
+use akort_redact::{KnownValues, is_secret_variable};
 
-const SECRET_NAME_PARTS: [&str; 6] = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH"];
+/// A shorter value is an ordinary word, not a secret.
 const MIN_SECRET_LEN: usize = 8;
-const TOKEN_PREFIXES: [&str; 11] = [
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "AIza",
-    "AKIA",
-    "tok_",
-];
 
 /// Replaces known secret values and well-known credential shapes with a marker.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
-    secrets: Vec<String>,
+    values: KnownValues,
 }
 
 impl Redactor {
@@ -33,28 +20,16 @@ impl Redactor {
     /// Redacts `value` raw and in its JSON-escaped forms (with and without `\/`), as stream-json carries it.
     #[must_use]
     pub fn with_secret(mut self, value: &str) -> Self {
-        if value.len() < MIN_SECRET_LEN {
-            return self;
+        if value.len() >= MIN_SECRET_LEN {
+            self.values.add(value);
         }
-        let quoted = serde_json::to_string(value).unwrap_or_default();
-        let escaped = quoted.trim_matches('"').to_owned();
-        let slashed = escaped.replace('/', "\\/");
-        for form in [value.to_owned(), escaped, slashed] {
-            if !self.secrets.contains(&form) {
-                self.secrets.push(form);
-            }
-        }
-        self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         self
     }
 
     /// Values of variables whose names look like credentials.
     pub fn from_vars(vars: impl IntoIterator<Item = (String, String)>) -> Self {
         vars.into_iter()
-            .filter(|(name, _)| {
-                let upper = name.to_ascii_uppercase();
-                SECRET_NAME_PARTS.iter().any(|part| upper.contains(part))
-            })
+            .filter(|(name, _)| is_secret_variable(name))
             .fold(Self::new(), |redactor, (_, value)| {
                 redactor.with_secret(&value)
             })
@@ -65,53 +40,29 @@ impl Redactor {
     }
 
     pub fn scrub(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for secret in &self.secrets {
-            out = out.replace(secret.as_str(), REDACTED);
-        }
-        scrub_shapes(&out)
+        self.values.redact_with_shapes(text).into_owned()
     }
 }
 
-const fn is_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn looks_secret(token: &str) -> bool {
-    if token.len() < MIN_SECRET_LEN {
-        return false;
+    #[test]
+    fn a_secret_variable_is_hidden_even_if_its_value_looks_ordinary() {
+        let vars = [
+            ("DEPLOY_SECRET", "ordinary words 77"),
+            ("GREETING", "other words 88"),
+        ];
+        let redactor =
+            Redactor::from_vars(vars.map(|(name, value)| (name.to_owned(), value.to_owned())));
+        assert_eq!(
+            redactor.scrub("got ordinary words 77 and other words 88"),
+            "got [REDACTED] and other words 88"
+        );
+        assert_eq!(
+            Redactor::new().scrub("got ordinary words 77"),
+            "got ordinary words 77"
+        );
     }
-    TOKEN_PREFIXES.iter().any(|p| token.starts_with(p))
-        || (token.starts_with("eyJ") && token.matches('.').count() >= 2)
-}
-
-fn scrub_shapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut token = String::new();
-    let mut after_bearer = false;
-    let flush = |token: &mut String, out: &mut String, after_bearer: &mut bool| {
-        if token.is_empty() {
-            return;
-        }
-        if *after_bearer || looks_secret(token) {
-            out.push_str(REDACTED);
-        } else {
-            out.push_str(token);
-        }
-        *after_bearer = token.eq_ignore_ascii_case("bearer");
-        token.clear();
-    };
-    for c in text.chars() {
-        if is_token_char(c) {
-            token.push(c);
-        } else {
-            flush(&mut token, &mut out, &mut after_bearer);
-            if !c.is_whitespace() {
-                after_bearer = false;
-            }
-            out.push(c);
-        }
-    }
-    flush(&mut token, &mut out, &mut after_bearer);
-    out
 }
