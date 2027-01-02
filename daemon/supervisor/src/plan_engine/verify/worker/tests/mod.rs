@@ -115,6 +115,12 @@ fn manifest_lines(config: &VerifyConfig, outcome: &AttemptOutcome) -> Vec<serde_
         .collect()
 }
 
+/// Bounds every wait; it only ever elapses when a test is about to fail.
+async fn within<T>(work: impl Future<Output = T>) -> T {
+    let done = tokio::time::timeout(Duration::from_secs(60), work).await;
+    done.expect("finished within the limit")
+}
+
 const LANE: &str = "lane-verify";
 const REPO_ID: &str = "repo-verify";
 
@@ -451,7 +457,10 @@ async fn attempts_bind_the_tuple_and_settle_strictly_by_attempt_id() {
 }
 
 mod attempts;
+#[cfg(unix)]
+mod doc_shutdown;
 mod doc_staleness;
 mod lifecycle;
 #[cfg(unix)]
 mod placed;
+mod wakes;

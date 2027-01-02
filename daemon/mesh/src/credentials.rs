@@ -16,6 +16,7 @@ use super::vault::VaultGate;
 use super::{BrokeredTokenSource, ConnCtx, CredentialAccountState, SecretVault, TokenEndpoint};
 use crate::DaemonCore;
 use crate::Io;
+use crate::credential_row::ACCOUNT_HOLD;
 pub use crate::credential_row::{AccountRow, CredentialError, load_account};
 use crate::error::{DaemonError, Rejection, invalid};
 use crate::storage::Tx;
@@ -1750,6 +1751,7 @@ async fn apply_owner_changed_inner(
                  WHERE account_key = ?1 AND owner_epoch <= ?3",
                 params![proof.account, proof.successor_env, proof.old_epoch as i64],
             )?;
+            tx.wake(ACCOUNT_HOLD);
             Ok(())
         }
     })

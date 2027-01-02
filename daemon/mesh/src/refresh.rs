@@ -16,6 +16,7 @@ use super::credentials::{
 use super::{Activation, ConnCtx, CredentialAccountState, TokenEndpointError, TokenGrant};
 use crate::DaemonCore;
 pub use crate::account_locks::AccountLocks;
+use crate::credential_row::ACCOUNT_HOLD;
 use crate::v1;
 
 /// Bound on each outbound credential RPC; the account lock is never held across one.
@@ -145,6 +146,7 @@ async fn authorize_inner(
                     params![account_key, self_env, kind, now],
                 )?;
             }
+            tx.wake(ACCOUNT_HOLD);
             Ok(())
         }
     })
@@ -270,6 +272,7 @@ async fn commit_refresh(
              WHERE account_key = ?1 AND state = 'active'",
             params![account_key, now],
         )?;
+        tx.wake(ACCOUNT_HOLD);
         Ok(())
     })
     .await
@@ -285,6 +288,7 @@ async fn disconnect(daemon: &Arc<DaemonCore>, account_key: &str) -> Result<(), C
              WHERE account_key = ?1 AND state = 'active'",
             params![account_key, now],
         )?;
+        tx.wake(ACCOUNT_HOLD);
         Ok(())
     })
     .await

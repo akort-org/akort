@@ -24,8 +24,6 @@ pub mod test_support;
 pub mod tip;
 #[doc(hidden)]
 pub mod view;
-#[doc(hidden)]
-pub mod wake;
 
 pub use crate::pipelining::{
     BaselineChange, Basis, BumpObservation, CodeReady, ContractBump, DepUpdate, IntentClaim, Move,
@@ -56,3 +54,6 @@ pub const MAX_DETAIL_BYTES: usize = 512;
 /// Outbox kind of every reconcile intent; its target is `("plan_nodes", dependent_id)`.
 #[doc(hidden)]
 pub const RECONCILE_KIND: &str = "plan_reconcile";
+/// Wake key of every commit that finishes a reconcile intent.
+#[doc(hidden)]
+pub const RECONCILE_DONE: &str = "plan_reconcile_done";

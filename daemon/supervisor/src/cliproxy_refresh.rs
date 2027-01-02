@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use akort_daemon_kernel::mesh::credential_row::ACCOUNT_HOLD;
+
 use crate::bound::accounts::{daemon_pool, daemon_reader, read};
 use crate::error::DaemonError;
 use crate::routing::accounts::{
@@ -96,9 +98,10 @@ async fn recover_one(
     daemon
         .host(move |tx| {
             let now_ms = tx.now.timestamp_millis();
-            Ok(pool
-                .settle_recovered(tx.sql, &row, &reads, now_ms)
-                .map_err(|error| error.to_string()))
+            let settled = pool.settle_recovered(tx.sql, &row, &reads, now_ms);
+            // Also when it stays pending: the pass may have turned the held account off itself.
+            tx.wake(ACCOUNT_HOLD);
+            Ok(settled.map_err(|error| error.to_string()))
         })
         .await
         .map_err(|status| RecoverError::Fatal(status.to_string()))?

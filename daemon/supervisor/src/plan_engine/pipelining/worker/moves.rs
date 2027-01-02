@@ -8,7 +8,7 @@ use tonic::Status;
 
 use super::super::git::{GitError, Head, Held, RepoGit, needs};
 use super::super::{IntentClaim, Move, NeedsReconcile, ReconcileReason, hooks, locate, store};
-use super::claim::{self, Claim};
+use super::claim::{self, Claim, End};
 use super::settle::{self, Settlement};
 use super::{StopAt, write};
 use crate::daemon::AkortDaemon;
@@ -196,7 +196,7 @@ fn end_run(
                 return claim::release(tx, claim, why);
             }
             let reopened = match intent {
-                Some(intent) => claim::end(tx, intent, "pending")?,
+                Some(intent) => claim::end(tx, intent, End::Pending)?,
                 None => false,
             };
             if !reopened {
@@ -213,7 +213,7 @@ fn end_run(
     };
     match (claim, intent) {
         (Some(claim), _) => claim::finish(tx, claim)?,
-        (None, Some(intent)) if claim::end(tx, intent, "done")? => {}
+        (None, Some(intent)) if claim::end(tx, intent, End::Done)? => {}
         (None, _) => {
             tracing::warn!(%node_id, ?intent, "the request behind an interrupted move is no longer claimed");
         }

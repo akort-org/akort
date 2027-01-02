@@ -3,17 +3,12 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 use tonic::Status;
 
 use crate::daemon::AkortDaemon;
 use crate::error::DaemonError;
-use crate::plan_engine::pipelining::{ExplicitRequest, RECONCILE_KIND};
+use crate::plan_engine::pipelining::{ExplicitRequest, RECONCILE_DONE, RECONCILE_KIND};
 use crate::storage::blob_payload;
-
-/// Tells `wait_intent` that some run ended.
-#[doc(hidden)]
-pub static SETTLED: Notify = Notify::const_new();
 
 /// Whether the intent was finished within `limit`; it runs no work, so a dropped caller strands nothing.
 #[doc(hidden)]
@@ -23,16 +18,18 @@ pub async fn wait_intent(
     limit: Duration,
 ) -> Result<bool, Status> {
     let deadline = tokio::time::Instant::now() + limit;
+    let done = daemon.wakes().on(&[RECONCILE_DONE]);
+    let mut expired = false;
     loop {
-        let settled = SETTLED.notified();
-        tokio::pin!(settled);
-        settled.as_mut().enable();
         if is_finished(daemon, intent_key).await? {
             return Ok(true);
         }
-        if tokio::time::timeout_at(deadline, settled).await.is_err() {
-            return is_finished(daemon, intent_key).await;
+        if expired {
+            return Ok(false);
         }
+        // A wake counts before the time does, so the time is looked at again: one read follows the deadline, not one per wake.
+        let woken = tokio::time::timeout_at(deadline, done.notified()).await;
+        expired = woken.is_err() || tokio::time::Instant::now() >= deadline;
     }
 }
 

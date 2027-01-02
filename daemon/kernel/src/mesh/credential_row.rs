@@ -71,6 +71,9 @@ impl From<CredentialError> for tonic::Status {
     }
 }
 
+/// Wake key of every commit that may end what holds an account: a refresh or transfer mark below, or a pending source move.
+pub const ACCOUNT_HOLD: &str = "account_hold";
+
 /// `credential_accounts` row.
 #[derive(Debug, Clone)]
 pub struct AccountRow {

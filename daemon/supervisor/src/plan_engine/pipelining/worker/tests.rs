@@ -21,6 +21,7 @@ mod histories;
 mod ledger;
 mod overtaken;
 mod requests;
+mod wakes;
 
 const MISSION: &str = "mission-1";
 const P: &str = "p";

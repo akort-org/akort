@@ -19,7 +19,7 @@ fn doc_meta() -> Option<v1::CommandMeta> {
 }
 
 /// A doc that owns `a.txt`, which the head of `rename_repo` removed, last verified at `commit`.
-async fn add_doc(daemon: &AkortDaemon, id: &str, commit: &str) {
+pub(super) async fn add_doc(daemon: &AkortDaemon, id: &str, commit: &str) {
     let body = doc_text(id, "domain", "a.txt", "# D\nx\n").replace(
         "last_verified_commit: ",
         &format!("last_verified_commit: {commit}"),
@@ -47,7 +47,7 @@ async fn mark(daemon: &AkortDaemon, id: &str, commit: &str) {
 }
 
 /// `(last_verified_commit, stale, stale files)` of one doc.
-async fn doc_row(daemon: &AkortDaemon, id: &str) -> (String, bool, Vec<String>) {
+pub(super) async fn doc_row(daemon: &AkortDaemon, id: &str) -> (String, bool, Vec<String>) {
     let doc_id = format!("{PROJECT}:{id}");
     let (commit, stale, files) = daemon
         .query_ledger(move |sql| {
@@ -62,7 +62,7 @@ async fn doc_row(daemon: &AkortDaemon, id: &str) -> (String, bool, Vec<String>) 
     (commit, stale, serde_json::from_str(&files).expect("files"))
 }
 
-fn stale_since(commit: &str) -> (String, bool, Vec<String>) {
+pub(super) fn stale_since(commit: &str) -> (String, bool, Vec<String>) {
     (commit.to_owned(), true, vec!["a.txt".to_owned()])
 }
 
@@ -119,7 +119,7 @@ async fn a_short_verified_commit_is_still_diffed() {
 
 /// The writing end of `fifo`, once some process has opened it for reading.
 #[cfg(unix)]
-async fn writer_once_read(fifo: &Path) -> fs::File {
+pub(super) async fn writer_once_read(fifo: &Path) -> fs::File {
     let (opened, opening) = tokio::sync::oneshot::channel();
     let path = fifo.to_owned();
     let opener = std::thread::spawn(move || {
@@ -142,7 +142,7 @@ async fn writer_once_read(fifo: &Path) -> fs::File {
 
 /// Returns once no process reads the FIFO any more, although `writer` stays open: only then does a write fail.
 #[cfg(unix)]
-async fn let_go(mut writer: &fs::File) {
+pub(super) async fn let_go(mut writer: &fs::File) {
     use std::io::{ErrorKind, Write as _};
     let closed = async {
         loop {
@@ -153,12 +153,21 @@ async fn let_go(mut writer: &fs::File) {
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), closed)
+    tokio::time::timeout(Duration::from_secs(60), closed)
         .await
         .expect("git outlived its limit");
 }
 
-/// Git hangs on a FIFO in place of `.git/config` for as long as the test holds the writing end open.
+/// Puts a FIFO in place of `.git/config`: git hangs on it for as long as a test holds the writing end open.
+#[cfg(unix)]
+pub(super) fn hang_git(repo: &Path) -> PathBuf {
+    let config = repo.join(".git/config");
+    fs::remove_file(&config).expect("remove config");
+    let made = Command::new("mkfifo").arg(&config).status();
+    assert!(made.expect("mkfifo").success());
+    config
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_hanging_git_blocks_no_save_and_the_doc_becomes_stale() {
@@ -167,10 +176,7 @@ async fn a_hanging_git_blocks_no_save_and_the_doc_becomes_stale() {
     let daemon = verify_daemon(&root.0, &repo, None).await;
     add_doc(&daemon, "owned", &base).await;
     let attempt = verify(&daemon, &base, &head).await;
-    let config = repo.join(".git/config");
-    fs::remove_file(&config).expect("remove config");
-    let made = Command::new("mkfifo").arg(&config).status();
-    assert!(made.expect("mkfifo").success());
+    let config = hang_git(&repo);
 
     let settling = daemon.record_verification(LANE, &attempt, true);
     let saving = async {

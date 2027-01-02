@@ -23,7 +23,6 @@ use super::{
 use crate::bound::doc_changes::doc_changes;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status};
-use crate::plan_engine::verify::WAKE;
 use crate::plan_engine::{canonical_path, canonical_scope};
 use crate::state::{DaemonState, FailedEntry};
 use crate::storage::Tx;
@@ -36,8 +35,8 @@ pub(super) type EntryStatus = v1::VerificationEntryStatus;
 
 /// Attempts this process is executing; claims register under this lock and the sweep rechecks it per file.
 static IN_FLIGHT: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-/// Fallback tick: storage only signals agent outbox kinds, and the wake permit is process-wide.
-const IDLE_TICK: Duration = Duration::from_secs(5);
+/// Pause after a failed run, whose row may still be pending without another commit to wake for it.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
 pub(super) const ORPHAN_AGE_HOURS: i64 = 24;
 pub(super) const MAX_FAILED_ENTRIES: usize = 20;
 pub(super) const TRASH_DIR: &str = ".trash";
@@ -141,28 +140,27 @@ pub(crate) async fn run(daemon: Arc<AkortDaemon>, config: VerifyConfig) {
         return;
     };
     let mut shutdown = daemon.shutdown_receiver();
+    let wake = daemon.wakes().on(&[VERIFY_KIND]);
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let woken = WAKE.notified();
-        tokio::pin!(woken);
-        woken.as_mut().enable();
-        match run_one(&daemon, &config, StopAt::Settled).await {
+        let failed = match run_one(&daemon, &config, StopAt::Settled).await {
             Ok(Some(_)) => continue,
-            Ok(None) => {}
+            Ok(None) => false,
             Err(status) => {
                 if *shutdown.borrow() {
                     break;
                 }
                 tracing::warn!(code = "verify_attempt_error", %status, "verify attempt failed; the claim is left for recovery");
+                true
             }
-        }
+        };
         tokio::select! {
             biased;
             _ = shutdown.changed() => {}
-            _ = &mut woken => {}
-            _ = tokio::time::sleep(IDLE_TICK) => {}
+            () = wake.notified() => {}
+            () = tokio::time::sleep(RETRY_PAUSE), if failed => {}
         }
     }
 }
@@ -183,7 +181,8 @@ pub async fn run_one(
     let publish = stop != StopAt::Journaled;
     let outcome = run_claim(daemon, &config, &claim, publish, flight.clone()).await?;
     if stop == StopAt::Settled {
-        let docs = doc_changes(daemon, &claim.lane_id, &outcome.attempt_id).await?;
+        let reading = doc_changes(daemon, &claim.lane_id, &outcome.attempt_id);
+        let docs = unless_stopping(daemon, reading).await??;
         settle_outcome(
             daemon,
             &config,
@@ -195,6 +194,21 @@ pub async fn run_one(
         .await?;
     }
     Ok(Some(outcome))
+}
+
+/// Drops `work` once the daemon stops; what it had claimed stays for the next recovery.
+pub(super) async fn unless_stopping<T>(
+    daemon: &AkortDaemon,
+    work: impl Future<Output = T>,
+) -> Result<T, Status> {
+    let mut shutdown = daemon.shutdown_receiver();
+    tokio::select! {
+        biased;
+        _ = shutdown.wait_for(|stopped| *stopped) => {
+            Err(Status::unavailable("the daemon stops; verify claims are left for the next recovery"))
+        }
+        done = work => Ok(done),
+    }
 }
 
 /// Runs a claimed attempt to its journaled outcome; its thread holds `flight`, so recovery waits for it even if the caller goes away.

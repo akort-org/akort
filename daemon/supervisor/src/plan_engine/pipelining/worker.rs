@@ -11,21 +11,20 @@ use std::time::Duration;
 use tonic::Status;
 
 use super::git::RepoGit;
-pub(crate) use crate::bound::reconcile_wait::SETTLED;
 pub use crate::bound::reconcile_wait::intent_note;
 #[cfg(test)]
 use crate::bound::reconcile_wait::wait_intent;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue_status};
-pub(crate) use crate::plan_engine::pipelining::wake::{WAKE, wake};
+use crate::plan_engine::pipelining::RECONCILE_KIND;
 use crate::storage::Tx;
 use claim::Claim;
 use plan::Next;
 
 /// Held from claim to settle, so two runs never touch refs together and a claimed row seen under it is stranded.
 static ENGINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Fallback tick: the wake permit is process-wide.
-const IDLE_TICK: Duration = Duration::from_secs(5);
+/// Pause after a failed run, whose row may still be pending without another commit to wake for it.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
 
 /// Where `run_one` stops; the later variants simulate a crash at that durability boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,8 +48,6 @@ async fn write<R: Send + 'static>(
 pub async fn run_one(daemon: &AkortDaemon, stop: StopAt) -> Result<Option<String>, Status> {
     let _engine = ENGINE.lock().await;
     let claim = write(daemon, claim::next).await?.map(Arc::new);
-    // The claim may have retired rows that someone waits for.
-    SETTLED.notify_waiters();
     let Some(claim) = claim else {
         return Ok(None);
     };
@@ -62,7 +59,6 @@ pub async fn run_one(daemon: &AkortDaemon, stop: StopAt) -> Result<Option<String
         let draft = plan::draft(daemon, &claim.seen.facts).await?;
         carry_out(daemon, &claim, draft, stop).await?;
     }
-    SETTLED.notify_waiters();
     Ok(Some(claim.intent.key.clone()))
 }
 
@@ -116,13 +112,11 @@ pub async fn recover(daemon: &AkortDaemon) -> Result<(), Status> {
         }
     }
     let stranded = write(daemon, claim::requeue_stranded).await?;
-    SETTLED.notify_waiters();
     if stranded > 0 {
         tracing::warn!(
             stranded,
             "reconcile runs were interrupted; running them again"
         );
-        wake();
     }
     Ok(())
 }
@@ -134,28 +128,27 @@ pub fn spawn_reconcile_worker(daemon: Arc<AkortDaemon>) -> tokio::task::JoinHand
 
 async fn run(daemon: Arc<AkortDaemon>) {
     let mut shutdown = daemon.shutdown_receiver();
+    let wake = daemon.wakes().on(&[RECONCILE_KIND]);
     let mut git_checked = false;
     while !*shutdown.borrow() {
-        let woken = WAKE.notified();
-        tokio::pin!(woken);
-        woken.as_mut().enable();
         if !git_checked && !daemon.read(|s| s.internal.pipelining.is_empty()) {
             git_checked = true;
             report_unusable_git().await;
         }
-        match run_one(&daemon, StopAt::Settled).await {
+        let failed = match run_one(&daemon, StopAt::Settled).await {
             Ok(Some(_)) => continue,
-            Ok(None) => {}
+            Ok(None) => false,
             Err(_) if *shutdown.borrow() => break,
             Err(status) => {
                 tracing::warn!(%status, "reconcile run failed; its claim is left for recovery");
+                true
             }
-        }
+        };
         tokio::select! {
             biased;
             _ = shutdown.changed() => {}
-            () = &mut woken => {}
-            () = tokio::time::sleep(IDLE_TICK) => {}
+            () = wake.notified() => {}
+            () = tokio::time::sleep(RETRY_PAUSE), if failed => {}
         }
     }
 }

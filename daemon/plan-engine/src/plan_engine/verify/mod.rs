@@ -23,7 +23,6 @@ mod parser;
 
 pub use crate::state::DiffCounts;
 pub(crate) use git::{TempHome, pinned_git};
-use tokio::sync::Notify;
 
 /// Test seam over the `pub(crate)` parser: `(counts, added bytes, sections)` of one patch stream.
 #[doc(hidden)]
@@ -549,7 +548,6 @@ pub fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Dec
         // evidence_revision is versioned apart from revision, so staged selections and review CAS stay valid.
         tx.put(node);
     }
-    wake();
     Ok(Accepted::intent(
         revision,
         Some(tx.make_ref("attestations", &attempt_id, 1)),
@@ -679,15 +677,6 @@ pub fn read_manifest_counts(config: &VerifyConfig, digest: &str) -> io::Result<D
         .next()
         .unwrap_or_default();
     serde_json::from_slice(last).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
-/// Wakes the worker after a decide enqueues; the claim runs on the writer, so it always sees the commit.
-#[doc(hidden)]
-pub static WAKE: Notify = Notify::const_new();
-
-#[doc(hidden)]
-pub fn wake() {
-    WAKE.notify_one();
 }
 
 thread_local! {

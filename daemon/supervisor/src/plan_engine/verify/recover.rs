@@ -16,10 +16,9 @@ use super::snapshot::{git_ok, remove_worktree};
 use super::spool::{journal_path, present, read_journal, record_recovery, spool_path};
 use super::worker::{
     AttemptOutcome, ORPHAN_AGE_HOURS, RECOVERY, TRASH_DIR, in_flight, settle_outcome, sql_error,
+    unless_stopping,
 };
-use super::{
-    MANIFEST_MEDIA_TYPE, VERIFY_KIND, VerifyConfig, attempt_of, attempt_row, intent_key, wake,
-};
+use super::{MANIFEST_MEDIA_TYPE, VERIFY_KIND, VerifyConfig, attempt_of, attempt_row, intent_key};
 use crate::bound::doc_changes::doc_changes;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue_status};
@@ -43,7 +42,7 @@ pub(crate) async fn recover(
     let Some(config) = config.resolved(daemon.state_dir()) else {
         return Ok(());
     };
-    let _single_flight = RECOVERY.lock().await;
+    let _single_flight = unless_stopping(daemon, RECOVERY.lock()).await?;
     let stranded = daemon.host(stranded_claims).await?.map_err(issue_status)?;
     for claim in stranded {
         if let Err(error) = end_scopes(daemon, &claim.attempt_id).await {
@@ -64,7 +63,8 @@ pub(crate) async fn recover(
             }
         };
         if let Some(outcome) = journaled {
-            let docs = match doc_changes(daemon, &claim.lane_id, &claim.attempt_id).await {
+            let reading = doc_changes(daemon, &claim.lane_id, &claim.attempt_id);
+            let docs = match unless_stopping(daemon, reading).await? {
                 Ok(docs) => docs,
                 Err(error) => {
                     tracing::error!(code = "verify_docs_unreadable", attempt_id = %claim.attempt_id, %error, "the project's docs could not be read; claim and journal kept for the next pass");
@@ -92,19 +92,23 @@ pub(crate) async fn recover(
         let (key, generation) = (intent_key(&claim.attempt_id), claim.claim_generation);
         let requeued = daemon
             .host(move |tx| {
-                tx.sql
+                let requeued = tx
+                    .sql
                     .execute(
                         "UPDATE outbox SET state = 'pending' WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
                         params![key, generation as i64],
                     )
-                    .map_err(sql_error)
+                    .map_err(sql_error)?;
+                if requeued == 1 {
+                    tx.wake(VERIFY_KIND);
+                }
+                Ok(requeued)
             })
             .await?
             .map_err(issue_status)?;
         if requeued == 1 {
             record_recovery(&claim.attempt_id, "requeue");
         }
-        wake();
     }
     for attempt_id in abandoned_attempts(daemon).await? {
         if let Err(error) = end_scopes(daemon, &attempt_id).await {

@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension as _, params};
 
 use super::super::reconcile::{DepFacts, Facts};
 use super::super::{
-    ExplicitRequest, Intent, IntentClaim, RECONCILE_KIND, RepoBinding, gate, locate,
+    ExplicitRequest, Intent, IntentClaim, RECONCILE_DONE, RECONCILE_KIND, RepoBinding, gate, locate,
 };
 use super::settle;
 pub(crate) use crate::bound::reconcile_wait::Answered;
@@ -149,6 +149,7 @@ pub(super) fn next(tx: &mut Tx) -> Result<Option<Claim>, Rejection> {
             let retire =
                 "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state = 'pending'";
             tx.sql().execute(retire, [&key]).map_err(sql_error)?;
+            tx.wake(RECONCILE_DONE);
             continue;
         }
         let intent = payload
@@ -192,8 +193,20 @@ pub(super) fn overtaken(tx: &Tx, claim: &Claim) -> Result<Option<&'static str>, 
     Ok((now != claim.seen).then_some("the lane's recorded state changed during the run"))
 }
 
-/// Whether `intent` was still claimed and is now in `state`.
-pub(super) fn end(tx: &Tx, intent: &IntentClaim, state: &str) -> Result<bool, Rejection> {
+/// How a claimed row ends.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum End {
+    Done,
+    /// Back in the queue for another run.
+    Pending,
+}
+
+/// Whether `intent` was still claimed and has now ended; the commit wakes whoever that concerns.
+pub(super) fn end(tx: &mut Tx, intent: &IntentClaim, end: End) -> Result<bool, Rejection> {
+    let (state, woken) = match end {
+        End::Done => ("done", RECONCILE_DONE),
+        End::Pending => ("pending", RECONCILE_KIND),
+    };
     let ended = tx
         .sql()
         .execute(
@@ -202,19 +215,22 @@ pub(super) fn end(tx: &Tx, intent: &IntentClaim, state: &str) -> Result<bool, Re
             params![intent.key, intent.generation as i64, state],
         )
         .map_err(sql_error)?;
+    if ended == 1 {
+        tx.wake(woken);
+    }
     Ok(ended == 1)
 }
 
-fn end_held(tx: &Tx, claim: &Claim, state: &str) -> Result<(), Rejection> {
-    if end(tx, &claim.intent, state)? {
+fn end_held(tx: &mut Tx, claim: &Claim, how: End) -> Result<(), Rejection> {
+    if end(tx, &claim.intent, how)? {
         Ok(())
     } else {
         Err(issue(v1::IssueCode::StaleTurn))
     }
 }
 
-pub(super) fn finish(tx: &Tx, claim: &Claim) -> Result<(), Rejection> {
-    end_held(tx, claim, "done")
+pub(super) fn finish(tx: &mut Tx, claim: &Claim) -> Result<(), Rejection> {
+    end_held(tx, claim, End::Done)
 }
 
 /// Leaves `note` for whoever waits for the claimed call.
@@ -238,7 +254,7 @@ pub(super) fn release(tx: &mut Tx, claim: &Claim, why: &str) -> Result<(), Rejec
     let IntentClaim { key, generation } = &claim.intent;
     if *generation < MAX_CLAIMS {
         tracing::info!(%key, node_id = claim.node_id(), generation, why, "reconcile run overtaken; planning again");
-        return end_held(tx, claim, "pending");
+        return end_held(tx, claim, End::Pending);
     }
     tracing::warn!(%key, node_id = claim.node_id(), generation, why, "reconcile intent given up");
     settle::give_up(tx, claim.node_id(), why)?;
@@ -248,7 +264,12 @@ pub(super) fn release(tx: &mut Tx, claim: &Claim, why: &str) -> Result<(), Rejec
 /// Only valid under the engine lock, where no run of this process holds a claim.
 pub(super) fn requeue_stranded(tx: &mut Tx) -> Result<usize, Rejection> {
     let requeue = "UPDATE outbox SET state = 'pending' WHERE kind = ?1 AND state = 'claimed'";
-    tx.sql()
+    let requeued = tx
+        .sql()
         .execute(requeue, [RECONCILE_KIND])
-        .map_err(sql_error)
+        .map_err(sql_error)?;
+    if requeued > 0 {
+        tx.wake(RECONCILE_KIND);
+    }
+    Ok(requeued)
 }

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use akort_daemon_kernel::mesh::credential_row::ACCOUNT_HOLD;
 use akort_daemon_mission::mission::blockers::AccountReach;
 use rusqlite::{OptionalExtension, params};
 
@@ -26,7 +27,6 @@ const NOT_DISABLED: &str =
 
 /// How long a refused renewal waits for a token refresh before it gives up on disabling the account.
 pub(crate) const FENCE_LIMIT: Duration = Duration::from_secs(30);
-const FENCE_RETRY: Duration = Duration::from_millis(100);
 
 const NOT_SETTLED: &str = "the renewed login could not be checked";
 
@@ -170,6 +170,8 @@ impl Renewed<'_> {
     ) -> (LocalLoginOutcome, LoginEnd) {
         let refusal = rejection(conflict);
         let deadline = tokio::time::Instant::now() + self.fence_limit;
+        let mut shutdown = daemon.shutdown_receiver();
+        let hold_ended = daemon.wakes().on(&[ACCOUNT_HOLD]);
         loop {
             let id = self.account_id.to_owned();
             let (receipt, refusal) = (receipt.clone(), refusal.clone());
@@ -188,13 +190,17 @@ impl Renewed<'_> {
                     );
                     return refused(reason, LoginEnd::Settled);
                 }
-                // A token refresh holds the account; it can be disabled once that is over.
+                // A token refresh, a transfer or a move holds the account; it can be disabled once that is over.
                 Ok(Err(error))
                     if error.code() == Some(v1::IssueCode::GateBlocked)
                         && tokio::time::Instant::now() < deadline
-                        && !*daemon.shutdown_receiver().borrow() =>
+                        && !*shutdown.borrow() =>
                 {
-                    tokio::time::sleep(FENCE_RETRY).await;
+                    tokio::select! {
+                        _ = shutdown.wait_for(|stopped| *stopped) => {}
+                        () = hold_ended.notified() => {}
+                        () = tokio::time::sleep_until(deadline) => {}
+                    }
                     continue;
                 }
                 Ok(Err(error)) => format!("{:?}", error.issue()),

@@ -1,7 +1,19 @@
 //! No two enabled accounts hold one login, whichever way a row gets enabled.
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use akort_daemon_kernel::mesh::credential_row::CredentialError;
+use akort_daemon_kernel::mesh::memory_vault::MemoryVault;
+use akort_daemon_kernel::mesh::{PeerPin, TokenEndpoint, TokenEndpointError, TokenGrant, pin_peer};
+use akort_mesh::canon;
+use zeroize::Zeroizing;
+
 use super::*;
+use crate::Io;
+use crate::mesh::{credentials, refresh};
 use crate::routing::accounts::{MoveFence, fence_key};
+use crate::test_support::StillClock;
 
 fn update_request(source: &AccountSource, enabled: bool) -> v1::UpdateAccountSourceRequest {
     let mut request = add_request(&source.provider, &source.account_id, None);
@@ -45,22 +57,135 @@ impl Host {
         }
     }
 
-    /// Marks a token refresh of `id` as running, or as over.
-    async fn refresh(&self, id: &str, on: bool) {
-        let key = fence_key("claude", &self.row(id).await.unwrap().provider_account_id);
-        let marked = self.daemon.host(move |tx| {
-            tx.sql
-                .execute(
-                    "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms,
-                       refresh_in_progress) VALUES (?1, 'env', 1, 'active', 1, ?2)
-                     ON CONFLICT (account_key) DO UPDATE SET refresh_in_progress = excluded.refresh_in_progress",
-                    rusqlite::params![key, on],
-                )
-                .unwrap();
+    async fn fence_key(&self, id: &str) -> String {
+        let row = self.row(id).await.unwrap();
+        fence_key(&row.provider, &row.provider_account_id)
+    }
+
+    async fn sql(&self, sql: &'static str, key: String) {
+        let done = self.daemon.host(move |tx| {
+            assert_eq!(tx.sql.execute(sql, [key]).unwrap(), 1);
             Ok(())
         });
-        marked.await.unwrap().unwrap();
+        done.await.unwrap().unwrap();
     }
+
+    /// Marks a token refresh of `id` as running.
+    async fn refreshing(&self, id: &str) {
+        let marked = "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms,
+                        refresh_in_progress) VALUES (?1, 'env-local', 1, 'active', 1, 1)";
+        self.sql(marked, self.fence_key(id).await).await;
+    }
+
+    /// Gives the daemon a vault, and a token endpoint that gives `answers` in turn.
+    fn brokering(&self, answers: Vec<Result<TokenGrant, TokenEndpointError>>) {
+        let store = credentials::LeaseStore::new(Some(Arc::new(MemoryVault::new())))
+            .with_token_endpoint(Arc::new(Answers(Mutex::new(answers.into()))));
+        self.daemon.mesh().replace_credentials(Arc::new(store));
+    }
+
+    /// A new sign-in of the brokered account behind `id`, which ends its refresh.
+    async fn authorize(&self, id: &str) {
+        let key = self.fence_key(id).await;
+        let kind = v1::CredentialGrantKind::OauthLease;
+        refresh::authorize_account(self.daemon.core(), &key, kind, token_grant())
+            .await
+            .unwrap();
+    }
+
+    async fn refresh(&self, id: &str) -> Result<(), CredentialError> {
+        refresh::refresh_account(self.daemon.core(), &self.fence_key(id).await).await
+    }
+
+    /// Lets a conflicting renewal of `a2` be refused once by what holds the account, then runs `end`; also says how long the renewal took.
+    async fn renew_until(
+        &self,
+        end: impl Future<Output = ()>,
+    ) -> (LocalLoginOutcome, LoginEnd, Duration) {
+        let start = tokio::time::Instant::now();
+        let home = self.home("a2");
+        let renewed = self.renewed("a2", &home, WAIT);
+        let settling = async {
+            let (outcome, end) = renewed.settle(self.receipt()).await;
+            (outcome, end, start.elapsed())
+        };
+        let ending = async {
+            // The renewal gives this lock up right before its first attempt, and the writer runs that before this read.
+            drop(lock_provider("claude").await);
+            assert!(self.row("a2").await.unwrap().enabled, "still held");
+            end.await;
+        };
+        let both = async { tokio::join!(biased; settling, ending) };
+        let bounded = tokio::time::timeout(WAIT * 2, both).await;
+        bounded.expect("bounded").0
+    }
+}
+
+/// How long a renewal waits for a held account in paused time.
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Answers(Mutex<VecDeque<Result<TokenGrant, TokenEndpointError>>>);
+
+impl TokenEndpoint for Answers {
+    fn refresh<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [u8],
+    ) -> Io<'a, Result<TokenGrant, TokenEndpointError>> {
+        let answer = self.0.lock().unwrap().pop_front();
+        Box::pin(async move { answer.expect("no more refreshes") })
+    }
+}
+
+fn token_grant() -> TokenGrant {
+    TokenGrant {
+        access_token: Zeroizing::new(b"access".to_vec()),
+        refresh_token: Some(Zeroizing::new(b"refresh".to_vec())),
+        expires_at_ms: i64::MAX,
+    }
+}
+
+/// The old owner `env-a` of `account`, and its signed notice that `env-c` owns it now.
+fn moved_to_another_host(account: &str) -> (PeerPin, v1::CredentialOwnerChanged) {
+    let signing = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let pin = PeerPin {
+        env_id: "env-a".into(),
+        ed25519_pub: signing.verifying_key().to_bytes(),
+        noise_x25519_pub: [1; 32],
+        sealing_x25519_pub: [2; 32],
+        revoked: false,
+    };
+    let digest = [0; 32];
+    let signed = canon::purge_proof(&canon::PurgeProofFields {
+        version: 1,
+        transfer_id: "t1",
+        account,
+        old_owner_env: "env-a",
+        successor_env: "env-c",
+        old_epoch: 1,
+        new_epoch: 2,
+        purged_at_ms: 0,
+        tombstone_digest: &digest,
+    });
+    let proof = v1::PurgeProof {
+        version: 1,
+        transfer_id: "t1".into(),
+        account: account.into(),
+        old_owner_env: "env-a".into(),
+        successor_env: "env-c".into(),
+        old_epoch: 1,
+        new_epoch: 2,
+        purged_at_ms: 0,
+        tombstone_digest: digest.to_vec(),
+        signature: canon::sign(&signing, &signed.unwrap()).to_vec(),
+    };
+    let notice = v1::CredentialOwnerChanged {
+        account: account.into(),
+        new_epoch: 2,
+        new_owner_env: "env-c".into(),
+        proof: Some(proof),
+    };
+    (pin, notice)
 }
 
 fn blocked_by(receipt: &v1::Receipt) -> Option<&str> {
@@ -172,7 +297,7 @@ async fn a_conflicting_renewal_waits_for_a_refresh_and_never_claims_what_it_did_
     host.holding("a1", &format!("key={ACCOUNT}")).await;
     host.holding("a2", &format!("key={ACCOUNT}")).await;
     let home = host.home("a2");
-    host.refresh("a2", true).await;
+    host.refreshing("a2").await;
 
     let short = Duration::from_millis(250);
     let (_, end) = host
@@ -192,11 +317,103 @@ async fn a_conflicting_renewal_waits_for_a_refresh_and_never_claims_what_it_did_
         let other_accounts = tokio::time::timeout(short, lock_provider("claude")).await;
         assert!(other_accounts.is_ok(), "they do not wait for the refresh");
         drop(other_accounts);
-        host.refresh("a2", false).await;
+        host.brokering(Vec::new());
+        host.authorize("a2").await;
     };
     let ((_, end), ()) = tokio::join!(settled, over);
     assert!(matches!(end, LoginEnd::Settled));
     assert!(!host.row("a2").await.unwrap().enabled);
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HoldEnd {
+    NewLogin,
+    Refreshed,
+    Disconnected,
+    NewOwner,
+}
+
+/// The fifth end, a recovered move, is out of this crate's reach: `recovering_a_move_wakes_whoever_waits_for_its_account` in the supervisor's `domain_tests::routing_accounts` proves it.
+#[tokio::test(start_paused = true)]
+async fn each_of_the_five_hold_ends_disables_the_account_with_no_time_passing() {
+    let clock = StillClock::hold();
+    for how in [
+        HoldEnd::NewLogin,
+        HoldEnd::Refreshed,
+        HoldEnd::Disconnected,
+        HoldEnd::NewOwner,
+    ] {
+        let host = Host::new(port());
+        host.holding("a1", &format!("key={ACCOUNT}")).await;
+        host.holding("a2", &format!("key={ACCOUNT}")).await;
+        // Akort refreshes only the tokens of providers like this one.
+        let brokered = "UPDATE account_sources SET provider = 'opencode', generation = generation + 1 WHERE account_id = ?1";
+        host.sql(brokered, "a2".into()).await;
+        let key = host.fence_key("a2").await;
+        // The first refresh gets no answer, so its mark stays.
+        let mut answers = vec![Err(TokenEndpointError::Unavailable("down".into()))];
+        match how {
+            HoldEnd::Refreshed => answers.push(Ok(token_grant())),
+            HoldEnd::Disconnected => answers.push(Err(TokenEndpointError::InvalidGrant)),
+            HoldEnd::NewLogin | HoldEnd::NewOwner => {}
+        }
+        host.brokering(answers);
+        let (pin, notice) = moved_to_another_host(&key);
+        if let HoldEnd::NewOwner = how {
+            let transferring = "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, transfer_id, updated_at_ms)
+                                VALUES (?1, 'env-a', 1, 'awaiting_reauth', 't0', 1)";
+            host.sql(transferring, key).await;
+            let pinned = host.daemon.host(move |tx| pin_peer(tx, &pin, 0)).await;
+            pinned.unwrap().unwrap();
+        } else {
+            host.authorize("a2").await;
+            let unanswered = host.refresh("a2").await;
+            assert!(matches!(unanswered, Err(CredentialError::Unavailable(_))));
+        }
+
+        let end = async {
+            match how {
+                HoldEnd::NewLogin => host.authorize("a2").await,
+                HoldEnd::Refreshed => host.refresh("a2").await.unwrap(),
+                HoldEnd::Disconnected => {
+                    let refused = host.refresh("a2").await;
+                    assert!(matches!(refused, Err(CredentialError::AuthRequired)));
+                }
+                HoldEnd::NewOwner => {
+                    credentials::apply_owner_changed(host.daemon.core(), "env-a", notice)
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let (outcome, end, _) = host.renew_until(end).await;
+        assert!(matches!(end, LoginEnd::Settled), "{how:?}: {outcome:?}");
+        assert!(!host.row("a2").await.unwrap().enabled, "{how:?}");
+        assert_eq!(clock.passed(), Duration::ZERO, "{how:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_the_fence_limit_the_refusal_says_not_disabled() {
+    let clock = StillClock::hold();
+    let host = Host::new(port());
+    host.holding("a1", &format!("key={ACCOUNT}")).await;
+    host.holding("a2", &format!("key={ACCOUNT}")).await;
+    host.refreshing("a2").await;
+    let reach_limit = async {
+        let step = Duration::from_millis(1);
+        tokio::time::advance(WAIT - step).await;
+        assert!(host.row("a2").await.unwrap().enabled);
+        tokio::time::advance(step).await;
+    };
+    let (outcome, end, took) = host.renew_until(reach_limit).await;
+    assert_eq!((took, clock.passed()), (WAIT, WAIT));
+    let LocalLoginOutcome::Refused { reason } = outcome else {
+        panic!("not a refusal: {outcome:?}");
+    };
+    assert!(reason.ends_with("could not be turned off"), "{reason}");
+    assert!(matches!(end, LoginEnd::Failed(_)));
+    assert!(host.row("a2").await.unwrap().enabled);
 }
 
 #[tokio::test]
@@ -204,7 +421,7 @@ async fn a_shutdown_ends_the_wait_for_a_refresh() {
     let host = Host::new(port());
     host.holding("a1", &format!("key={ACCOUNT}")).await;
     host.holding("a2", &format!("key={ACCOUNT}")).await;
-    host.refresh("a2", true).await;
+    host.refreshing("a2").await;
     host.daemon.signal_shutdown();
     let home = host.home("a2");
     let settled = host.renewed("a2", &home, Duration::from_secs(3600));

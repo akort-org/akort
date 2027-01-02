@@ -1,7 +1,9 @@
 //! Intents that cannot run, the background worker, and `wait_intent`.
 
+use super::wakes::beside_waiting;
 use super::*;
 use crate::state::DaemonState;
+use crate::test_support::StillClock;
 
 /// Every intent that is not done yet.
 async fn unfinished(lane: &Lane) -> i64 {
@@ -70,8 +72,9 @@ async fn a_lane_with_a_corrupt_pr_order_is_retired_and_left_alone() {
     lane.assert_untouched();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retiring_the_last_row_wakes_its_waiter() {
+    let clock = StillClock::hold();
     let lane = Lane::disjoint().await;
     let key = lane.ask(None).await;
     lane.tx(|tx| {
@@ -79,14 +82,8 @@ async fn retiring_the_last_row_wakes_its_waiter() {
         Ok(())
     })
     .await;
-    let retire = async {
-        // Lets the waiter subscribe first; it reads the row once and then only wakes on a notice.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        lane.run(StopAt::Settled).await
-    };
-    let both = async { tokio::join!(wait_intent(&lane.daemon, &key, LIMIT), retire) };
-    let soon = tokio::time::timeout(LIMIT / 3, both).await;
-    let (waited, ran) = soon.expect("the waiter is told, not timed out");
+    let waiting = wait_intent(&lane.daemon, &key, LIMIT);
+    let (waited, ran) = beside_waiting(clock, waiting, lane.run(StopAt::Settled)).await;
     assert!(waited.expect("wait"));
     assert_eq!(ran, None);
 }
