@@ -162,8 +162,9 @@ impl DispatchedGovernance {
 /// What an earlier daemon process left of an attempt that is still open.
 pub(super) struct Earlier {
     pub(super) governance: TurnGovernance,
-    /// Rows already in the transcript, and their text; read only for a strict turn, which is replayed from its start.
+    /// Rows already in the transcript; with them a turn that fails without another word counts as cut off, not as unanswered.
     pub(super) rows: u64,
+    /// Their text; read only for a strict turn, which is replayed from its start.
     pub(super) text: String,
     /// The runtime was let to forget output that was unwritten; such a strict turn is [`TurnGovernance::Lost`].
     pub(super) output_released: bool,
@@ -210,9 +211,10 @@ pub(super) async fn earlier(
                 TurnGovernance::Lost(RECORD_LOST)
             }
         };
-        let (rows, text) = match governance.is_strict() {
-            true => written_in_tx(tx, &open.intent_key)?,
-            false => (0, String::new()),
+        let rows = tx.transcripts().max_persisted_row(&open.intent_key)?;
+        let text = match governance.is_strict() {
+            true => written_in_tx(tx, &open.intent_key, rows)?,
+            false => String::new(),
         };
         Ok(Earlier {
             governance,
@@ -224,8 +226,7 @@ pub(super) async fn earlier(
     .await
 }
 
-fn written_in_tx(tx: &Tx, intent_key: &str) -> Result<(u64, String), StoreError> {
-    let rows = tx.transcripts().max_persisted_row(intent_key)?;
+fn written_in_tx(tx: &Tx, intent_key: &str, rows: u64) -> Result<String, StoreError> {
     let mut text = String::new();
     for row in 1..=rows {
         let item = tx.transcripts().get(&row_id(intent_key, row))?;
@@ -233,7 +234,7 @@ fn written_in_tx(tx: &Tx, intent_key: &str) -> Result<(u64, String), StoreError>
             text.push_str(&segment.text);
         }
     }
-    Ok((rows, text))
+    Ok(text)
 }
 
 /// `text` without what is already written of it; text that differs from the written one is kept whole and ends the match.

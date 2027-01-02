@@ -280,6 +280,62 @@ async fn a_resumed_ordinary_turn_writes_its_output_as_it_arrives() {
     }
 }
 
+/// OpenCode and Codex do not repeat what was written, so only the transcript tells that the agent had answered.
+#[tokio::test]
+async fn a_resumed_turn_that_fails_without_another_word_is_cut_off_and_not_unanswered() {
+    let mut rig = rig("resumed-cut-off", no_spec()).await;
+    rig.warm().await;
+    rig.enqueue_send("hello").await;
+    assert_eq!(rig.drain().await.settled, 1);
+    let active = |daemon: &AkortDaemon| {
+        daemon.read(|state| state.internal.agents["a1"].active_attempt.clone())
+    };
+    let open = active(&rig.daemon).expect("the turn is open");
+    let turn = turn_of(&open);
+    let half = Output::Text("half an answer".into());
+    rig.ledger.push_output("a1", &turn, half).await;
+    assert!(rig.ledger.flush_agent_durably("a1").await);
+
+    let launch = store::launch_of(&ts::get(&rig.daemon, &rig.key).await, None);
+    let state = rig.daemon.state_dir().to_path_buf();
+    rig.daemon.shutdown();
+    rig.daemon = AkortDaemon::open(DaemonConfig::new(state).with_clock(ts::clock()))
+        .expect("the storage opens again");
+    let ledger = TurnLedger::manual(rig.daemon.clone());
+    let adapter = FakeAdapter::new("claude", RuntimeClass::Multiplexed);
+    assert!(!adapter.replays_turn_output());
+    adapter.script_resume_tracking(Ok(()));
+    let resumed = ledger.resume_tracking("a1", &open, &adapter, &launch).await;
+    resumed.expect("resumed");
+    ledger.settled("a1", &turn, TurnOutcome::Failed("sk-secret".into()));
+    assert_eq!(ledger.tick().await.terminals[0].1, Settled::Settled);
+
+    let rows = ts::agent_rows(&rig.daemon).into_iter();
+    let said: Vec<String> = rows
+        .filter(|row| row.turn_id == turn.turn_id)
+        .filter_map(|row| match row.body? {
+            v1::transcript_item::Body::Text(text) => Some(text.text),
+            v1::transcript_item::Body::Marker(marker) => Some(marker.label),
+            _ => None,
+        })
+        .collect();
+    let cut_off = "The agent's turn failed before it finished.";
+    assert_eq!(said.last().map(String::as_str), Some(cut_off), "{said:?}");
+    assert_eq!(said[said.len() - 2], "half an answer", "{said:?}");
+    assert!(
+        !said.iter().any(|row| row.contains("Not answered")),
+        "{said:?}"
+    );
+    let end = rig
+        .daemon
+        .read(|state| state.internal.agents["a1"].last_turn_end.clone());
+    let reason = end.and_then(|end| end.reason).expect("what a lead reads");
+    assert!(
+        reason.contains("stopped before its turn finished"),
+        "{reason}"
+    );
+}
+
 type Loss = fn(&mut crate::state::AgentMeta);
 
 /// What leaves a resumed turn unverifiable, the role it ran as, and a part of the reason its agent fails with.
