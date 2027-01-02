@@ -326,7 +326,11 @@ mod create_meta_tests {
                 ..Default::default()
             };
             let mission_id = create_mission(tx, &req)?.result.expect("mission ref").id;
-            let root_id = tx.get::<v1::Mission>(&mission_id).expect("mission").root_id.clone();
+            let root_id = tx
+                .get::<v1::Mission>(&mission_id)
+                .expect("mission")
+                .root_id
+                .clone();
             let expected = AgentMeta {
                 mission_id,
                 turn_id: format!("turn-{root_id}-1"),
