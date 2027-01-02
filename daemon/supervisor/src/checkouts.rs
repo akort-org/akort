@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use akort_daemon_mission::mission::checkout::WAKE;
+use akort_daemon_mission::mission::checkout::CHECKOUT;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
 use tonic::Status;
@@ -112,15 +112,13 @@ fn current(daemon: &AkortDaemon, job: &Job) -> Option<Job> {
 /// Handles due checkouts at boot, on every wake and on every maintenance tick, until daemon shutdown.
 pub(crate) async fn run(daemon: Arc<AkortDaemon>) {
     let mut shutdown = daemon.shutdown_receiver();
+    let wake = daemon.wakes().on(&[CHECKOUT]);
     let work = async {
         loop {
-            let woken = WAKE.notified();
-            tokio::pin!(woken);
-            woken.as_mut().enable();
             if let Err(status) = run_due(&daemon).await {
                 tracing::warn!(code = "checkout_pass_failed", %status, "due worktrees could not be read; trying again on the next wake");
             }
-            woken.await;
+            wake.notified().await;
         }
     };
     // Dropping the pass kills its git child; the next boot goes on from the stored state.

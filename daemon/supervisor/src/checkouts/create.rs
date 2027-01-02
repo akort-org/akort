@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use super::ledger::{self, Created, Job, Plan, Source};
 use super::place::{Place, canonical};
-use super::{Trouble, WAKE, current, write};
+use super::{Trouble, current, write};
 use crate::daemon::AkortDaemon;
 use crate::plan_engine::pipelining::git::RepoGit;
 use crate::plan_engine::pipelining::git::checkout::{Base, CheckoutSpec};
@@ -38,7 +38,6 @@ pub(super) async fn run(daemon: &AkortDaemon, job: &Job, place: &Place) {
                 elapsed_ms,
                 "a worktree is ready"
             );
-            WAKE.notify_one();
         }
         Ok(Outcome::Waiting) => {
             tracing::debug!(owner = %job.owner, "a worktree waits for the folder it starts from");
@@ -66,8 +65,7 @@ pub(super) async fn give_up(daemon: &AkortDaemon, job: &Job, trouble: Trouble) {
     })
     .await;
     match stored {
-        // Children that wait for this folder have to hear of it.
-        Ok(true) => WAKE.notify_one(),
+        Ok(true) => {}
         Ok(false) => {
             tracing::info!(code = "worktree_result_stale", owner = %job.owner, "a worktree changed before its failure was stored");
         }

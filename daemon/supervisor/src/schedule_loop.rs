@@ -3,11 +3,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use akort_daemon_mission::scheduled_tasks::{
-    FireStep, MAX_LOOP_SLEEP_MS, RunDueReport, fire_task_at_ms, retry_backoff, task_sort_key,
+    FireStep, MAX_LOOP_SLEEP_MS, RunDueReport, SCHEDULE, fire_task_at_ms, retry_backoff,
+    task_sort_key,
 };
 use akort_proto::v1;
 use chrono::{DateTime, Utc};
-use tokio::sync::{Notify, watch};
+use tokio::sync::watch;
 
 use crate::daemon::AkortDaemon;
 
@@ -125,21 +126,18 @@ pub async fn run_due_with_stop(
     run_due_batch(daemon, now, Some(stop_rx)).await.fired
 }
 
+/// Fires due tasks at start, on every task change, at the end of a drain and when the next one is due, until `stop_rx` or daemon shutdown.
 pub async fn run_scheduled_tasks_loop(
     daemon: Arc<AkortDaemon>,
-    notify: Arc<Notify>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    let mut shutdown = daemon.shutdown_receiver();
+    let wake = daemon.wakes().on(&[SCHEDULE]);
     let mut consecutive_failures = 0u32;
     loop {
         if *stop_rx.borrow() || daemon.is_shutting_down() {
             break;
         }
-        // Register notification interest before reading state so concurrent schedule or drain edits cannot be lost.
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
         let sleep_dur = if daemon.is_draining_for_update() {
             consecutive_failures = 0;
             None
@@ -188,12 +186,13 @@ pub async fn run_scheduled_tasks_loop(
             }
         };
         tokio::select! {
+            _ = shutdown.wait_for(|stopped| *stopped) => break,
             res = stop_rx.changed() => {
                 if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
-            _ = &mut notified => {}
+            () = wake.notified() => {}
             _ = sleep_fut => {}
         }
     }

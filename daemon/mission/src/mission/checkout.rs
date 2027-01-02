@@ -6,7 +6,6 @@ use akort_daemon_kernel::session::{
     HandleState, SessionHandle, SessionKey, StoreError, list_for_agent, session_process_id,
 };
 use akort_proto::v1;
-use tokio::sync::Notify;
 
 use super::completion::{Cause, NO_REASON};
 use super::start_gate::terminal;
@@ -17,8 +16,8 @@ use crate::storage::Tx;
 
 pub mod notice;
 
-/// Wakes the worktree worker, which reads the state only after the transaction at hand has committed.
-pub static WAKE: Notify = Notify::const_new();
+/// Wake key of every commit after which the worktree worker may have something to do.
+pub const CHECKOUT: &str = "checkout";
 
 /// Whether the folder of an agent lets its next Send or restart be claimed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +62,7 @@ pub fn claim_gate(tx: &mut Tx, agent_id: &str) -> Result<ClaimGate, Rejection> {
     Ok(match checkout.state {
         CheckoutState::Provisioning | CheckoutState::Removing => ClaimGate::Blocked,
         CheckoutState::Removed => {
-            WAKE.notify_one();
+            tx.wake(CHECKOUT);
             ClaimGate::Blocked
         }
         CheckoutState::Failed => ClaimGate::Failed {
@@ -86,7 +85,7 @@ pub fn ask_again(tx: &mut Tx, agent_id: &str, cause: Cause) {
             tracing::info!(code = "checkout_retried", %owner, %agent_id, "a message asks for the failed worktree again");
             provision(tx, &owner);
         }
-        (Some(CheckoutState::Removed), _) => WAKE.notify_one(),
+        (Some(CheckoutState::Removed), _) => tx.wake(CHECKOUT),
         _ => {}
     }
 }
@@ -129,7 +128,7 @@ fn provision(tx: &mut Tx, owner: &str) {
         checkout.generation += 1;
         checkout.error = None;
     }
-    WAKE.notify_one();
+    tx.wake(CHECKOUT);
 }
 
 /// Everyone who works in the checkout of `owner`, itself included.

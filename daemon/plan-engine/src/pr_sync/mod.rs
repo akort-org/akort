@@ -1041,7 +1041,8 @@ pub const OUTBOX_KIND_FORGE_REPLY: &str = "forge_reply";
 pub const OUTBOX_KIND_FORGE_RESOLVE: &str = "forge_resolve";
 pub const OUTBOX_KIND_FORGE_APPROVE: &str = "forge_approve";
 
-const FORGE_OUTBOX_KINDS: [&str; 5] = [
+/// Every kind a forge drain sends, and so what its worker registers for.
+pub const FORGE_OUTBOX_KINDS: [&str; 5] = [
     OUTBOX_KIND_LAND_LANE,
     OUTBOX_KIND_RETRY_LANDING,
     OUTBOX_KIND_FORGE_REPLY,
@@ -1081,10 +1082,6 @@ pub struct ForgeOutboxReport {
     pub retryable: usize,
 }
 
-/// Process-wide so it needs no daemon field; `notify_waiters` wakes every daemon's drain loop and never leaves a stray permit.
-#[doc(hidden)]
-pub static FORGE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
-
 type DrainLocks = BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 /// Per-daemon drain locks keyed by state dir, so one outbox row is never sent twice while other daemons drain freely.
@@ -1094,11 +1091,6 @@ pub static DRAINS: Mutex<DrainLocks> = Mutex::new(BTreeMap::new());
 /// Live [`spawn`] pollers per daemon state dir.
 #[doc(hidden)]
 pub static POLLERS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
-
-/// Wakes forge outbox drains now; call after committing a forge or landing intent.
-pub fn wake_forge_outbox() {
-    FORGE_WAKE.notify_waiters();
-}
 
 /// The GitHub token stored in `vault`; read failures and malformed records log without detail.
 #[doc(hidden)]

@@ -222,7 +222,6 @@ impl AkortDaemon {
             resources: config.resources,
             bridge_mint: Arc::new(tokio::sync::Mutex::new(())),
             activation_notify: Arc::new(Notify::new()),
-            schedule_notify: Arc::new(Notify::new()),
             desktop: Arc::default(),
             draining_for_update: Arc::new(AtomicBool::new(false)),
             import_scans: Arc::default(),
@@ -250,7 +249,6 @@ impl AkortDaemon {
     pub fn signal_shutdown(&self) {
         self.core.signal_shutdown();
         self.outbox_notify.notify_waiters();
-        self.schedule_notify.notify_waiters();
     }
 
     /// Closes the writer and lets a successor in; join whatever may still move a worktree first.

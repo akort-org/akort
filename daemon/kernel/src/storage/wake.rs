@@ -29,7 +29,12 @@ impl Wakes {
         permit
     }
 
-    pub(super) fn committed(&self, woken: &[String]) {
+    /// Wakes the workers registered for `key` at once, for a cause that is no row; change what they read first.
+    pub fn now(&self, key: &'static str) {
+        self.committed(&[key]);
+    }
+
+    pub(super) fn committed<K: AsRef<str>>(&self, woken: &[K]) {
         if woken.is_empty() {
             return;
         }
@@ -37,7 +42,7 @@ impl Wakes {
             let Some(permit) = registration.permit.upgrade() else {
                 return false;
             };
-            let matches = |key: &&str| woken.iter().any(|woken| woken == key);
+            let matches = |key: &&str| woken.iter().any(|woken| woken.as_ref() == *key);
             if registration.keys.iter().any(matches) {
                 permit.notify_one();
             }
@@ -331,6 +336,17 @@ mod tests {
         .expect("accepted");
         assert!(woke(&on_a).await);
         assert!(!woke(&on_b).await);
+    }
+
+    #[tokio::test]
+    async fn a_wake_without_a_commit_is_kept_for_its_key_alone() {
+        let wakes = Wakes::default();
+        let (named, other) = (wakes.on(&[KIND, NAME]), wakes.on(&[KIND]));
+        wakes.now(NAME);
+        wakes.now(NAME);
+        assert!(woke(&named).await, "it came before the wait");
+        assert!(!woke(&named).await, "two wakes before a wait are one");
+        assert!(!woke(&other).await);
     }
 
     #[test]

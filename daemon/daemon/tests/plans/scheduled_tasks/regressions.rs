@@ -824,7 +824,6 @@ async fn stop_rx_blocks_due_once_tasks_before_daemon_shutdown() {
     assert_eq!(run(&daemon, clock.now(), &stop_rx).await, 0);
     let loop_handle = tokio::spawn(schedule_loop::run_scheduled_tasks_loop(
         daemon.clone(),
-        daemon.schedule_notify(),
         stop_rx.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(2), loop_handle)

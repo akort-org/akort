@@ -7,8 +7,7 @@ use tonic::Status;
 
 use super::{
     Actor, Admission, AdmitFuture, AkortDaemon, Command, CommandIdentity, LedgerRedact,
-    SettledHook, admit, apply_update_settled, meta_identity, remediation, schedule_command_settled,
-    send_auto_title_hook,
+    SettledHook, admit, apply_update_settled, meta_identity, remediation, send_auto_title_hook,
 };
 use crate::bound::{reconnect, title};
 use crate::error::unsupported;
@@ -298,13 +297,13 @@ commands! {
         project_id: r.project_id.clone(),
         bound_mission_id: r.bound_mission_id.clone(),
         clear_bound_mission: r.clear_bound_mission,
-    }, settled schedule_command_settled;
+    };
     DeleteScheduledTaskRequest => crate::scheduled_tasks::decide_delete, auth |r, _id| CommandAction::DeleteScheduledTask {
         scheduled_task_id: r.scheduled_task_id.clone(),
-    }, settled schedule_command_settled;
+    };
     RunScheduledTaskNowRequest => crate::scheduled_tasks::decide_run_now, auth |r, _id| CommandAction::RunScheduledTaskNow {
         scheduled_task_id: r.scheduled_task_id.clone(),
-    }, settled schedule_command_settled;
+    };
 }
 
 impl Command for v1::RegisterPushTokenRequest {

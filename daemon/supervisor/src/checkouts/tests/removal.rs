@@ -3,7 +3,7 @@
 use super::*;
 
 /// A worktree with a commit of its own that is merged into `main`; its agent has ended.
-async fn merged(rig: &Rig, id: &'static str) -> (PathBuf, String) {
+pub(super) async fn merged(rig: &Rig, id: &'static str) -> (PathBuf, String) {
     let path = rig.ready(id).await;
     let file = format!("{id}.txt");
     let tip = rig.repo.commit(&path, &[(&file, "own\n")]);
@@ -12,7 +12,7 @@ async fn merged(rig: &Rig, id: &'static str) -> (PathBuf, String) {
     (path, tip)
 }
 
-async fn reserve(rig: &Rig, id: &str) -> Option<Job> {
+pub(super) async fn reserve(rig: &Rig, id: &str) -> Option<Job> {
     let reserved = sweep::reserve(&rig.daemon, &rig.job(id)).await;
     reserved.expect("reserve")
 }

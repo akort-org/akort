@@ -5,14 +5,11 @@ use tokio::sync::{Notify, watch};
 use tonic::Status;
 
 use super::{AkortDaemon, DRAINING_FOR_UPDATE};
+use crate::scheduled_tasks::SCHEDULE;
 
 impl AkortDaemon {
     pub fn activation_notify(&self) -> Arc<Notify> {
         self.activation_notify.clone()
-    }
-
-    pub fn schedule_notify(&self) -> Arc<Notify> {
-        self.schedule_notify.clone()
     }
 
     pub fn is_draining_for_update(&self) -> bool {
@@ -26,7 +23,9 @@ impl AkortDaemon {
 
     pub fn set_draining_for_update(&self, draining: bool) {
         self.draining_for_update.store(draining, Ordering::Release);
-        self.schedule_notify.notify_waiters();
+        if !draining {
+            self.wakes().now(SCHEDULE);
+        }
     }
 
     /// `Unavailable` while this daemon drains for an update or any activation owns its state directory.

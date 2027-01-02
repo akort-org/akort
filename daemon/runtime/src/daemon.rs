@@ -55,7 +55,7 @@ use bridge::reconcile_bridge_files_at;
 pub use command::AGENT_NOT_ADMITTING;
 pub use command::{Admission, AdmitFuture, Command, CommandIdentity, SettledHook};
 pub(crate) use command::{AuthorizeCheck, meta_identity};
-use command::{apply_update_settled, schedule_command_settled, send_auto_title_hook};
+use command::{apply_update_settled, send_auto_title_hook};
 pub use config::{DaemonConfig, PeerTransport};
 pub(crate) use draining::{DRAINING_FOR_UPDATE, admitted_while_draining};
 pub use instance::{DaemonInstance, instance_gone};
@@ -104,8 +104,6 @@ pub struct AkortDaemon {
     bridge_mint: Arc<tokio::sync::Mutex<()>>,
     /// Signalled after an `ApplyUpdate(Daemon)` intent commits; the activation dispatcher waits on it.
     activation_notify: Arc<Notify>,
-    /// Signalled after a schedule mutation commits or on shutdown; the scheduled tasks loop waits on it.
-    schedule_notify: Arc<Notify>,
     /// The desktop windows attached over local IPC.
     desktop: Arc<crate::desktop::DesktopHub>,
     /// Set once an activation closes admission; external work is refused until the process restarts or rolls back.

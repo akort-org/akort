@@ -421,7 +421,6 @@ pub(super) async fn run(
     let scheduled_tasks_task = tokio::spawn(
         akort_daemon_supervisor::schedule_loop::run_scheduled_tasks_loop(
             daemon.clone(),
-            daemon.schedule_notify(),
             stop_rx.clone(),
         ),
     );

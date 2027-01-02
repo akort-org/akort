@@ -113,11 +113,16 @@ async fn tick(
             _ = ticker.tick() => true,
             () = pass_again, if next_pass.is_some() => false,
         };
-        if ticked && let Err(status) = run_maintenance(daemon, verify, daemon.now()).await {
-            tracing::warn!(%status, "maintenance tick failed; retrying next tick");
-        }
         if ticked {
-            checkout::WAKE.notify_one();
+            let passed = run_maintenance(daemon, verify, daemon.now()).await;
+            if *shutdown.borrow() {
+                return;
+            }
+            if let Err(status) = passed {
+                tracing::warn!(%status, "maintenance tick failed; retrying next tick");
+            }
+            // The retry of a git step that failed and left its row as it was.
+            daemon.wakes().now(checkout::CHECKOUT);
             let swept = tokio::select! {
                 biased;
                 _ = shutdown.wait_for(|stopped| *stopped) => return,

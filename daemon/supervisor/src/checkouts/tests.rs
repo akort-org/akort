@@ -2,6 +2,7 @@
 
 mod removal;
 mod upkeep;
+mod wakes;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

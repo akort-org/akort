@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use akort_daemon_kernel::fsutil::strip_windows_verbatim;
 use akort_daemon_kernel::session::{HandleState, list_for_agent};
-use akort_daemon_mission::mission::checkout::{notice, wanted};
+use akort_daemon_mission::mission::checkout::{CHECKOUT, notice, wanted};
 use akort_daemon_workspace::design::gate::roots_in_use;
 use akort_proto::v1;
 
@@ -186,6 +186,7 @@ pub(crate) fn ready(
     store(tx, owner, checkout);
     name_on_lanes(tx, owner, &path);
     tx.wake_outbox();
+    tx.wake(CHECKOUT);
     notice::tell(tx, owner, &key, &news.to_agent)?;
     if let Some(what) = news.to_parent {
         tell_parent(tx, owner, &key, &what)?;
@@ -209,6 +210,7 @@ pub(crate) fn failed(
     checkout.error = Some(error.clone());
     store(tx, owner, checkout);
     tx.wake_outbox();
+    tx.wake(CHECKOUT);
     let label = format!("This agent has no worktree: {error}");
     notice::mark(tx, owner, &label)?;
     Ok(true)
@@ -238,6 +240,7 @@ pub(crate) fn keep(
     }
     if returns {
         tx.wake_outbox();
+        tx.wake(CHECKOUT);
     }
     if is_news {
         notice::mark(tx, owner, &format!("The worktree was kept: {reason}"))?;
@@ -303,6 +306,7 @@ pub(crate) fn removed(tx: &mut Tx, owner: &str, generation: u64) -> Result<bool,
     checkout.kept = None;
     let gone = (next == CheckoutState::Removed).then(|| checkout.path.clone());
     store(tx, owner, checkout);
+    tx.wake(CHECKOUT);
     if let Some(path) = gone {
         clear_on_lanes(tx, &path);
     }

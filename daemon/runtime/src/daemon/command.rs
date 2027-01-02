@@ -65,19 +65,6 @@ pub(super) fn apply_update_settled(
     }))
 }
 
-pub(super) fn schedule_command_settled<T>(
-    _request: &T,
-    daemon: &AkortDaemon,
-    _actor: &Actor,
-) -> Option<SettledHook> {
-    let notify = daemon.schedule_notify();
-    Some(Box::new(move |receipt| {
-        if receipt_accepted(receipt) {
-            notify.notify_one();
-        }
-    }))
-}
-
 pub(super) fn send_auto_title_hook(
     _request: &v1::SendRequest,
     daemon: &AkortDaemon,

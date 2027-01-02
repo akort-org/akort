@@ -77,7 +77,7 @@ impl Assignment {
             } => checkout::ask_again(tx, source, Cause::Message),
             Self::Own { .. } | Self::Shared { .. } | Self::Adopted { .. } => {}
         }
-        checkout::WAKE.notify_one();
+        tx.wake(checkout::CHECKOUT);
     }
 
     /// Whether `agent_id` already works in this folder; an own or adopted worktree is always one it does not have yet.

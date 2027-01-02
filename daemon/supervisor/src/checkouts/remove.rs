@@ -4,24 +4,21 @@ use std::io;
 use std::path::Path;
 
 use super::ledger::{self, Job};
-use super::{Trouble, WAKE, write};
+use super::{Trouble, write};
 use crate::daemon::AkortDaemon;
 use crate::plan_engine::pipelining::git::RepoGit;
 use crate::plan_engine::pipelining::git::checkout::{Inspection, Removal};
 
 /// Goes on from whatever an earlier try left. After an error the state stays `Removing` for the next pass.
 pub(super) async fn run(daemon: &AkortDaemon, job: &Job) {
-    match remove(daemon, job).await {
-        Ok(()) => WAKE.notify_one(),
-        Err(trouble) => {
-            tracing::error!(
-                code = "worktree_removal_incomplete",
-                owner = %job.owner,
-                path = %job.checkout.path,
-                error = %trouble,
-                "a worktree was not removed completely; trying again on the next pass"
-            );
-        }
+    if let Err(trouble) = remove(daemon, job).await {
+        tracing::error!(
+            code = "worktree_removal_incomplete",
+            owner = %job.owner,
+            path = %job.checkout.path,
+            error = %trouble,
+            "a worktree was not removed completely; trying again on the next pass"
+        );
     }
 }
 

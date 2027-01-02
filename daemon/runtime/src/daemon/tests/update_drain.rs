@@ -1,4 +1,5 @@
 use super::*;
+use crate::scheduled_tasks::SCHEDULE;
 
 #[test]
 fn drain_admission_lets_agents_finish_turns_but_launches_nothing() {
@@ -16,94 +17,63 @@ fn drain_admission_lets_agents_finish_turns_but_launches_nothing() {
 }
 
 #[tokio::test]
-async fn schedule_commands_wake_schedule_notify_and_shutdown_wakes_waiters() {
-    let dir = TempDir::new("sched-notify");
+async fn every_accepted_schedule_command_and_the_end_of_a_drain_wake_the_schedule() {
+    let dir = TempDir::new("sched-wake");
     let daemon = open_seeded(&dir);
-    let notify = daemon.schedule_notify();
-    let env = daemon.environment_id().to_owned();
-    let meta = || {
-        Some(v1::CommandMeta {
-            client_request_id: uuid::Uuid::now_v7().to_string(),
-            device_id: "desktop-local".to_owned(),
-            target: Some(v1::Target {
-                environment_id: env.clone(),
-                ..Default::default()
-            }),
-            expected_revision: 0,
-        })
+    let owner = Actor::owner();
+    let wake = daemon.wakes().on(&[SCHEDULE]);
+    let woke = async || {
+        tokio::time::timeout(std::time::Duration::ZERO, wake.notified())
+            .await
+            .is_ok()
     };
+    let target = v1::Target {
+        environment_id: daemon.environment_id().to_owned(),
+        ..Default::default()
+    };
+    let meta = || cmd_meta(&owner, target.clone(), 0);
 
-    let wake = notify.notified();
-    tokio::pin!(wake);
-    wake.as_mut().enable();
-    let created = daemon
-        .submit(
-            &Actor::owner(),
-            v1::UpsertScheduledTaskRequest {
-                meta: meta(),
-                project_id: Some(fixture::ids::PROJECT_ATLAS.to_owned()),
-                title: Some("Hourly check".to_owned()),
-                prompt: Some("Check status".to_owned()),
-                trigger: Some(v1::ScheduledTaskTrigger {
-                    kind: Some(v1::scheduled_task_trigger::Kind::Interval(
-                        v1::IntervalTrigger { every_ms: 60_000 },
-                    )),
-                }),
-                enabled: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("upsert");
+    let create = v1::UpsertScheduledTaskRequest {
+        meta: meta(),
+        project_id: Some(fixture::ids::PROJECT_ATLAS.to_owned()),
+        title: Some("Hourly check".to_owned()),
+        prompt: Some("Check status".to_owned()),
+        trigger: Some(v1::ScheduledTaskTrigger {
+            kind: Some(v1::scheduled_task_trigger::Kind::Interval(
+                v1::IntervalTrigger { every_ms: 60_000 },
+            )),
+        }),
+        enabled: Some(true),
+        ..Default::default()
+    };
+    let created = daemon.submit(&owner, create).await.expect("upsert");
     assert!(receipt_accepted(&created));
-    tokio::time::timeout(std::time::Duration::from_secs(2), wake)
-        .await
-        .expect("upsert wakes schedule_notify");
-    let task_id = created.result.expect("ref").id;
+    assert!(woke().await, "a new task");
+    let scheduled_task_id = created.result.expect("ref").id;
 
-    let wake = notify.notified();
-    tokio::pin!(wake);
-    wake.as_mut().enable();
-    let ran = daemon
-        .submit(
-            &Actor::owner(),
-            v1::RunScheduledTaskNowRequest {
-                meta: meta(),
-                scheduled_task_id: task_id.clone(),
-            },
-        )
-        .await
-        .expect("run now");
+    let run = v1::RunScheduledTaskNowRequest {
+        meta: meta(),
+        scheduled_task_id: scheduled_task_id.clone(),
+    };
+    let ran = daemon.submit(&owner, run).await.expect("run now");
     assert!(receipt_accepted(&ran));
-    tokio::time::timeout(std::time::Duration::from_secs(2), wake)
-        .await
-        .expect("run_now wakes schedule_notify");
+    assert!(woke().await, "a run");
 
-    let wake = notify.notified();
-    tokio::pin!(wake);
-    wake.as_mut().enable();
-    let deleted = daemon
-        .submit(
-            &Actor::owner(),
-            v1::DeleteScheduledTaskRequest {
-                meta: meta(),
-                scheduled_task_id: task_id,
-            },
-        )
-        .await
-        .expect("delete");
-    assert!(receipt_accepted(&deleted));
-    tokio::time::timeout(std::time::Duration::from_secs(2), wake)
-        .await
-        .expect("delete wakes schedule_notify");
+    for accepted in [true, false] {
+        let delete = v1::DeleteScheduledTaskRequest {
+            meta: meta(),
+            scheduled_task_id: scheduled_task_id.clone(),
+        };
+        let deleted = daemon.submit(&owner, delete).await.expect("delete");
+        assert_eq!(receipt_accepted(&deleted), accepted);
+        assert_eq!(woke().await, accepted, "only the first finds the task");
+    }
 
-    let wake = notify.notified();
-    tokio::pin!(wake);
-    wake.as_mut().enable();
+    daemon.set_draining_for_update(true);
+    assert!(!woke().await, "nothing may run now");
+    daemon.set_draining_for_update(false);
+    assert!(woke().await, "a task may have become due");
     daemon.shutdown();
-    tokio::time::timeout(std::time::Duration::from_secs(2), wake)
-        .await
-        .expect("shutdown wakes schedule_notify");
 }
 
 #[tokio::test]

@@ -1,9 +1,15 @@
 //! What every maintenance tick and boot do besides worktrees, and that no failing step stops another.
 
+use std::pin::pin;
+use std::sync::mpsc;
+
+use akort_daemon_mission::mission::checkout::CHECKOUT;
+
 use super::*;
 use crate::maintenance::{MIN_MAINTENANCE_INTERVAL, boot_pass, run_maintenance, spawn_maintenance};
 use crate::plan_engine::verify::VerifyConfig;
 use crate::state::TurnEnd;
+use crate::test_support::{StillClock, still_pending};
 
 /// A child that no event completed, and a waiter whose holder no longer exists.
 async fn seed_leftovers(rig: &Rig) {
@@ -131,4 +137,35 @@ async fn the_maintenance_task_creates_at_boot_sweeps_on_a_tick_and_stops() {
     reaches(CheckoutState::Removed).await;
     rig.daemon.signal_shutdown();
     within(task).await.expect("maintenance exits");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_that_a_shutdown_cuts_off_wakes_nobody() {
+    let _clock = StillClock::hold();
+    let rig = Rig::new().await;
+    seed_leftovers(&rig).await;
+    let permit = rig.daemon.wakes().on(&[CHECKOUT]);
+    let verify = VerifyConfig::default();
+    let task = spawn_maintenance(rig.daemon.clone(), verify, MIN_MAINTENANCE_INTERVAL);
+    // Lets the task start its ticker before time moves.
+    tokio::task::yield_now().await;
+
+    let (release, held) = mpsc::channel::<()>();
+    let store = crate::internal::store(&rig.daemon);
+    let mut holding = pin!(store.run(move |_| {
+        let _ = held.recv();
+    }));
+    assert!(still_pending(holding.as_mut()).await);
+    tokio::time::advance(MIN_MAINTENANCE_INTERVAL).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(rig.waiters(), 1, "the pass waits for the writer");
+    rig.daemon.signal_shutdown();
+    drop(release);
+    holding.await.expect("released");
+    within(task).await.expect("maintenance exits");
+    assert_eq!(rig.waiters(), 0, "the pass had begun");
+    let woken = tokio::time::timeout(Duration::ZERO, permit.notified()).await;
+    assert!(woken.is_err(), "the worker stops too");
 }

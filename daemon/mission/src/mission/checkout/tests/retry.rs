@@ -14,6 +14,7 @@ use crate::mission::interrupted_turn::tests::{CHILD, LEAD, TURN, in_ledger, put_
 use crate::mission::{send, steer, waves};
 use crate::state::{MissionMeta, TurnEnd};
 use crate::storage::Accepted;
+use tokio::sync::Notify;
 
 fn failed() -> AgentCheckout {
     worktree(CheckoutState::Failed, Path::new("/nowhere"))

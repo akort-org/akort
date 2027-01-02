@@ -16,6 +16,9 @@ pub const MAX_LOOP_SLEEP_MS: i64 = 3_600_000;
 const INITIAL_RETRY_BACKOFF_SECS: u64 = 1;
 const MAX_RETRY_BACKOFF_SECS: u64 = 30;
 
+/// Wake key of every change to a task, and of the end of an update drain.
+pub const SCHEDULE: &str = "schedule";
+
 fn db_rejection(error: DaemonError) -> Rejection {
     tracing::error!(%error, "scheduled_tasks storage error");
     issue(v1::IssueCode::Unsupported)
@@ -224,10 +227,15 @@ fn compute_next_run(trigger: &v1::ScheduledTaskTrigger, now_ms: i64) -> Result<i
         .ok_or_else(invalid)
 }
 
+fn store_task(tx: &mut Tx<'_>, task: v1::ScheduledTask) {
+    tx.put(task);
+    tx.wake(SCHEDULE);
+}
+
 fn persist_task(tx: &mut Tx<'_>, task: v1::ScheduledTask) -> Decision {
     let id = task.id.clone();
     let rev = task.revision;
-    tx.put(task);
+    store_task(tx, task);
     Ok(Accepted::completed(
         rev,
         Some(tx.make_ref(v1::ScheduledTask::KIND, &id, rev)),
@@ -394,6 +402,7 @@ pub fn decide_delete(tx: &mut Tx<'_>, req: &v1::DeleteScheduledTaskRequest) -> D
         .ok_or_else(not_found)?;
     check_expected_revision(&req.meta, existing.revision)?;
     let _ = tx.remove::<v1::ScheduledTask>(id);
+    tx.wake(SCHEDULE);
     let next_rev = existing.revision.saturating_add(1);
     Ok(Accepted::completed(
         next_rev,
@@ -548,7 +557,7 @@ pub fn fire_task_at_ms(
             task.next_run_at_ms = None;
             task.updated_at_ms = now_ms;
             task.revision = task.revision.saturating_add(1);
-            tx.put(task);
+            store_task(tx, task);
         }
         return Ok(None);
     }
@@ -627,7 +636,7 @@ pub fn fire_task_at_ms(
     draft.subject_title = task.title.clone();
     draft.detail = detail;
 
-    tx.put(task);
+    store_task(tx, task);
     tx.record_activity(draft);
     if dispatched_mission_id.is_some() {
         tx.wake_outbox();

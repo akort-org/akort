@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use akort_daemon_kernel::secret_ref;
 use akort_daemon_plan_engine::pr_sync::{
-    BASE_BACKOFF, Backoff, FORGE_WAKE, ForgeChangedFile, ForgeClient, ForgeCredentialStatus,
-    ForgeError, ForgeOutboxReport, ForgePr, ForgeToken, GITHUB, MAX_BACKOFF, MIN_POLL_INTERVAL,
-    Observed, POLLERS, RunReport, SECONDARY_LIMIT_FLOOR, Scope, Target, apply,
+    BASE_BACKOFF, Backoff, FORGE_OUTBOX_KINDS, ForgeChangedFile, ForgeClient,
+    ForgeCredentialStatus, ForgeError, ForgeOutboxReport, ForgePr, ForgeToken, GITHUB, MAX_BACKOFF,
+    MIN_POLL_INTERVAL, Observed, POLLERS, RunReport, SECONDARY_LIMIT_FLOOR, Scope, Target, apply,
     credential_status_in_vault, github, load_token, repo, scope_of, sync_pr_files, write_cursor,
 };
 use akort_daemon_runtime::mesh::SecretVault;
@@ -479,36 +479,36 @@ pub fn spawn_github(
     }
 }
 
-/// Polls with [`PrSync::run_once`] then drains the forge outbox every `interval` (floored to [`MIN_POLL_INTERVAL`]), and drains alone on [`wake_forge_outbox`], until daemon shutdown.
+/// Polls with [`PrSync::run_once`] then drains the forge outbox every `interval` (floored to [`MIN_POLL_INTERVAL`]), and drains alone once a commit holds a row of [`FORGE_OUTBOX_KINDS`], until daemon shutdown.
 pub fn spawn(
     daemon: Arc<AkortDaemon>,
     sync: Arc<PrSync>,
     interval: std::time::Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let interval = interval.max(MIN_POLL_INTERVAL);
-    let mut shutdown = daemon.shutdown_receiver();
     let poller = PollerGuard::new(&daemon);
     tokio::spawn(async move {
         let _poller = poller;
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut woken = Box::pin(FORGE_WAKE.notified());
-        woken.as_mut().enable();
-        loop {
-            let poll = tokio::select! {
-                _ = shutdown.wait_for(|stopped| *stopped) => return,
-                _ = ticker.tick() => true,
-                _ = woken.as_mut() => false,
-            };
-            // Re-arm before working so a wake committed mid-round is never lost.
-            woken = Box::pin(FORGE_WAKE.notified());
-            woken.as_mut().enable();
-            if poll && let Err(status) = sync.run_once(&daemon).await {
-                tracing::warn!(%status, "PR forge sync round failed; retrying next tick");
-            }
-            if let Err(status) = sync.drain_outbox(&daemon).await {
-                tracing::warn!(%status, "forge outbox drain failed; retrying next tick");
-            }
-        }
+        run(&daemon, &sync, interval).await;
     })
+}
+
+/// What [`spawn`] runs.
+pub(crate) async fn run(daemon: &AkortDaemon, sync: &PrSync, interval: std::time::Duration) {
+    let mut shutdown = daemon.shutdown_receiver();
+    let mut ticker = tokio::time::interval(interval.max(MIN_POLL_INTERVAL));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let wake = daemon.wakes().on(&FORGE_OUTBOX_KINDS);
+    loop {
+        let poll = tokio::select! {
+            _ = shutdown.wait_for(|stopped| *stopped) => return,
+            _ = ticker.tick() => true,
+            () = wake.notified() => false,
+        };
+        if poll && let Err(status) = sync.run_once(daemon).await {
+            tracing::warn!(%status, "PR forge sync round failed; retrying next tick");
+        }
+        if let Err(status) = sync.drain_outbox(daemon).await {
+            tracing::warn!(%status, "forge outbox drain failed; retrying next tick");
+        }
+    }
 }

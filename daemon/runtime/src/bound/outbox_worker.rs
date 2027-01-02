@@ -486,7 +486,6 @@ impl AkortDaemon {
                                 crate::bound::forge_outbox::drain_forge_outbox(&daemon, client.as_ref(), vault.as_ref()).await
                             }
                             None => {
-                                akort_daemon_plan_engine::pr_sync::wake_forge_outbox();
                                 if crate::bound::forge_outbox::has_active_poller(&daemon) {
                                     Ok(Default::default())
                                 } else {

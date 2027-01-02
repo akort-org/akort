@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use akort_daemon_mission::scheduled_tasks::test_support::create_mission_in_tx;
@@ -13,6 +14,7 @@ use crate::schedule_loop::{
     earliest_next_run_ms, run_due, run_due_with_stop, run_scheduled_tasks_loop,
 };
 use crate::storage::Accepted;
+use crate::test_support::{StillClock, still_pending};
 
 struct TestEnv {
     dir: std::path::PathBuf,
@@ -26,15 +28,19 @@ impl Drop for TestEnv {
     }
 }
 
+fn open(dir: &std::path::Path, clock: &Arc<ManualClock>) -> Arc<AkortDaemon> {
+    let config = DaemonConfig::new(dir)
+        .with_environment("env-sched", "Sched Test")
+        .with_clock(clock.clone());
+    crate::domain_tests::open(config).unwrap()
+}
+
 impl TestEnv {
     async fn new(name: &str, t0: DateTime<Utc>, routable: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("akort-sched-{name}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
         let clock = Arc::new(ManualClock::new(t0));
-        let cfg = DaemonConfig::new(dir.clone())
-            .with_environment("env-sched", "Sched Test")
-            .with_clock(clock.clone());
-        let daemon = crate::domain_tests::open(cfg).unwrap();
+        let daemon = open(&dir, &clock);
         daemon
             .host(move |tx| {
                 tx.put(v1::Project {
@@ -405,7 +411,7 @@ async fn unroutable_project_fails_cleanly_without_orphan_mission_or_wake() {
 }
 
 #[tokio::test]
-async fn draining_run_due_claims_zero_tasks_and_loop_wakes_when_drain_clears() {
+async fn draining_run_due_claims_zero_tasks() {
     let t0 = base_time();
     let env = TestEnv::new("loop-drain", t0, true).await;
     let (daemon, clock) = (&env.daemon, &env.clock);
@@ -423,31 +429,6 @@ async fn draining_run_due_claims_zero_tasks_and_loop_wakes_when_drain_clears() {
     let untouched = get_task(daemon, &id);
     assert_eq!(untouched.run_count, 0);
     assert!(untouched.enabled);
-
-    // Loop uses daemon.schedule_notify(); clearing drain wakes it without any polling interval.
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let handle = tokio::spawn(run_scheduled_tasks_loop(
-        daemon.clone(),
-        daemon.schedule_notify(),
-        stop_rx,
-    ));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(get_task(daemon, &id).run_count, 0);
-
-    daemon.set_draining_for_update(false);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while get_task(daemon, &id).run_count == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "loop did not wake promptly after drain cleared"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    stop_tx.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), handle)
-        .await
-        .expect("loop exited promptly")
-        .expect("loop joined cleanly");
 }
 
 #[tokio::test]
@@ -499,4 +480,257 @@ async fn stop_rx_inside_writer_blocks_task_claim_without_firing() {
         assert_eq!(task.run_count, 0);
         assert!(task.enabled);
     }
+}
+
+/// Real time that bounds every wait; it only ever elapses when a test is about to fail.
+const LIMIT: Duration = Duration::from_secs(90);
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// A daemon with a one-shot that is due a minute after it was stored.
+async fn with_one_shot(name: &str) -> (TestEnv, String) {
+    let t0 = base_time();
+    let env = TestEnv::new(name, t0, true).await;
+    let trigger = once(t0.timestamp_millis() + 60_000);
+    let id = upsert_id(&env.daemon, create_req("One-shot", "Hello", trigger)).await;
+    (env, id)
+}
+
+impl TestEnv {
+    /// Makes the one-shot due; the daemon's clock wakes nobody.
+    fn pass_a_minute(&self) {
+        self.clock.set(base_time() + chrono::Duration::minutes(1));
+    }
+
+    fn runs(&self, id: &str) -> u32 {
+        get_task(&self.daemon, id).run_count
+    }
+
+    /// Writes what this thread logs into a file of the daemon's folder while the guard lives.
+    fn log(&self) -> tracing::subscriber::DefaultGuard {
+        let file = std::fs::File::create(self.dir.join("test.log")).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(file))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        guard
+    }
+
+    /// Runs that the ledger refused since [`Self::log`].
+    fn refused(&self) -> usize {
+        let log = std::fs::read_to_string(self.dir.join("test.log")).unwrap();
+        log.matches("scheduled task host tx failed").count()
+    }
+
+    async fn batch(&self, sql: &'static str) {
+        let done = self.daemon.host(move |tx| {
+            tx.sql().execute_batch(sql).unwrap();
+            Ok(())
+        });
+        done.await.unwrap().unwrap();
+    }
+
+    /// Polls a loop until it waits; the writer answers in order, so each commit here follows what the loop asked of it.
+    async fn until_idle(&self, mut running: Pin<&mut impl Future<Output = ()>>) {
+        for _ in 0..3 {
+            assert!(still_pending(running.as_mut()).await, "the loop ended");
+            self.batch("").await;
+        }
+        assert!(still_pending(running).await, "the loop ended");
+    }
+
+    async fn until_fired(&self, running: Pin<&mut impl Future<Output = ()>>, id: &str) {
+        let mut commits = crate::internal::commits(&self.daemon);
+        let fired = async {
+            while self.runs(id) == 0 {
+                commits.recv().await.expect("a commit");
+            }
+        };
+        tokio::time::timeout(LIMIT, async {
+            tokio::select! {
+                () = running => panic!("the loop ended"),
+                () = fired => {}
+            }
+        })
+        .await
+        .expect("fired within the limit");
+    }
+}
+
+/// An edit of a task that changes nothing about when it runs.
+fn rename(id: &str) -> v1::UpsertScheduledTaskRequest {
+    v1::UpsertScheduledTaskRequest {
+        scheduled_task_id: Some(id.to_owned()),
+        title: Some("Renamed".to_owned()),
+        ..Default::default()
+    }
+}
+
+const REFUSE: &str =
+    "CREATE TRIGGER refuse BEFORE UPDATE ON entities WHEN NEW.kind = 'scheduled_tasks'
+                      BEGIN SELECT RAISE(ABORT, 'full'); END";
+
+#[tokio::test(start_paused = true)]
+async fn work_committed_between_read_and_wait_runs() {
+    let clock = StillClock::hold();
+    let (env, id) = with_one_shot("wake-between").await;
+    env.pass_a_minute();
+    env.batch(REFUSE).await;
+    let (_stop, stop_rx) = watch::channel(false);
+    let mut running = pin!(run_scheduled_tasks_loop(env.daemon.clone(), stop_rx));
+
+    // The loop's run, which fails, and then an edit queue up behind a held writer.
+    let (release, held) = mpsc::channel::<()>();
+    let store = crate::internal::store(&env.daemon);
+    let mut holding = pin!(store.run(move |_| {
+        let _ = held.recv();
+    }));
+    assert!(still_pending(holding.as_mut()).await);
+    assert!(still_pending(running.as_mut()).await);
+    let edit = rename(&id);
+    let mut editing = pin!(env.daemon.host(move |tx| {
+        tx.sql().execute_batch("DROP TRIGGER refuse").unwrap();
+        decide_upsert(tx, &edit)
+    }));
+    assert!(still_pending(editing.as_mut()).await);
+    drop(release);
+    // The loop is not polled here, so the edit is stored before it can wait for its retry.
+    holding.await.unwrap();
+    editing.await.unwrap().unwrap();
+    assert_eq!(env.runs(&id), 0);
+
+    env.until_fired(running, &id).await;
+    assert_eq!(clock.passed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rows_from_an_earlier_process_run_at_start_without_a_wake() {
+    let clock = StillClock::hold();
+    let (mut env, id) = with_one_shot("wake-restart").await;
+    env.daemon.shutdown();
+    env.pass_a_minute();
+    env.daemon = open(&env.dir, &env.clock);
+    let (_stop, stop_rx) = watch::channel(false);
+    let running = pin!(run_scheduled_tasks_loop(env.daemon.clone(), stop_rx));
+    env.until_fired(running, &id).await;
+    assert_eq!(clock.passed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_daemon_in_the_process_is_not_woken() {
+    let clock = StillClock::hold();
+    let (env, id) = with_one_shot("wake-one").await;
+    let (other, other_id) = with_one_shot("wake-other").await;
+    let (_stop, stop_rx) = watch::channel(false);
+    let mut running = pin!(run_scheduled_tasks_loop(
+        env.daemon.clone(),
+        stop_rx.clone()
+    ));
+    let mut idle = pin!(run_scheduled_tasks_loop(other.daemon.clone(), stop_rx));
+    env.until_idle(running.as_mut()).await;
+    other.until_idle(idle.as_mut()).await;
+    env.pass_a_minute();
+    other.pass_a_minute();
+
+    upsert(&env.daemon, rename(&id)).await;
+    env.until_fired(running, &id).await;
+    other.until_idle(idle.as_mut()).await;
+    assert_eq!(other.runs(&other_id), 0, "another daemon's commit");
+    upsert(&other.daemon, rename(&other_id)).await;
+    other.until_fired(idle, &other_id).await;
+    assert_eq!(clock.passed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_drain_runs_a_due_task_with_no_time_passing() {
+    let clock = StillClock::hold();
+    let (env, id) = with_one_shot("wake-drain").await;
+    env.daemon.set_draining_for_update(true);
+    env.pass_a_minute();
+    let (_stop, stop_rx) = watch::channel(false);
+    let mut running = pin!(run_scheduled_tasks_loop(env.daemon.clone(), stop_rx));
+    env.until_idle(running.as_mut()).await;
+    assert_eq!(env.runs(&id), 0);
+
+    env.daemon.set_draining_for_update(false);
+    env.until_fired(running, &id).await;
+    assert_eq!(clock.passed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_the_schedule_loop_without_a_stop_signal() {
+    let clock = StillClock::hold();
+    let (env, _) = with_one_shot("wake-shutdown").await;
+    let (_stop, stop_rx) = watch::channel(false);
+    let mut running = pin!(run_scheduled_tasks_loop(env.daemon.clone(), stop_rx));
+    env.until_idle(running.as_mut()).await;
+    env.daemon.signal_shutdown();
+    tokio::time::timeout(LIMIT, running)
+        .await
+        .expect("the loop ends");
+    assert_eq!(clock.passed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_task_runs_when_it_is_due_and_again_a_second_after_it_failed() {
+    let clock = StillClock::hold();
+    let (env, id) = with_one_shot("wake-timers").await;
+    env.batch(REFUSE).await;
+    let _log = env.log();
+    let (_stop, stop_rx) = watch::channel(false);
+    let mut running = pin!(run_scheduled_tasks_loop(env.daemon.clone(), stop_rx));
+    env.until_idle(running.as_mut()).await;
+    env.pass_a_minute();
+    tokio::time::advance(MINUTE - Duration::from_millis(1)).await;
+    env.until_idle(running.as_mut()).await;
+    assert_eq!(env.refused(), 0, "it slept until the task was due");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    env.until_idle(running.as_mut()).await;
+    assert_eq!(env.refused(), 1, "the run at its due time was refused");
+    env.batch("DROP TRIGGER refuse").await;
+    tokio::time::advance(Duration::from_millis(999)).await;
+    env.until_idle(running.as_mut()).await;
+    assert_eq!((env.runs(&id), env.refused()), (0, 1), "its pause");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    env.until_fired(running, &id).await;
+    assert_eq!(clock.passed(), MINUTE + Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_run_wakes_the_schedule() {
+    let clock = StillClock::hold();
+    let env = TestEnv::new("wake-run", base_time(), true).await;
+    let id = upsert_id(&env.daemon, create_req("Each", "Hello", interval(60_000))).await;
+    env.pass_a_minute();
+    let wake = env.daemon.wakes().on(&[SCHEDULE]);
+    assert_eq!(run_due(&env.daemon, env.daemon.now()).await, 1);
+    let task = get_task(&env.daemon, &id);
+    assert_eq!((task.run_count, task.enabled), (1, true));
+    let woken = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+    assert!(woken.is_ok(), "its next run is a new one");
+    assert_eq!(clock.passed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_an_exhausted_task_off_wakes_the_schedule() {
+    let clock = StillClock::hold();
+    let (env, id) = with_one_shot("wake-exhausted").await;
+    env.pass_a_minute();
+    let mut spent = get_task(&env.daemon, &id);
+    spent.max_iterations = Some(0);
+    let stored = env.daemon.host(move |tx| {
+        tx.put(spent);
+        Ok(())
+    });
+    stored.await.unwrap().unwrap();
+    let wake = env.daemon.wakes().on(&[SCHEDULE]);
+
+    assert_eq!(run_due(&env.daemon, env.daemon.now()).await, 0);
+    let task = get_task(&env.daemon, &id);
+    assert_eq!((task.enabled, task.next_run_at_ms), (false, None));
+    let woken = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+    assert!(woken.is_ok());
+    assert_eq!(clock.passed(), Duration::ZERO);
 }
