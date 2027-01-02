@@ -31,7 +31,6 @@ mod resources;
 mod revoked_reads;
 mod state_dir;
 mod target_resolution;
-mod template;
 mod update_drain;
 #[cfg(unix)]
 mod update_lock_release;
