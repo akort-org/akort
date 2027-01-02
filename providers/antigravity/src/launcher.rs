@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 
+use akort_daemon_containment::containment::without_accounts;
 use akort_daemon_containment::resources::LaunchPrefix;
 
 use super::*;
@@ -135,6 +136,8 @@ impl AcpLauncher {
         let mut command = tokio::process::Command::new(argv.next().unwrap_or(binary.as_os_str()));
         command
             .args(argv)
+            .env_clear()
+            .envs(without_accounts())
             .envs(&self.config.env)
             .envs(spec.iter().flat_map(|spec| &spec.env))
             .env_remove(ENV_AGENT_TOKEN)
@@ -464,3 +467,7 @@ impl HostLauncher for AcpLauncher {
 #[cfg(all(test, unix))]
 #[path = "host_binding_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "launcher_env_tests.rs"]
+mod env_tests;

@@ -2,6 +2,7 @@
 mod cli_program;
 pub mod egress;
 mod mounts;
+mod open_env;
 mod policy;
 mod spawn;
 
@@ -28,6 +29,7 @@ use mounts::{Mount, collect_sandbox_env, validate_mounts, worker_mounts};
 #[cfg(target_os = "linux")]
 use mounts::{append_mounts, os_ro_mounts};
 pub use mounts::{hidden_program, is_os_ro_mounted, resolve_contained_executable};
+pub use open_env::{reaches_programs, without_accounts};
 pub use policy::ContainmentPolicy;
 #[cfg(test)]
 use spawn::spawn_for_platform;

@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use akort_daemon_containment::containment::reaches_programs;
+use akort_daemon_kernel::provider_catalog::HomeContract;
 use akort_daemon_routing::routing::accounts::{harness_for_provider, provider_for_harness};
 
 use akort_provider_antigravity::KeyringIsolation;
@@ -25,6 +27,16 @@ fn provider_keys_agree_with_the_stored_account_keys() {
         let (harness, account) = (entry.meta.harness_key, entry.meta.account_key);
         assert_eq!(provider_for_harness(harness), account);
         assert_eq!(harness_for_provider(account), harness);
+    }
+}
+
+#[test]
+fn no_provider_finds_its_home_in_akortds_environment() {
+    let registry = production(&ProviderSettings::default()).unwrap();
+    for entry in registry.catalog().entries() {
+        if let HomeContract::Env(name) = entry.home {
+            assert!(!reaches_programs(name), "{name}");
+        }
     }
 }
 
