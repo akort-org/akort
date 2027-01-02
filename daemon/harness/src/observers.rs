@@ -10,6 +10,7 @@ use crate::pool::TurnObserver;
 use crate::providers::types::launch::TurnAttempt;
 use crate::routing::accounts::record_quota_windows_in_tx;
 use crate::session::QuotaWindowSample;
+use crate::turns::record_usage_in_tx;
 
 /// Forwards adapter turn events to the gateway's advisory tracker and delivers the advisories it fires.
 pub struct AdvisoryBridge {
@@ -67,7 +68,7 @@ impl TurnObserver for AdvisoryBridge {
     }
 }
 
-/// Records quota telemetry; the turn ledger owns `usage_calls`, so usage without an attempt is only reported.
+/// Records quota telemetry, and the tokens of a turn that no message of ours began. Those of an attempt belong to the turn ledger.
 pub struct UsageRecorder {
     daemon: Arc<AkortDaemon>,
 }
@@ -79,12 +80,19 @@ impl UsageRecorder {
 }
 
 impl TurnObserver for UsageRecorder {
-    fn on_usage<'a>(&'a self, agent_id: &'a str, _sample: UsageSample) -> Io<'a, ()> {
+    fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
         Box::pin(async move {
-            tracing::warn!(
-                agent_id,
-                "usage reported without a turn attempt is not recorded"
-            );
+            let (agent, daemon) = (agent_id.to_owned(), &self.daemon);
+            let write = daemon.host(move |tx| record_usage_in_tx(tx, &agent, &[sample]));
+            let written = write.await;
+            if !matches!(written, Ok(Ok(()))) {
+                tracing::warn!(
+                    code = "own_turn_usage_not_recorded",
+                    agent_id,
+                    ?written,
+                    "tokens of a turn the provider began itself are not counted; the usage shown is too low"
+                );
+            }
         })
     }
 

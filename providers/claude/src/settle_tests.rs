@@ -21,6 +21,8 @@ enum Seen {
     Result(String, ToolResultEvent),
     Signal(ProviderSignal),
     Settled(String, TurnOutcome),
+    /// The tokens of a turn that no message of ours began, and the session's total.
+    Own(CallUsage, u64),
 }
 
 #[derive(Default)]
@@ -38,7 +40,17 @@ impl Recorder {
 }
 
 impl TurnObserver for Recorder {
-    fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
+    fn on_usage<'a>(&'a self, _: &'a str, sample: UsageSample) -> Io<'a, ()> {
+        let call = sample.call.expect("tokens");
+        self.push(Seen::Own(call, sample.cumulative_input_tokens))
+    }
+
+    fn on_attempt_usage<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a TurnAttempt,
+        _: UsageSample,
+    ) -> Io<'a, ()> {
         Box::pin(async {})
     }
 

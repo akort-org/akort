@@ -301,21 +301,48 @@ fn take_named(session: &Session, result: &Value) -> VecDeque<Queued> {
     taken
 }
 
-/// A result that names no waiting message: of a turn claude began itself when a command in the background ended, or one nobody can place. It ends no turn of ours. A Stop that hit such a turn is not sent again: the message that waits runs to its end, its requests for permission denied, and then counts as stopped.
-async fn names_none(session: &Session, result: &Value, billed_input: u64) {
-    let waiting = {
+/// A result that names no waiting message: of a turn claude began itself when a command in the background ended, or one nobody can place. It ends no turn of ours, and its tokens count for the agent. A Stop that hit such a turn is not sent again: the message that waits runs to its end, its requests for permission denied, and then counts as stopped.
+async fn names_none(
+    session: &Session,
+    result: &Value,
+    usage: Option<(u64, CallUsage)>,
+    observer: Option<&dyn TurnObserver>,
+) {
+    let names = result.get("user_message_uuids").and_then(Value::as_array);
+    let names = names.filter(|ids| !ids.is_empty());
+    let billed_input = usage.as_ref().map_or(0, |(billed_input, _)| *billed_input);
+    let (waiting, call_key, mut sample) = {
         let mut book = session.book.lock();
         book.cumulative_input_tokens += billed_input;
-        book.queue.front_mut().map(|front| {
+        let waiting = book.queue.front_mut().map(|front| {
             // What failed in that turn, and the models it used, say nothing about the message that waits.
             front.evidence = Evidence::default();
             front.reported_models.clear();
             front.cancel_requested
-        })
+        });
+        // A result of ours that is read again after a restart keeps the key its tokens already have.
+        let ours = book.delivered.keys().find(|intent| {
+            names.is_some_and(|ids| ids.contains(&json!(session.message_id(intent))))
+        });
+        let key = ours.cloned();
+        let key = key.unwrap_or_else(|| own_key(session, &mut book, result));
+        let sample = UsageSample {
+            context_tokens: book.context_tokens,
+            cumulative_input_tokens: book.cumulative_input_tokens,
+            session: Some(session.identity.clone()),
+            ..UsageSample::default()
+        };
+        (waiting, key, sample)
     };
+    if let (Some(observer), Some((_, mut call))) = (observer, usage) {
+        let mut models = Vec::new();
+        note_model(&mut models, Some(session.model.lock().as_str()));
+        note_turn_models(&mut models, result);
+        (call.call_key, call.model_key) = (call_key, models.into_iter().next().unwrap_or_default());
+        sample.call = Some(call);
+        observer.on_usage(&session.agent_id, sample).await;
+    }
     let origin = result.get("origin").filter(|origin| !origin.is_null());
-    let names = result.get("user_message_uuids").and_then(Value::as_array);
-    let names = names.filter(|ids| !ids.is_empty());
     let (kind, subtype) = (
         origin.and_then(|origin| str_at(origin, "kind")),
         str_at(result, "subtype"),
@@ -325,6 +352,20 @@ async fn names_none(session: &Session, result: &Value, billed_input: u64) {
         // Nothing else would ever end the message, a Stop included; an id we don't know is another message's, and ours still gets its own result.
         end_program(session, Ended::AnswerToNoMessage(PROGRAM)).await;
     }
+}
+
+/// The key for the tokens of a turn of claude's own: the id of its `result`. One without gets an id made of its content, the same when it is read again, and a longer one if the one before it was equal.
+fn own_key(session: &Session, book: &mut TurnBook, result: &Value) -> String {
+    if let Some(id) = str_at(result, "uuid") {
+        return format!("own:{id}");
+    }
+    tracing::warn!(code = "claude_result_without_id", session = %session.external_session_id, "a claude result has no id of its own; it gets one made of its content");
+    let made = session.message_id(&result.to_string());
+    match book.made_id.starts_with(&made) {
+        true => book.made_id.push('+'),
+        false => book.made_id = made,
+    }
+    format!("own:{}", book.made_id)
 }
 
 pub(super) async fn settle(
@@ -353,8 +394,7 @@ pub(super) async fn settle(
     });
     let mut named = take_named(session, event);
     let Some(mut settled) = named.pop_front() else {
-        let billed_input = usage.map_or(0, |(billed_input, _)| billed_input);
-        return names_none(session, event, billed_input).await;
+        return names_none(session, event, usage, observer).await;
     };
     // One turn answered them all: a Stop of one ended them all, and its tokens stand with the first.
     settled.cancel_requested |= named.iter().any(|also| also.cancel_requested);

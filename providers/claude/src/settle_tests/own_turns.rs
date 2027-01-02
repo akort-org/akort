@@ -116,6 +116,59 @@ async fn what_failed_in_an_own_turn_is_not_held_against_the_message_that_waits()
 }
 
 #[tokio::test]
+async fn the_tokens_of_an_own_turn_count_for_the_agent_under_the_id_of_its_result() {
+    let rig = Rig::running("i1").await;
+    let init = json!({"type": "system", "subtype": "init", "claude_code_version": "2.1.358", "session_id": "sess", "model": "served"});
+    rig.feed(&init).await;
+    let mut own = own_turn("success");
+    own["uuid"] = json!("r1");
+    own["usage"] = json!({"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 3});
+    rig.feed(&own).await;
+    let call = CallUsage {
+        call_key: "own:r1".into(),
+        model_key: "served".into(),
+        uncached_input_tokens: 10,
+        cached_read_tokens: 5,
+        output_tokens: 3,
+        ..CallUsage::default()
+    };
+    assert_eq!(rig.seen.take(), [Seen::Own(call, 15)]);
+}
+
+async fn own_keys(rig: &Rig, results: &[&Value]) -> Vec<String> {
+    for result in results {
+        rig.feed(result).await;
+    }
+    let seen = rig.seen.take().into_iter();
+    seen.filter_map(|seen| match seen {
+        Seen::Own(call, _) => Some(call.call_key),
+        _ => None,
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_result_without_an_id_has_a_key_of_its_own_that_a_restart_does_not_change() {
+    let mut own = own_turn("success");
+    own["usage"] = json!({"input_tokens": 10});
+    let mut other = own.clone();
+    other["duration_ms"] = json!(7);
+    let keys = own_keys(&Rig::new(&[]).await, &[&own, &own, &own, &other]).await;
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 4, "{keys:?}");
+    let again = own_keys(&Rig::new(&[]).await, &[&own, &own, &own, &other]).await;
+    assert_eq!(again, keys);
+}
+
+/// The ledger wrote its tokens under the message, so the same key adds no row.
+#[tokio::test]
+async fn a_result_of_ours_read_again_after_its_end_keeps_the_key_of_the_message() {
+    let rig = Rig::new(&["i1"]).await;
+    let mut ours = rig.naming("i1", done());
+    ours["usage"] = json!({"input_tokens": 10});
+    assert_eq!(own_keys(&rig, &[&ours]).await, ["i1"]);
+}
+
+#[tokio::test]
 async fn a_result_without_a_name_ends_nothing_while_no_message_waits() {
     let rig = Rig::new(&[]).await;
     rig.feed(&done()).await;

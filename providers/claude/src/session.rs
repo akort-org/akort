@@ -489,6 +489,8 @@ pub(super) struct TurnBook {
     /// Turns written to stdin and not yet settled; claude answers them in order, with turns of its own between them.
     pub(super) queue: VecDeque<Queued>,
     pub(super) closed: Option<String>,
+    /// The last id made for a `result` that had none of its own.
+    pub(super) made_id: String,
     pub(super) cumulative_input_tokens: u64,
     /// Prompt size of the latest main-loop request; the turn's `result` usage sums every request, so it is not the live context.
     pub(super) context_tokens: u64,

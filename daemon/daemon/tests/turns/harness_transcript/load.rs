@@ -211,9 +211,28 @@ async fn usage_recorder_writes_no_usage_rows() {
     recorder
         .on_attempt_usage(AGENT, &attempt, usage_sample("intent-usage", 42))
         .await;
-    recorder.on_usage(AGENT, usage_sample("unkeyed", 1)).await;
 
     assert!(rig.usage_rows().is_empty(), "the turn ledger owns usage");
+}
+
+/// A provider may begin a turn itself, and its result may be read again after a restart.
+#[tokio::test]
+async fn usage_of_a_turn_without_an_attempt_is_written_once_also_after_a_restart() {
+    let rig = rig("tr-usage-own");
+    let recorder = UsageRecorder::new(rig.daemon.clone());
+    for key in ["own:one", "own:one", "own:two"] {
+        recorder.on_usage(AGENT, usage_sample(key, 5)).await;
+    }
+    assert_eq!(rig.usage_rows().len(), 2);
+
+    drop(recorder);
+    let Rig { dir, daemon, .. } = rig;
+    shutdown(daemon);
+    let daemon = open_seeded(&dir, clock());
+    let reopened = with_daemon(dir, daemon);
+    let recorder = UsageRecorder::new(reopened.daemon.clone());
+    recorder.on_usage(AGENT, usage_sample("own:two", 5)).await;
+    assert_eq!(reopened.usage_rows().len(), 2, "read again");
 }
 
 #[tokio::test]
