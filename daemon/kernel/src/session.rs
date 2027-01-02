@@ -183,7 +183,7 @@ pub enum Ended {
     )]
     PermissionRequestLost(&'static str),
     #[error(
-        "{0} gave an answer without saying which message it is for, so Akort ended it, with the commands it had started in the background. Some of them may take a moment to stop. Look at what it already did before you send the message again."
+        "{0} gave an answer without saying which message it is for, so Akort ended it. Look at what it already did, and whether a command it had started in the background still runs, before you send the message again."
     )]
     AnswerToNoMessage(&'static str),
     #[error(
