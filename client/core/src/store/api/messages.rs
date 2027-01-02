@@ -2,6 +2,7 @@ use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::bounded::{rid, rrev};
 use crate::store::replay::message_identity;
+use crate::store::sent::owner::Wish;
 use crate::store::validate::require_text;
 use crate::store::{AkortStore, Inner, PendingPreview, QueueEdit, SendOptions};
 use crate::{ClientError, v1};
@@ -57,19 +58,17 @@ impl AkortStore {
             };
             if let Some(id) = &repeatable {
                 let asked = request.meta.as_ref().and_then(|meta| meta.target.clone());
-                if let Some(command) = inner.recorded(id).await? {
+                if inner.is_held(id).await? {
                     if let Some(refused) = inner.check_identity(id, &identity, asked).await? {
                         return Ok(refused);
                     }
-                    shown.set_recorded(command.clone());
-                    return inner.repeat(id, command).await;
+                    return inner.follow_up(id, Wish::Outcome).await;
                 }
                 if let Some(receipt) = inner.find_receipt(id).await? {
                     if let Some(refused) = inner.check_identity(id, &identity, asked).await? {
                         return Ok(refused);
                     }
-                    inner.settle(receipt.clone()).await?;
-                    return Ok(receipt);
+                    return inner.settle_unheld(receipt).receipt().await;
                 }
             }
             let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {

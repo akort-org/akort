@@ -298,7 +298,8 @@ fn a_preview_of_another_folder_never_replaces_an_unanswered_one(cx: &mut TestApp
     live.wait_for(cx, ITEMS, 2);
     live.pump(cx);
     let resent = live.host.previews.lock()[2..].to_vec();
-    assert_eq!(resent, sent, "both retries send the original command");
+    // The stream has brought the receipt of the first one; only the second, which the host never got, goes out again.
+    assert_eq!(resent, sent[1..], "the retry sends the original command");
     assert_eq!(live.hosted(), 2, "one import for each folder");
 }
 

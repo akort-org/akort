@@ -18,6 +18,7 @@ use akort_ui_session::test_support::test_session;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::super::detect::{DetectedImportSource, DetectedLocalRepo};
@@ -48,6 +49,8 @@ struct Host {
     /// The host acts on previews, but its answers never arrive.
     loses_answers: AtomicBool,
     caps_lists: AtomicBool,
+    /// The event stream loses the receipts too.
+    hides_receipts: AtomicBool,
     previews: Mutex<Vec<v1::PreviewImportRequest>>,
 }
 
@@ -104,6 +107,11 @@ impl Host {
     }
 }
 
+fn is_receipt(frame: &v1::ServerFrame) -> bool {
+    matches!(&frame.frame, Some(v1::server_frame::Frame::Delta(delta)) if delta.event.as_ref()
+        .is_some_and(|event| matches!(event.change, Some(v1::event::Change::Receipt(_)))))
+}
+
 struct ScriptedClient {
     inner: Arc<dyn AkortClient>,
     host: Arc<Host>,
@@ -133,7 +141,14 @@ macro_rules! impl_scripted_client {
             for_each_extended_unary_rpc!(impl_extended);
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
-                self.inner.sync_events(outbound)
+                let (opening, host) = (self.inner.sync_events(outbound), self.host.clone());
+                Box::pin(async move {
+                    let frames = opening.await?.filter(move |frame| {
+                        let is_hiding = host.hides_receipts.load(Ordering::SeqCst);
+                        !is_hiding || !frame.as_ref().is_ok_and(is_receipt)
+                    });
+                    Ok(Box::pin(frames) as Inbound)
+                })
             }
         }
     };
@@ -221,7 +236,8 @@ impl Live {
             session,
         };
         live.pump(cx);
-        live.host.asked.lock().clear();
+        // A lookup of the start-up may still be on its way, and a later question joins it.
+        live.host.asked.lock().retain(|name| name == RECEIPT);
         live
     }
 

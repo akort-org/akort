@@ -112,12 +112,13 @@ fn an_import_whose_answer_was_lost_is_found_by_the_retry(cx: &mut TestAppContext
     let live = Live::open(cx);
     live.seed(Codex);
     live.host.loses_answers.store(true, Ordering::SeqCst);
+    live.host.hides_receipts.store(true, Ordering::SeqCst);
     live.refuse(&[RECEIPT]);
     live.scan_finds(cx, on_disk(), |cx| live.drive(cx));
     assert_eq!(statuses(&live.settle(cx))[3], Failed);
 
     live.refuse(&[]);
-    retry_finds_it(&live, cx, 2);
+    retry_finds_it(&live, cx, 1);
 }
 
 /// The first request may still be on its way when the retry lists, so listing alone proves nothing.

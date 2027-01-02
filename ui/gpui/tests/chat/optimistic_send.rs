@@ -293,28 +293,21 @@ fn a_message_stays_once_through_a_reconnect(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_send_whose_task_dies_keeps_its_message_and_says_so(cx: &mut TestAppContext) {
+fn a_panic_in_the_hosts_call_is_a_lost_reply_and_the_message_arrives_once(cx: &mut TestAppContext) {
     let mut chat = Chat::open(cx, AGENT_PR_WATCH);
+    let tid = chat.tid.clone();
     chat.faults
         .panic_on_next_stage
         .store(true, Ordering::SeqCst);
     chat.send(TEXT);
-    pump_until(&mut chat.h, |s| s.last_error.is_some());
-    let text = chat.h.session.read_with(&chat.h.vcx, |s, _| {
-        let message = s.outgoing_in(&chat.tid).next().expect("the text is kept");
-        message.body.clone()
-    });
-    assert_eq!(text, TEXT);
-    assert_eq!(chat.phases(), ["AwaitingReply"]);
+    chat.pump_shown_once(TEXT, is_settled(&tid));
+    let error = chat
+        .h
+        .session
+        .read_with(&chat.h.vcx, |s, _| s.last_error.clone());
+    assert_eq!(error, None);
     assert_eq!(chat.draft(), "");
-
-    // Nobody can say how far it got, so another Enter must not send a second message.
-    chat.send("Newer");
-    chat.h.vcx.run_until_parked();
-    assert_eq!(chat.draft(), "Newer");
-    assert_eq!(chat.phases(), ["AwaitingReply"]);
-    assert_eq!(chat.drawn(TEXT), 1);
-    assert_eq!(chat.faults.sent.lock().unwrap().len(), 0);
+    assert_eq!(chat.faults.sent.lock().unwrap().len(), 1);
 }
 
 #[gpui::test]

@@ -26,6 +26,7 @@ mod request_rows;
 mod rows;
 mod scripted;
 mod selectors;
+mod sent;
 mod setup;
 mod summaries;
 mod transcript_rows;

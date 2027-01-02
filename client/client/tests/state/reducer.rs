@@ -419,6 +419,7 @@ fn arc_fingerprint(s: &akort_client::StoreSnapshot) -> Kept {
     keep(&mut items, "dismissed_recoveries", &s.dismissed_recoveries);
     keep(&mut items, "receipts", &s.receipts);
     keep(&mut items, "pending", &s.pending);
+    keep(&mut items, "sent", &s.sent);
     keep(&mut items, "drafts", &s.drafts);
     keep(&mut items, "stale", &s.stale);
     keep(&mut items, "account_sources", &s.account_sources);

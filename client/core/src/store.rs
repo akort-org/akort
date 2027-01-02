@@ -4,8 +4,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 use crate::client::AkortClient;
-use crate::command::Command;
-use crate::outbox::{DeviceScope, DeviceStorage};
+use crate::outbox::{DeviceScope, DeviceStorage, HeldMessage};
 use crate::sync::{InterestStatus, InterestTable};
 use crate::transcripts::{ThreadSummaries, Transcripts};
 use crate::v1;
@@ -35,6 +34,7 @@ mod request_rows;
 mod row_bytes;
 mod scheduled;
 mod scoped_rows;
+mod sent;
 mod snapshot;
 mod state_cell;
 mod stream;
@@ -54,6 +54,7 @@ pub use named_login::{NamedLoginOutcome, named_login_outcome};
 pub use provider_rows::ProviderListing;
 pub use request_rows::RequestRows;
 pub use row_bytes::*;
+pub use sent::{SentCommand, SentPhase};
 pub use snapshot::account_provider;
 pub use types::*;
 
@@ -64,6 +65,7 @@ use page_reads::PageReads;
 use prefetch::Prefetch;
 use replay::RequestTurns;
 use scheduled::ScheduledTasksWatermark;
+use sent::owner::{Digest, Intent};
 use state_cell::StateCell;
 use stream::Uplink;
 
@@ -126,7 +128,10 @@ pub struct StoreSnapshot {
     pub recovery_outcomes: Arc<BTreeMap<(String, String), v1::RecoveryLeadOutcome>>,
     pub dismissed_recoveries: Arc<BTreeSet<String>>,
     pub receipts: Arc<BTreeMap<String, v1::Receipt>>,
+    /// Tentative changes of commands that the host has not answered yet.
     pub pending: Arc<BTreeMap<String, PendingCommand>>,
+    /// By request id: sent commands whose result is not shown yet, and refused ones until they are dismissed.
+    pub sent: Arc<BTreeMap<String, SentCommand>>,
     pub drafts: Arc<BTreeMap<String, String>>,
     pub stale: Arc<BTreeSet<String>>,
     pub account_sources: Arc<BTreeMap<String, v1::AccountSource>>,
@@ -176,10 +181,14 @@ pub struct StoreIndexes {
 struct State {
     view: StoreSnapshot,
     table: InterestTable,
-    /// Commands whose intent is in device storage; only these may be sent or sent again.
-    commands: BTreeMap<String, Command>,
+    /// By request: commands that the device holds or is about to, each with its owner.
+    intents: BTreeMap<String, Intent>,
     /// Attempts per request that are shown as pending while device storage records their intent.
-    unrecorded: BTreeMap<String, usize>,
+    unrecorded: BTreeMap<String, Arc<()>>,
+    /// By request: which command this process took under the id, for as long as it knows the receipt.
+    digests: BTreeMap<String, Digest>,
+    /// By request: messages that left their composer and whose intent is not recorded yet.
+    messages: BTreeMap<String, Arc<HeldMessage>>,
     cursors: CursorLedger,
     seen: BTreeSet<String>,
     seen_order: VecDeque<String>,

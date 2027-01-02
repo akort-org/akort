@@ -829,7 +829,11 @@ fn a_retry_after_the_host_refused_the_turn_reports_that_refusal(cx: &mut TestApp
     chat.wait_until_settled();
     chat.pump();
     let sent = chat.sent();
-    assert_eq!((sent.len(), &sent[1]), (3, &sent[2]), "the same request");
+    assert_eq!(
+        sent.len(),
+        2,
+        "the retry finds the answer and sends nothing"
+    );
     assert_eq!(chat.count("send"), 1, "only the other client's");
     assert_eq!(queued(&chat.h, &chat.tid()).len(), 0);
     assert_eq!(chat.draft(), "Only for turn one");

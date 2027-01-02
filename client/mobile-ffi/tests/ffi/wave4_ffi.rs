@@ -8,6 +8,7 @@ use akort_client::{
 };
 use akort_mobile_ffi::*;
 use parking_lot::Mutex;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::support::QueueMessage;
@@ -133,13 +134,20 @@ pub(super) struct FakeState {
     pub(super) empty_lookups: Mutex<bool>,
     /// How the host spoils every receipt of a queued send, in replies and lookups.
     pub(super) malformed_receipts: Mutex<Malformed>,
+    /// The event stream brings receipts although replies or lookups are spoiled.
+    pub(super) stream_has_receipts: Mutex<bool>,
     /// The next queued sends reach the host, but their replies are lost.
     pub(super) lost_replies: Mutex<usize>,
     /// The mission's owner epoch after a change of owner; a queued send fenced on another one is refused.
     pub(super) moved_owner_epoch: Mutex<Option<u64>>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+fn is_receipt(frame: &v1::ServerFrame) -> bool {
+    matches!(&frame.frame, Some(v1::server_frame::Frame::Delta(delta)) if delta.event.as_ref()
+        .is_some_and(|event| matches!(event.change, Some(v1::event::Change::Receipt(_)))))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Malformed {
     #[default]
     Sound,
@@ -366,7 +374,16 @@ impl AkortClient for FakeClient {
             return ready_rpc(Err(ClientError::Transport("injected link drop".into())));
         }
         drop(fail_next);
-        self.inner.sync_events(outbound)
+        let (opening, state) = (self.inner.sync_events(outbound), self.state.clone());
+        Box::pin(async move {
+            let frames = opening.await?.filter(move |frame| {
+                let is_spoiled = *state.malformed_receipts.lock() != Malformed::Sound
+                    || *state.lookups_fail_after_send.lock();
+                let is_held = is_spoiled && !*state.stream_has_receipts.lock();
+                !is_held || !frame.as_ref().is_ok_and(is_receipt)
+            });
+            Ok(Box::pin(frames) as Inbound)
+        })
     }
 
     fn shutdown(&self) {

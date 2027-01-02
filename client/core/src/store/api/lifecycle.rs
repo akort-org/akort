@@ -35,8 +35,10 @@ impl AkortStore {
         let state = State {
             table: InterestTable::new(scope.environment_id.clone()),
             view,
-            commands: BTreeMap::new(),
+            intents: BTreeMap::new(),
             unrecorded: BTreeMap::new(),
+            digests: BTreeMap::new(),
+            messages: BTreeMap::new(),
             cursors: CursorLedger::default(),
             seen: BTreeSet::new(),
             seen_order: VecDeque::new(),

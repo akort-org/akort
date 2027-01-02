@@ -120,7 +120,9 @@ fn a_host_that_does_not_say_holds_discovery_only_until_the_deadline(cx: &mut Tes
         live.restart(cx);
         live.wait_for(cx, LISTS, listed + 1);
         live.pump(cx);
+        // The withdrawal looks once more before it is sent.
         gate.add_permits(1);
+        live.unhold(RECEIPT);
         live.wait_for(cx, "withdrawn", 1);
         live.pump(cx);
     });

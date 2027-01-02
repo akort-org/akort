@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use prost::Message;
@@ -9,12 +10,30 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
 use super::Inner;
+use super::sent::owner::Wish;
 use crate::ClientError;
-use crate::client::Rpc;
+use crate::client::{AkortClient, Rpc};
 use crate::command::Command;
 use crate::v1;
 
-/// Lets one attempt of a request finish before the next one of the same id starts.
+/// How long a host may take to answer a lookup.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(10);
+
+/// How long an attempt may wait for its answer; nothing else ends a call while the connection lives.
+fn send_limit(command: &Command) -> Duration {
+    // The host itself takes up to two minutes for some of them, such as listing the models of a provider.
+    let seconds = if command.resend_eligible() { 30 } else { 150 };
+    Duration::from_secs(seconds)
+}
+
+/// What `call` returns, or a lost reply once `limit` is over.
+async fn limited<T>(limit: Duration, call: Rpc<T>) -> Result<T, ClientError> {
+    let silent = || ClientError::Transport(format!("no answer within {limit:?}"));
+    let answered = tokio::time::timeout(limit, call).await;
+    answered.unwrap_or_else(|_| Err(silent()))
+}
+
+/// Keeps two calls with the same id from uploading the same text twice, before there is an intent to own.
 #[derive(Default)]
 pub(super) struct RequestTurns(Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
@@ -61,7 +80,7 @@ pub(super) fn message_identity(request: &v1::SendRequest, thread_id: &str, body:
 }
 
 /// The answer the host gives when an id returns with another request; nothing is sent for it.
-fn idempotency_conflict(id: &str, target: Option<v1::Target>) -> v1::Receipt {
+pub(super) fn idempotency_conflict(id: &str, target: Option<v1::Target>) -> v1::Receipt {
     v1::Receipt {
         client_request_id: id.to_owned(),
         target,
@@ -74,8 +93,13 @@ fn idempotency_conflict(id: &str, target: Option<v1::Target>) -> v1::Receipt {
     }
 }
 
-fn held(id: &str) -> ClientError {
-    ClientError::Transport(format!("outcome of {id} unknown; held for validation"))
+pub(super) fn held(id: &str) -> ClientError {
+    unknown(id, "held for validation")
+}
+
+/// The error of a command that may have happened; `why` says why nobody knows, and it is no refusal.
+pub(super) fn unknown(id: &str, why: impl std::fmt::Display) -> ClientError {
+    ClientError::Transport(format!("outcome of {id} unknown: {why}"))
 }
 
 /// What a receipt says became of its request; without a known phase the outcome is unknown.
@@ -100,6 +124,18 @@ fn malformed(id: &str, reason: &str) -> ClientError {
 }
 
 impl Inner {
+    /// Starts a call under the lock that `close` takes, so that none starts after the close.
+    fn start_call<T>(
+        &self,
+        call: impl FnOnce(&dyn AkortClient) -> Rpc<T>,
+    ) -> Result<Rpc<T>, ClientError> {
+        let link = self.uplink.lock();
+        let is_open = !link.closed;
+        is_open
+            .then(|| call(&*self.client))
+            .ok_or(ClientError::Closed)
+    }
+
     /// The host's receipt of this request; `None` only when the host says that it has none.
     pub(super) async fn find_receipt(&self, id: &str) -> Result<Option<v1::Receipt>, ClientError> {
         let query = v1::ReceiptQuery {
@@ -107,7 +143,9 @@ impl Inner {
             device_id: self.scope.device_id.clone(),
             client_request_id: id.to_owned(),
         };
-        match self.client.get_receipt(query).await?.lookup {
+        let call = self.start_call(|host| host.get_receipt(query))?;
+        let found = limited(LOOKUP_LIMIT, call).await?;
+        match found.lookup {
             Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => {
                 check_receipt(id, receipt).map(Some)
             }
@@ -131,27 +169,32 @@ impl Inner {
         id: &str,
         command: Command,
     ) -> Result<v1::Receipt, ClientError> {
-        let receipt = command.dispatch(self.client.as_ref()).await?;
+        let limit = send_limit(&command);
+        let call = self.start_call(|host| command.dispatch(host))?;
+        let receipt = limited(limit, call).await?;
         check_receipt(id, receipt)
     }
 
-    /// The command an earlier attempt recorded under this id, in this process or before a restart.
-    pub(super) async fn recorded(&self, id: &str) -> Result<Option<Command>, ClientError> {
-        let known = self.state.lock().commands.get(id).cloned();
-        if known.is_some() {
-            return Ok(known);
+    /// Whether the device holds an intent of this id; one from before a restart gets its owner here.
+    pub(super) async fn is_held(self: &Arc<Self>, id: &str) -> Result<bool, ClientError> {
+        if self.state.lock().intents.contains_key(id) {
+            return Ok(true);
         }
-        let local = self.storage.load(self.scope.clone()).await?;
+        let mut local = self.storage.load(self.scope.clone()).await?;
         let Some(intent) = local.intents.get(id) else {
-            return Ok(None);
+            return Ok(false);
         };
-        let command = Command::decode(&intent.method, &intent.payload);
-        command.map(Some).ok_or_else(|| {
-            ClientError::DeviceStorage(format!(
+        let Some(command) = Command::decode(&intent.method, &intent.payload) else {
+            return Err(ClientError::DeviceStorage(format!(
                 "the stored {} command {id} cannot be read; it is kept and not sent",
                 intent.method
-            ))
-        })
+            )));
+        };
+        let message = local.handed_over.remove(id).map(Arc::new);
+        let mut state = self.state.lock();
+        self.adopt(&mut state, id, command, message);
+        self.publish(&mut state);
+        Ok(true)
     }
 
     /// Refuses an id that was first used for another request; an id whose first use is unknown is refused too.
@@ -174,52 +217,17 @@ impl Inner {
         Ok(Some(idempotency_conflict(id, target)))
     }
 
-    /// Follows a committed outcome; only explicit absence permits resending an eligible identical intent.
-    pub(super) fn reconcile(inner: Arc<Self>, id: String) -> Rpc<v1::Receipt> {
-        Box::pin(async move {
-            let receipt = match inner.find_receipt(&id).await? {
-                Some(receipt) => receipt,
-                None => {
-                    let command = inner.recorded(&id).await?;
-                    let command = command.filter(Command::resend_eligible);
-                    let command = command.ok_or_else(|| held(&id))?;
-                    inner.dispatch_command(&id, command).await?
-                }
-            };
-            inner.settle(receipt.clone()).await?;
-            Ok(receipt)
-        })
-    }
-
-    /// Repeats a recorded command for a caller that keeps its content: a definite refusal forgets the record, so that the caller may start over.
-    pub(super) async fn repeat(
-        &self,
+    /// Has the owner of `id` find out what became of it. An id that the device does not hold is only looked up.
+    pub(super) async fn follow_up(
+        self: &Arc<Self>,
         id: &str,
-        command: Command,
+        wish: Wish,
     ) -> Result<v1::Receipt, ClientError> {
-        let sent = match self.find_receipt(id).await {
-            Ok(Some(receipt)) => Ok(receipt),
-            Ok(None) if command.resend_eligible() => {
-                match self.dispatch_command(id, command).await {
-                    Err(error) if !error.is_transport() => {
-                        self.forget(id).await?;
-                        return Err(error);
-                    }
-                    sent => sent,
-                }
-            }
-            Ok(None) => Err(held(id)),
-            Err(error) => Err(error),
-        };
-        match sent {
-            Ok(receipt) => {
-                self.settle(receipt.clone()).await?;
-                Ok(receipt)
-            }
-            Err(error) => {
-                self.mark_unknown(id);
-                Err(error)
-            }
+        self.is_held(id).await?;
+        if let Some(answer) = self.ask(id, wish) {
+            return answer.receipt().await;
         }
+        let receipt = self.find_receipt(id).await?.ok_or_else(|| held(id))?;
+        self.settle_unheld(receipt).receipt().await
     }
 }

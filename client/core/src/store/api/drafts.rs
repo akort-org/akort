@@ -87,8 +87,15 @@ impl AkortStore {
     pub fn begin_send(&self, message: HeldMessage) -> Rpc<()> {
         // Numbered at the call: whatever is typed while this is written is newer.
         let (seq, thread_id) = (next_draft_seq(), message.thread_id.clone());
-        let hold = DraftHold::new(self.inner.clone(), &thread_id);
-        Box::pin(hold.write(DraftOp::BeginSend { seq, message }))
+        let inner = self.inner.clone();
+        let hold = DraftHold::new(inner.clone(), &thread_id);
+        Box::pin(async move {
+            let kept = Arc::new(message.clone());
+            hold.write(DraftOp::BeginSend { seq, message }).await?;
+            let mut state = inner.state.lock();
+            state.messages.insert(kept.request_id.clone(), kept);
+            Ok(())
+        })
     }
 
     /// Ends an unsent message: `draft` is what the composer holds with it put back, `None` dismisses it.
@@ -98,12 +105,19 @@ impl AkortStore {
         request_id: &str,
         draft: Option<DraftContent>,
     ) -> Rpc<()> {
-        let hold = DraftHold::new(self.inner.clone(), thread_id);
-        Box::pin(hold.write(DraftOp::EndSend {
+        let inner = self.inner.clone();
+        let hold = DraftHold::new(inner.clone(), thread_id);
+        let request_id = request_id.to_owned();
+        let op = DraftOp::EndSend {
             seq: next_draft_seq(),
             thread_id: thread_id.to_owned(),
-            request_id: request_id.to_owned(),
+            request_id: request_id.clone(),
             draft,
-        }))
+        };
+        Box::pin(async move {
+            hold.write(op).await?;
+            inner.state.lock().messages.remove(&request_id);
+            Ok(())
+        })
     }
 }

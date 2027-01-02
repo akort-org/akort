@@ -2,80 +2,63 @@
 
 use std::sync::Arc;
 
-use super::{Inner, PendingCommand, PendingPhase, PendingPreview};
+use super::{Inner, PendingCommand, PendingPhase, PendingPreview, State};
 use crate::ClientError;
 use crate::client::Rpc;
 use crate::command::Command;
-use crate::outbox::{LocalBatch, PendingIntent};
 use crate::v1;
 
 /// A pending row whose intent is not recorded yet; dropping it takes the row back.
 pub(super) struct ShownCommand {
     inner: Arc<Inner>,
-    row: PendingCommand,
-    is_recorded: bool,
+    pub(super) row: PendingCommand,
+    /// Shared by all attempts of this request since the last dismissal.
+    attempt: Arc<()>,
 }
 
 impl ShownCommand {
     /// Publishes `row` now, unless an earlier attempt of the same request already shows one.
     pub(super) fn publish(inner: Arc<Inner>, row: PendingCommand) -> Self {
-        {
-            let mut state = inner.state.lock();
-            let id = row.client_request_id.clone();
-            *state.unrecorded.entry(id.clone()).or_default() += 1;
-            if !state.view.pending.contains_key(&id) {
-                Arc::make_mut(&mut state.view.pending).insert(id, row.clone());
-                inner.publish(&mut state);
-            }
+        let id = row.client_request_id.clone();
+        let mut state = inner.state.lock();
+        let attempt = state.unrecorded.entry(id.clone()).or_default().clone();
+        let is_shown = state.view.change_sent(&id, |shown, _| {
+            shown.get_or_insert_with(|| row.clone());
+        });
+        if is_shown {
+            inner.publish(&mut state);
         }
+        drop(state);
         Self {
             inner,
             row,
-            is_recorded: false,
+            attempt,
         }
     }
 
-    /// Makes `command` available to resends: `State::commands` only ever holds recorded intents.
-    pub(super) fn set_recorded(mut self, command: Command) {
-        self.is_recorded = true;
-        let id = &self.row.client_request_id;
-        let mut state = self.inner.state.lock();
-        state.end_recording(id);
-        state.commands.insert(id.clone(), command);
-        if state.view.pending.get(id) != Some(&self.row) {
-            Arc::make_mut(&mut state.view.pending).insert(id.clone(), self.row.clone());
-            self.inner.publish(&mut state);
-        }
+    /// Whether nobody has dismissed the request since it is shown.
+    pub(super) fn is_current(&self, state: &State) -> bool {
+        let attempt = state.unrecorded.get(&self.row.client_request_id);
+        attempt.is_some_and(|attempt| Arc::ptr_eq(attempt, &self.attempt))
     }
 }
 
 impl Drop for ShownCommand {
     fn drop(&mut self) {
-        if self.is_recorded {
-            return;
-        }
         let id = &self.row.client_request_id;
         let mut state = self.inner.state.lock();
-        // An earlier attempt that is recorded, or another still being recorded, keeps the row.
-        if state.end_recording(id) && !state.commands.contains_key(id) {
-            Arc::make_mut(&mut state.view.pending).remove(id);
-            self.inner.publish(&mut state);
+        let is_current = self.is_current(&state);
+        // One count is the map's own. This one goes before the lock does, so that the last attempt sees it.
+        let attempt = std::mem::take(&mut self.attempt);
+        if !is_current || Arc::strong_count(&attempt) > 2 {
+            return;
         }
-    }
-}
-
-impl super::State {
-    /// True when no other attempt of this request is still being recorded.
-    fn end_recording(&mut self, id: &str) -> bool {
-        match self.unrecorded.get_mut(id) {
-            Some(attempts) if *attempts > 1 => {
-                *attempts -= 1;
-                false
-            }
-            _ => {
-                self.unrecorded.remove(id);
-                true
-            }
+        state.unrecorded.remove(id);
+        // The row of a recorded command belongs to its owner.
+        let is_saved = state.intents.get(id).is_some_and(|intent| intent.is_saved);
+        if !is_saved && state.view.pending.get(id) == Some(&self.row) {
+            state.view.change_sent(id, |row, _| *row = None);
+            self.inner.publish(&mut state);
         }
     }
 }
@@ -139,7 +122,7 @@ impl Inner {
         Box::pin(Self::submit_shown(shown, command, None))
     }
 
-    /// Records and dispatches `command`, with the identity of a repeatable one; if it cannot be recorded it is not sent and its row goes away.
+    /// Hands `command` to its owner, with the identity of a repeatable one, and waits for the answer. Whoever stops waiting changes nothing once this was polled.
     pub(super) async fn submit_shown(
         shown: ShownCommand,
         mut command: Command,
@@ -149,30 +132,7 @@ impl Inner {
         let inner = shown.inner.clone();
         let id = command.bind(&inner.scope.environment_id, &inner.scope.device_id);
         debug_assert_eq!(id, shown.row.client_request_id);
-        let mut batch = LocalBatch::new(inner.scope.clone());
-        batch.put_intents.push(PendingIntent {
-            client_request_id: id.clone(),
-            method: command.method().to_owned(),
-            payload: command.encode(),
-        });
-        batch
-            .put_identities
-            .extend(identity.map(|identity| (id.clone(), identity)));
-        inner.storage.commit(batch).await?;
-        shown.set_recorded(command.clone());
-        match inner.dispatch_command(&id, command).await {
-            Ok(receipt) => {
-                inner.settle(receipt.clone()).await?;
-                Ok(receipt)
-            }
-            Err(error) if error.is_transport() => {
-                inner.mark_unknown(&id);
-                Inner::reconcile(inner.clone(), id).await
-            }
-            Err(error) => {
-                inner.forget(&id).await?;
-                Err(error)
-            }
-        }
+        let answer = inner.hand_over(command, &shown, identity);
+        answer.receipt().await
     }
 }

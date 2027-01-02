@@ -4,16 +4,29 @@ use crate::client::Rpc;
 use crate::command::Command;
 use crate::store::bounded::{rid, rrev};
 use crate::store::listing::with_page;
-use crate::store::replay::receipt_phase;
+use crate::store::replay::{held, receipt_phase};
+use crate::store::sent::owner::Wish;
 use crate::store::submit::ShownCommand;
 use crate::store::{
-    AkortStore, Inner, MAX_STAGE_CHUNK, PendingCommand, PendingPhase, PendingPreview,
+    AkortStore, Inner, MAX_STAGE_CHUNK, PendingCommand, PendingPhase, PendingPreview, SentCommand,
 };
 use crate::{ClientError, staging, v1};
 
 impl AkortStore {
+    /// What the host says of a request; for an open command of this device its owner asks.
     pub fn receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup> {
-        self.inner.client.get_receipt(query)
+        use v1::receipt_lookup::Lookup;
+        let scope = &self.inner.scope;
+        if query.environment_id != scope.environment_id || query.device_id != scope.device_id {
+            return self.inner.client.get_receipt(query);
+        }
+        let client_request_id = query.client_request_id;
+        let found = self.find_receipt(&client_request_id);
+        Box::pin(async move {
+            let absent = || Lookup::Absent(v1::ReceiptAbsent { client_request_id });
+            let lookup = Some(found.await?.map_or_else(absent, Lookup::Receipt));
+            Ok(v1::ReceiptLookup { lookup })
+        })
     }
 
     /// The outcome a receipt names; an error when it names none, which settles nothing.
@@ -28,13 +41,78 @@ impl AkortStore {
 
     /// Follows one recorded request to its receipt; it is sent again only if the host never got it and that is safe.
     pub fn reconcile_request(&self, id: &str) -> Rpc<v1::Receipt> {
-        Inner::reconcile(self.inner.clone(), id.to_owned())
+        let (inner, id) = (self.inner.clone(), id.to_owned());
+        Box::pin(async move { inner.follow_up(&id, Wish::Outcome).await })
+    }
+
+    /// What became of a request this device sent; `None` once its result is in the snapshot or it was dismissed,
+    /// and for the oldest of more than 200 refused ones.
+    /// After an error this decides: what is `Unknown` may have happened, and only `retry` may repeat it.
+    pub fn sent(&self, id: &str) -> Option<SentCommand> {
+        self.snapshot().sent.get(id).cloned()
+    }
+
+    /// Follows an open command because a person asked for it: if the host never got it, it goes out again under the same id, whatever it does.
+    pub fn retry(&self, id: &str) -> Rpc<v1::Receipt> {
+        let (store, id) = (self.clone(), id.to_owned());
+        Box::pin(async move {
+            let snapshot = store.snapshot();
+            // Without a digest nobody knows whose receipt it is.
+            let is_known = || store.inner.state.lock().digests.contains_key(&id);
+            if let Some(receipt) = snapshot.answer(&id).filter(|_| is_known()) {
+                return Ok(receipt.clone());
+            }
+            match snapshot.sent.get(&id) {
+                // Refused without a receipt, so it never took effect.
+                Some(sent) if sent.phase.is_refused() => {
+                    store.submit(Command::clone(&sent.command)).await
+                }
+                _ => {
+                    let receipt = store.inner.follow_up(&id, Wish::Retry).await?;
+                    is_known().then_some(receipt).ok_or_else(|| held(&id))
+                }
+            }
+        })
+    }
+
+    /// Takes a command off the list. From this call on nothing is sent for it; a call or lookup that already runs is heard out first. The text of a message without an answer stays on the device until `end_send`.
+    pub fn dismiss(&self, id: &str) -> Rpc<()> {
+        let answer = {
+            let mut state = self.inner.state.lock();
+            // Without an owner it was only shown, and now it never gets one, or nothing but its record is left.
+            let is_shown = state.unrecorded.remove(id).is_some();
+            let intent = state.intents.get(id);
+            let answer = intent.map(|intent| intent.ask(id, Wish::Dismiss));
+            if answer.is_none()
+                && state.view.change_sent(id, |row, record| {
+                    row.take_if(|_| is_shown);
+                    *record = None;
+                })
+            {
+                self.inner.publish(&mut state);
+            }
+            answer
+        };
+        Box::pin(async move {
+            // Any other error is the command's own, and that is over now.
+            if let Some(answer) = answer
+                && let Err(error @ ClientError::DeviceStorage(_)) = answer.outcome().await
+            {
+                return Err(error);
+            }
+            Ok(())
+        })
     }
 
     /// The host's receipt of this device's request; `None` only when the host says that it has none.
     pub fn find_receipt(&self, id: &str) -> Rpc<Option<v1::Receipt>> {
         let (inner, id) = (self.inner.clone(), id.to_owned());
-        Box::pin(async move { inner.find_receipt(&id).await })
+        Box::pin(async move {
+            match inner.ask(&id, Wish::Outcome) {
+                Some(answer) => answer.outcome().await,
+                None => inner.find_receipt(&id).await,
+            }
+        })
     }
 
     /// Reconciles every intent whose outcome is unknown; one that stays unknown does not hold up the others, and the first error is returned.
@@ -51,10 +129,16 @@ impl AkortStore {
                     .map(|p| p.client_request_id.clone())
                     .collect()
             };
+            // All are asked now; waiting for one of them does not hold up the others.
+            let answers = ids.into_iter().filter_map(|id| {
+                let answer = inner.ask(&id, Wish::Outcome)?;
+                Some((id, answer))
+            });
+            let answers: Vec<_> = answers.collect();
             let mut out = Vec::new();
             let mut first_error = None;
-            for id in ids {
-                match Inner::reconcile(inner.clone(), id.clone()).await {
+            for (id, answer) in answers {
+                match answer.receipt().await {
                     Ok(receipt) => out.push(receipt),
                     Err(error) => {
                         tracing::warn!(%error, client_request_id = %id, "a command stays unresolved");
@@ -87,18 +171,9 @@ impl AkortStore {
                         );
                         continue;
                     };
-                    let pending = PendingCommand {
-                        client_request_id: intent.client_request_id.clone(),
-                        method: command.method(),
-                        target: command.meta().and_then(|m| m.target.clone()),
-                        phase: PendingPhase::Unknown,
-                        preview: PendingPreview::None,
-                    };
-                    Arc::make_mut(&mut state.view.pending)
-                        .insert(intent.client_request_id.clone(), pending);
-                    state
-                        .commands
-                        .insert(intent.client_request_id.clone(), command);
+                    let id = &intent.client_request_id;
+                    let message = local.handed_over.get(id).cloned().map(Arc::new);
+                    inner.adopt(&mut state, id, command, message);
                 }
                 inner.publish(&mut state);
             }

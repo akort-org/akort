@@ -207,3 +207,18 @@ fn another_workspace_of_a_manifest_committed_meanwhile_is_not_skipped(cx: &mut T
     assert!(reason.contains("without some of the selected"), "{reason}");
     assert_eq!(failures(&setup, cx).len(), 1);
 }
+
+#[gpui::test]
+fn a_commit_whose_receipt_comes_on_the_stream_counts_as_done(cx: &mut TestAppContext) {
+    let setup = Setup::open(cx);
+    setup.let_the_stream_answer();
+    drop(commit_in_wizard(&setup, cx, CODEX));
+    setup.until(cx, |s| {
+        let manifest = s.import_manifest(CODEX).expect("listed");
+        manifest.status() == v1::ImportStatus::Committed
+    });
+    setup.settle(cx);
+    assert_eq!(last_error(&setup, cx), None);
+    assert!(setup.toasts(cx, ToastKind::Error).is_empty());
+    assert_eq!(setup.count(&format!("commit {CODEX}")), 1);
+}

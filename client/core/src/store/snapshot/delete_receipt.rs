@@ -154,25 +154,22 @@ impl StoreSnapshot {
         if !regresses {
             Arc::make_mut(&mut self.receipts).insert(id.clone(), receipt.clone());
         }
-        if !self.pending.contains_key(&id) {
-            return;
-        }
-        let settled = match phase {
+        let ends_row = match phase {
             Some(v1::ReceiptPhase::Rejected | v1::ReceiptPhase::Failed) => true,
             Some(v1::ReceiptPhase::Accepted | v1::ReceiptPhase::Completed) => {
                 seen.contains(&id) || self.confirmed(receipt.result.as_ref())
             }
             None => false,
         };
-        if settled {
-            Arc::make_mut(&mut self.pending).remove(&id);
-        } else if let Some(p) = Arc::make_mut(&mut self.pending).get_mut(&id) {
-            p.phase = PendingPhase::Accepted;
-        }
+        self.change_sent(&id, |row, _| match row {
+            Some(_) if ends_row => *row = None,
+            Some(row) => row.phase = PendingPhase::Accepted,
+            None => {}
+        });
     }
 
     /// Whether the receipt's result is already visible in confirmed state (or is not a tracked entity).
-    fn confirmed(&self, result: Option<&v1::Ref>) -> bool {
+    pub(in crate::store) fn confirmed(&self, result: Option<&v1::Ref>) -> bool {
         let Some(r) = result else { return true };
         let at_least = |rev: Option<u64>| rev.is_some_and(|rev| rev >= r.revision);
         match r.kind.as_str() {

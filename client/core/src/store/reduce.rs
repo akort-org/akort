@@ -195,9 +195,7 @@ impl State {
             && !matches!(change, Change::Receipt(_))
         {
             self.note_request_event(id);
-            if self.view.pending.contains_key(id) {
-                Arc::make_mut(&mut self.view.pending).remove(id);
-            }
+            self.view.change_sent(id, |row, _| *row = None);
         }
         if let Change::Invalidated(r) = &change
             && matches!(r.kind.as_str(), "guides" | "guide")
@@ -219,6 +217,10 @@ impl State {
         {
             return;
         }
+        let receipt_of = match &change {
+            Change::Receipt(receipt) => Some(receipt.client_request_id.clone()),
+            _ => None,
+        };
         // A refused row is counted and marked stale on the view; the stream keeps applying.
         let applied = match change {
             Change::TranscriptItem(item) => self.apply_transcript_row(item),
@@ -229,6 +231,9 @@ impl State {
                 self.view.apply_change_with_seen(change, &mut self.seen)
             }
         };
+        if let Some(id) = receipt_of {
+            self.show_sent(&id);
+        }
         if applied.is_ok() {
             if let Some((request_id, item_id)) = request_row {
                 self.view.note_request_row(&request_id, &item_id);

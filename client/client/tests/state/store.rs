@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// Wave 4 review fixes against an in-process `akortd` over loopback gRPC (`GrpcTransport` + `AkortStore`).
 mod real_daemon;
 mod scheduled;
+mod sent;
 mod wave4;
 
 fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {

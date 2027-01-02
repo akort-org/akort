@@ -4,9 +4,8 @@ use super::bounded::{BoundedRow, SelectRows, admit_rows, check_row, install_rows
 use super::listing::{ListReport, ListSource};
 use super::reduce::ProjectReadGuard;
 use super::state_cell::StateGuard;
-use super::{ConnectionState, Inner, PagedList, PendingPhase, State, StoreSnapshot};
+use super::{ConnectionState, Inner, PagedList, State, StoreSnapshot};
 use crate::client::Rpc;
-use crate::outbox::LocalBatch;
 use crate::{ClientError, v1};
 
 /// Fails the call without reaching the transport when its request did not validate.
@@ -21,11 +20,12 @@ pub(super) fn dispatch<Req, Resp: Send + 'static>(
 }
 
 impl State {
-    /// Whether readers must learn of the interests now: anything but a cursor that only moved forward.
+    /// Whether readers must learn of the interests now: anything but a cursor that only moved forward, unless it shows a sent command.
     pub(super) fn has_new_interest_status(&self) -> bool {
         let published = &self.view.interests;
         let current = self.table.statuses();
-        current.len() != published.len()
+        self.visible_requests().next().is_some()
+            || current.len() != published.len()
             || current.iter().zip(published.iter()).any(|(now, seen)| {
                 let is_only_ahead = match (seen.applied_cursor, now.applied_cursor) {
                     (Some(seen), Some(now)) => seen <= now,
@@ -160,6 +160,7 @@ impl Inner {
 
     /// Publishes under the state lock; the replaced snapshot is freed after the lock is released.
     pub(super) fn publish(&self, state: &mut StateGuard<'_>) {
+        state.retire_visible();
         state.publish();
     }
 
@@ -167,40 +168,5 @@ impl Inner {
     pub(super) fn send(&self, frame: v1::ClientFrame) {
         self.uplink.queue(frame);
         self.uplink.flush();
-    }
-
-    pub(super) fn mark_unknown(&self, id: &str) {
-        let mut state = self.state.lock();
-        if let Some(p) = Arc::make_mut(&mut state.view.pending).get_mut(id) {
-            p.phase = PendingPhase::Unknown;
-        }
-        self.publish(&mut state);
-    }
-
-    pub(super) async fn settle(&self, receipt: v1::Receipt) -> Result<(), ClientError> {
-        let id = receipt.client_request_id.clone();
-        {
-            let mut state = self.state.lock();
-            let State { view, seen, .. } = &mut *state;
-            view.reduce_receipt(receipt.clone(), seen);
-            state.commands.remove(&id);
-            self.publish(&mut state);
-        }
-        let mut batch = LocalBatch::new(self.scope.clone());
-        batch.remove_intents.push(id);
-        batch.settled.push(receipt);
-        self.storage.commit(batch).await
-    }
-
-    pub(super) async fn forget(&self, id: &str) -> Result<(), ClientError> {
-        {
-            let mut state = self.state.lock();
-            Arc::make_mut(&mut state.view.pending).remove(id);
-            state.commands.remove(id);
-            self.publish(&mut state);
-        }
-        let mut batch = LocalBatch::new(self.scope.clone());
-        batch.remove_intents.push(id.to_owned());
-        self.storage.commit(batch).await
     }
 }

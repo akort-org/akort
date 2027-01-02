@@ -21,7 +21,7 @@
 | EnvironmentService.HandoffMission | `fn handoff_mission(&self, request: v1::HandoffMissionRequest) -> Rpc<v1::Receipt>` |
 | Receipt reconciliation | `fn get_receipt(&self, request: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup>` |
 | Bidirectional SyncEvents | `fn sync_events(&self, outbound: tokio_stream::wrappers::ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound>`. Use bounded channels. Dropping the last observer closes only its interest. Closing the environment stream never stops an agent. |
-| `AkortStore` | `new(client: Arc<dyn AkortClient>, persistence: Arc<dyn DeviceStorage>) -> Self`, `observe(&self, query: Query) -> Subscription`, `snapshot(&self) -> Arc<Snapshot>`, `page(&self, query: Query, page: v1::PageRequest) -> Rpc<()>`, `submit(&self, command: Command) -> Rpc<v1::Receipt>`, `receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup>` |
+| `AkortStore` | `new(client: Arc<dyn AkortClient>, persistence: Arc<dyn DeviceStorage>) -> Self`, `observe(&self, query: Query) -> Subscription`, `snapshot(&self) -> Arc<Snapshot>`, `page(&self, query: Query, page: v1::PageRequest) -> Rpc<()>`, `submit(&self, command: Command) -> Rpc<v1::Receipt>`, `receipt(&self, query: v1::ReceiptQuery) -> Rpc<v1::ReceiptLookup>`, `sent(&self, id: &str) -> Option<SentCommand>`, `retry(&self, id: &str) -> Rpc<v1::Receipt>`, `dismiss(&self, id: &str) -> Rpc<()>` |
 | Store messages | `queue_message(thread_id, text)`, `queue_message_fenced(thread_id, text, client_request_id, expected_revision, owner_epoch)` and `send_with_attachments(thread_id, message_ref, attachment_refs)` all submit `Send`. `queue_message` sets no fence. |
 | `DeviceStorage: Send + Sync` | `load(&self, scope: DeviceScope) -> Rpc<LocalState>` and `commit(&self, batch: LocalBatch) -> Rpc<()>`. A batch is atomic. Scope binds environment, paired principal and device. |
 
@@ -61,6 +61,32 @@ Store a confirmed base plus ordered tentative patches keyed by `client_request_i
 | Rejected or stale | Remove only that intent, rebase valid later edits, show the winning revision or resolved owner request and preserve unsent content. A changed payload is a new request. |
 | Unknown after timeout, sleep or restart | Query GetReceipt on the same environment and principal. Follow accepted work. Only explicit absence permits resending an eligible identical intent with the same ID. Hold sensitive or turn-bound operations for current validation. Never issue a second turn to resolve uncertainty. |
 | Offline | Keep drafts. Explicit Queue offline persists body and attachment references in per-thread order. Review or cancel before sending. Distinguish local pending from server queue counts. On return validate authority, attachments, revision and permissions. No delayed steer, grant, approval, Stop, routing change, landing or Resume all. |
+
+`StoreSnapshot` keeps two maps by request ID. `pending` is the tentative overlay; it goes with an event that names the request, or with a receipt whose result is here. `sent` follows the command itself: it holds a `SentCommand` from the moment the device has saved the intent until the result is in the snapshot. One function in `store/sent.rs` writes both. Accepted means "the host has it", not "it has worked".
+
+Every intent has one owner: a task of its own (`store/sent/task.rs`), from the save until the device no longer holds the intent. Only that task saves, sends, pauses, looks up and cleans up for the ID. It waits in one place for all of these, for questions and for changes of the store, and after each of them it decides the next step under the state lock. So an answer is never older than the moment it is given, a caller that stops waiting changes nothing, and a silent host holds up no other command. Submit, retry, dismiss, reconcile and `receipt` send it a message under the same lock, and it answers each asker. There are as many tasks as open commands; they have no limit of their own, and they end with the store.
+
+| Event | `Sending` | `Unknown` | `Accepted` | `Refused` |
+| --- | --- | --- | --- | --- |
+| Receipt, by reply, stream or lookup | Accepted or Refused; the intent leaves the device with it | the same | a later refusal makes it Refused, an older answer changes nothing | nothing |
+| No reply: lost, or the limit of 30 s, 150 s if it may not be resent | Unknown; one lookup follows, at once if somebody waits, otherwise after 2 s | - | - | - |
+| A lookup finds no receipt | the task listens on; after a retry it sends again | sent again under the same ID if `Command::resend_eligible` allows it or a person asked; otherwise it stays, and the pause doubles up to 30 s | - | - |
+| The host refuses the call without a receipt | Refused; Unknown if an earlier attempt may have arrived | - | - | - |
+| Retry, or the same command again | one lookup beside the call, then sent again if the host never got it | looked up at once, then the same | gets the receipt | gets the receipt; without one it is sent again |
+| Dismiss | nothing more is sent; leaves when the attempt has ended | never sent again; leaves | leaves | leaves |
+| The store is closed | the call is heard to its end; nothing else goes out | nothing goes out, whoever asks; the intent stays on the device for the next start | the device is still cleaned | nothing |
+| Reconnect | one lookup beside the call | looked up at once | nothing | nothing |
+| Restart | Unknown, looked up first | the same | gone | gone; the text of a message is unsent |
+| Its result is in the snapshot | waits for the receipt | the same | leaves | stays; above 200 the oldest leaves with a warning |
+| Another command under the same ID | refused on the device as an idempotency conflict | the same | the same | the same |
+
+The record and the device settle with the quicker of event stream and reply. Who submitted gets the host's reply to that call, unless the command was refused meanwhile. Nothing is looked up by time while a call runs. A receipt names an ID and not a command. Beside it the store therefore keeps, in memory only, a digest of the command it took under that ID. The same command gets its receipt, and another one is refused on the device, also when the record has left; the host is never asked to compare. A withdrawn preview keeps the digest of the original. A receipt without a digest, as after a restart, leaves the command unknown, for `submit` and for `retry`; `reconcile_request` still says what the host says.
+
+Before its save a command is only shown, a message while its text uploads, for example. A dismissal or the close ends it there: nothing is saved or sent.
+
+After an error, `sent(id)` says what is known. `Unknown` may have happened, so it is repeated only with `retry`, never under a new ID. `Refused` did not happen. No record means that the command never left the device, or that its result is shown, or that it was dismissed, or that it was the oldest of more than 200 refused ones. If `receipts` has the ID, the host has the command.
+
+If the host itself answers with `IDEMPOTENCY_CONFLICT`, the command is Refused and its text is kept, as long as this process sent exactly one content under the ID. If it sent two (a message whose turn is over comes back as a queued one, a preview is withdrawn), or if the intent is from before a restart, the receipt is looked up instead. The host keeps every refusal as the receipt of its ID, also one with this code; if a lookup finds that, the command is Refused, whatever was sent. One limit stays: a receipt does not say whose payload it answers. If an ID was first used elsewhere for another command, and that receipt comes before the reply with the conflict, or that reply is lost, it is taken for this command's own. Request IDs are fresh UUIDv7, and no caller is known that gets there.
 
 Enter sends only when idle without backlog. Busy Enter queues. Promotion claims one item. Explicit Steer targets the named active turn through advertised native send_now or confirmed safe restart. Stale steer preserves the draft and never targets a future turn. Edit, reorder, hold/release one or all, remove/undo and Stop receipts resolve through the same reducer. The server alone advances one eligible item.
 

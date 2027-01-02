@@ -13,6 +13,7 @@ use akort_client_core::{for_each_extended_unary_rpc, for_each_unary_rpc};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::session::{DesktopSession, HistoryImportPhase, ToastKind, bootstrap_store};
@@ -43,6 +44,9 @@ struct Script {
     items_end_early: Mutex<bool>,
     /// The host makes these commits, and their answer is lost when the sender is used or dropped.
     lost: Mutex<HashMap<String, oneshot::Receiver<()>>>,
+    /// Requests whose answer is lost on the event stream too, unless `stream_answers`.
+    untold: Mutex<HashSet<String>>,
+    stream_answers: Mutex<bool>,
     /// The next look for a receipt fails; the store follows a lost answer with one.
     receipt_is_lost: Mutex<bool>,
 }
@@ -127,6 +131,10 @@ impl Script {
             .remove(&call)
             .or_else(|| lost_map.remove(&format!("{verb} *")));
         drop(lost_map);
+        if lost.is_some() && !*self.stream_answers.lock() {
+            let id = &meta.as_ref().expect("meta").client_request_id;
+            self.untold.lock().insert(id.clone());
+        }
         self.calls.lock().push(call);
         Verdict {
             held,
@@ -135,6 +143,19 @@ impl Script {
             settle_partial,
             ..Default::default()
         }
+    }
+}
+
+impl Script {
+    fn censor(&self, mut frame: v1::ServerFrame) -> v1::ServerFrame {
+        if let Some(v1::server_frame::Frame::Delta(delta)) = &mut frame.frame
+            && let Some(event) = &mut delta.event
+            && let Some(v1::event::Change::Receipt(receipt)) = &event.change
+            && self.untold.lock().contains(&receipt.client_request_id)
+        {
+            event.change = None;
+        }
+        frame
     }
 }
 
@@ -274,7 +295,13 @@ macro_rules! impl_scripted_client {
             for_each_extended_unary_rpc!(impl_extended);
 
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
-                self.inner.sync_events(outbound)
+                let (opening, script) = (self.inner.sync_events(outbound), self.script.clone());
+                Box::pin(async move {
+                    let frames = opening.await?.map(move |frame| {
+                        frame.map(|frame| script.censor(frame))
+                    });
+                    Ok(Box::pin(frames) as Inbound)
+                })
             }
         }
     };
@@ -371,6 +398,11 @@ impl Setup {
         let call = format!("commit {id}");
         self.script.lost.lock().insert(call, lost);
         lose
+    }
+
+    /// Receipts of lost answers still come on the event stream.
+    pub(super) fn let_the_stream_answer(&self) {
+        *self.script.stream_answers.lock() = true;
     }
 
     /// The host handles the next matching call (e.g. `cancel *`), then its reply is lost immediately.

@@ -56,6 +56,8 @@ impl PartialEq for SnapshotArcs {
             update_status_invalidations: _,
             // Tells the session of a reconnect; what the user sees of it is `connection`.
             live_connections: _,
+            // No region draws it yet; what they show of a command is `pending`.
+            sent: _,
             // Private lookup tables, derived from `requests` and `import_items`.
             indexes: _,
             environment_id,

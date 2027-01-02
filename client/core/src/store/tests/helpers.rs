@@ -132,8 +132,10 @@ pub(super) fn test_state() -> State {
     State {
         view: StoreSnapshot::default(),
         table: InterestTable::new(String::from("env-local")),
-        commands: BTreeMap::new(),
+        intents: BTreeMap::new(),
         unrecorded: BTreeMap::new(),
+        digests: BTreeMap::new(),
+        messages: BTreeMap::new(),
         cursors: CursorLedger::default(),
         seen: BTreeSet::new(),
         seen_order: VecDeque::new(),

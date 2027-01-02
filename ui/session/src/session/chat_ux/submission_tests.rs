@@ -6,10 +6,12 @@ use akort_client::shadow::atlas::{
 use akort_client::{AkortStore, SendOptions};
 use gpui::{Entity, TestAppContext};
 
+use super::outgoing::OutgoingPhase;
+use super::saving::ComposedMessage;
 use super::submission::{SubmissionGuard, is_submitting};
 use crate::composer::delivery::{TURN_LOADING, TurnState};
 use crate::session::{DesktopSession, PanelTab};
-use crate::test_support::{open_transcripts, shadow_session, wait_until};
+use crate::test_support::{open_transcripts, shadow_session, test_runtime, wait_until};
 use crate::v1::SendDeliveryMode as Mode;
 
 #[gpui::test]
@@ -141,4 +143,42 @@ fn a_thread_switch_does_not_vouch_for_the_old_transcript(cx: &mut TestAppContext
     wait_until(cx, &rt, &session, |s| {
         matches!(s.turn_state(THREAD_COORDINATOR), TurnState::Running(_))
     });
+}
+
+/// The runtime below the sender's task goes away, so the task dies without an outcome.
+#[gpui::test]
+fn a_send_whose_task_dies_keeps_its_message_and_says_so(cx: &mut TestAppContext) {
+    const TEXT: &str = "Look at the map";
+    let (rt, store, session) = shadow_session(cx);
+    let dying = test_runtime();
+    session.update(cx, |s, cx| {
+        s.rt = dying.clone();
+        let submission = s.begin_submission(THREAD_COORDINATOR, cx);
+        let message = ComposedMessage::text_only(String::new(), TEXT.to_owned());
+        let submission = submission.expect("free thread");
+        s.save_then_send(submission, message, cx, |s, submission, _, cx| {
+            let options = SendOptions::default();
+            s.dispatch_submission(submission, TEXT.to_owned(), options, cx);
+        });
+    });
+    cx.run_until_parked();
+    session.update(cx, |s, _| s.rt = rt.clone());
+    let dying = Arc::into_inner(dying).expect("nobody else holds the runtime");
+    dying.shutdown_background();
+    cx.run_until_parked();
+
+    let assert_kept = |s: &DesktopSession, cx: &gpui::App| {
+        let sent: Vec<_> = s.outgoing_in(THREAD_COORDINATOR).collect();
+        assert_eq!((sent.len(), sent[0].body.as_str()), (1, TEXT));
+        assert_eq!(s.outgoing_phase(sent[0], cx), OutgoingPhase::AwaitingReply);
+    };
+    session.update(cx, |s, cx| {
+        assert!(s.last_error.is_some());
+        assert_kept(s, cx);
+        assert!(s.composer_content(THREAD_COORDINATOR, cx).is_empty());
+        // Nobody can say how far it got, so another Enter must not send a second message.
+        assert!(s.begin_submission(THREAD_COORDINATOR, cx).is_none());
+        assert_kept(s, cx);
+    });
+    assert!(store.snapshot().sent.is_empty());
 }
