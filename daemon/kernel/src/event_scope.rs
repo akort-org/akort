@@ -11,6 +11,18 @@ pub const ACTIVITY_FLOOR_KEY: &str = "activity.evicted_through";
 /// The kind of the `Invalidated` signal that the update status changed; only the owner gets it.
 pub const UPDATE_STATUS_KIND: &str = "update_status";
 
+/// The kind of the `Invalidated` signal that a plan node's pipelining row changed; it has the scope of the node.
+pub const NODE_PIPELINING_KIND: &str = "node_pipelining";
+
+/// The kinds whose signals only the owner gets, never a paired device.
+const OWNER_KINDS: [&str; 5] = [
+    UPDATE_STATUS_KIND,
+    "account_sources",
+    "browser_tab_policies",
+    "thread_read_grants",
+    "model_approval_policies",
+];
+
 /// Where an event belongs, fixed at commit (a deletion keeps its row's last scope) for live and replay.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct EventScope {
@@ -235,7 +247,7 @@ pub fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                 .map(activity_scope)
                 .unwrap_or_default();
         }
-        Change::Deleted(_) | Change::Invalidated(_) if kind == UPDATE_STATUS_KIND => {
+        Change::Deleted(_) | Change::Invalidated(_) if OWNER_KINDS.contains(&kind.as_str()) => {
             scope.audience = Some(v1::ActivityAudience::Owner as i32);
         }
         Change::Deleted(r) | Change::Invalidated(r) => match kind.as_str() {
@@ -250,7 +262,7 @@ pub fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                     .get::<v1::Agent>(&r.id)
                     .map(|agent| agent.thread_id.clone());
             }
-            "plan_nodes" | "design_gate" => {
+            "plan_nodes" | "design_gates" | NODE_PIPELINING_KIND => {
                 scope.mission_id = node_mission(state, &r.id);
                 scope.node_id = Some(r.id.clone());
             }

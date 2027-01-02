@@ -30,6 +30,7 @@ mod activity;
 mod audience;
 mod imports;
 
+use crate::event_scope::NODE_PIPELINING_KIND;
 pub(crate) use crate::event_scope::non_empty;
 pub use crate::event_scope::{EventScope, receipt_scope};
 use imports::hidden_imports;
@@ -216,7 +217,8 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
                 | "file_locks"
                 | "milestones"
                 | "landing_stages"
-                | "design_gate"
+                | "design_gates"
+                | NODE_PIPELINING_KIND
         ),
         "routing" => matches!(
             kind,

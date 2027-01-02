@@ -185,7 +185,7 @@ async fn a_queued_attach_is_accepted_without_its_client() {
     assert_eq!(workspace.stored(), ["blob"]);
     let events = count(
         &workspace.daemon,
-        "SELECT COUNT(*) FROM event_log WHERE aggregate_kind = 'design_gate' AND aggregate_id = 'attach'",
+        "SELECT COUNT(*) FROM event_log WHERE aggregate_kind = 'design_gates' AND aggregate_id = 'attach'",
     );
     assert_eq!(events, 1);
 

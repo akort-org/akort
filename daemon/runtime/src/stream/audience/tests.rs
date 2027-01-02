@@ -62,6 +62,14 @@ async fn invalidated_kinds(daemon: &Arc<AkortDaemon>, viewer: Actor) -> Vec<Stri
     kinds
 }
 
+const OWNER_ONLY: [&str; 4] = [
+    "account_sources",
+    "browser_tab_policies",
+    "thread_read_grants",
+    "model_approval_policies",
+];
+const OTHERS: [&str; 3] = ["guides", "mcp_servers", "node_pipelining"];
+
 #[tokio::test]
 async fn a_device_that_follows_everything_gets_no_update_status_signal_but_the_other_kinds() {
     let dir = std::env::temp_dir().join(format!("akort-audience-{}", uuid::Uuid::now_v7()));
@@ -70,7 +78,7 @@ async fn a_device_that_follows_everything_gets_no_update_status_signal_but_the_o
         crate::daemon::test_support::template::open(DaemonConfig::new(&dir)).expect("open daemon");
     let written = daemon.host(|tx| {
         store_update_state(tx, &PersistedUpdateState::default())?;
-        for kind in ["guides", "mcp_servers"] {
+        for kind in OWNER_ONLY.into_iter().chain(OTHERS) {
             let changed = tx.make_ref(kind, "any", 0);
             tx.emit(Change::Invalidated(changed));
         }
@@ -78,15 +86,21 @@ async fn a_device_that_follows_everything_gets_no_update_status_signal_but_the_o
     });
     written.await.expect("host").expect("accepted");
     let ours = |kinds: Vec<String>| -> Vec<String> {
-        let known = ["update_status", "guides", "mcp_servers"];
-        let ours = kinds.into_iter();
-        ours.filter(|kind| known.contains(&kind.as_str())).collect()
+        let known = |kind: &str| {
+            kind == "update_status" || OWNER_ONLY.contains(&kind) || OTHERS.contains(&kind)
+        };
+        kinds.into_iter().filter(|kind| known(kind)).collect()
     };
     let owner = ours(invalidated_kinds(&daemon, Actor::owner()).await);
-    assert_eq!(owner, ["update_status", "guides", "mcp_servers"]);
+    let all = [&["update_status"][..], &OWNER_ONLY, &OTHERS].concat();
+    assert_eq!(owner, all);
     let phone = Actor::device("owner", "phone");
     let device = ours(invalidated_kinds(&daemon, phone).await);
-    assert_eq!(device, ["guides", "mcp_servers"]);
+    assert_eq!(device, OTHERS);
+    let is_hidden = |kind: &&str| !device.iter().any(|seen| seen == kind);
+    let variants = OWNER_ONLY.iter().filter(|kind| is_hidden(kind)).count();
+    assert_eq!(variants, 4, "the kinds of the raw tables");
+    println!("variants: {variants}");
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

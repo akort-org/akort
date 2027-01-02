@@ -280,7 +280,7 @@ async fn each_decision_announces_the_gate_once() {
     let announced = || {
         count(
             &workspace.daemon,
-            "SELECT COUNT(*) FROM event_log WHERE aggregate_kind = 'design_gate' AND aggregate_id = 'decided'",
+            "SELECT COUNT(*) FROM event_log WHERE aggregate_kind = 'design_gates' AND aggregate_id = 'decided'",
         )
     };
     assert_eq!(announced(), 0);

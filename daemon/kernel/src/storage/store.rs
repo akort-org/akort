@@ -18,6 +18,7 @@ use super::flush::CommitBatch;
 use super::migrations::{configure, migrate_schema, refuse_foreign_database};
 use super::open::{DATABASE_FILE, OpenOptions, PreflightStore, StoreRuntime, load_state};
 use super::projection::Projection;
+use super::raw_rows;
 use super::readers::Readers;
 use super::staged::Flushed;
 use super::tx::{RollbackHooks, Tx};
@@ -156,6 +157,7 @@ impl Store {
         let mut conn = Connection::open(&path)?;
         configure(&conn)?;
         migrate_schema(&mut conn)?;
+        raw_rows::watch(&conn)?;
         let existing: Option<(String, String)> = conn
             .query_row(
                 "SELECT environment_id, stream_epoch FROM environment WHERE singleton = 1",

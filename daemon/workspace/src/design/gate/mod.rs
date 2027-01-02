@@ -110,7 +110,7 @@ fn next_revision(tx: &Tx, mission_id: &str, node_id: &str) -> Result<u64, Reject
 
 /// The one place that changes a binding, and the only one that announces it.
 fn bind(tx: &mut Tx, node_id: &str, binding: DesignBinding) {
-    let changed = tx.make_ref("design_gate", node_id, binding.revision);
+    let changed = tx.make_ref("design_gates", node_id, binding.revision);
     tx.internal()
         .node_design_adoption
         .entry(node_id.to_owned())

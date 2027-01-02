@@ -10,6 +10,7 @@ use tokio::sync::{Notify, broadcast};
 
 use super::flush::{CommitBatch, flush};
 use super::projection::Projection;
+use super::raw_rows;
 use super::receipts::{command_digest, replay_receipt, request_owner_epoch};
 use super::staged::{Flushed, Staged};
 use super::tx::{RollbackHooks, Tx};
@@ -287,6 +288,10 @@ impl Writer {
             }
         }
         let (notify_agent_outbox, woken) = staged.notifies();
+        if let Err(error) = raw_rows::announce(&sql, &self.env, &state_guard, &mut staged) {
+            staged.rollback(&mut state_guard);
+            return Err(error);
+        }
         let flushed = flush(
             &sql,
             &self.env,
@@ -404,6 +409,10 @@ impl Writer {
             }
         };
         let (notify_agent_outbox, woken) = staged.notifies();
+        if let Err(error) = raw_rows::announce(&sql, &self.env, &guard, &mut staged) {
+            staged.rollback(&mut guard);
+            return Err(error);
+        }
         let flushed = flush(
             &sql,
             &self.env,

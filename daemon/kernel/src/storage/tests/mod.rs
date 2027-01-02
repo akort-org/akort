@@ -30,6 +30,7 @@ mod guardrail_rows;
 mod interlock;
 mod internal_rows;
 mod model_approval;
+mod raw_rows;
 mod readers;
 mod receipts;
 mod refusals;

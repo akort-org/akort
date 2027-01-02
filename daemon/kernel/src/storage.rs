@@ -17,6 +17,7 @@ mod model_approval;
 mod open;
 mod projection;
 mod prune;
+mod raw_rows;
 mod readers;
 mod receipts;
 mod rows;
