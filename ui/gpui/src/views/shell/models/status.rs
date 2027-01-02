@@ -3,11 +3,30 @@
 use super::ArcMemo;
 use crate::v1;
 use crate::views::shell::status::{UpdatePillModel, footer_update_pill};
+use akort_client::ConnectionState;
 use akort_ui_session::session::DesktopSession;
+
+/// Whether akortd answers this window, by the connection itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Link {
+    Connecting,
+    Connected,
+    Lost,
+}
+
+impl Link {
+    const fn of(connection: ConnectionState) -> Self {
+        match connection {
+            ConnectionState::Idle | ConnectionState::Connecting => Self::Connecting,
+            ConnectionState::Live => Self::Connected,
+            ConnectionState::Reconnecting { .. } | ConnectionState::Closed => Self::Lost,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusModel {
-    pub(crate) unreachable: bool,
+    pub(crate) link: Link,
     pub(crate) host_name: Option<String>,
     pub(crate) latency_ms: Option<u32>,
     pub(crate) notice: Option<String>,
@@ -30,7 +49,7 @@ impl StatusModel {
         let snapshot = &session.snapshot;
         let host = snapshot.environments.get(&snapshot.environment_id);
         Self {
-            unreachable: host.is_some_and(|e| e.stale_since.is_some()),
+            link: Link::of(snapshot.connection),
             host_name: host
                 .map(|e| e.name.trim())
                 .filter(|name| !name.is_empty())

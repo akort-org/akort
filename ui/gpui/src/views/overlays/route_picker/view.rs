@@ -452,11 +452,15 @@ fn render_route_row(
         .items_center()
         .gap(px(6.0));
     if let Some(env_badge) = &candidate.env_badge {
-        right = right.child(components::text(
-            theme::size::CHROME_SMALL + bump,
-            theme::TERTIARY,
-            env_badge.clone(),
-        ));
+        let selector = format!("route-env:{env_badge}");
+        right = right.child(
+            components::text(
+                theme::size::CHROME_SMALL + bump,
+                theme::TERTIARY,
+                env_badge.clone(),
+            )
+            .debug_selector(move || selector),
+        );
     }
     let quota_color = match candidate.quota_remaining_pct {
         Some(pct) if pct <= 15 => AgentState::Failed.color(),
@@ -482,6 +486,10 @@ fn render_route_row(
 
     let row = div()
         .id(SharedString::from(candidate.id.clone()))
+        .debug_selector({
+            let selector = format!("route-row:{}", candidate.id);
+            move || selector
+        })
         .flex()
         .flex_row()
         .flex_none()

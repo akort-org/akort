@@ -59,8 +59,8 @@ fn env_id_of(env: &v1::Environment) -> &str {
     env.r#ref.as_ref().map_or("", |r| r.id.as_str())
 }
 
-fn is_online(env: &v1::Environment) -> bool {
-    env.stale_since.is_none()
+fn is_online(session: &DesktopSession, env: &v1::Environment) -> bool {
+    session.snapshot.is_online(env_id_of(env))
 }
 
 fn route_kind_label(kind: Option<i32>) -> &'static str {
@@ -101,7 +101,11 @@ fn latency_label(latency_ms: u32) -> String {
 
 /// Whether a machine answers now, or when it last did.
 fn contact_label(session: &DesktopSession, env: &v1::Environment, now: i64) -> String {
-    if !is_online(env) {
+    if !is_online(session, env) {
+        // akortd keeps no time of its own last contact up to date.
+        if env_id_of(env) == session.snapshot.environment_id {
+            return "Not connected".to_owned();
+        }
         let seen = env.last_contact.as_ref().or(env.stale_since.as_ref());
         return seen.map_or_else(
             || "No contact yet".to_owned(),
@@ -194,14 +198,12 @@ pub(crate) fn render_machines(
     let at = SettingsAnchor::Section;
     let list = machines::render_machine_list(session, bump, cx);
     let paired = devices::render_paired_devices(session, bump, cx);
+    let summary = machines::summary(session);
+    let selector = format!("env-summary:{}", summary.as_deref().unwrap_or_default());
     col()
+        .debug_selector(move || selector)
         .gap(px(24.0))
-        .child(page_title(
-            "Machines",
-            machines::summary(session).map(Into::into),
-            None,
-            bump,
-        ))
+        .child(page_title("Machines", summary.map(Into::into), None, bump))
         .child(anchor_target(session, &at("machines"), list, cx))
         .child(anchor_target(session, &at("devices"), paired, cx))
 }

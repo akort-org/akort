@@ -25,20 +25,23 @@ pub(super) fn render_machine_detail(
                 "This workspace does not list it. It may have been removed.",
             ));
     };
-    let pill = if is_online(env) {
+    let pill = if is_online(session, env) {
         state_pill("Online", Tone::Positive)
     } else {
         state_pill("Offline", Tone::Neutral)
     };
+    let contact = contact_label(session, env, now);
+    let selector = format!("env-contact:{contact}");
+    let title = page_title(
+        machine_name(session, env_id),
+        Some(contact.into()),
+        Some(pill.into_any_element()),
+        bump,
+    );
     col()
         .gap(px(24.0))
         .debug_selector(|| "env-machine".to_owned())
-        .child(page_title(
-            machine_name(session, env_id),
-            Some(contact_label(session, env, now).into()),
-            Some(pill.into_any_element()),
-            bump,
-        ))
+        .child(title.debug_selector(move || selector))
         .child(section("RUNNING HERE", render_threads(session, env, bump)))
         .child(section(
             "HOW YOU CONNECT",
@@ -49,7 +52,7 @@ pub(super) fn render_machine_detail(
 fn render_threads(session: &DesktopSession, env: &v1::Environment, bump: f32) -> Div {
     let threads = RunningThreads::of(session).on(session, env_id_of(env));
     if threads.is_empty() {
-        let (title, body) = if is_online(env) {
+        let (title, body) = if is_online(session, env) {
             (
                 "Nothing running",
                 "Threads with working agents on this machine appear here.",
@@ -63,7 +66,7 @@ fn render_threads(session: &DesktopSession, env: &v1::Environment, bump: f32) ->
         return rows_card([setting_row(title, Some(body.into()), div(), bump).into_any_element()])
             .debug_selector(|| "env-threads-empty".to_owned());
     }
-    let when = if is_online(env) {
+    let when = if is_online(session, env) {
         ""
     } else {
         " when last seen"
@@ -142,7 +145,7 @@ fn render_connection(session: &DesktopSession, env: &v1::Environment, now: i64, 
     let in_use = session
         .snapshot
         .preferred_route(env_id)
-        .filter(|_| is_online(env));
+        .filter(|_| is_online(session, env));
     let mut rows: Vec<AnyElement> = session
         .snapshot
         .environment_routes(env_id)

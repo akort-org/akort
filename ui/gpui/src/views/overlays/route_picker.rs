@@ -363,7 +363,7 @@ pub(super) fn build_route_candidates(
             let env_record = snapshot.environments.get(env_id);
             let env_name = env_record.map_or("", |e| e.name.as_str());
             let env_badge = env_record.and_then(|e| {
-                if e.stale_since.is_some() {
+                if !snapshot.is_online(env_id) {
                     Some(format!("{} · offline", e.name))
                 } else if env_id != snapshot.environment_id {
                     match e.latency_ms {

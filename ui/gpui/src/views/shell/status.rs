@@ -14,7 +14,7 @@ use akort_ui_session::session::{
 };
 use akort_ui_settings::settings::WAITING_FOR_AGENTS;
 
-use super::models::status::StatusModel;
+use super::models::status::{Link, StatusModel};
 use super::open_update_settings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,14 +159,14 @@ pub(super) fn render_status(
     #[cfg(test)]
     akort_ui_kit::scale_counters::rendered(akort_ui_kit::scale_counters::Region::Status);
     let bump = layout.type_bump;
-    let (label, dot) = if model.unreachable {
-        ("Unreachable", theme::RECONNECT)
-    } else {
-        ("Connected", AgentState::Running.color())
+    let (label, dot) = match model.link {
+        Link::Connecting => ("Connecting…", theme::TERTIARY),
+        Link::Connected => ("Connected", AgentState::Running.color()),
+        Link::Lost => ("Not connected", theme::RECONNECT),
     };
     let mut connection = strip_button("status-env")
         .child(div().flex_none().size(px(7.0)).rounded_full().bg(dot))
-        .child(word(label, bump));
+        .child(word(label, bump).debug_selector(move || format!("status-link:{label}")));
     if let Some(name) = &model.host_name {
         connection = connection
             .child(separator(bump))

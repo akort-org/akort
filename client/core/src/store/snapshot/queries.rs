@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use crate::store::bounded::{rid, rrev};
 use crate::store::{
-    AgentRouteState, NeedsYouSource, PendingPreview, QueueEntry, RecoveryBanner, StoreSnapshot,
+    AgentRouteState, ConnectionState, NeedsYouSource, PendingPreview, QueueEntry, RecoveryBanner,
+    StoreSnapshot,
 };
 use crate::sync::InterestStatus;
 use crate::v1;
@@ -235,20 +236,14 @@ impl StoreSnapshot {
         )
     }
 
-    /// Agents per peer environment whose host is stale (`stale_since` set), for the reconnecting overlay.
-    pub fn stale_agent_counts(&self) -> BTreeMap<&str, usize> {
-        let mut counts = BTreeMap::new();
-        for agent in self.agents.values() {
-            let env_id = agent.execution_environment_id.as_str();
-            if self
-                .environments
-                .get(env_id)
-                .is_some_and(|env| env.stale_since.is_some())
-            {
-                *counts.entry(env_id).or_insert(0) += 1;
-            }
+    /// Whether a computer answers: the connected one by this connection, a linked one by what the connected one last said.
+    pub fn is_online(&self, env_id: &str) -> bool {
+        if env_id == self.environment_id {
+            return self.connection == ConnectionState::Live;
         }
-        counts
+        self.environments
+            .get(env_id)
+            .is_some_and(|env| env.stale_since.is_none())
     }
 
     pub fn needs_you_source<'a>(&'a self, req: &'a v1::OwnerRequest) -> NeedsYouSource<'a> {

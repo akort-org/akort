@@ -101,7 +101,7 @@ pub fn host_pulse(snapshot: &StoreSnapshot) -> Option<HostPulse> {
     let name = env.name.trim();
     (!name.is_empty()).then(|| HostPulse {
         name: name.to_owned(),
-        online: env.stale_since.is_none(),
+        online: snapshot.is_online(&snapshot.environment_id),
     })
 }
 
@@ -138,8 +138,10 @@ pub(super) fn render_pulse(
         } else {
             (theme::NEEDS_YOU_DOT, format!("{} offline", host.name))
         };
+        let selector = format!("home-host:{label}");
         parts.push(
             row()
+                .debug_selector(move || selector)
                 .gap(px(6.0))
                 .child(div().flex_none().size(px(6.0)).rounded_full().bg(dot))
                 .child(components::text(size, theme::BODY, label))

@@ -3,15 +3,16 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use akort_client::StoreSnapshot;
+use akort_client::{ConnectionState, StoreSnapshot};
 use gpui::TestAppContext;
 
 use super::header::{Favicon, HeaderContent, HeaderModel, MenuModel, ThreadHeader, ThreadPill};
-use super::status::{StatusModel, UsageTotals};
+use super::status::{Link, StatusModel, UsageTotals};
 use super::{ArcMemo, OpenRequests};
 use crate::v1;
 use crate::views::shell::ShellUiState;
 use crate::window_tests::scale::ScaleApp;
+use akort_ui_kit::scale_counters::Region;
 use akort_ui_kit::theme::AgentState;
 use akort_ui_session::session::{
     AgentTarget, DesktopSession, ManagementView, PanelTab, StopTarget,
@@ -189,7 +190,7 @@ fn the_status_model_follows_every_input(cx: &mut TestAppContext) {
         ("host name", |s| host(s).name = "Studio".to_owned()),
         ("latency", |s| host(s).latency_ms = Some(12)),
         ("connection", |s| {
-            host(s).stale_since = Some(Default::default());
+            s.connection = ConnectionState::Reconnecting { attempt: 1 };
         }),
         ("update offered", |s| {
             s.update_status = Some(Arc::new(v1::UpdateStatus {
@@ -229,10 +230,33 @@ fn the_status_model_follows_every_input(cx: &mut TestAppContext) {
     ];
     let mut app = open(cx);
     let memo = UsageTotals::default();
+    app.take_counts();
+    for (connection, draws) in [
+        (ConnectionState::Reconnecting { attempt: 1 }, 1),
+        (ConnectionState::Reconnecting { attempt: 2 }, 0),
+        (ConnectionState::Live, 1),
+    ] {
+        app.publish(|s| s.connection = connection);
+        let drawn = app.take_counts().renders[Region::Status as usize];
+        assert_eq!(drawn, draws, "{connection:?}");
+    }
     for (name, edit) in edits {
         let before = status(&app, &memo);
         app.publish(edit);
         assert_ne!(before, status(&app, &memo), "{name}");
+    }
+    let lost = status(&app, &memo);
+    assert_eq!(lost.link, Link::Lost);
+    app.publish(|s| host(s).stale_since = Some(Default::default()));
+    assert_eq!(lost, status(&app, &memo), "the mark");
+    for (connection, link) in [
+        (ConnectionState::Idle, Link::Connecting),
+        (ConnectionState::Connecting, Link::Connecting),
+        (ConnectionState::Live, Link::Connected),
+        (ConnectionState::Closed, Link::Lost),
+    ] {
+        app.publish(|s| s.connection = connection);
+        assert_eq!(status(&app, &memo).link, link, "{connection:?}");
     }
     let usage = status(&app, &memo).usage.expect("usage");
     assert_eq!(

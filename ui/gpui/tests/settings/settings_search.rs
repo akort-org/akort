@@ -7,7 +7,8 @@ mod support;
 
 use std::sync::Arc;
 
-use akort_client::shadow::atlas::{ACCOUNT_CODEX_STUDIO, PROJECT_ATLAS};
+use akort_client::ConnectionState;
+use akort_client::shadow::atlas::{ACCOUNT_CODEX_STUDIO, ENV_LOCAL, PROJECT_ATLAS};
 use akort_gpui::session::{
     BackgroundHost, BackgroundMode, ManagementView, SettingsAnchor, SettingsPage, TrayIcon,
     WORKFLOW_STAGES,
@@ -179,9 +180,11 @@ fn values_follow_what_changes(cx: &mut TestAppContext) {
             .expect("Codex Studio");
         studio.status = Some(v1::AccountLifecycleStatus::AccountStatusDisabled as i32);
         studio.pending_status = None;
-        for env in Arc::make_mut(&mut snapshot.environments).values_mut() {
-            env.stale_since = Some(Default::default());
+        // This computer is offline by the connection alone, the others by their mark alone.
+        for (id, env) in Arc::make_mut(&mut snapshot.environments) {
+            env.stale_since = (id != ENV_LOCAL).then(Default::default);
         }
+        snapshot.connection = ConnectionState::Reconnecting { attempt: 1 };
     });
     assert_eq!(
         shell.value(&format!("{id}-archive")).as_deref(),

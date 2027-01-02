@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
-use akort_client::{ProviderListing, StoreSnapshot, v1};
-use akort_gpui::session::{ManagementView, PanelTab};
+use akort_client::shadow::atlas::{
+    ACCOUNT_CLAUDE_TEAM, ENV_LOCAL, MISSION_LIVE, MODEL_CLAUDE_OPUS,
+};
+use akort_client::{ConnectionState, ProviderListing, StoreSnapshot, v1};
+use akort_gpui::session::{DesktopSession, ManagementView, PanelTab, SettingsPage};
 use akort_gpui::views::home::{
     MAX_THREADS_PER_PROJECT, MAX_TRIAGE_CARDS, ThreadState, composer_error, composer_input,
     composer_project_id, host_pulse, provider_quotas, requests_for_project, thread_state,
@@ -10,7 +13,7 @@ use akort_gpui::views::home::{
 use akort_gpui::views::needs_you::focused_request_id;
 use akort_gpui::views::sidebar::{ProjectGroup, grouped_projects};
 use akort_ui_kit::format::relative_age;
-use gpui::{TestAppContext, px, size};
+use gpui::{Context, TestAppContext, VisualTestContext, px, size};
 
 use crate::home_support::*;
 
@@ -163,15 +166,124 @@ fn pulse_omits_providers_and_hosts_without_data() {
     );
 
     snapshot.environment_id = "env-a".to_owned();
-    let env = |stale: bool| v1::Environment {
+    let env = v1::Environment {
         name: "This Mac".to_owned(),
-        stale_since: stale.then(Default::default),
         ..Default::default()
     };
-    Arc::make_mut(&mut snapshot.environments).insert("env-a".to_owned(), env(false));
+    Arc::make_mut(&mut snapshot.environments).insert("env-a".to_owned(), env);
+    snapshot.connection = ConnectionState::Live;
     assert!(host_pulse(&snapshot).is_some_and(|h| h.online && h.name == "This Mac"));
-    Arc::make_mut(&mut snapshot.environments).insert("env-a".to_owned(), env(true));
+    snapshot.connection = ConnectionState::Reconnecting { attempt: 1 };
     assert!(host_pulse(&snapshot).is_some_and(|h| !h.online));
+}
+
+type Open = fn(&mut DesktopSession, &mut Context<DesktopSession>);
+
+#[gpui::test]
+fn a_lost_connection_is_said_everywhere(cx: &mut TestAppContext) {
+    const ROUTE: &str = "route-row:route-claude-claude-opus-claude-team";
+    let popover: Open = |s, cx| {
+        s.close_account_popover(cx);
+        s.toggle_account_popover(cx);
+    };
+    // Where to look, what is drawn there while connected, and what once the connection is lost.
+    let places: [(Open, &[&'static str], &[&'static str]); 8] = [
+        (
+            |s, cx| s.open_management(None, cx),
+            &["status-link:Connected"],
+            &["status-link:Not connected"],
+        ),
+        (
+            popover,
+            &["popover-online:1/1 online"],
+            &["popover-online:0/1 online"],
+        ),
+        (
+            popover,
+            &["popover-machine-env-local:Local"],
+            &["popover-machine-env-local:Offline"],
+        ),
+        (
+            |s, cx| s.open_route_picker_for(None, cx),
+            &[ROUTE],
+            &[ROUTE, "route-env:This Mac · offline"],
+        ),
+        (
+            DesktopSession::open_home,
+            &["home-host:This Mac"],
+            &["home-host:This Mac offline"],
+        ),
+        (
+            |s, cx| s.open_settings(SettingsPage::Machines, cx),
+            &[
+                "env-summary:1 machine, online.",
+                "env-group-online",
+                "env-running-env-local:1 thread running",
+            ],
+            &[
+                "env-summary:1 machine, offline.",
+                "env-group-offline",
+                "env-running-env-local:1 thread when last seen",
+            ],
+        ),
+        (
+            |s, cx| s.open_settings(SettingsPage::Machine(ENV_LOCAL.to_owned()), cx),
+            &[
+                "env-state:Online",
+                "env-contact:Connected now",
+                "env-state:In use",
+            ],
+            &["env-state:Offline", "env-contact:Not connected"],
+        ),
+        (
+            |s, cx| {
+                s.settings_query = "This Mac".to_owned();
+                cx.notify();
+            },
+            &["settings-result-machine-env-local:Online"],
+            &["settings-result-machine-env-local:Offline"],
+        ),
+    ];
+    let variants = places.len();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (session, mut vcx) = open_home(cx, true, |_| {});
+    session.update(&mut vcx, |s, cx| {
+        s.detach_store_feed();
+        let one_of_each = |snapshot: &mut StoreSnapshot| {
+            Arc::make_mut(&mut snapshot.environments).retain(|id, _| id == ENV_LOCAL);
+            Arc::make_mut(&mut snapshot.missions).retain(|id, _| id == MISSION_LIVE);
+            Arc::make_mut(&mut snapshot.models)
+                .retain(|_, model| model.model_key == MODEL_CLAUDE_OPUS);
+            Arc::make_mut(&mut snapshot.accounts).retain(|id, _| id == ACCOUNT_CLAUDE_TEAM);
+            assert_eq!(snapshot.environments[ENV_LOCAL].stale_since, None);
+            assert_eq!(snapshot.connection, ConnectionState::Live);
+        };
+        s.publish_edit_for_test(one_of_each, cx);
+    });
+    let assert_drawn = |vcx: &mut VisualTestContext, said: &[&str], ids: &[&'static str]| {
+        for &id in ids {
+            let drawn = vcx.debug_bounds(id).is_some();
+            assert_eq!(drawn, said.contains(&id), "{id}, where {said:?} is said");
+        }
+    };
+    for (open, online, offline) in places {
+        session.update(&mut vcx, open);
+        vcx.run_until_parked();
+        assert_drawn(&mut vcx, online, &[online, offline].concat());
+        // Nothing but the connection changes from here, so only it can have a screen drawn anew.
+        for (connection, said) in [
+            (ConnectionState::Reconnecting { attempt: 1 }, offline),
+            (ConnectionState::Live, online),
+        ] {
+            session.update(&mut vcx, |s, cx| {
+                s.publish_edit_for_test(|snapshot| snapshot.connection = connection, cx);
+            });
+            vcx.run_until_parked();
+            assert_drawn(&mut vcx, said, &[online, offline].concat());
+        }
+    }
+    assert_eq!(variants, 8);
+    println!("variants: {variants}");
 }
 
 #[gpui::test]

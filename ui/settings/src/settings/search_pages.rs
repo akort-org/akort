@@ -314,8 +314,8 @@ pub(super) fn machines(
         page_entry(group, "page-machines", "Machines", SettingsPage::Machines)
             .synonyms("computers hosts environments"),
     );
-    for (id, env) in session.snapshot.environments.iter() {
-        let online = env.stale_since.is_none();
+    for id in session.snapshot.environments.keys() {
+        let online = session.snapshot.is_online(id);
         entries.push(
             SearchEntry::new(
                 group,

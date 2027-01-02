@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::helpers::{account_source, browser_request, model_request, reference};
 use crate::store::bounded::rid;
-use crate::store::{NeedsYouKind, StoreSnapshot};
+use crate::store::{ConnectionState, NeedsYouKind, StoreSnapshot};
 use crate::v1;
 use crate::v1::event::Change;
 
@@ -90,10 +90,59 @@ fn host_badges_and_stale_counts_derive_from_peer_environments() {
     assert_eq!(snap.host_badge("vps"), Some("env-vps"));
     assert_eq!(snap.host_badge("unknown"), Some("env-ghost"));
     assert_eq!(snap.host_badge("missing"), None);
-    assert_eq!(
-        snap.stale_agent_counts(),
-        BTreeMap::from([("env-studio", 2)])
-    );
+}
+
+#[test]
+fn this_computer_is_online_only_while_the_connection_is_live() {
+    let lost = ConnectionState::Reconnecting { attempt: 1 };
+    let mut cases = vec![
+        (lost, "env-here", "env-linked", false, true),
+        (ConnectionState::Live, "env-here", "env-linked", true, false),
+        (
+            ConnectionState::Live,
+            "env-here",
+            "env-unknown",
+            false,
+            false,
+        ),
+        // Connected to a computer that is not listed yet, then to the other one.
+        (ConnectionState::Live, "env-new", "env-new", false, true),
+        (
+            ConnectionState::Live,
+            "env-linked",
+            "env-linked",
+            true,
+            true,
+        ),
+        (ConnectionState::Live, "env-linked", "env-here", true, false),
+    ];
+    for (state, online) in [
+        (ConnectionState::Idle, false),
+        (ConnectionState::Connecting, false),
+        (ConnectionState::Live, true),
+        (lost, false),
+        (ConnectionState::Closed, false),
+    ] {
+        cases.extend([false, true].map(|mark| (state, "env-here", "env-here", mark, online)));
+    }
+    let variants = cases.len();
+    for (connection, connected_to, asked, mark, online) in cases {
+        let env = v1::Environment {
+            stale_since: mark.then(prost_types::Timestamp::default),
+            ..Default::default()
+        };
+        let known = ["env-here", "env-linked"].map(|id| (id.to_owned(), env.clone()));
+        let snap = StoreSnapshot {
+            environment_id: connected_to.into(),
+            connection,
+            environments: Arc::new(known.into()),
+            ..Default::default()
+        };
+        let case = format!("{asked} from {connected_to}, {connection:?}, mark {mark}");
+        assert_eq!(snap.is_online(asked), online, "{case}");
+    }
+    assert_eq!(variants, 16);
+    println!("variants: {variants}");
 }
 
 #[test]

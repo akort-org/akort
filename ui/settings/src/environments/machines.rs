@@ -10,7 +10,10 @@ const CONNECT_NOTE: &str = "Connecting another machine is not available yet.";
 
 pub(super) fn summary(session: &DesktopSession) -> Option<String> {
     let machines = &session.snapshot.environments;
-    let online = machines.values().filter(|env| is_online(env)).count();
+    let online = machines
+        .values()
+        .filter(|env| is_online(session, env))
+        .count();
     match machines.len() {
         0 => None,
         1 if online == 1 => Some("1 machine, online.".to_owned()),
@@ -39,7 +42,7 @@ fn machine_row(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let env_id = env_id_of(env).to_owned();
-    let threads = running_label(is_online(env), running.count(&env_id)).map(|label| {
+    let threads = running_label(is_online(session, env), running.count(&env_id)).map(|label| {
         let selector = format!("env-running-{env_id}:{label}");
         components::metadata(theme::size::CHROME_SMALL + bump, label)
             .debug_selector(move || selector)
@@ -98,7 +101,8 @@ pub(super) fn render_machine_list(
     let found = matching_machines(session, &query);
     let search = (total >= SEARCH_FROM || !query.is_empty()).then(|| search_field(cx));
     let empty = found.is_empty().then(|| nothing_listed(total > 0));
-    let (online, offline): (Vec<_>, Vec<_>) = found.into_iter().partition(|env| is_online(env));
+    let (online, offline): (Vec<_>, Vec<_>) =
+        found.into_iter().partition(|env| is_online(session, env));
     let groups = [
         ("env-group-online", "ONLINE", online),
         ("env-group-offline", "OFFLINE", offline),

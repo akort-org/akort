@@ -50,14 +50,13 @@ fn sorted_environments(session: &DesktopSession) -> Vec<(&str, &v1::Environment)
         .iter()
         .map(|(id, env)| (id.as_str(), env))
         .collect();
+    let is_online = |id: &str| session.snapshot.is_online(id);
     envs.sort_by(|(a_id, a), (b_id, b)| {
         let a_local = *a_id == local_id;
         let b_local = *b_id == local_id;
-        let a_online = a.stale_since.is_none();
-        let b_online = b.stale_since.is_none();
         b_local
             .cmp(&a_local)
-            .then_with(|| b_online.cmp(&a_online))
+            .then_with(|| is_online(b_id).cmp(&is_online(a_id)))
             .then_with(|| {
                 a.latency_ms
                     .unwrap_or(u32::MAX)
@@ -121,8 +120,17 @@ pub(super) fn render_account_popover(
         );
 
     let envs = sorted_environments(session);
-    let online_count = envs.iter().filter(|(_, e)| e.stale_since.is_none()).count();
+    let online_count = envs
+        .iter()
+        .filter(|(id, _)| session.snapshot.is_online(id))
+        .count();
     let total_envs = envs.len();
+    let count = if total_envs == 0 {
+        "Local only".to_owned()
+    } else {
+        format!("{online_count}/{total_envs} online")
+    };
+    let count_selector = format!("popover-online:{count}");
     let mut devices_section = div()
         .flex()
         .flex_col()
@@ -137,20 +145,15 @@ pub(super) fn render_account_popover(
                 .justify_between()
                 .pb(px(2.0))
                 .child(components::section_label("LINKED DEVICES"))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    if total_envs == 0 {
-                        "Local only".to_owned()
-                    } else {
-                        format!("{online_count}/{total_envs} online")
-                    },
-                )),
+                .child(
+                    components::mono(theme::size::MONO_COUNTER + bump, theme::TERTIARY, count)
+                        .debug_selector(move || count_selector),
+                ),
         );
 
     let local_id = session.snapshot.environment_id.as_str();
     for (env_id, env) in envs.iter().take(4) {
-        let online = env.stale_since.is_none();
+        let online = session.snapshot.is_online(env_id);
         let dot = if online {
             AgentState::Running.color()
         } else {
@@ -165,8 +168,10 @@ pub(super) fn render_account_popover(
         } else {
             "Connected".to_owned()
         };
+        let selector = format!("popover-machine-{env_id}:{metric}");
         devices_section = devices_section.child(
             div()
+                .debug_selector(move || selector)
                 .flex()
                 .flex_row()
                 .items_center()
