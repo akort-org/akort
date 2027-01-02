@@ -3,7 +3,7 @@
 use super::*;
 use crate::test_support::short_root;
 use crate::tests::uncontained;
-use crate::tool_result_tests::{Recorder, Seen, attempt};
+use crate::tool_result_tests::{Recorder, Seen, attempt, claimed, item_event, reported};
 use akort_daemon_kernel::test_support::{TempDir, key};
 use std::os::unix::fs::PermissionsExt;
 
@@ -625,10 +625,30 @@ async fn our_turn_whose_answer_comes_after_its_end_is_not_counted_as_codexs_own(
 }
 
 #[tokio::test]
+async fn forgetting_unfinished_messages_is_warned_of_and_no_word_of_codexs_is_logged() {
+    let warnings = Warnings::default();
+    let _second = tracing::Dispatch::new(warnings.clone());
+    let _default = tracing::subscriber::set_default(warnings.clone());
+    let message = |id: u32| json!({ "type": "agentMessage", "id": id.to_string(), "text": "private", "delivery": "private" });
+    let mut events = vec![claimed("t1", "one", ClaimOrigin::Delivered)];
+    events.extend((0..1025).map(|id| item_event("item/started", "t1", message(id))));
+    events.push(item_event("item/completed", "t1", message(1024)));
+    assert_eq!(reported(events).await.len(), 1);
+    let lines = warnings.0.lock().clone();
+    let of = |code: &str| lines.iter().filter(|line| line.contains(code)).count();
+    assert_eq!(of("codex_messages_forgotten"), 1, "{lines:?}");
+    assert_eq!(of("count=1024 "), 1, "{lines:?}");
+    assert_eq!(of("kind=\"other\""), 1, "{lines:?}");
+    assert_eq!(of("private"), 0, "{lines:?}");
+}
+
+/// Known limit: what codex had written in its own turn before our message joined it is shown too.
+#[tokio::test]
 async fn a_message_of_ours_that_joins_codexs_own_turn_is_answered_and_not_counted() {
     let mut talk = Talk::new().await;
     assert_eq!(talk.say("first", "linger one").await, "linger#0 one#1 ");
     let shown = talk.say("second", "it joins").await;
+    assert!(shown.starts_with("nobody asked"), "{shown:?}");
     assert!(shown.ends_with("it#0 joins#1 "), "{shown:?}");
     assert_eq!((talk.own_turns(), talk.warned()), (0, Vec::new()));
 }

@@ -308,7 +308,7 @@ pub(super) async fn apply(
             if let (Some(observer), Some(delta)) = (observer, delta)
                 && live.messages.get(id) != Some(&Shown::Whole)
             {
-                live.note(id, Shown::Streamed);
+                live.note(agent_id, id, Shown::Streamed);
                 observer.on_text(agent_id, &live.attempt, delta).await;
             }
         }
@@ -317,7 +317,7 @@ pub(super) async fn apply(
                 && let Some(id) = str_at(params, "/item/id")
                 && !live.messages.contains_key(id)
             {
-                live.note(id, Shown::Nothing);
+                live.note(agent_id, id, Shown::Nothing);
             }
             if let (Some(observer), Some(call)) = (observer, params.get("item").and_then(tool_call))
                 && !live.tools.contains_key(&call.id)
@@ -347,8 +347,12 @@ pub(super) async fn apply(
                     if let Some(text) = str_at(item, "/text").filter(|text| !text.is_empty())
                         && live.messages.get(id) == Some(&Shown::Nothing)
                     {
-                        live.note(id, Shown::Whole);
-                        let kind = str_at(item, "/delivery").unwrap_or("whole");
+                        live.note(agent_id, id, Shown::Whole);
+                        let kind = match str_at(item, "/delivery") {
+                            Some("async") => "async",
+                            Some(_) => "other",
+                            None => "whole",
+                        };
                         tracing::warn!(
                             code = "codex_text_outside_the_stream",
                             agent_id,

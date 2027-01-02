@@ -81,7 +81,7 @@ pub(super) fn result(id: &str, succeeded: bool, output: &str) -> Seen {
     Seen::Result(id.into(), succeeded, output.into())
 }
 
-fn item_event(method: &str, turn_id: &str, item: Value) -> Inbound {
+pub(super) fn item_event(method: &str, turn_id: &str, item: Value) -> Inbound {
     let params = json!({ "threadId": "thread", "turnId": turn_id, "item": item });
     Inbound::Event(json!({ "method": method, "params": params }), 1)
 }
@@ -100,12 +100,12 @@ fn ended(turn_id: &str) -> Inbound {
     Inbound::Event(json!({ "method": "turn/completed", "params": params }), 1)
 }
 
-fn claimed(turn_id: &str, intent_key: &str, origin: ClaimOrigin) -> Inbound {
+pub(super) fn claimed(turn_id: &str, intent_key: &str, origin: ClaimOrigin) -> Inbound {
     Inbound::Claim(turn_id.into(), attempt(intent_key), origin)
 }
 
 /// Everything the production pump reports for `messages`, in order.
-async fn reported(messages: Vec<Inbound>) -> Vec<(String, Seen)> {
+pub(super) async fn reported(messages: Vec<Inbound>) -> Vec<(String, Seen)> {
     let key = akort_daemon_kernel::test_support::key("agent", "codex", "acct");
     let core = Arc::new(Core {
         agent_id: key.agent_id.clone(),
@@ -369,6 +369,15 @@ async fn a_message_sent_whole_is_shown_once_and_one_that_was_streamed_is_not_rep
                 .collect(),
             vec!["\n\nwords\n\n"; 2_500],
         ),
+        (
+            "as many begun as are remembered, then all whole",
+            ours,
+            (0..1024)
+                .map(|index| started(message(&index.to_string(), "")))
+                .chain((0..1024).map(|index| finished(message(&index.to_string(), "words"))))
+                .collect(),
+            vec!["\n\nwords\n\n"; 1024],
+        ),
         // Judged by the message, not by comparing texts.
         (
             "streamed, with another end",
@@ -436,5 +445,5 @@ async fn a_message_sent_whole_is_shown_once_and_one_that_was_streamed_is_not_rep
             .collect();
         assert_eq!(texts, expected, "{name}");
     }
-    println!("variants: 12");
+    println!("variants: 13");
 }

@@ -192,12 +192,17 @@ impl LiveTurn {
         }
     }
 
-    /// Records how far message `id` got; past the limit the finished ones are forgotten, since twice is better than lost.
-    pub(super) fn note(&mut self, id: &str, shown: Shown) {
+    /// Records how far message `id` got. Only a new one may make others forgotten, the finished ones first, since twice is better than lost.
+    pub(super) fn note(&mut self, agent_id: &str, id: &str, shown: Shown) {
+        if let Some(known) = self.messages.get_mut(id) {
+            *known = shown;
+            return;
+        }
         if self.messages.len() >= MESSAGES_KEPT {
             self.messages.retain(|_, shown| *shown == Shown::Nothing);
         }
         if self.messages.len() >= MESSAGES_KEPT {
+            tracing::warn!(code = "codex_messages_forgotten", agent_id, turn_id = %self.attempt.turn_id, count = self.messages.len(), "too many unfinished messages in one turn; those that codex sends whole may be missing");
             self.messages.clear();
         }
         self.messages.insert(id.to_owned(), shown);
