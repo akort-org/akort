@@ -41,7 +41,14 @@ pub(crate) const XDG_HOME_DIRS: [(&str, &str); 4] = [
 #[cfg(any(unix, test))]
 pub(crate) const AGENT_RUNTIME_SUBDIR: &str = "opencode-xdg";
 pub(crate) const OPENCODE_DATA_COMPONENTS: [&str; 3] = [".xdg", "data", "opencode"];
-const STRIPPED_CONFIG_ENV_VARS: [&str; 2] = ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR"];
+/// The last is the second name of [`ENV_NO_PROJECT_SETTINGS`] and would go before it.
+const STRIPPED_CONFIG_ENV_VARS: [&str; 3] = [
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_CONFIG_PROJECT_DISABLE",
+];
+/// No settings of the project count, nor of a folder above it. Its texts are named in Akort's own settings.
+pub(crate) const ENV_NO_PROJECT_SETTINGS: &str = "OPENCODE_DISABLE_PROJECT_CONFIG";
 const ISOLATED_HOME_ENV_VARS: [&str; 6] = [
     "HOME",
     "USERPROFILE",
@@ -80,6 +87,7 @@ pub(crate) fn apply_isolated_env(env: &mut BTreeMap<String, String>, runtime_hom
         tracing::warn!(code = "opencode_config_env_stripped", env_var = %key, "stripped config override from opencode launch environment");
     }
     strip(env, &ISOLATED_HOME_ENV_VARS);
+    env.insert(ENV_NO_PROJECT_SETTINGS.into(), "1".into());
     let home = runtime_home.to_string_lossy().into_owned();
     env.insert("HOME".into(), home.clone());
     env.insert("USERPROFILE".into(), home);

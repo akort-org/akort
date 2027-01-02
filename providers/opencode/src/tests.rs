@@ -760,3 +760,66 @@ fn config_content_with_policy_suppresses_competing_and_read_only_tools() {
         assert_eq!(ro_cfg["tools"]["bash"], true);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_projects_text_or_skills_that_lead_outside_are_left_out_with_a_warning() {
+    use std::os::unix::fs::symlink;
+    type Make = fn(&Path, &Path) -> std::io::Result<()>;
+    let cases: [(&str, Make, bool); 7] = [
+        ("AGENTS.md", |at, out| symlink(out.join("text"), at), false),
+        ("AGENTS.md", |at, _| std::fs::create_dir(at), false),
+        ("AGENTS.md", |at, _| symlink("docs/text", at), true),
+        (".claude/skills", |at, out| symlink(out, at), false),
+        (".claude/skills", |at, _| symlink("../gone", at), false),
+        (".claude/skills", |at, _| symlink("../docs", at), true),
+        (
+            ".claude",
+            |at, out| std::fs::remove_dir(at).and_then(|()| symlink(out, at)),
+            false,
+        ),
+    ];
+    for (number, (name, make, named)) in cases.into_iter().enumerate() {
+        let env = super::home_tests::TestEnv::new("opencode-texts-outside");
+        let project = std::fs::canonicalize(&env.wt).unwrap();
+        for folder in [project.join("docs"), project.join(".claude")] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        for folder in [&project.join("docs"), &env.user] {
+            std::fs::write(folder.join("text"), "SECRET").unwrap();
+        }
+        make(&project.join(name), &env.user).unwrap();
+        let log = env.root.join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        let settings = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            with_project_texts("{}", &project).unwrap()
+        });
+        let path = match name {
+            ".claude" => project.join(".claude/skills"),
+            name => project.join(name),
+        };
+        let path = path.to_str().unwrap();
+        assert_eq!(settings.contains(path), named, "{number}: {settings}");
+        assert!(settings.contains(".agents/skills"), "{number}: {settings}");
+        let log = std::fs::read_to_string(log).unwrap();
+        assert_eq!(log.contains(path), !named, "{number}: {log}");
+        assert!(!log.contains("SECRET"), "{number}: {log}");
+    }
+    println!("variants: 7");
+}
+
+#[test]
+fn a_project_whose_path_opencode_would_rewrite_hands_in_no_texts() {
+    let env = super::home_tests::TestEnv::new("opencode-texts-braces");
+    let project = std::fs::canonicalize(&env.wt).unwrap().join("{project}");
+    std::fs::create_dir_all(project.join(".agents/skills")).unwrap();
+    std::fs::write(project.join("AGENTS.md"), "text").unwrap();
+    let settings: Value =
+        serde_json::from_str(&with_project_texts("{}", &project).unwrap()).unwrap();
+    assert_eq!(settings["instructions"], json!([]));
+    assert_eq!(settings["skills"]["paths"], json!([]));
+}

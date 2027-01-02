@@ -126,7 +126,7 @@ const PASSWORD_FILE: &str = "password";
 const BINDINGS_FILE: &str = "bindings.json";
 /// Who a host was started for and where it answers, so a reconnect can prove both.
 const HOST_FILE: &str = "host.json";
-pub(crate) const HOST_ISOLATION_VERSION: u32 = 2;
+pub(crate) const HOST_ISOLATION_VERSION: u32 = 3;
 const SERVE_LOG_FILE: &str = "serve.log";
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const ENV_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
@@ -265,6 +265,49 @@ fn config_content_with_policy(
         tools.insert(tool.into(), json!(false));
     }
     Ok(content.to_string())
+}
+
+const SKILL_FOLDERS: [&str; 4] = [
+    ".opencode/skill",
+    ".opencode/skills",
+    ".claude/skills",
+    ".agents/skills",
+];
+
+/// Names the instructions and the skills of `project` in Akort's settings `content`, because the project's own don't count.
+/// `AGENTS.md` goes before `CLAUDE.md`, as in OpenCode; one that is missing may come later, one that leads outside is left out.
+fn with_project_texts(content: &str, project: &Path) -> Result<String, PoolError> {
+    let mut settings: Value = serde_json::from_str(content).map_err(|err| {
+        PoolError::LaunchRefused(format!("opencode: {ENV_CONFIG_CONTENT} is not JSON: {err}"))
+    })?;
+    let [agents, claude] = ["AGENTS.md", "CLAUDE.md"].map(|name| project.join(name));
+    let text = match claude.is_file() && !agents.is_file() {
+        true => claude,
+        false => agents,
+    };
+    let texts = leads_inside(project, &text, Path::is_file).then_some(text);
+    let mut skills = SKILL_FOLDERS.map(|folder| project.join(folder)).to_vec();
+    skills.retain(|folder| leads_inside(project, folder, Path::is_dir));
+    settings["instructions"] = json!(Vec::from_iter(texts));
+    settings["skills"] = json!({ "paths": skills });
+    Ok(settings.to_string())
+}
+
+/// Whether `path` stays inside the canonical `project` once every link is followed, and is as `wanted` or not there yet.
+fn leads_inside(project: &Path, path: &Path, wanted: fn(&Path) -> bool) -> bool {
+    let there = path
+        .ancestors()
+        .find(|part| part.symlink_metadata().is_ok());
+    let inside = there.is_some_and(|there| {
+        let real = there.canonicalize();
+        real.is_ok_and(|real| real.starts_with(project) && (there != path || wanted(&real)))
+    });
+    // OpenCode replaces what stands in braces in its settings, also within a path.
+    let named = inside && path.to_str().is_some_and(|path| !path.contains('{'));
+    if !named {
+        tracing::warn!(code = "opencode_project_text_refused", path = %path.display(), "left out of an agent's instructions and skills: it leads outside the project, is not of the right kind, or has a brace in its path");
+    }
+    named
 }
 
 impl Default for OpenCodeConfig {

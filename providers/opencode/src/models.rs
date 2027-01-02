@@ -18,7 +18,7 @@ use akort_providers::provider::{
 use http::Method;
 use serde_json::{Value, json};
 
-use crate::home::{XDG_HOME_DIRS, ensure_xdg_home_dirs};
+use crate::home::{ENV_NO_PROJECT_SETTINGS, XDG_HOME_DIRS, ensure_xdg_home_dirs};
 use crate::{
     ENV_SERVER_PASSWORD, Endpoint, HostPid, OpenCodeHost, authorization, free_port, new_client,
     resolve_program,
@@ -110,6 +110,7 @@ impl OneShot {
             .envs(own)
             .env("HOME", home)
             .env("USERPROFILE", home)
+            .env(ENV_NO_PROJECT_SETTINGS, "1")
             .env(ENV_SERVER_PASSWORD, password);
         if let Some(path) = child_path {
             command.env("PATH", path);

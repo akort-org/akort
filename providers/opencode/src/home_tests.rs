@@ -408,6 +408,8 @@ pub(crate) fn assert_mode(path: &Path, expected: u32) {
 }
 fn assert_isolated_xdg_env(env: &BTreeMap<String, String>, runtime_home: &Path) {
     assert!(!env.contains_key("OPENCODE_CONFIG") && !env.contains_key("OPENCODE_CONFIG_DIR"));
+    assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+    assert!(!env.contains_key("OPENCODE_CONFIG_PROJECT_DISABLE"));
     let home_str = runtime_home.to_string_lossy().into_owned();
     assert_eq!(env.get("HOME"), Some(&home_str));
     assert_eq!(env.get("USERPROFILE"), Some(&home_str));
@@ -484,6 +486,7 @@ fn sandbox_grants_ro_state_file_and_strips_host_overrides() {
         }
         assert_isolated_xdg_env(&sandbox.extra_env, &runtime_home);
     }
+    println!("variants: 2");
 }
 
 #[tokio::test]
@@ -713,6 +716,7 @@ async fn shared_backend_isolates_runtime_home_and_strips_config_overrides() {
     let mut env_check = BTreeMap::from([
         ("OPENCODE_CONFIG".into(), "/tmp/x".into()),
         ("OPENCODE_CONFIG_DIR".into(), "/tmp/y".into()),
+        ("OPENCODE_CONFIG_PROJECT_DISABLE".into(), "0".into()),
     ]);
     apply_isolated_env(&mut env_check, Path::new("/tmp/runtime"));
     assert_isolated_xdg_env(&env_check, Path::new("/tmp/runtime"));
@@ -861,7 +865,7 @@ async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
         ("worktree", without("worktree")),
         ("launcher", without("launcher")),
         ("start", without("start")),
-        ("isolation version 1", old_version),
+        ("isolation version 2", old_version),
         ("names no worktree", unscoped),
     ] {
         let bytes = serde_json::to_vec(&bad).unwrap();
@@ -941,4 +945,38 @@ async fn a_stored_binding_missing_a_key_is_refused() {
         };
         assert!(reason.contains(field), "{reason}");
     }
+}
+
+#[tokio::test]
+async fn no_settings_of_a_project_count_and_its_instructions_and_skills_are_named() {
+    for (there, named) in [
+        (&[][..], "AGENTS.md"),
+        (&["CLAUDE.md"][..], "CLAUDE.md"),
+        (&["CLAUDE.md", "AGENTS.md"][..], "AGENTS.md"),
+    ] {
+        let env = TestEnv::new("opencode-project-texts");
+        for name in there {
+            std::fs::write(env.wt.join(name), "text").unwrap();
+        }
+        env.register_local("oc-acct").await;
+        let backend = Arc::new(CapturingBackend::new(true));
+        let adapter = OpenCodeServe::with_backend(env.cfg(BTreeMap::new()), backend.clone());
+        let (key, spec) = (session_key("agent-1", "oc-acct"), env.spec());
+        assert!(adapter.prepare(&key, &spec).await.is_err());
+        let captured = backend.captured.lock().clone();
+        let launch_env = &captured[0].1;
+        assert_eq!(launch_env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
+        let settings: Value = serde_json::from_str(&launch_env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        let project = std::fs::canonicalize(&env.wt).unwrap();
+        assert_eq!(settings["instructions"], json!([project.join(named)]));
+        let folders = [
+            ".opencode/skill",
+            ".opencode/skills",
+            ".claude/skills",
+            ".agents/skills",
+        ];
+        let paths = json!(folders.map(|folder| project.join(folder)));
+        assert_eq!(settings["skills"]["paths"], paths);
+    }
+    println!("variants: 3");
 }

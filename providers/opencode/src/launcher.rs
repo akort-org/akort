@@ -347,6 +347,7 @@ impl OpenCodeLauncher {
                 .zip(agent.mcp_endpoint.as_deref());
             let base = env.get(ENV_CONFIG_CONTENT).map(String::as_str);
             let content = config_content_with_policy(base, mcp, agent.role)?;
+            let content = with_project_texts(&content, &agent.worktree)?;
             env.insert(ENV_CONFIG_CONTENT.into(), content);
             let serve = AgentServe {
                 agent_id: &agent.agent_id,

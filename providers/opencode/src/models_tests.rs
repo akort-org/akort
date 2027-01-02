@@ -124,6 +124,7 @@ async fn an_empty_first_answer_is_asked_again_and_nothing_is_left_running() {
     let data = home.0.join(".xdg/data");
     assert_eq!(started["env"]["XDG_DATA_HOME"], json!(data));
     assert!(started["env"].get("CARGO_MANIFEST_DIR").is_none());
+    assert_eq!(started["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
 }
 
 #[tokio::test]
