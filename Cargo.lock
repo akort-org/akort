@@ -1097,10 +1097,13 @@ dependencies = [
 name = "akort-mcp-bridge"
 version = "0.1.0"
 dependencies = [
+ "akort-host-fs",
+ "akort-jobs",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
+ "tracing-subscriber",
  "windows-sys 0.61.2",
  "zeroize",
 ]

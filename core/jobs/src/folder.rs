@@ -22,7 +22,7 @@ mod tests;
 
 const ADMISSION: &str = "admission.lock";
 /// How long the place of a job that gave up is kept, in milliseconds.
-const KEEP_FOR: u64 = 15 * 60_000;
+pub const KEEP_FOR: u64 = 15 * 60_000;
 
 /// Milliseconds since boot, sleep included; setting the clock does not change it.
 pub fn now() -> u64 {

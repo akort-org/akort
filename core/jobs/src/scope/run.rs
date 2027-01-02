@@ -6,7 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use command_fds::{CommandFdExt, FdMapping};
 use rustix::event::{PollFd, PollFlags};
@@ -20,8 +20,8 @@ use crate::job::{JobId, State};
 /// `sh` can only name handles of one digit.
 const SH_HANDLES: std::ops::RangeInclusive<RawFd> = 3..=9;
 const O_CLOEXEC: u32 = 0o2_000_000;
-/// systemd-run overwrites it, and the command must see its caller's variables.
-const INVOCATION_ID: &str = "INVOCATION_ID";
+/// systemd-run or the shell overwrites them, the command must see its caller's. On the command line, so never a secret.
+const RESTORED: [&str; 3] = ["INVOCATION_ID", "PWD", "OLDPWD"];
 
 #[derive(Debug)]
 pub enum Waited {
@@ -68,14 +68,14 @@ impl QueuedJob {
                 None => command.env_remove(name),
             };
         }
-        let invocation = invocation_id(&command);
+        let restored = RESTORED.map(|name| original(&command, name));
         command
-            .args(scope_args(self.id(), self.record().mem))
+            .args(scope_args(self.id(), self.record().mem, host.start_limit))
             .arg(&host.sh)
             .arg("-c")
             .arg(script(lock.child_fd, inside.child_fd))
             .arg("sh")
-            .arg(invocation)
+            .args(restored)
             .arg(program)
             .args(args)
             .fd_mappings(vec![lock, inside])
@@ -96,7 +96,7 @@ impl QueuedJob {
     }
 }
 
-fn scope_args(id: &JobId, mem: u64) -> Vec<String> {
+fn scope_args(id: &JobId, mem: u64, start_limit: Duration) -> Vec<String> {
     let unit = id.scope_name();
     let mut args = [
         "--user",
@@ -112,6 +112,9 @@ fn scope_args(id: &JobId, mem: u64) -> Vec<String> {
     // Its default is the whole command line, secrets included, which the journal keeps.
     args.push(format!("--description={unit}"));
     args.push(format!("--property=MemoryMax={mem}"));
+    // Without it a start that systemd puts behind another unit holds its place for as long as that unit takes.
+    let start_limit = start_limit.as_millis();
+    args.push(format!("--property=JobTimeoutSec={start_limit}ms"));
     args.extend(
         [
             "--property=MemorySwapMax=0",
@@ -127,24 +130,29 @@ fn scope_args(id: &JobId, mem: u64) -> Vec<String> {
 
 /// Runs inside the scope: gives the lock back, says that it is there, and becomes the command only after an answer.
 fn script(lock: RawFd, line: RawFd) -> String {
+    let restore = RESTORED.map(|name| {
+        format!("case $1 in =*) export {name}=\"${{1#=}}\" ;; *) unset {name} ;; esac; shift\n")
+    });
+    let restore = restore.concat();
     format!(
         r#"exec {lock}>&-
 echo >&{line} && (read -r go <&{line}) || exit 125
 exec {line}>&-
-case $1 in -) unset {INVOCATION_ID} ;; *) {INVOCATION_ID}=$1 ;; esac
-shift
-exec "$@""#
+{restore}exec "$@""#
     )
 }
 
-/// The value the command would have without us, `-` for none.
-fn invocation_id(command: &Command) -> OsString {
+/// `=` and the value the command would have without us, `-` for none.
+fn original(command: &Command, name: &str) -> OsString {
     let set = command
         .get_envs()
-        .find(|(name, _)| *name == INVOCATION_ID)
+        .find(|(set, _)| *set == name)
         .map(|(_, value)| value.map(OsStr::to_owned));
-    set.unwrap_or_else(|| std::env::var_os(INVOCATION_ID))
-        .unwrap_or_else(|| "-".into())
+    let value = set.unwrap_or_else(|| std::env::var_os(name));
+    value.map_or_else(
+        || "-".into(),
+        |value| [OsStr::new("="), &value].into_iter().collect(),
+    )
 }
 
 /// A copy of `handle` under a number that `sh` can close and that the command does not expect from our caller.

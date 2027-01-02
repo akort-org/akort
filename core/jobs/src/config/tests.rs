@@ -16,8 +16,16 @@ fn a_file_changes_only_what_it_names() {
         mem: 512 << 20,
         pipe_wait: Duration::from_secs(2),
         max_mem: GIB,
+        from_file: vec!["mem", "pipe_wait", "max_mem"],
     };
     assert_eq!(Config::parse(text), Ok(wanted));
+}
+
+#[test]
+fn a_key_set_to_its_default_still_comes_from_the_file() {
+    let config = Config::parse("mem = 9G").unwrap();
+    assert_eq!(config.mem, Config::default().mem);
+    assert_eq!(config.from_file, ["mem"]);
 }
 
 #[test]
@@ -34,5 +42,14 @@ fn a_wrong_line_is_refused_with_its_number() {
     ] {
         let error = Config::parse(text).expect_err(text);
         assert!(error.starts_with(place), "{text}: {error}");
+    }
+}
+
+#[test]
+fn a_time_above_thirty_days_is_refused() {
+    assert_eq!(parse_duration("720h"), Ok(Duration::from_secs(720 * 3600)));
+    for text in ["721h", "18446744073709551615s"] {
+        let error = parse_duration(text).expect_err(text);
+        assert!(error.contains("above the longest time"), "{error}");
     }
 }

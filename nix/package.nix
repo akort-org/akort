@@ -111,7 +111,10 @@ rustPlatform.buildRustPackage {
 
   doCheck = false;
 
-  postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+  postInstall = ''
+    ln -s akort-mcp-bridge $out/bin/akort-run
+  ''
+  + lib.optionalString stdenv.hostPlatform.isDarwin ''
     app=$out/Applications/Akort.app/Contents
     mkdir -p $app/MacOS $app/Resources
     ln -s $out/bin/akort-desktop $app/MacOS/akort-desktop

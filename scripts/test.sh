@@ -30,6 +30,8 @@ The tests get their own temp folder, in memory where that is possible. It is del
                          (default: half of the machine, at most 16384). Without a working systemd the
                          default only prints a warning, but a number given here stops the script.
 
+Inside an akort-run job the memory cap is the job's own, which must not be higher than the cap above.
+
 Exit codes: that of the tests; 2 wrong use, 3 temp folder over its limit, 4 memory cap reached,
 5 the requested memory cap does not work, or a test program was found outside it,
 6 the check of the workspace dependencies or of the doc tests failed.
@@ -70,9 +72,18 @@ is_alive() {
 
 own_group() { sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null || true; }
 
+# The scope of the akort-run job that this runs in, or nothing.
+own_job() {
+  local group
+  group=$(own_group)
+  case $group in */akort-job-*.scope | */akort-job-*.scope/*) ;; *) return 0 ;; esac
+  group=${group##*/akort-job-}
+  echo "akort-job-${group%%/*}"
+}
+
 unit_group() {
   local group
-  group=$(systemctl --user show -p ControlGroup --value "$unit" 2>/dev/null) || return 0
+  group=$(systemctl --user show -p ControlGroup --value "$cap_unit" 2>/dev/null) || return 0
   if [ -n "$group" ] && [ -d "/sys/fs/cgroup$group" ]; then echo "/sys/fs/cgroup$group"; fi
 }
 
@@ -205,7 +216,17 @@ no_memory_cap() {
 }
 
 choose_memory_cap() {
-  local total default_mb cap_mb seen
+  local total default_mb cap_mb seen job
+  if is_linux && [ ! -r /proc/self/cgroup ]; then
+    die "$EXIT_NO_CAP" 'STOPPED: /proc/self/cgroup cannot be read, so nobody knows whether this is inside an akort-run job'
+  fi
+  job=$(own_job)
+  if [ -n "$job" ] && [ "${AKORT_TEST_MEMORY_MAX:-}" = none ]; then
+    # `verify_cap` then accepts any limit, but not a missing one.
+    cap_unit=$job cap_bytes=9223372036854775807
+    say "memory cap: that of the akort-run job $job, as AKORT_TEST_MEMORY_MAX=none asks for no lower one"
+    return
+  fi
   if [ "${AKORT_TEST_MEMORY_MAX:-}" = none ]; then
     say 'no memory cap: AKORT_TEST_MEMORY_MAX=none'
     return
@@ -221,6 +242,12 @@ choose_memory_cap() {
     if [ "$default_mb" -lt "$cap_mb" ]; then cap_mb=$default_mb; fi
   fi
   cap_bytes=$((cap_mb * 1048576))
+  if [ -n "$job" ]; then
+    # A scope of its own would leave the job's limit and outlive the job.
+    cap_unit=$job
+    say "memory cap: that of the akort-run job $job, which must be at most $(gb $((cap_mb * 1024)))"
+    return
+  fi
   scope=(systemd-run --user --scope --quiet -p "MemoryMax=${cap_mb}M" -p MemorySwapMax=0 -p Delegate=yes)
   # Reads the limit back, because systemd accepts it even where the memory controller is missing.
   # shellcheck disable=SC2016
@@ -230,7 +257,7 @@ choose_memory_cap() {
     no_memory_cap "systemd-run --user --scope does not work here (${seen:-no output})"
     return
   fi
-  unit=akort-test-$$.scope
+  unit=akort-test-$$.scope cap_unit=$unit
   scope+=("--unit=$unit" --)
   say "memory cap: $(gb $((cap_mb * 1024))) for the whole run"
 }
@@ -239,10 +266,12 @@ choose_memory_cap() {
 verify_cap() {
   local group limit=''
   group=$(own_group)
-  case $group in */"$unit") limit=$(cat "/sys/fs/cgroup$group/memory.max" 2>/dev/null) || limit='' ;; esac
+  # The run may be in a group below the scope, but the limit is that of the scope.
+  case $group in */"$cap_unit" | */"$cap_unit"/*) group=${group%%/"$cap_unit"*}/$cap_unit && limit=$(cat "/sys/fs/cgroup$group/memory.max" 2>/dev/null) || limit='' ;; esac
   if ! is_number "$limit" || [ "$limit" -gt "$cap_bytes" ]; then
-    die "$EXIT_NO_CAP" "STOPPED: the memory cap is not in force: $unit should allow $cap_bytes bytes, but ${group:-no group} allows ${limit:-an unknown amount}"
+    die "$EXIT_NO_CAP" "STOPPED: the memory cap is not in force: $cap_unit should allow at most $cap_bytes bytes, but ${group:-no group} allows ${limit:-an unknown amount}"
   fi
+  cap_group=$group
 }
 
 # A `cargo` wrapper may run its programs in another control group; a runner brings them back into the cap.
@@ -311,7 +340,7 @@ check_cap() {
   for pid in $(processes_of "$tmp"); do files+=("/proc/$pid/cgroup"); done
   while IFS= read -r line; do
     group=${line#*:0::}
-    case $group in '' | */"$unit" | */"$unit"/*) continue ;; esac
+    case $group in '' | */"$cap_unit" | */"$cap_unit"/*) continue ;; esac
     pid=${line#/proc/}
     pid=${pid%%/*}
     name="$(program_of "$pid") in ${group##*/}"
@@ -392,6 +421,8 @@ watch_run() {
         say 'STOPPED: the run reached its memory cap; AKORT_TEST_MEMORY_MAX changes it'
         stop_run "$EXIT_MEMORY_LIMIT"
       fi
+    fi
+    if [ -n "$cap_unit" ]; then
       check_cap
       if [ -n "$uncapped_test" ]; then
         trap '' TERM
@@ -459,7 +490,7 @@ helper_program() {
 }
 
 cargo_test_in_cap() {
-  if [ -n "$runner_variable" ]; then export "$runner_variable=$PWD/scripts/test.sh __in_cap $unit"; fi
+  if [ -n "$runner_variable" ]; then export "$runner_variable=$PWD/scripts/test.sh __in_cap $cap_unit"; fi
   cargo test "$@"
 }
 
@@ -549,7 +580,7 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
   fi
   check_workspace
 
-  tmp='' unit='' cap_bytes='' runner_variable='' run_pid='' run_pids='' watcher_pid='' scope=()
+  tmp='' unit='' cap_unit='' cap_bytes='' runner_variable='' run_pid='' run_pids='' watcher_pid='' scope=()
   tmp_limit_kb=$(megabytes_from AKORT_TEST_TMP_LIMIT 4096)
   tmp_limit_kb=$((tmp_limit_kb * 1024))
   check_temp_base
@@ -566,8 +597,8 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
     say 'AKORTD_CREDENTIAL_VAULT=memory: tests do not touch your keyring'
   fi
 
+  if [ -n "$cap_unit" ]; then choose_runner; fi
   if [ -n "$unit" ]; then
-    choose_runner
     if command -v setpriv >/dev/null; then
       scope=(setpriv --pdeathsig KILL -- "${scope[@]}")
     else
@@ -577,7 +608,7 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
   # Job control gives both jobs their own process group and keeps Ctrl-C working in the tests.
   set -m
   AKORT_TEST_RUN=$tmp TMPDIR=$tmp ${scope[@]+"${scope[@]}"} "$BASH" "$PWD/scripts/test.sh" \
-    __run_tests "$unit" "$cap_bytes" "$runner_variable" "$mode" "$doc_packages" "$@" </dev/null &
+    __run_tests "$cap_unit" "$cap_bytes" "$runner_variable" "$mode" "$doc_packages" "$@" </dev/null &
   run_pid=$!
   watch_run &
   watcher_pid=$!
@@ -588,11 +619,11 @@ or run the slower plain \`cargo test\` with scripts/test.sh --cargo"
 
 # As a cargo runner: `__in_cap <unit> <program> ..` moves itself into the scope and becomes the program.
 if [ "${1:-}" = __in_cap ]; then
-  unit=$2
+  cap_unit=$2
   shift 2
   group=$(unit_group)
   if [ -z "$group" ] || ! { echo "$$" >"$group/cgroup.procs"; } 2>/dev/null; then
-    die "$EXIT_NO_CAP" "could not move $1 into the memory cap of $unit, so it does not run"
+    die "$EXIT_NO_CAP" "could not move $1 into the memory cap of $cap_unit, so it does not run"
   fi
   export TMPDIR=${AKORT_TEST_RUN:-${TMPDIR:-/tmp}}
   exec "$@"
@@ -615,11 +646,11 @@ fi
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [ "${1:-}" = __run_tests ]; then
-  unit=$2 cap_bytes=$3 runner_variable=$4 code=0
+  cap_unit=$2 cap_bytes=$3 runner_variable=$4 code=0
   shift 4
-  if [ -n "$unit" ]; then verify_cap; fi
+  if [ -n "$cap_unit" ]; then verify_cap; fi
   run_tests "$@" || code=$?
-  if [ -n "$unit" ] && reached_memory_cap "/sys/fs/cgroup$(own_group)"; then
+  if [ -n "$cap_unit" ] && reached_memory_cap "/sys/fs/cgroup$cap_group"; then
     die "$EXIT_MEMORY_LIMIT" 'the run reached its memory cap; AKORT_TEST_MEMORY_MAX changes it'
   fi
   exit "$code"

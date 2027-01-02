@@ -267,6 +267,9 @@ for bin in akortd akort-desktop akort-mcp-bridge akort-browser-host akort-shim; 
   chmod 0755 "${INSTALL_DIR}/${bin}.tmp.$$"
   mv -f "${INSTALL_DIR}/${bin}.tmp.$$" "${INSTALL_DIR}/${bin}"
 done
+# The same program under a second name.
+ln -s akort-mcp-bridge "${INSTALL_DIR}/akort-run.tmp.$$"
+mv -f "${INSTALL_DIR}/akort-run.tmp.$$" "${INSTALL_DIR}/akort-run"
 
 echo "Installed Akort ${VERSION} into ${INSTALL_DIR}"
 case ":${PATH}:" in

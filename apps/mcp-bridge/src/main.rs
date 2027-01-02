@@ -163,7 +163,7 @@ fn parse_egress(listen: &str, sock: &str, fd: &str) -> Result<Command, String> {
     })
 }
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match parse_args(&args) {
         Ok(command) => command,

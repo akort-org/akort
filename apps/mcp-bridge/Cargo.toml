@@ -15,7 +15,7 @@ workspace = true
 
 [[bin]]
 name = "akort-mcp-bridge"
-path = "src/main.rs"
+path = "src/entry.rs"
 
 [dependencies]
 tokio.workspace = true
@@ -26,6 +26,13 @@ serde_json = { workspace = true, features = ["raw_value"] }
 zeroize.workspace = true
 # Safe O_TMPFILE for staging large responses (the crate forbids unsafe).
 rustix.workspace = true
+
+# For akort-run, the second name of this program.
+[target.'cfg(target_os = "linux")'.dependencies]
+akort-host-fs.workspace = true
+akort-jobs.workspace = true
+rustix = { workspace = true, features = ["event"] }
+tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

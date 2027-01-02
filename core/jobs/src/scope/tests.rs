@@ -147,6 +147,30 @@ fn executable(dir: &TempDir, name: &str, script: &str) -> PathBuf {
     path
 }
 
+/// A unit of this test that stays in its start, so everything ordered after it waits.
+struct Blocker(String);
+
+impl Blocker {
+    fn start(host: &Host) -> Self {
+        let unit = format!("akort-jobs-test-{}.service", uuid::Uuid::now_v7().simple());
+        let blocker = Self(unit);
+        let mut start = Command::new(&host.systemd_run);
+        start.args(["--user", "--quiet", "--no-block", "--collect"]);
+        start.args(["--property=Type=oneshot", "--unit", &blocker.0]);
+        output(start.args(["sleep", "60"])).unwrap();
+        blocker
+    }
+}
+
+impl Drop for Blocker {
+    fn drop(&mut self) {
+        let mut stop = Command::new(tool("systemctl").unwrap());
+        if let Err(error) = output(stop.args(["--user", "stop", &self.0])) {
+            eprintln!("{} may be left: {error}", self.0);
+        }
+    }
+}
+
 /// Ends this test's own scope even if the test fails.
 struct EndsScope(Host, JobId);
 
@@ -298,6 +322,35 @@ fn a_withdrawn_start_keeps_its_place_until_systemd_is_done() {
         real.assert_over(&ends.1);
         assert!(!ran.exists());
     }
+}
+
+#[test]
+fn a_start_behind_another_unit_gives_its_place_back() {
+    let Some(mut real) = Real::new("systemd itself gives up a start that waits for a unit") else {
+        return;
+    };
+    let blocker = Blocker::start(&real.host);
+    let systemd_run = real.host.systemd_run.display();
+    let script = format!("exec {systemd_run} --property=After={} \"$@\"", blocker.0);
+    real.host.systemd_run = executable(&real.dir, "systemd-run", &script);
+    real.host.start_limit = Duration::from_secs(1);
+    let ran = real.dir.0.join("ran");
+    let (mut job, ends) = real.start(&format!("echo >{}", ran.display()), &[]);
+    // Ours and systemd's limit both end after one second, so either may be noticed first.
+    match job.wait(soon(), None) {
+        Ok(Waited::NotStarted(status)) => assert_eq!(status.code(), Some(1)),
+        Err(error) => assert_eq!(
+            error.to_string(),
+            "systemd did not answer in time, so the start was withdrawn"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        job.end().unwrap(),
+        "the start is over while the unit still blocks"
+    );
+    real.assert_over(&ends.1);
+    assert!(!ran.exists());
 }
 
 #[test]
@@ -497,6 +550,38 @@ fn the_command_keeps_its_callers_variables() {
         );
         assert_eq!(std::fs::read_to_string(&said).unwrap(), wanted);
         assert!(job.end().unwrap());
+    }
+}
+
+#[test]
+fn what_systemd_and_the_shell_rewrite_is_given_back() {
+    let Some(real) = Real::new("a shell in between changes no variable of the command") else {
+        return;
+    };
+    let said = real.dir.0.join("said-variables");
+    let odd = [
+        ("INVOCATION_ID", "-"),
+        ("PWD", "/does/not fit"),
+        ("OLDPWD", "/is/gone"),
+    ];
+    for set in [true, false] {
+        let env = odd.map(|(name, value)| (name.into(), set.then(|| value.into())));
+        // What the command was started with, before its own shell changes anything.
+        let print = format!("cat /proc/$$/environ >{}", said.display());
+        let (mut job, _ends) = real.start(&print, &env);
+        let waited = job.wait(soon(), None).unwrap();
+        assert!(
+            matches!(waited, Waited::Exited { status, .. } if status.success()),
+            "{waited:?}"
+        );
+        assert!(job.end().unwrap());
+        let found = std::fs::read_to_string(&said).unwrap();
+        for (name, value) in odd {
+            let found = found
+                .split('\0')
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+            assert_eq!(found, set.then_some(value), "{name}");
+        }
     }
 }
 

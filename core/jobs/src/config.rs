@@ -18,6 +18,8 @@ pub struct Config {
     pub max_mem: u64,
     /// For akort-run: how long a job behind a pipe waits before it gives up with code 75.
     pub pipe_wait: Duration,
+    /// The keys that the file set, even to the value they have anyway.
+    pub from_file: Vec<&'static str>,
 }
 
 impl Default for Config {
@@ -26,6 +28,7 @@ impl Default for Config {
             mem: 9 * GIB,
             max_mem: MAX_MEM,
             pipe_wait: Duration::from_secs(24 * 60),
+            from_file: Vec::new(),
         }
     }
 }
@@ -69,12 +72,22 @@ impl Config {
             .split_once('=')
             .ok_or_else(|| format!("{line:?} is not `key = value`"))?;
         let value = value.trim();
-        match key.trim() {
-            "mem" => self.mem = parse_size(value)?,
-            "max_mem" => self.max_mem = parse_size(value)?,
-            "pipe_wait" => self.pipe_wait = parse_duration(value)?,
+        let key = match key.trim() {
+            "mem" => {
+                self.mem = parse_size(value)?;
+                "mem"
+            }
+            "max_mem" => {
+                self.max_mem = parse_size(value)?;
+                "max_mem"
+            }
+            "pipe_wait" => {
+                self.pipe_wait = parse_duration(value)?;
+                "pipe_wait"
+            }
             key => return Err(format!("unknown key {key:?}")),
-        }
+        };
+        self.from_file.push(key);
         Ok(())
     }
 
@@ -104,15 +117,21 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{text:?} is not a size like 9G or 512M"))
 }
 
+/// A longer time is surely a mistake, and adding a huge one to a clock panics.
+const MAX_HOURS: u64 = 30 * 24;
+
 /// `90s`, `10m` or `2h`.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
-    parse_unit(text, &[("s", 1), ("m", 60), ("h", 3600)])
-        .map(Duration::from_secs)
-        .ok_or_else(|| format!("{text:?} is not a time like 90s, 10m or 2h"))
+    let seconds = parse_unit(text, &[("s", 1), ("m", 60), ("h", 3600)])
+        .ok_or_else(|| format!("{text:?} is not a time like 90s, 10m or 2h"))?;
+    if seconds > MAX_HOURS * 3600 {
+        return Err(format!("{text} is above the longest time, {MAX_HOURS}h"));
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 /// `9` or `7.7`, without the unit.
-pub(crate) fn gb(bytes: u64) -> String {
+pub fn gb(bytes: u64) -> String {
     let text = format!("{:.1}", bytes as f64 / GIB as f64);
     text.strip_suffix(".0").map(str::to_owned).unwrap_or(text)
 }

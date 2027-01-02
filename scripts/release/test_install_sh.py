@@ -66,7 +66,7 @@ class InstallShTests(unittest.TestCase):
 
     def _install_default_fakes(self) -> None:
         # Expose real coreutils needed by install.sh without leaking system ldd/getconf/pkgmgr.
-        for tool in ("awk", "cat", "chmod", "cp", "gzip", "mkdir", "mktemp", "mv", "rm", "sha256sum", "tar"):
+        for tool in ("awk", "cat", "chmod", "cp", "gzip", "ln", "mkdir", "mktemp", "mv", "rm", "sha256sum", "tar"):
             real = shutil.which(tool)
             if real:
                 os.symlink(real, self.fake_bin / tool)
@@ -184,6 +184,15 @@ class InstallShTests(unittest.TestCase):
             installed = self.install_dir / name
             self.assertTrue(installed.is_file(), f"missing {name}")
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+
+    def test_the_installer_makes_the_link(self) -> None:
+        bwrap = write_executable(self.tmp / "bwrap", "#!/bin/sh\nexit 0\n")
+        for attempt in ("first install", "install over an older one"):
+            with self.subTest(attempt):
+                res = self.run_installer(bwrap)
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                self.assertEqual(os.readlink(self.install_dir / "akort-run"), "akort-mcp-bridge")
+                self.assertEqual({p.name for p in self.install_dir.iterdir()}, {*BINARIES, "akort-run"})
 
     def test_bwrap_missing_warns_with_install_command_and_exits_zero(self) -> None:
         write_executable(self.fake_bin / "apt-get", "#!/bin/sh\nexit 0\n")
