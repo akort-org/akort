@@ -9,7 +9,7 @@ the new turn id first; `fail:KIND` ends the turn failed with a codex error (usag
 overload); `reject:KIND` refuses turn/start with that error as structured data; `burst` first streams
 16 x 8 KiB deltas without pauses and holds `turn/steer` replies until the burst finishes; `status:X`
 ends the turn with status X. A resumed thread replays its latest usage snapshot unless MOCK_RESUME_REPLAY=0;
-`status:X` turns finish within one step. turn/steer echoes
+`status:X` turns finish within one step; `aside` sends a message whole, without deltas. turn/steer echoes
 `steer<text>` into the running turn. `hangup` closes the client socket without replying while the
 host keeps running; MOCK_IGNORE_SIGTERM ignores SIGTERM. `CALL_MCP:TOOL:JSON` starts the thread's
 `mcp_servers.akort` server (`-c` overrides, then the thread's `config`) and runs initialize, tools/list
@@ -224,6 +224,11 @@ async def run_turn(thread, turn_id, text, burst_done=None):
             change = {"path": "src/lib.rs", "kind": {"type": "update"}, "diff": "--- a\n+++ b\n@@\n-old\n+new\n+more\n"}
             item = {"type": "fileChange", "id": f"edit-{turn_id}", "changes": [change], "status": "completed"}
             notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": item, "completedAtMs": 0})
+        if "aside" in words:
+            # As 0.180.0 sends the words of its tool `send_message_to_user_async`: whole, without a delta.
+            aside = {"type": "agentMessage", "id": f"aside-{turn_id}", "text": "made-up words", "phase": "final_answer", "delivery": "async", "questions": None}
+            notify(thread, "item/started", {"threadId": thread.id, "turnId": turn_id, "item": aside, "startedAtMs": 0})
+            notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": aside, "completedAtMs": 0})
         if "burst" in words:
             try:
                 for i in range(16):
@@ -326,7 +331,7 @@ def handle(conn, message):
             "model": None,
             "agents": None if agents is None else {"enabled": agents, "max_concurrent_threads_per_session": None},
             "features": {"memories": False} if goals is None else {"goals": goals, "memories": False},
-        }, "origins": {}})
+        }, "origins": {setting: {"name": {"type": "sessionFlags"}} for setting in config}})
     thread = threads.get(params.get("threadId"))
     if method == "thread/loaded/list":
         return reply({"data": [] if os.path.exists("omit-thread-list") else list(threads), "nextCursor": None})

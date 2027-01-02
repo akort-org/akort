@@ -46,12 +46,17 @@ const MOCK_APP_SERVER: &str = include_str!("fixtures/codex/mock-app-server.py");
 
 #[tokio::test]
 async fn a_codex_that_could_work_past_akort_is_not_started() {
-    let all = ["agents.enabled", "features.goals"];
+    let all = [
+        "agents.enabled",
+        "features.goals",
+        "tools.experimental_request_user_input.enabled",
+    ];
     let cases = [
         ("MOCK_KEEPS_ON", "", &all[..0]),
         ("MOCK_KEEPS_ON", "agents.enabled", &all[..1]),
-        ("MOCK_KEEPS_ON", "features.goals", &all[1..]),
-        ("MOCK_KEEPS_ON", "agents.enabled,features.goals", &all[..]),
+        ("MOCK_KEEPS_ON", "features.goals", &all[1..2]),
+        ("MOCK_KEEPS_ON", all[2], &all[2..]),
+        ("MOCK_KEEPS_ON", "agents.enabled,features.goals", &all[..2]),
         ("MOCK_NO_CONFIG_READ", "1", &all[..]),
     ];
     for (name, value, on) in cases {
@@ -87,7 +92,7 @@ async fn a_codex_that_could_work_past_akort_is_not_started() {
             "the refused host still runs: {hosts:?}"
         );
     }
-    println!("variants: 5");
+    println!("variants: 6");
 }
 
 #[test]

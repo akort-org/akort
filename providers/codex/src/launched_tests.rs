@@ -79,7 +79,12 @@ impl Rig {
         let bytes = std::fs::read(meta.join(HOST_FILE)).unwrap();
         let mut record: Value = serde_json::from_slice(&bytes).unwrap();
         let started = record.as_object_mut().unwrap().remove("kept_off");
-        let all = ["agents.enabled", "features.goals", "trusted projects"];
+        let all = [
+            "agents.enabled",
+            "features.goals",
+            "tools.experimental_request_user_input.enabled",
+            "trusted projects",
+        ];
         assert_eq!(started, Some(json!(all)));
         if let Some(names) = names {
             record["kept_off"] = json!(names);
@@ -278,12 +283,51 @@ fn a_folder_is_named_to_codex_exactly_or_the_launch_is_refused() {
     println!("variants: 6");
 }
 
+#[test]
+fn each_setting_is_confirmed_only_by_its_own_answer() {
+    let answer = |agents: Value, goals: Value, source: Value| {
+        json!({
+            "config": { "agents": { "enabled": agents }, "features": { "goals": goals } },
+            "origins": { "tools.experimental_request_user_input.enabled": { "name": { "type": source } } },
+        })
+    };
+    let (off, flags) = (json!(false), json!("sessionFlags"));
+    let question = "tools.experimental_request_user_input.enabled";
+    let cases = [
+        (answer(off.clone(), off.clone(), flags.clone()), vec![]),
+        (
+            answer(off.clone(), off.clone(), off.clone()),
+            vec![question],
+        ),
+        (
+            answer(off.clone(), off.clone(), json!("user")),
+            vec![question],
+        ),
+        (
+            answer(flags.clone(), off.clone(), flags.clone()),
+            vec!["agents.enabled"],
+        ),
+        (
+            answer(off.clone(), flags.clone(), flags),
+            vec!["features.goals"],
+        ),
+        (
+            Value::Null,
+            vec!["agents.enabled", "features.goals", question],
+        ),
+    ];
+    for (config, expected) in cases {
+        assert_eq!(launcher::unconfirmed(&config), expected, "{config}");
+    }
+    println!("variants: 6");
+}
+
 #[tokio::test]
 async fn a_host_started_with_other_settings_takes_no_further_turn_and_is_replaced() {
     for names in [
         None,
-        Some(&["agents.enabled"][..]),
         Some(&["agents.enabled", "features.goals"][..]),
+        Some(&["agents.enabled", "features.goals", "trusted projects"][..]),
     ] {
         let rig = Rig::new();
         let spec = rig.spec(None);

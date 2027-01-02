@@ -97,7 +97,7 @@ impl CodexLauncher {
             "--listen".to_owned(),
             socket_uri(&socket),
         ];
-        for (setting, _) in KEPT_OFF {
+        for (setting, ..) in KEPT_OFF {
             args.extend(["-c".to_owned(), format!("{setting}=false")]);
         }
         if let (Some(bridge), Some(endpoint)) = (&self.config.mcp_bridge, &context.mcp_sock) {

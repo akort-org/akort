@@ -2,6 +2,7 @@ use super::*;
 
 const TURN_LIST_PAGE: u32 = 25;
 const TURN_LIST_PAGES: usize = 8;
+const MESSAGES_KEPT: usize = 1024;
 
 pub(super) fn ack_id(thread_id: &str, turn_id: &str) -> String {
     format!("codex:{thread_id}:{turn_id}")
@@ -158,11 +159,22 @@ pub(super) async fn deliver(
     Ok(accepted)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// It began here and has sent no text yet.
+    Nothing,
+    Streamed,
+    /// Its text came at its end; what follows repeats it, and only after a restart is shown again, which is better than lost.
+    Whole,
+}
+
 pub(super) struct LiveTurn {
     pub(super) attempt: TurnAttempt,
     pub(super) origin: ClaimOrigin,
     /// Tool calls seen this turn by item id, and whether their result was reported.
     pub(super) tools: HashMap<String, bool>,
+    /// How far each agent message of this turn has reached the chat, by item id.
+    pub(super) messages: HashMap<String, Shown>,
     pub(super) usage: Option<Value>,
     /// Sum of every model call's `last` breakdown this turn.
     pub(super) calls: CallUsage,
@@ -174,9 +186,21 @@ impl LiveTurn {
             attempt,
             origin,
             tools: HashMap::new(),
+            messages: HashMap::new(),
             usage: None,
             calls: CallUsage::default(),
         }
+    }
+
+    /// Records how far message `id` got; past the limit the finished ones are forgotten, since twice is better than lost.
+    pub(super) fn note(&mut self, id: &str, shown: Shown) {
+        if self.messages.len() >= MESSAGES_KEPT {
+            self.messages.retain(|_, shown| *shown == Shown::Nothing);
+        }
+        if self.messages.len() >= MESSAGES_KEPT {
+            self.messages.clear();
+        }
+        self.messages.insert(id.to_owned(), shown);
     }
 
     /// Adds `last` only when the thread's cumulative total advanced past what was already counted.

@@ -303,11 +303,22 @@ pub(super) async fn apply(
     let params = event.get("params").unwrap_or(&Value::Null);
     match str_at(event, "/method").unwrap_or_default() {
         "item/agentMessage/delta" => {
-            if let (Some(observer), Some(delta)) = (observer, str_at(params, "/delta")) {
+            let id = str_at(params, "/itemId").unwrap_or_default();
+            let delta = str_at(params, "/delta").filter(|delta| !delta.is_empty());
+            if let (Some(observer), Some(delta)) = (observer, delta)
+                && live.messages.get(id) != Some(&Shown::Whole)
+            {
+                live.note(id, Shown::Streamed);
                 observer.on_text(agent_id, &live.attempt, delta).await;
             }
         }
         "item/started" => {
+            if str_at(params, "/item/type") == Some("agentMessage")
+                && let Some(id) = str_at(params, "/item/id")
+                && !live.messages.contains_key(id)
+            {
+                live.note(id, Shown::Nothing);
+            }
             if let (Some(observer), Some(call)) = (observer, params.get("item").and_then(tool_call))
                 && !live.tools.contains_key(&call.id)
             {
@@ -329,6 +340,25 @@ pub(super) async fn apply(
                         elapsed: Duration::from_millis(u64_at(item, "/durationMs")),
                     };
                     observer.on_command(agent_id, sample).await;
+                }
+                // Codex sends some messages whole, as those of its tool for urgent words.
+                Some("agentMessage") => {
+                    let id = str_at(item, "/id").unwrap_or_default();
+                    if let Some(text) = str_at(item, "/text").filter(|text| !text.is_empty())
+                        && live.messages.get(id) == Some(&Shown::Nothing)
+                    {
+                        live.note(id, Shown::Whole);
+                        let kind = str_at(item, "/delivery").unwrap_or("whole");
+                        tracing::warn!(
+                            code = "codex_text_outside_the_stream",
+                            agent_id,
+                            turn_id,
+                            kind,
+                            "codex sent a message without streaming it; it is shown whole"
+                        );
+                        let text = format!("\n\n{text}\n\n");
+                        observer.on_text(agent_id, &live.attempt, &text).await;
+                    }
                 }
                 Some("fileChange") if str_at(item, "/status") == Some("completed") => {
                     let changes = item.get("changes").and_then(Value::as_array);

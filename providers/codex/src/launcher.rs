@@ -12,15 +12,21 @@ pub struct CodexLauncher {
     pub(super) contexts: Mutex<HashMap<String, HostContext>>,
 }
 
-/// What lets Codex work past Akort, and where `config/read` shows it; only the command line outranks home and repository.
-const KEPT_OFF: [(&str, &str); 2] = [
-    ("agents.enabled", "/config/agents/enabled"),
-    ("features.goals", "/config/features/goals"),
+/// What lets Codex work past Akort, where `config/read` shows it, and the one answer that confirms it is off; only the command line outranks home and repository.
+const KEPT_OFF: [(&str, &str, &str); 3] = [
+    ("agents.enabled", "/config/agents/enabled", "false"),
+    ("features.goals", "/config/features/goals", "false"),
+    // Codex leaves its value out and names what set it: our command line, unless something overrules us.
+    (
+        "tools.experimental_request_user_input.enabled",
+        "/origins/tools.experimental_request_user_input.enabled/name/type",
+        r#""sessionFlags""#,
+    ),
 ];
 
 /// The names of [`KEPT_OFF`], and that no project is trusted, for the record of a host that was started so.
 pub(super) fn kept_off() -> Vec<String> {
-    let settings = KEPT_OFF.iter().map(|(setting, _)| *setting);
+    let settings = KEPT_OFF.iter().map(|(setting, ..)| *setting);
     let all = settings.chain(["trusted projects"]);
     all.map(str::to_owned).collect()
 }
@@ -33,11 +39,16 @@ async fn not_kept_off(conn: &Conn) -> Result<Vec<&'static str>, RpcError> {
         Err(RpcError::Rejected(..)) => Value::Null,
         Err(error) => return Err(error),
     };
-    Ok(KEPT_OFF
+    Ok(unconfirmed(&config))
+}
+
+/// The settings of [`KEPT_OFF`] for which `config` does not hold exactly the answer that confirms them.
+pub(super) fn unconfirmed(config: &Value) -> Vec<&'static str> {
+    KEPT_OFF
         .iter()
-        .filter(|(_, at)| config.pointer(at) != Some(&Value::Bool(false)))
-        .map(|(setting, _)| *setting)
-        .collect())
+        .filter(|(_, at, off)| config.pointer(at).map(Value::to_string).as_deref() != Some(*off))
+        .map(|(setting, ..)| *setting)
+        .collect()
 }
 
 /// Refuses a new host that does not confirm [`KEPT_OFF`].
@@ -53,7 +64,7 @@ async fn ensure_kept_off(conn: &Conn) -> Result<(), PoolError> {
         None => "(version unknown)".to_owned(),
     };
     Err(PoolError::LaunchRefused(format!(
-        "Codex {version} does not keep {} off. It could start agents or go on by itself, past Akort, so this \
+        "Codex {version} does not keep {} off. It could work past Akort or ask where nobody sees it, so this \
          agent was not started. Look for an update of Akort.",
         on.join(" and ")
     )))

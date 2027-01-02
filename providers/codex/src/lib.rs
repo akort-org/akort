@@ -32,7 +32,7 @@ use session::{Core, Delivered, Session};
 #[cfg(all(test, unix))]
 use transport::ws;
 use transport::{ClaimOrigin, Conn, Inbound, Inbox, Ingress, RpcError};
-use turns::{LiveTurn, ack_id, cancel_requested, deliver, find_turn, pump, settle, settled};
+use turns::{LiveTurn, Shown, ack_id, cancel_requested, deliver, find_turn, pump, settle, settled};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};

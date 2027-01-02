@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Seen {
+    Text(String),
     Call(String, String),
     Result(String, bool, String),
     Settled(TurnOutcome),
@@ -29,6 +30,10 @@ impl TurnObserver for Recorder {
 
     fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
         Box::pin(async {})
+    }
+
+    fn on_text<'a>(&'a self, _: &'a str, attempt: &'a TurnAttempt, delta: &'a str) -> Io<'a, ()> {
+        self.push(attempt, Seen::Text(delta.to_owned()))
     }
 
     fn on_tool_call<'a>(
@@ -300,4 +305,135 @@ async fn a_result_reaches_only_the_attempt_that_owns_its_turn() {
         })
         .collect();
     assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn a_message_sent_whole_is_shown_once_and_one_that_was_streamed_is_not_repeated() {
+    let message = |id: &str, text: &str| json!({ "type": "agentMessage", "id": id, "text": text, "delivery": "async" });
+    let delta = |id: &str, text: &str| {
+        let params = json!({ "threadId": "thread", "turnId": "t1", "itemId": id, "delta": text });
+        Inbound::Event(
+            json!({ "method": "item/agentMessage/delta", "params": params }),
+            1,
+        )
+    };
+    let (ours, resumed) = (ClaimOrigin::Delivered, ClaimOrigin::Resumed);
+    let whole = || vec![started(message("m", "")), finished(message("m", "words"))];
+    let cases = [
+        ("whole", ours, whole(), vec!["\n\nwords\n\n"]),
+        (
+            "whole, sent twice",
+            ours,
+            whole()
+                .into_iter()
+                .chain([finished(message("m", "words"))])
+                .collect(),
+            vec!["\n\nwords\n\n"],
+        ),
+        (
+            "streamed",
+            ours,
+            vec![
+                started(message("m", "")),
+                delta("m", "wor"),
+                delta("m", "ds"),
+                finished(message("m", "words")),
+            ],
+            vec!["wor", "ds"],
+        ),
+        (
+            "empty and damaged pieces, then whole",
+            ours,
+            vec![
+                started(message("m", "")),
+                delta("m", ""),
+                item_event("item/agentMessage/delta", "t1", Value::Null),
+                Inbound::Event(
+                    json!({ "method": "item/agentMessage/delta",
+                        "params": { "turnId": "t1", "itemId": "m", "delta": 7 } }),
+                    1,
+                ),
+                finished(message("m", "words")),
+            ],
+            vec!["\n\nwords\n\n"],
+        ),
+        (
+            "more messages than are remembered",
+            ours,
+            (0..2_500)
+                .flat_map(|index| {
+                    let item = message(&index.to_string(), "words");
+                    [started(item.clone()), finished(item)]
+                })
+                .collect(),
+            vec!["\n\nwords\n\n"; 2_500],
+        ),
+        // Judged by the message, not by comparing texts.
+        (
+            "streamed, with another end",
+            ours,
+            vec![
+                started(message("m", "")),
+                delta("m", "words "),
+                finished(message("m", "words")),
+                started(message("m", "")),
+                finished(message("m", "words")),
+            ],
+            vec!["words "],
+        ),
+        (
+            "whole, then streamed",
+            ours,
+            whole().into_iter().chain([delta("m", "words")]).collect(),
+            vec!["\n\nwords\n\n"],
+        ),
+        (
+            "streamed across a restart",
+            resumed,
+            vec![delta("m", "ds"), finished(message("m", "words"))],
+            vec!["ds"],
+        ),
+        (
+            "empty",
+            ours,
+            vec![started(message("m", "")), finished(message("m", ""))],
+            vec![],
+        ),
+        // Its begin, and perhaps part of its text, went to the daemon before the restart.
+        (
+            "begun before a restart",
+            resumed,
+            vec![finished(message("m", "words"))],
+            vec![],
+        ),
+        (
+            "whole, in a turn that nobody claimed",
+            ours,
+            ["item/started", "item/completed"]
+                .map(|method| item_event(method, "t2", message("m", "words")))
+                .into(),
+            vec![],
+        ),
+        (
+            "whole, after a restart",
+            resumed,
+            whole(),
+            vec!["\n\nwords\n\n"],
+        ),
+    ];
+    for (name, origin, events, expected) in cases {
+        let mut messages = vec![claimed("t1", "i1", origin)];
+        messages.extend(events);
+        messages.push(ended("t1"));
+        let texts: Vec<String> = reported(messages)
+            .await
+            .into_iter()
+            .filter_map(|(_, seen)| match seen {
+                Seen::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, expected, "{name}");
+    }
+    println!("variants: 12");
 }

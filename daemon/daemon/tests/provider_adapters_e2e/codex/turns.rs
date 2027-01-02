@@ -585,3 +585,18 @@ async fn a_rejected_turn_start_is_classified_before_acceptance() {
         "a rejection without provider evidence is not a provider error"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn urgent_words_that_codex_sends_outside_its_stream_are_in_the_chat() {
+    let scratch = Scratch::new("cx-aside");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let (_, launch) = spawn_session(&adapter, &scratch, &key("agent-a"), |b| b).await;
+    adapter
+        .deliver_turn(&launch, &turn(&attempt("t"), "aside two"))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled("turn-t").await, TurnOutcome::Completed);
+    let expected = format!("\n\nmade-up words\n\n{}", expected_echo("aside two"));
+    assert_eq!(recorder.text_of("turn-t"), expected);
+}
