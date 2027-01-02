@@ -170,6 +170,106 @@ async fn a_turn_that_did_not_complete_fails_the_child_and_tells_its_lead_why() {
     println!("variants: {variants}");
 }
 
+/// The provider's own words stay out, an outage and a Stop say it themselves, and nobody reads two sentences.
+#[tokio::test]
+async fn a_turn_that_failed_after_some_words_says_so_unless_something_better_does() {
+    enum Before {
+        Nothing,
+        Outage,
+        Stop,
+    }
+    use Before::*;
+    let failed = || TurnOutcome::Failed("provider error sk-secret".into());
+    let not_run = NotRun::SessionOver("codex");
+    let ended = Ended::PermissionRequestLost("OpenCode");
+    let sentence = "The agent's turn failed before it finished.".to_owned();
+    let mut variants = 0;
+    for (case, before, outcome, settled, said) in [
+        (
+            "failed",
+            Nothing,
+            failed(),
+            Settled::Settled,
+            Some(sentence),
+        ),
+        ("an outage", Outage, failed(), Settled::OutageClosed, None),
+        ("failed by a stop", Stop, failed(), Settled::Dropped, None),
+        (
+            "cancelled",
+            Nothing,
+            TurnOutcome::Cancelled,
+            Settled::Settled,
+            None,
+        ),
+        (
+            "completed",
+            Nothing,
+            TurnOutcome::Completed,
+            Settled::Settled,
+            None,
+        ),
+        (
+            "not run",
+            Nothing,
+            TurnOutcome::NotRun(not_run.clone()),
+            Settled::Settled,
+            Some(format!("Not answered: {not_run}")),
+        ),
+        (
+            "ended by akort",
+            Nothing,
+            TurnOutcome::Ended(ended.clone()),
+            Settled::Settled,
+            Some(ended.to_string()),
+        ),
+    ] {
+        let rig = FinishedRig::new("fin-cut-off").await;
+        rig.ledger.set_outage_terminal(Arc::new(|_, _| Ok(())));
+        let attempt = rig.begin_turn("turn-1", 1).await;
+        rig.ledger
+            .push_output(ROOT, &attempt, Output::Text("half an answer".into()))
+            .await;
+        match before {
+            Nothing => {}
+            Outage => {
+                let signal = ProviderSignal {
+                    network_failure: true,
+                    ..Default::default()
+                };
+                rig.ledger.record_provider_signal(ROOT, &attempt, signal);
+            }
+            Stop => {
+                rig.host_ok(|tx| {
+                    let stop = v1::StopAgentRequest {
+                        meta: root_cmd(tx),
+                        ..Default::default()
+                    };
+                    crate::mission::stop_agent(tx, &stop).map(drop)
+                })
+                .await;
+            }
+        }
+        assert_eq!(
+            rig.settle_outcome(&attempt, outcome).await,
+            settled,
+            "{case}"
+        );
+        let rows = rig.daemon.transcript_rows(&format!("thread-{ROOT}"));
+        let markers: Vec<String> = rows
+            .expect("rows")
+            .into_iter()
+            .filter_map(|item| match item.body {
+                Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers, Vec::from_iter(said), "{case}");
+        variants += 1;
+    }
+    assert_eq!(variants, 7);
+    println!("variants: {variants}");
+}
+
 #[tokio::test]
 async fn a_seed_cut_off_by_a_crash_fails_its_child_at_boot() {
     let rig = FinishedRig::new("fin-child-boot").await;

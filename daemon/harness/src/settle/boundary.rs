@@ -137,6 +137,10 @@ pub(super) fn settle_in_tx(
         pin_generation,
     )?;
     mark_unanswered(tx, agent_id, attempt, terminal)?;
+    if terminal.cut_off {
+        // An outage has closed its turn above, with a hold of its own, and a Stop has taken the pin, so the fence ended it.
+        crate::mission::delivery::mark_unanswered(tx, agent_id, &attempt.turn_id, CUT_OFF)?;
+    }
     let end = TurnEnd {
         turn_id: attempt.turn_id.clone(),
         turn_generation: attempt.turn_generation,
@@ -160,6 +164,9 @@ pub(super) fn settle_in_tx(
     }
     Ok(Settled::Settled)
 }
+
+/// True whatever failed; the program may still run.
+const CUT_OFF: &str = "The agent's turn failed before it finished.";
 
 /// Says in the thread that a failed turn left nothing there, or why Akort ended it, whatever its settle or model check decided.
 pub(super) fn mark_unanswered(
@@ -191,7 +198,7 @@ fn failure_reason(tx: &Tx, agent_id: &str, terminal: &Terminal) -> Option<String
     if terminal.completed {
         return None;
     }
-    // A turn that left text keeps no outcome, so a failure and a cancel read the same here.
+    // After some text a failure and a cancel read the same here; only the thread tells them apart.
     unanswered_reason(tx, agent_id, terminal).or_else(|| {
         let harness = harness_name(tx, agent_id);
         let signal = terminal.signal.as_ref();

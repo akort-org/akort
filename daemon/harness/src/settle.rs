@@ -210,6 +210,8 @@ struct Terminal {
     signal: Option<ProviderSignal>,
     /// Set when the turn failed and left nothing in the thread, or when Akort ended it.
     unanswered: Option<Unanswered>,
+    /// The turn failed after the agent had written something, and nobody says why.
+    cut_off: bool,
     completed: bool,
 }
 
@@ -417,18 +419,20 @@ fn slice(entry: &Entry) -> Slice {
 }
 
 fn terminal_of(entry: &Entry) -> Terminal {
+    let wrote = entry.cursor.rows != 0 || !entry.pending.is_empty();
     Terminal {
         usage: entry.usage.clone(),
         watermark: entry.watermark.clone(),
         signal: entry.signal.clone(),
         completed: matches!(entry.terminal, Some(TurnOutcome::Completed)),
+        cut_off: wrote && matches!(entry.terminal, Some(TurnOutcome::Failed(_))),
         unanswered: match &entry.terminal {
             Some(TurnOutcome::Ended(why)) => Some(Unanswered::Ended(why.clone())),
-            _ if entry.cursor.rows != 0 || !entry.pending.is_empty() => None,
+            Some(TurnOutcome::NotRun(why)) => Some(Unanswered::NotRun(why.clone())),
+            _ if wrote => None,
             Some(TurnOutcome::Failed(_)) => Some(Unanswered::Failed {
                 http_status: entry.signal.as_ref().and_then(|signal| signal.http_status),
             }),
-            Some(TurnOutcome::NotRun(why)) => Some(Unanswered::NotRun(why.clone())),
             Some(TurnOutcome::Completed | TurnOutcome::Cancelled) | None => None,
         },
     }
