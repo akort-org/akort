@@ -82,7 +82,8 @@ impl TurnLedger {
     /// Recorded before `deliver_turn`, with the pin generation the claim was authorized at.
     pub fn expect(&self, agent_id: &str, attempt: &TurnAttempt, pin_generation: u64) {
         let mut ledger = self.inner.entries.lock();
-        ledger.remove(&attempt.intent_key);
+        // Wakes nobody: what a replaced entry still held counts as dropped, so its runtime waits for its next line.
+        ledger.discard(&attempt.intent_key);
         ledger.entries.insert(
             attempt.intent_key.clone(),
             Entry {
@@ -171,7 +172,7 @@ impl TurnLedger {
     pub fn forget(&self, intent_key: &str) {
         let mut ledger = self.inner.entries.lock();
         ledger.governance.remove(intent_key);
-        if ledger.remove(intent_key).is_some() {
+        if ledger.discard(intent_key).is_some() {
             drop(ledger);
             self.inner.space.notify_waiters();
         }
@@ -388,7 +389,7 @@ impl TurnLedger {
         loop {
             let before = self.backlog(agent_id);
             if !before.due {
-                return !before.holds;
+                return self.flushed(agent_id, &before);
             }
             let report = self.tick().await;
             if report.failed || report.faults.iter().any(|key| before.keys.contains(key)) {
@@ -397,8 +398,30 @@ impl TurnLedger {
             let after = self.backlog(agent_id);
             let progressed = after.cost < before.cost || after.keys.len() < before.keys.len();
             if !progressed {
-                return !after.holds;
+                return self.flushed(agent_id, &after);
             }
+        }
+    }
+
+    /// The answer of a flush; `true` lets the runtime forget every line so far, dropped ones too.
+    fn flushed(&self, agent_id: &str, left: &Backlog) -> bool {
+        if !left.holds {
+            self.inner.entries.lock().dropped.remove(agent_id);
+        }
+        !left.holds
+    }
+
+    /// Resolves once all held output of `agent_id` is committed, or its loss is; after a drop only the next flush decides. Writes nothing itself; cancel safe.
+    pub(crate) async fn agent_written(&self, agent_id: &str) {
+        loop {
+            let passed = self.inner.space.notified();
+            tokio::pin!(passed);
+            passed.as_mut().enable();
+            let left = self.backlog(agent_id);
+            if !left.holds && !left.dropped {
+                return;
+            }
+            passed.await;
         }
     }
 
@@ -418,6 +441,7 @@ impl TurnLedger {
             backlog.due |= is_due(entry, strict);
             backlog.holds |= holds(entry);
         }
+        backlog.dropped = ledger.dropped.contains(agent_id);
         backlog
     }
 
@@ -502,6 +526,19 @@ struct Backlog {
     due: bool,
     /// Some of it is not written yet.
     holds: bool,
+    /// Some of it was dropped since the last flush that answered `true`.
+    dropped: bool,
+}
+
+impl Ledger {
+    /// Removes an attempt that did not end, and remembers if unwritten output went with it.
+    fn discard(&mut self, key: &str) -> Option<Entry> {
+        let entry = self.remove(key)?;
+        if holds(&entry) {
+            self.dropped.insert(entry.agent_id.clone());
+        }
+        Some(entry)
+    }
 }
 
 /// Whether output, a count of dropped output or the end of `entry` exists only in memory; a quarantined attempt is over and never written.

@@ -240,6 +240,16 @@ async fn read_shim_stream(
     let (reason, exited_seq) = loop {
         let event = tokio::select! {
             event = stream_rx.recv() => event,
+            // Claude may stay silent for long after its held output was written.
+            () = async {
+                if let Some(held) = &observer {
+                    held.written(&session.agent_id).await;
+                }
+            }, if acks.is_waiting() => {
+                acks.all_written();
+                send_due_ack(&shim, &mut acks).await;
+                continue;
+            }
             // No frame may ever come again: a shim whose ring is full stops reading claude.
             () = tokio::time::sleep(GIVE_UP_RETRY), if acks.is_full() => {
                 give_up_unwritten(&session, observer.as_deref(), &mut acks).await;

@@ -82,6 +82,10 @@ impl TurnObserver for SettlementBridge {
         Box::pin(self.ledger.flush_agent_durably(agent_id))
     }
 
+    fn written<'a>(&'a self, agent_id: &'a str) -> Io<'a, ()> {
+        Box::pin(self.ledger.agent_written(agent_id))
+    }
+
     fn release_unwritten<'a>(&'a self, agent_id: &'a str) -> Io<'a, bool> {
         Box::pin(self.ledger.release_unwritten(agent_id))
     }
@@ -256,6 +260,14 @@ impl TurnObserver for FanOut {
                 }
             }
             all_flushed
+        })
+    }
+
+    fn written<'a>(&'a self, agent_id: &'a str) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer.written(agent_id).await;
+            }
         })
     }
 

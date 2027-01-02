@@ -1,6 +1,6 @@
 //! The one bounded writer for turn output and settlement: one host tx per tick, each attempt in its own savepoint so a failure is only its own.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -327,6 +327,8 @@ struct Ledger {
     total: usize,
     /// Admitted dispatch facts per intent; evicted when the attempt settles or is forgotten.
     governance: BTreeMap<String, TurnGovernance>,
+    /// Agents whose output left memory without proof that it, or its loss, is stored; until a flush of theirs answers `true`.
+    dropped: BTreeSet<String>,
 }
 
 impl Ledger {
@@ -340,6 +342,10 @@ impl Ledger {
     fn finish(&mut self, key: &str, settled: Settled) {
         self.governance.remove(key);
         if let Some(entry) = self.remove(key) {
+            let whole = settled == Settled::Settled && entry.truncated.is_none();
+            if !whole && settled != Settled::Held {
+                self.dropped.insert(entry.agent_id.clone());
+            }
             if settled == Settled::Settled
                 && entry.phase == Phase::Normal
                 && let Some(tail) = entry.truncated
@@ -788,6 +794,7 @@ impl Inner {
                                 entry.phase = Phase::Quarantined;
                                 entry.watermark = None;
                                 entry.signal = None;
+                                ledger.dropped.insert(plan.agent_id.clone());
                             }
                             None
                         }

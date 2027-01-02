@@ -64,14 +64,24 @@ impl AckWindow {
         let start = self.stdout_start.take().unwrap_or(seq);
         self.completed = self.completed.max(seq);
         if written {
-            self.unwritten_start = None;
-            self.released = false;
-            self.refused = false;
+            self.all_written();
             return false;
         }
         let stops = self.unwritten_start.is_none() && !self.released;
         self.unwritten_start.get_or_insert(start);
         stops
+    }
+
+    /// Some handled line is not written yet.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.unwritten_start.is_some()
+    }
+
+    /// Every line handled so far is written.
+    pub(super) fn all_written(&mut self) {
+        self.unwritten_start = None;
+        self.released = false;
+        self.refused = false;
     }
 
     /// Unwritten lines fill the window: the shim would soon stop reading claude, and the turn could never end.

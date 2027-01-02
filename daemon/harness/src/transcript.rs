@@ -323,6 +323,10 @@ impl TurnObserver for TranscriptBridge {
     fn flush_durably<'a>(&'a self, agent_id: &'a str) -> Io<'a, bool> {
         Box::pin(self.ledger.flush_agent_durably(agent_id))
     }
+
+    fn written<'a>(&'a self, agent_id: &'a str) -> Io<'a, ()> {
+        Box::pin(self.ledger.agent_written(agent_id))
+    }
 }
 
 #[cfg(test)]

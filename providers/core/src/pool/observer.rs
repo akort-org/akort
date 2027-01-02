@@ -103,6 +103,15 @@ pub trait TurnObserver: Send + Sync {
         Box::pin(async { true })
     }
 
+    /// Resolves once output that [`Self::flush_durably`] reported as unwritten is stored, or its loss is; never for output that was merely dropped. Cancel safe. An observer whose flush can answer `false` must implement it: this default then never resolves.
+    fn written<'a>(&'a self, agent_id: &'a str) -> Io<'a, ()> {
+        Box::pin(async move {
+            if !self.flush_durably(agent_id).await {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+
     /// The agent's runtime can keep no more unwritten output. Records that a restart can no longer replay all of it; until this is `true` the runtime must not forget any.
     fn release_unwritten<'a>(&'a self, _agent_id: &'a str) -> Io<'a, bool> {
         Box::pin(async { true })

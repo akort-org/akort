@@ -4,6 +4,7 @@ mod boot;
 mod endings;
 mod open_calls;
 mod wake;
+mod written;
 
 use std::sync::Arc;
 
