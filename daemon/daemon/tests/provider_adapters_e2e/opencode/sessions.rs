@@ -1,6 +1,54 @@
 use super::*;
 
 #[tokio::test]
+async fn an_opencode_below_the_lowest_version_is_refused_by_name_at_once() {
+    // The start of what the real programs answer; after it the stand-in answers like 2.6.7, so waiting on would pass.
+    let old = [
+        ("1.19.6", 200, "<!doctype html>\n<html lang=\"en\""),
+        ("2.0.5", 404, ""),
+    ];
+    assert_eq!(old.len(), 2);
+    for (version, status, body) in old {
+        let fixture = Fixture::new();
+        let adapter = fixture.adapter(&Arc::default());
+        fixture
+            .world
+            .first_info
+            .lock()
+            .push_back((status, body.to_owned()));
+        let refused = adapter
+            .prepare(&key("agent-a"), &fixture.spec("ws-a"))
+            .await;
+        let Err(PoolError::LaunchRefused(words)) = &refused else {
+            panic!("{version}: {refused:?}");
+        };
+        assert!(
+            words.starts_with("Akort needs OpenCode 2.0.6 or newer"),
+            "{version}: {words}"
+        );
+        assert!(words.contains("@opencode/cli"), "{version}: {words}");
+        assert!(!words.contains("doctype"), "{version}: {words}");
+    }
+    println!("variants: 2");
+}
+
+#[tokio::test]
+async fn a_host_that_says_it_is_still_starting_is_waited_for() {
+    let fixture = Fixture::new();
+    let adapter = fixture.adapter(&Arc::default());
+    let starting = &recorded()["starting"];
+    assert_eq!(starting["status"], 503);
+    let starting = (503, starting["body"].to_string());
+    fixture
+        .world
+        .first_info
+        .lock()
+        .extend([starting.clone(), starting]);
+    open(&adapter, &fixture, "agent-a", "ws-a").await;
+    assert!(fixture.world.only_host().first_info.lock().is_empty());
+}
+
+#[tokio::test]
 async fn concurrent_sessions_share_one_host_with_interleaved_events() {
     let fixture = Fixture::new();
     let recorder = Arc::new(Recorder::default());

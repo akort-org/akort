@@ -18,7 +18,19 @@ use akort_providers::agent_endpoint::agent_mcp_endpoint;
 use super::*;
 use crate::common;
 
-const FAKE_OPENCODE: &str = include_str!("../fixtures/opencode/fake-opencode.py");
+mod refusals;
+use refusals::{
+    a_host_below_the_lowest_version_is_stopped, a_refused_registration_leaves_no_process_or_socket,
+    assert_registered_for, bindings_of,
+};
+
+/// The script stand-in with the recorded answers in front.
+const FAKE_OPENCODE: &str = concat!(
+    "#!/usr/bin/env python3\nANSWERS = r'''",
+    include_str!("../fixtures/opencode/answers-2.6.7.json"),
+    "'''\n",
+    include_str!("../fixtures/opencode/fake-opencode.py")
+);
 const AGENT: &str = "agent-oc-mcp";
 const ROLE: &str = "reviewer";
 const ROLE_TOOLS: [&str; 4] = [
@@ -333,6 +345,149 @@ async fn spawn_and_resume_register_a_working_akort_bridge_on_the_agents_socket()
 }
 
 #[tokio::test]
+async fn a_host_that_refuses_the_tools_ends_the_launch_in_words_with_its_version() {
+    let rig = Rig::new().await;
+    let world = Arc::new(World::default());
+    let inner = OpenCodeServe::with_backend(
+        rig.config(Some(bridge())),
+        Arc::new(MockBackend(world.clone())),
+    );
+    let adapter = WithAgentSockets::new(Arc::new(inner), rig.sockets.clone());
+    let (k, spec) = (key(AGENT), rig.spec(Some(&rig.bearer)));
+    let cases = [(400, true), (404, true), (503, false)];
+    for ((status, permanent), resumes) in cases
+        .iter()
+        .flat_map(|case| [(*case, false), (*case, true)])
+    {
+        let binding = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
+        let host = world.hosts.lock().values().next_back().unwrap().clone();
+        host.refuse_with.store(status, Ordering::SeqCst);
+        let refused = match resumes {
+            true => adapter.resume(&k, &spec, "ses_any", &binding).await,
+            false => adapter.spawn(&k, &spec, &binding).await,
+        };
+        host.refuse_with.store(0, Ordering::SeqCst);
+        let error = refused.expect_err("launched without its tools");
+        assert_eq!(
+            matches!(error, PoolError::LaunchRefused(_)),
+            permanent,
+            "{error:?}"
+        );
+        let words = error.shown("opencode");
+        let expected = match permanent {
+            true => format!(
+                "launch refused: OpenCode 2.6.7 did not take Akort's tools (HTTP {status}), so the agent was not started."
+            ),
+            false => "opencode failed to launch".to_owned(),
+        };
+        assert!(words.starts_with(&expected), "{words}");
+        let folder = rig.workspace().display().to_string();
+        assert!(
+            !words.contains(&rig.bearer) && !words.contains(&folder),
+            "{words}"
+        );
+        let raw = error.to_string();
+        assert!(!raw.contains(&folder) && !raw.contains("_tag"), "{raw}");
+        let held = bindings_of(&rig, &binding);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0]["unbound"], permanent, "{held:?}");
+        let state = host.state.lock();
+        assert!(state.mcp.is_empty() && state.sessions.is_empty());
+    }
+    assert_eq!(cases.len() * 2, 6);
+    println!("variants: 6");
+    rig.finish().await;
+    a_refused_registration_leaves_no_process_or_socket().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_stand_ins_answer_a_registration_like_the_recorded_program() {
+    // Both are bound before either is released, so they differ.
+    let held = [(); 2].map(|()| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap());
+    let [in_process, script] = held.map(|held| held.local_addr().unwrap().port());
+    let world = Arc::new(World::default());
+    MockBackend(world.clone())
+        .start(Path::new("/"), in_process, "x", &BTreeMap::new())
+        .await
+        .unwrap();
+    let dir = PathBuf::from(format!("/tmp/aoc-{}", uuid::Uuid::now_v7().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let program = dir.join("fake-opencode.py");
+    common::write_program(&program, FAKE_OPENCODE);
+    let mut child = std::process::Command::new(&program)
+        .args(["serve", "--port", &script.to_string()])
+        .env("OPENCODE_SERVER_PASSWORD", "x")
+        .env("AKORT_WORKTREE", &dir)
+        .current_dir(&dir)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = tokio::time::timeout(WAIT, async {
+        while ask(script, "GET", "/api/info", "").is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let up = up.await;
+    let host = world.only_host();
+    let script_log = || -> Vec<Value> {
+        std::fs::read_to_string(dir.join(".fake-opencode.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (name, recorded) in recorded()["register"].as_object().unwrap() {
+        let path = format!(
+            "/api/experimental/mcp/akort?{}",
+            recorded["query"].as_str().unwrap()
+        );
+        let body = match recorded["config"].as_bool().unwrap() {
+            true => r#"{"config":{"type":"local","command":["/bin/false"],"enabled":false}}"#,
+            false => "{}",
+        };
+        let real = (
+            recorded["status"].as_u64().unwrap() as u16,
+            recorded["body"].clone(),
+        );
+        // Another key in the brackets is taken for the server's own folder, which only the folder shows.
+        let folder = |own: &str| match name.as_str() {
+            "taken" => vec![json!("/tmp")],
+            "other_key_is_ignored" => vec![json!(own)],
+            _ => Vec::new(),
+        };
+        let got = ask(in_process, "PUT", &path, body);
+        let puts = std::mem::take(&mut host.state.lock().mcp);
+        let folders: Vec<Value> = puts
+            .into_iter()
+            .map(|(_, folder, _)| folder.into())
+            .collect();
+        if got.as_ref() != Some(&real) || folders != folder("the server's own folder") {
+            wrong.push(format!("in-process {name}: {got:?} {folders:?}"));
+        }
+        let before = script_log().len();
+        let got = ask(script, "PUT", &path, body);
+        let folders: Vec<Value> = script_log()
+            .into_iter()
+            .skip(before)
+            .map(|entry| entry["location"].clone())
+            .filter(|folder| !folder.is_null())
+            .collect();
+        if got.as_ref() != Some(&real) || folders != folder("/") {
+            wrong.push(format!("script {name}: {got:?} {folders:?}"));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(up.is_ok(), "the script stand-in never answered");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    host.crash();
+    assert_eq!(recorded()["register"].as_object().unwrap().len(), 5);
+    println!("variants: 10");
+}
+
+#[tokio::test]
 async fn a_bridged_launch_without_its_bearer_or_endpoint_is_refused_before_any_session() {
     let rig = Rig::new().await;
     let world = Arc::new(World::default());
@@ -492,6 +647,7 @@ async fn a_contained_host_serves_sessions_and_the_agents_mcp_over_its_control_so
         .expect("registration");
     assert_eq!(put["config"], rig.registered_server());
     assert_eq!(put["location"], rig.workspace().display().to_string());
+    assert_registered_for(&log, &rig.workspace());
     let result = log
         .iter()
         .find_map(|entry| entry.get("mcp_result"))
@@ -617,6 +773,7 @@ async fn a_host_that_never_gets_ready_is_stopped_not_orphaned() {
     );
     assert!(files_under(&rig.state().join("opencode")).is_empty());
     rig.finish().await;
+    a_host_below_the_lowest_version_is_stopped().await;
 }
 
 const SANDBOX_PROBE: &str = r#"    home = os.environ["FAKE_HOME_OC"]

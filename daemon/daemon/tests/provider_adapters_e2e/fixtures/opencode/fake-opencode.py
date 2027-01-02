@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""A minimal `opencode serve` v2 stand-in that logs to `$AKORT_WORKTREE/.fake-opencode.jsonl` and runs `CALL_MCP:` turns."""
+"""A minimal `opencode serve` v2 stand-in; the tests put `ANSWERS`, recorded from the real program, in front of it. It logs to `$AKORT_WORKTREE/.fake-opencode.jsonl` and runs `CALL_MCP:` turns."""
 import base64
 import json
 import os
@@ -11,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+ANSWERS = json.loads(ANSWERS)
 PASSWORD = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
 AUTH = "Basic " + base64.b64encode(f"opencode:{PASSWORD}".encode()).decode()
 LOG = os.path.join(os.environ.get("AKORT_WORKTREE", os.getcwd()), ".fake-opencode.jsonl")
@@ -37,11 +37,11 @@ def emit(kind, data):
             subscriber.put(payload)
 
 
-def mcp_exchange(entry, tool, arguments):
+def mcp_exchange(entry, directory, tool, arguments):
     env = dict(os.environ)
     env.update(entry.get("environment") or {})
     proc = subprocess.Popen(entry["command"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=env, text=True)
+                            stderr=subprocess.DEVNULL, env=env, cwd=directory, text=True)
     lines = queue.Queue()
     threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True).start()
 
@@ -77,7 +77,7 @@ def run_turn(sid, mid, text):
         _, tool, arguments = text.split(":", 2)
         directory = SESSIONS[sid]["location"]["directory"]
         entry = MCP.get(directory)
-        result = mcp_exchange(entry, tool, json.loads(arguments)) if entry else {"error": "no akort server"}
+        result = mcp_exchange(entry, directory, tool, json.loads(arguments)) if entry else {"error": "no akort server"}
         log({"mcp_result": result, "sid": sid})
     emit("session.text.delta", {"sessionID": sid, "delta": "done"})
     emit("session.execution.succeeded", {"sessionID": sid})
@@ -114,14 +114,18 @@ class Handler(BaseHTTPRequestHandler):
         parts = [unquote(p) for p in url.path.split("/") if p]
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         if parts == ["api", "info"]:
-            return self.reply(200, {"version": "fake", "pid": os.getpid()})
+            return self.reply(200, {**ANSWERS["info"]["body"], "pid": os.getpid()})
         if parts == ["api", "event"]:
             return self.stream()
         if parts[:3] == ["api", "experimental", "mcp"] and method == "PUT":
-            config = self.body()["config"]
-            MCP[query["location"]] = config
-            log({"mcp_put": parts[3], "location": query["location"], "config": config})
-            return self.reply(204)
+            config = self.body().get("config")
+            folder = query.get("location[directory]", os.getcwd())
+            named = ("location_not_an_object" if "location" in query else "config_missing" if config is None
+                     else "taken" if os.path.isdir(folder) else "folder_missing")
+            if named == "taken":
+                MCP[folder] = config
+            log({"mcp_put": parts[3], "query": query, "location": folder if named == "taken" else None, "config": config})
+            return self.reply(ANSWERS["register"][named]["status"], ANSWERS["register"][named]["body"])
         if parts == ["api", "session"] and method == "POST":
             body = self.body()
             session = SESSIONS.setdefault(body["id"], {k: body.get(k) for k in ("id", "title", "metadata", "location")})
@@ -199,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Its own folder is never an agent's, so a registration that names none is seen.
+    os.chdir("/")
     args = sys.argv[1:]
     assert args[:1] == ["serve"], args
     port = int(args[args.index("--port") + 1])

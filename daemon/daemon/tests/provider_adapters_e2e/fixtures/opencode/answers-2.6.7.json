@@ -1,0 +1,12 @@
+{
+  "_about": "Recorded from the real `opencode serve` 2.6.7 in an empty home without network. pid, urls and hostname are examples.",
+  "starting": {"status": 503, "body": {"version": "2.6.7", "pid": 3, "urls": ["http://127.0.0.1:48747"], "paths": {"tmp": "/tmp/opencode"}}},
+  "info": {"status": 200, "body": {"version": "2.6.7", "pid": 3, "hostname": "test", "urls": ["http://127.0.0.1:48747"], "paths": {"tmp": "/tmp/opencode"}, "capabilities": {"persistentPty": true}}},
+  "register": {
+    "taken": {"query": "location%5Bdirectory%5D=%2Ftmp", "config": true, "status": 204, "body": null},
+    "other_key_is_ignored": {"query": "location%5Bother%5D=x", "config": true, "status": 204, "body": null},
+    "location_not_an_object": {"query": "location=%2Ftmp", "config": true, "status": 400, "body": {"_tag": "InvalidRequestError", "message": "Expected object\n  at [\"location\"]", "kind": "Query"}},
+    "folder_missing": {"query": "location%5Bdirectory%5D=%2Fno%2Fsuch%2Ffolder", "config": true, "status": 404, "body": {"_tag": "LocationNotFoundError", "location": {"directory": "/no/such/folder"}, "message": "Location not found: /no/such/folder"}},
+    "config_missing": {"query": "location%5Bdirectory%5D=%2Ftmp", "config": false, "status": 400, "body": {"_tag": "InvalidRequestError", "message": "Missing key\n  at [\"config\"]", "kind": "Payload"}}
+  }
+}

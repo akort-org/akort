@@ -1,6 +1,6 @@
 //! A local axum stand-in for `opencode serve` v2 hosts; hosts keep running while adapters are dropped and rebuilt, simulating an akortd restart.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -59,6 +59,8 @@ fn registered_in_production() {
 }
 
 const WAIT: Duration = Duration::from_secs(10);
+
+const ANSWERS: &str = include_str!("fixtures/opencode/answers-2.6.7.json");
 
 #[derive(Default)]
 struct HostState {
@@ -152,10 +154,12 @@ struct MockHost {
     alive: AtomicBool,
     /// When false, prompts stay queued in the inbox instead of starting an execution.
     auto_deliver: AtomicBool,
-    /// A nonzero HTTP status makes prompt and interrupt fail with it.
+    /// A nonzero HTTP status makes prompt, interrupt and the registration of tools fail with it.
     refuse_with: AtomicU16,
     /// Replaces the 200 body of the session listing.
     list_reply: Mutex<Option<Value>>,
+    /// What `/api/info` answers first, one per request.
+    first_info: Mutex<VecDeque<(u16, String)>>,
     state: Mutex<HostState>,
     events: broadcast::Sender<String>,
     dead: watch::Sender<bool>,
@@ -236,6 +240,8 @@ type Host = Arc<MockHost>;
 struct World {
     hosts: Mutex<BTreeMap<u32, Host>>,
     next_pid: AtomicU32,
+    /// The `first_info` of the next host.
+    first_info: Mutex<VecDeque<(u16, String)>>,
 }
 
 impl World {
@@ -278,6 +284,7 @@ impl ServeBackend for MockBackend {
                 auto_deliver: AtomicBool::new(true),
                 refuse_with: AtomicU16::new(0),
                 list_reply: Mutex::new(None),
+                first_info: Mutex::new(std::mem::take(&mut *self.0.first_info.lock())),
                 state: Mutex::default(),
                 events: broadcast::channel(1024).0,
                 dead: watch::channel(false).0,

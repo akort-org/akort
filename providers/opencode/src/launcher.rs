@@ -171,7 +171,7 @@ impl OpenCodeLauncher {
     }
 
     async fn identify(&self, host: &mut OpenCodeHost) -> Result<(), PoolError> {
-        let pid = host.info_pid().await?;
+        let pid = host.info().await?.pid;
         if let Endpoint::Unix(_) = host.endpoint {
             // A sandbox reports its namespace-local pid, so the launcher pid recorded at spawn is the identity.
             return match self.backend.is_alive(&host.pid) {
@@ -200,6 +200,8 @@ impl OpenCodeLauncher {
             }
             match self.identify(host).await {
                 Ok(()) => return Ok(()),
+                // An OpenCode that is too old does not get newer by waiting.
+                Err(refused @ PoolError::LaunchRefused(_)) => return Err(refused),
                 Err(err) if Instant::now() >= deadline => {
                     return Err(PoolError::Launch(format!(
                         "opencode serve not ready within {:?}: {err}",
@@ -547,7 +549,13 @@ impl HostLauncher for OpenCodeLauncher {
                     PoolError::Launch(format!("contained host {instance_id} has no launcher pid"))
                 })?;
             }
-            self.identify(&mut host).await?;
+            // A refusal would claim that nothing ever ran here, but this host did.
+            self.identify(&mut host).await.map_err(|err| match err {
+                PoolError::LaunchRefused(_) => {
+                    PoolError::Launch("another program answers at the host's address".into())
+                }
+                err => err,
+            })?;
             if let Some(acct_home) = &record.account_home {
                 host.oauth_lease = self.oauth_leases.lease_for_reattached(
                     acct_home,

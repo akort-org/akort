@@ -37,8 +37,12 @@ const XDG_HOMES: [(&str, &str); 4] = [
     ("XDG_CACHE_HOME", ".xdg/cache"),
 ];
 const MOCK_CODEX: &str = include_str!("../provider_adapters_e2e/fixtures/codex/mock-app-server.py");
-const FAKE_OPENCODE: &str =
-    include_str!("../provider_adapters_e2e/fixtures/opencode/fake-opencode.py");
+const FAKE_OPENCODE: &str = concat!(
+    "#!/usr/bin/env python3\nANSWERS = r'''",
+    include_str!("../provider_adapters_e2e/fixtures/opencode/answers-2.6.7.json"),
+    "'''\n",
+    include_str!("../provider_adapters_e2e/fixtures/opencode/fake-opencode.py")
+);
 
 /// Runs first in the fake host: records what the sandbox shows it into `$PROBE_REPORT`.
 const PROBE: &str = r#"#!/usr/bin/env python3
@@ -705,9 +709,15 @@ async fn opencode_host_runs_under_bwrap_behind_a_control_socket_without_daemon_s
     );
     assert!(server.get("environment").is_none(), "bearer in host config");
     assert_eq!(started["env_has_agent_token"], false);
-    assert!(
-        log.iter().any(|entry| entry.get("mcp_put").is_some()),
-        "session registered no MCP server"
+    let put = log
+        .iter()
+        .find(|entry| entry.get("mcp_put").is_some())
+        .expect("session registered no MCP server");
+    let folder = world.worktree.display().to_string();
+    assert_eq!(put["location"], folder);
+    assert_eq!(
+        put["query"],
+        serde_json::json!({ "location[directory]": folder })
     );
 
     let slot = format!("acct\u{0}{OPENCODE_AGENT}");

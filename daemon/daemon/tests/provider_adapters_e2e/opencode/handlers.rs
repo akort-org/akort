@@ -43,7 +43,26 @@ pub(super) async fn info(State(host): State<Host>, headers: HeaderMap) -> Respon
     if let Err(denied) = authorized(&host, &headers) {
         return denied;
     }
-    ok(json!({ "version": "2.4.3", "pid": host.pid }))
+    if let Some((status, body)) = host.first_info.lock().pop_front() {
+        return (StatusCode::from_u16(status).unwrap(), body).into_response();
+    }
+    let mut info = recorded()["info"]["body"].clone();
+    info["pid"] = host.pid.into();
+    ok(info)
+}
+
+/// What the real program answered, by name.
+pub(super) fn recorded() -> Value {
+    serde_json::from_str(ANSWERS).unwrap()
+}
+
+fn recorded_registration(name: &str) -> Response {
+    let answer = &recorded()["register"][name];
+    let status = StatusCode::from_u16(answer["status"].as_u64().unwrap() as u16).unwrap();
+    match &answer["body"] {
+        Value::Null => status.into_response(),
+        body => (status, axum::Json(body.clone())).into_response(),
+    }
 }
 
 pub(super) async fn create_session(
@@ -292,13 +311,33 @@ pub(super) async fn put_mcp(
     if let Err(denied) = authorized(&host, &headers) {
         return denied;
     }
-    let location = query.get("location").cloned().unwrap_or_default();
+    if let Some(refused) = refusal(&host) {
+        return refused;
+    }
+    // Without a `location[directory]` the real program takes its own folder, which no test asks for.
+    let location = query.get("location[directory]").cloned();
+    let refused = if query.contains_key("location") {
+        Some("location_not_an_object")
+    } else if body.get("config").is_none() {
+        Some("config_missing")
+    } else if location
+        .as_deref()
+        .is_some_and(|folder| !Path::new(folder).is_dir())
+    {
+        Some("folder_missing")
+    } else {
+        None
+    };
+    if let Some(name) = refused {
+        return recorded_registration(name);
+    }
+    let location = location.unwrap_or_else(|| "the server's own folder".to_owned());
     host.state
         .lock()
         .mcp
         .push((server, location, body["config"].clone()));
     host.changed.notify_waiters();
-    StatusCode::NO_CONTENT.into_response()
+    recorded_registration("taken")
 }
 
 pub(super) async fn interrupt(
@@ -489,4 +528,44 @@ pub(super) async fn events(State(host): State<Host>, headers: HeaderMap) -> Resp
         .header("content-type", "text/event-stream")
         .body(Body::from_stream(ReceiverStream::new(rx)))
         .unwrap()
+}
+
+/// One request with the stand-ins' password `x`, and the status and body of its answer.
+#[cfg(target_os = "linux")]
+pub(super) fn ask(port: u16, method: &str, path: &str, body: &str) -> Option<(u16, Value)> {
+    use std::io::{Read as _, Write as _};
+    let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    socket.set_read_timeout(Some(WAIT)).ok()?;
+    let basic = base64::engine::general_purpose::STANDARD.encode("opencode:x");
+    write!(
+        socket,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {basic}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut answer = String::new();
+    socket.read_to_string(&mut answer).ok()?;
+    let (head, body) = answer.split_once("\r\n\r\n")?;
+    let status = head.split(' ').nth(1)?.parse().ok()?;
+    let body = match body {
+        "" => Value::Null,
+        text => match serde_json::from_str(text) {
+            Ok(Value::Null) | Err(_) => json!(format!("neither empty nor an answer: {text}")),
+            Ok(value) => value,
+        },
+    };
+    Some((status, body))
+}
+
+/// The processes whose command line names `program`.
+#[cfg(target_os = "linux")]
+pub(super) fn running(program: &Path) -> Vec<String> {
+    let name = program.to_str().unwrap();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|entry| std::fs::read(entry.ok()?.path().join("cmdline")).ok())
+        .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
+        .filter(|line| line.contains(name))
+        .collect()
 }

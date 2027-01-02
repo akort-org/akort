@@ -435,7 +435,7 @@ impl FakeHost {
         let (route, query) = path.split_once('?').unwrap_or((path, ""));
         let parts: Vec<&str> = route.trim_start_matches('/').split('/').collect();
         match (method, &parts[1..]) {
-            ("GET", ["info"]) => (200, json!({ "pid": HOST_PID })),
+            ("GET", ["info"]) => (200, json!({ "version": "2.6.7", "pid": HOST_PID })),
             ("POST", ["session"]) => {
                 self.set(|state| {
                     state.created.push(body.clone());

@@ -219,6 +219,28 @@ pub(super) enum PromptState {
 
 const IDLE_MARKER_PAGES: usize = 64;
 
+/// The first OpenCode with every address the adapter asks; `/api/info` was the last of them to come.
+const LOWEST_VERSION: &str = "2.0.6";
+
+/// What a host says about itself.
+pub(super) struct HostInfo {
+    pub(super) pid: u32,
+    /// Fit to be shown; `None` when the host's version does not start with such a number.
+    version: Option<String>,
+}
+
+/// The `2.6.7` that `version` starts with. Nothing else of it is ever shown, as a host could send its password there.
+fn version_number(version: &str) -> Option<String> {
+    let (major, rest) = version.split_once('.')?;
+    let (minor, rest) = rest.split_once('.')?;
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    let groups = [major, minor, &rest[..end.unwrap_or(rest.len())]];
+    let number = |group: &&str| {
+        (1..=5).contains(&group.len()) && group.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    groups.iter().all(number).then(|| groups.join("."))
+}
+
 /// Reads of a reattached prompt's state taken, all while it is still speculative, before it is promoted.
 pub(super) const ADOPTION_PROBES: usize = 3;
 
@@ -340,7 +362,7 @@ impl OpenCodeHost {
             Endpoint::Unix(sock) => {
                 let stream = tokio::net::UnixStream::connect(sock)
                     .await
-                    .map_err(|err| format!("connecting {}: {err}", sock.display()))?;
+                    .map_err(|err| format!("connecting the control socket: {err}"))?;
                 let (mut sender, connection) =
                     hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                         .await
@@ -397,20 +419,46 @@ impl OpenCodeHost {
             .map_err(|_| PoolError::Launch(format!("no response within {timeout:?}")))?
     }
 
-    /// Registers the agent's `akort` MCP server for sessions in `directory`.
+    /// Registers the agent's `akort` MCP server for sessions in `directory`; no error quotes the host's answer, the folder or the token.
     pub(super) async fn register_mcp(
         &self,
         directory: &str,
         server: &Value,
     ) -> Result<(), PoolError> {
+        // `location[directory]`: every 2.x refuses a plain `location`, and takes any other key for its own folder.
         let path = format!(
-            "/api/experimental/mcp/{MCP_SERVER_NAME}?location={}",
+            "/api/experimental/mcp/{MCP_SERVER_NAME}?location%5Bdirectory%5D={}",
             query_escape(directory)
         );
-        self.call(Method::PUT, &path, Some(server))
-            .await?
-            .launch_ok("register akort MCP server")?;
-        Ok(())
+        let reply = self.call(Method::PUT, &path, Some(server)).await?;
+        let status = reply.status;
+        match reply.launch_ok("register akort MCP server") {
+            Ok(_) => return Ok(()),
+            Err(PoolError::LaunchRefused(_)) => {}
+            Err(_) => {
+                return Err(PoolError::Launch(format!(
+                    "register akort MCP server: HTTP {status}"
+                )));
+            }
+        }
+        let version = match self.info().await {
+            Ok(info) => info
+                .version
+                .ok_or_else(|| "its version is no plain number".to_owned()),
+            Err(error) => Err(error.shown("opencode")),
+        };
+        let host = match version {
+            Ok(version) => format!("OpenCode {version}"),
+            Err(reason) => {
+                tracing::warn!(code = "opencode_version_unknown", %reason, "the host that refused Akort's tools does not tell its version");
+                "OpenCode (version unknown)".to_owned()
+            }
+        };
+        Err(PoolError::LaunchRefused(format!(
+            "{host} did not take Akort's tools (HTTP {}), so the agent was not started. \
+             The two may not fit each other: look for an update of Akort and of OpenCode.",
+            status.as_u16()
+        )))
     }
 
     /// Refuses a session directory a contained host cannot see.
@@ -430,15 +478,31 @@ impl OpenCodeHost {
         }
     }
 
-    pub(super) async fn info_pid(&self) -> Result<u32, PoolError> {
-        let info = self
-            .call(Method::GET, "/api/info", None)
-            .await?
-            .ok("info")?;
-        info["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .ok_or_else(|| PoolError::Launch("host info has no pid".into()))
+    /// Refuses an OpenCode older than [`LOWEST_VERSION`]: 2.0.0 to 2.0.5 answer 404, and 1.x sends its web page for any address.
+    pub(super) async fn info(&self) -> Result<HostInfo, PoolError> {
+        let reply = self.call(Method::GET, "/api/info", None).await?;
+        let info = match reply.status {
+            StatusCode::NOT_FOUND => Value::Null,
+            status if status.is_success() => reply.json(),
+            status => return Err(PoolError::Launch(format!("info: HTTP {status}"))),
+        };
+        let plain = |version: &&str| {
+            let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
+            (1..=64).contains(&version.len()) && version.chars().all(allowed)
+        };
+        let version = info["version"].as_str().filter(plain);
+        let pid = info["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
+        let (Some(version), Some(pid)) = (version, pid) else {
+            return Err(PoolError::LaunchRefused(format!(
+                "Akort needs OpenCode {LOWEST_VERSION} or newer. The installed program is older, or it is not OpenCode. Install \
+                 OpenCode 2, for example with `npm i -g @opencode/cli@latest` (the package opencode-ai stays at 1.x), then \
+                 send again."
+            )));
+        };
+        Ok(HostInfo {
+            pid,
+            version: version_number(version),
+        })
     }
 
     pub(super) async fn session(&self, session_id: &str) -> Result<Option<Value>, PoolError> {

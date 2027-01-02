@@ -203,7 +203,9 @@ impl ServeBackend for LiveMockBackend {
                             return;
                         }
                         let resp_body = match (method, path) {
-                            ("GET", "/api/info") => format!(r#"{{"pid":{pid}}}"#),
+                            ("GET", "/api/info") => {
+                                format!(r#"{{"version":"2.6.7","pid":{pid}}}"#)
+                            }
                             ("POST", "/api/session") => {
                                 let req: Value =
                                     serde_json::from_slice(&body).unwrap_or(Value::Null);
