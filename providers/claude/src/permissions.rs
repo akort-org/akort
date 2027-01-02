@@ -28,7 +28,7 @@ pub(super) struct Wiring {
 /// The asks of one session and the tasks that answer them.
 pub(super) struct Permissions {
     wiring: Wiring,
-    session_gen: i64,
+    pub(super) session_gen: i64,
     asks: Mutex<Asks>,
 }
 

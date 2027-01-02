@@ -473,11 +473,17 @@ impl OpenCodeHost {
             Err(error) => return Err(error),
         };
         let wanted = opencode_rules(role);
-        let agents = agents["data"].as_array().into_iter().flatten();
-        let mut ours = agents
-            .filter(|agent| agent["id"] == SESSION_AGENT)
-            .peekable();
-        if ours.peek().is_some() && ours.all(|agent| keeps_to(&agent["permissions"], &wanted)) {
+        let ours: Vec<&Value> = match agents["data"].as_array() {
+            Some(agents) => agents
+                .iter()
+                .filter(|agent| agent["id"] == SESSION_AGENT)
+                .collect(),
+            None => Vec::new(),
+        };
+        let kept = ours
+            .iter()
+            .all(|agent| keeps_to(&agent["permissions"], &wanted));
+        if kept && !ours.is_empty() {
             return Ok(());
         }
         Err(self.works_past_us().await)
