@@ -72,6 +72,22 @@ async fn the_owners_words_are_the_reason_of_a_denial() {
     assert_eq!(verdict(ticket).await, rules::deny("Use the staging host"));
 }
 
+#[tokio::test]
+async fn an_answer_nobody_can_read_is_no_denial() {
+    let rig = Rig::asking("permit-unreadable").await;
+    let ticket = rig.waiting(bash("first")).await;
+    let staged = v1::Ref {
+        kind: "staged_batch".into(),
+        id: "batch-1".into(),
+        ..Default::default()
+    };
+    let refused = rig.try_answer(Answer::CustomRef(staged)).await;
+    assert_eq!(refused, Err(Some(v1::IssueCode::InvalidArgument)));
+    assert_eq!(rig.open_cards(), 1, "the owner can still answer");
+    rig.decide(ApprovalDecision::AllowOnce).await;
+    assert_eq!(verdict(ticket).await, Verdict::Allow);
+}
+
 /// More commits than the event channel holds, so the one with the answer is gone when the ticket looks.
 #[tokio::test]
 async fn a_lagged_waiter_still_sees_the_answer() {

@@ -83,6 +83,23 @@ const MAX_GUIDE_SUMMARY_BYTES: usize = 8192;
 const GUIDE_RISK_NAMES: usize = 5;
 const GUIDE_NAME_BYTES: usize = 80;
 const MAX_GUIDE_ENTRIES: usize = 16;
+const MAX_CUSTOM_ANSWER_BYTES: usize = 32 * 1024;
+
+/// The daemon's rule for an answer in the owner's own words: the text itself, not blank and not too long.
+fn check_typed_answer(custom: &v1::Ref) -> Result<(), Rejection> {
+    let reason = if custom.kind != "custom_answer" {
+        "The answer points to something the agent cannot read. Send the text itself as a custom_answer."
+    } else if custom.id.trim().is_empty() {
+        "The answer is empty."
+    } else if custom.id.len() > MAX_CUSTOM_ANSWER_BYTES {
+        "The answer is longer than 32 KiB."
+    } else {
+        return Ok(());
+    };
+    let mut refused = issue(v1::IssueCode::InvalidArgument);
+    refused.provider.get_or_insert_default().reason_code = reason.to_owned();
+    Err(refused)
+}
 
 fn bounded_text(value: &str, max: usize) -> bool {
     value.len() <= max && !value.chars().any(char::is_control)
@@ -1299,6 +1316,9 @@ impl Shared {
                 .answer
                 .clone()
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            if let Answer::CustomRef(custom) = &answer {
+                check_typed_answer(custom)?;
+            }
             let valid = match (&request.body, &answer) {
                 (Some(Body::ActionPrompt(prompt)), _) => {
                     akort_proto::validate_action_prompt_answer(prompt, &request_answer).is_ok()
@@ -1306,9 +1326,8 @@ impl Shared {
                 (Some(Body::Decision(d)), Answer::OptionKey(key)) => {
                     d.options.iter().any(|o| &o.option_key == key)
                 }
-                (Some(Body::Decision(_) | Body::Escalation(_)), Answer::CustomRef(r)) => w
-                    .body_of_scoped(&Some(r.clone()), v1::StagePurpose::MessageBody, &ctx.target)
-                    .is_ok(),
+                (Some(Body::ModelApproval(_)), _) => false,
+                (Some(_), Answer::CustomRef(_)) => true,
                 (
                     Some(Body::Approval(_) | Body::Grant(_) | Body::BrowserOrigin(_)),
                     Answer::Approval(decision),

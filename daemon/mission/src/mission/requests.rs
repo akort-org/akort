@@ -16,12 +16,18 @@ const MODEL_CARD_ANSWER_REASON: &str =
 /// `CustomRef.kind` of an answer in the answerer's own words, carried in `id`.
 const CUSTOM_ANSWER_KIND: &str = "custom_answer";
 const MAX_CUSTOM_ANSWER_BYTES: usize = 32 * 1024;
+const UNREADABLE_ANSWER_REASON: &str = "The answer points to something the agent cannot read. Send the text itself as a custom_answer.";
 
-/// Checks a free-text answer and masks its bearers before it is stored or told to anyone.
+/// Checks a free-text answer and masks its bearers; any other reference is refused, because nobody resolves it.
 fn checked_answer(mut answer: v1::RequestAnswer) -> Result<v1::RequestAnswer, Rejection> {
-    if let Some(v1::request_answer::Answer::CustomRef(custom)) = &mut answer.answer
-        && custom.kind == CUSTOM_ANSWER_KIND
-    {
+    if let Some(v1::request_answer::Answer::CustomRef(custom)) = &mut answer.answer {
+        if custom.kind != CUSTOM_ANSWER_KIND {
+            tracing::warn!(
+                code = "answer_reference_unreadable",
+                "an answer without readable text was refused; the request stays open"
+            );
+            return Err(invalid().with_reason(UNREADABLE_ANSWER_REASON));
+        }
         if custom.id.trim().is_empty() {
             return Err(invalid().with_reason("The answer is empty."));
         }
@@ -107,19 +113,14 @@ pub fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) -> Decisi
     let summary = match (action_prompt_label, &answer.answer) {
         (Some(label), _) => label,
         (None, Some(v1::request_answer::Answer::OptionKey(key))) => format!("option {key}"),
-        (None, Some(v1::request_answer::Answer::CustomRef(r))) if r.kind == CUSTOM_ANSWER_KIND => {
-            r.id.clone()
-        }
-        (None, Some(v1::request_answer::Answer::CustomRef(r))) => format!("{} {}", r.kind, r.id),
+        (None, Some(v1::request_answer::Answer::CustomRef(r))) => r.id.clone(),
         (None, Some(v1::request_answer::Answer::Approval(raw))) => {
             format!("approval decision {raw}")
         }
         (None, None) => "no answer".to_owned(),
     };
     let typed = match &answer.answer {
-        Some(v1::request_answer::Answer::CustomRef(r)) if r.kind == CUSTOM_ANSWER_KIND => {
-            Some(r.id.clone())
-        }
+        Some(v1::request_answer::Answer::CustomRef(r)) => Some(r.id.clone()),
         _ => None,
     };
     let request_id = &request.request_id;

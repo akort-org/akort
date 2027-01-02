@@ -46,6 +46,16 @@ impl LedgerRedact for Option<String> {
     }
 }
 
+/// The typed words of an answer; an option or an approval has none.
+impl LedgerRedact for Option<v1::RequestAnswer> {
+    fn redact(&mut self) {
+        use v1::request_answer::Answer;
+        if let Some(Answer::CustomRef(typed)) = self.as_mut().and_then(|it| it.answer.as_mut()) {
+            ledger_scrub::field(&mut typed.id);
+        }
+    }
+}
+
 impl LedgerRedact for Option<v1::UpdatePolicy> {
     fn redact(&mut self) {
         if let Some(policy) = self.as_mut() {

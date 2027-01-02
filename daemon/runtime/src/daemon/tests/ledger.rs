@@ -21,6 +21,31 @@ fn design_feedback_and_waiver_ledger_bytes_drop_free_text() {
 }
 
 #[test]
+fn a_typed_answer_is_not_kept_in_the_receipt() {
+    use v1::request_answer::Answer;
+    let ledger = |answer| {
+        let request = v1::AnswerRequestRequest {
+            request_id: "question-1".into(),
+            answer: Some(v1::RequestAnswer {
+                answer: Some(answer),
+            }),
+            ..Default::default()
+        };
+        let bytes = request
+            .ledger_bytes()
+            .expect("answers store redacted bytes");
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    let typed = ledger(Answer::CustomRef(v1::Ref {
+        kind: "custom_answer".into(),
+        id: "use the key sk-answer-secret".into(),
+        ..Default::default()
+    }));
+    assert!(!typed.contains("sk-answer-secret") && typed.contains("question-1"));
+    assert!(ledger(Answer::OptionKey("rebase".into())).contains("rebase"));
+}
+
+#[test]
 fn mark_done_ledger_bytes_drop_attestation_free_text() {
     let request = v1::MarkDoneRequest {
         attestation: Some(v1::LaneAttestation {

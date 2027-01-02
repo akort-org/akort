@@ -458,7 +458,7 @@ async fn an_answer_during_pause_continues_the_asker_on_resume() {
                     request_id: "req-paused".into(),
                     answer: Some(v1::RequestAnswer {
                         answer: Some(v1::request_answer::Answer::CustomRef(v1::Ref {
-                            kind: "notes".into(),
+                            kind: "custom_answer".into(),
                             id: "go-ahead".into(),
                             ..Default::default()
                         })),
@@ -1081,7 +1081,7 @@ async fn an_answer_at_revision_zero_is_unconditional_but_answers_once() {
         request_id: "req-zero".into(),
         answer: Some(v1::RequestAnswer {
             answer: Some(v1::request_answer::Answer::CustomRef(v1::Ref {
-                kind: "notes".into(),
+                kind: "custom_answer".into(),
                 id: "ok".into(),
                 ..Default::default()
             })),

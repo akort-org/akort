@@ -194,6 +194,30 @@ fn an_answer_text_has_one_byte_to_32_kib() {
 }
 
 #[test]
+fn an_answer_nobody_can_read_leaves_the_request_open() {
+    for kind in ["staged_batch", "notes", ""] {
+        world(|tx| {
+            let question = ask(tx);
+            put_permission(tx, Some("ask-1"), true);
+            for id in [question.as_str(), "permission"] {
+                let reference = Answer::CustomRef(v1::Ref {
+                    kind: kind.into(),
+                    id: "batch-1".into(),
+                    ..Default::default()
+                });
+                let refused = answer(tx, id, reference).expect_err("no readable text");
+                assert_eq!(refused.code(), Some(IssueCode::InvalidArgument), "{kind}");
+                let provider = refused.issue().provider.as_ref().expect("a reason");
+                assert!(provider.reason_code.contains("cannot read"), "{provider:?}");
+                assert!(request(tx, id).resolution.is_none(), "{kind} {id}");
+            }
+            assert_eq!(told_keys(tx, WORKER), Vec::<String>::new(), "{kind}");
+            assert_eq!(state(tx, WORKER), Some(AgentState::NeedsYou), "{kind}");
+        });
+    }
+}
+
+#[test]
 fn a_bearer_in_an_answer_is_masked_everywhere() {
     world(|tx| {
         let id = ask(tx);

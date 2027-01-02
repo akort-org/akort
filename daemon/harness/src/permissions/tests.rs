@@ -203,7 +203,7 @@ impl Rig {
     }
 
     /// Answers the only open card as the owner's app does.
-    async fn answer(&self, answer: Answer) {
+    async fn try_answer(&self, answer: Answer) -> Result<(), Option<v1::IssueCode>> {
         let cards = self.cards();
         let mut open = cards.iter().filter(|card| card.resolution.is_none());
         let request_id = crate::state::ref_id(&open.next().expect("an open card").r#ref);
@@ -216,9 +216,14 @@ impl Rig {
                     answer: Some(answer),
                 }),
             };
-            crate::mission::answer_request(tx, &request).map(drop)
+            let answered = crate::mission::answer_request(tx, &request);
+            Ok(answered.map(drop).map_err(|refused| refused.code()))
         })
-        .await;
+        .await
+    }
+
+    async fn answer(&self, answer: Answer) {
+        self.try_answer(answer).await.expect("answered");
     }
 
     async fn decide(&self, decision: ApprovalDecision) {

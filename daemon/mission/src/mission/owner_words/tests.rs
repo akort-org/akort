@@ -505,5 +505,7 @@ fn only_a_typed_answer_of_the_owner_leaves_a_row() {
         assert!(texts(tx).is_empty());
         answer(tx, &OWNER, "r3", typed("only the login page"));
         assert_eq!(texts(tx), ["only the login page"]);
+        answer(tx, &PHONE, "r4", typed("and the help page"));
+        assert_eq!(texts(tx), ["only the login page", "and the help page"]);
     });
 }

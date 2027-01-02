@@ -25,7 +25,7 @@ pub(super) fn test_scope() -> DeviceScope {
     }
 }
 
-fn ready(session: &Arc<MobileSession>) {
+pub(super) fn ready(session: &Arc<MobileSession>) {
     session
         .wait_until(
             |s| s.connection == MobileConnectionState::Live && !s.missions.is_empty(),
@@ -85,6 +85,10 @@ fn is_completed(receipt: &MobileReceipt) -> bool {
     receipt.phase == MobileReceiptPhase::Completed
 }
 
+/// Gets the host's receipt for an answer and gives the reply that the phone sees.
+pub(super) type AnswerReply =
+    Box<dyn FnMut(v1::Receipt) -> Result<v1::Receipt, ClientError> + Send>;
+
 /// Scripted responses for the RPCs the Shadow peer does not serve; everything else reaches Shadow.
 #[derive(Default)]
 pub(super) struct FakeState {
@@ -94,7 +98,8 @@ pub(super) struct FakeState {
     artifact: Mutex<Vec<Result<v1::ArtifactChunk, ClientError>>>,
     transcript: Mutex<Option<v1::ListTranscriptResponse>>,
     transcript_requests: Mutex<Vec<v1::ListTranscriptRequest>>,
-    answered: Mutex<Vec<v1::AnswerRequestRequest>>,
+    pub(super) answered: Mutex<Vec<v1::AnswerRequestRequest>>,
+    pub(super) answer_reply: Mutex<Option<AnswerReply>>,
     adopted: Mutex<Vec<v1::AdoptAgentRequest>>,
     applied: Mutex<Vec<v1::ApplyUpdateRequest>>,
     policies: Mutex<Vec<v1::SetUpdatePolicyRequest>>,
@@ -396,7 +401,11 @@ impl AkortClient for FakeClient {
     fn answer_request(&self, request: v1::AnswerRequestRequest) -> Rpc<v1::Receipt> {
         let receipt = completed(request.meta.as_ref(), "requests", &request.request_id);
         self.state.answered.lock().push(request);
-        ready_rpc(Ok(receipt))
+        let reply = match self.state.answer_reply.lock().as_mut() {
+            Some(reply) => reply(receipt),
+            None => Ok(receipt),
+        };
+        ready_rpc(reply)
     }
 
     fn lane_inspect(&self, _target: v1::Target) -> Rpc<v1::LaneInspection> {

@@ -1,6 +1,7 @@
 //! The shadow client against its own world.
 
 mod next_turn_route;
+mod typed_answers;
 
 use super::*;
 use crate::atlas::{

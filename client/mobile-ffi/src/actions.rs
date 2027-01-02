@@ -16,6 +16,36 @@ const MAX_DEEP_LINK_BYTES: usize = 2048;
 const MAX_DEEP_LINK_SEGMENT_BYTES: usize = 128;
 const MAX_DEEP_LINK_QUERY_PARAMS: usize = 8;
 const MAX_PUSH_TOKEN_BYTES: usize = 4096;
+/// The daemon's limit for a typed answer, checked here because a receipt shows the app only an issue code.
+const MAX_TYPED_ANSWER_BYTES: usize = 32 * 1024;
+
+fn wire_answer(
+    answer: MobileRequestAnswer,
+    environment_id: &str,
+) -> Result<v1::RequestAnswer, MobileError> {
+    use v1::request_answer::Answer;
+    let answer = match answer {
+        MobileRequestAnswer::OptionKey { key } => Answer::OptionKey(key),
+        MobileRequestAnswer::CustomText { text } if text.len() > MAX_TYPED_ANSWER_BYTES => {
+            return Err(MobileError::InvalidArgument {
+                message: "The answer is longer than 32 KiB. Shorten it and send it again."
+                    .to_owned(),
+            });
+        }
+        MobileRequestAnswer::CustomText { text } => Answer::CustomRef(v1::Ref {
+            kind: "custom_answer".to_owned(),
+            id: text,
+            revision: 1,
+            environment_id: environment_id.to_owned(),
+        }),
+        MobileRequestAnswer::Approval { decision } => {
+            Answer::Approval(v1::ApprovalDecision::from(decision) as i32)
+        }
+    };
+    Ok(v1::RequestAnswer {
+        answer: Some(answer),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum MobilePushPlatform {
@@ -628,31 +658,10 @@ impl MobileSession {
         answer: MobileRequestAnswer,
     ) -> Result<MobileReceipt, MobileError> {
         self.ensure_online("answer_request")?;
-        let store = self.store.clone();
+        let answer = wire_answer(answer, &self.scope.environment_id)?;
         let receipt = self
             .runtime
-            .block_on(async move {
-                let wire_answer = match answer {
-                    MobileRequestAnswer::OptionKey { key } => v1::RequestAnswer {
-                        answer: Some(v1::request_answer::Answer::OptionKey(key)),
-                    },
-                    MobileRequestAnswer::CustomText { text } => {
-                        let staged = store
-                            .stage(v1::StagePurpose::MessageBody, text.into_bytes())
-                            .await?;
-                        v1::RequestAnswer {
-                            answer: Some(v1::request_answer::Answer::CustomRef(staged)),
-                        }
-                    }
-                    MobileRequestAnswer::Approval { decision } => {
-                        let wire: v1::ApprovalDecision = decision.into();
-                        v1::RequestAnswer {
-                            answer: Some(v1::request_answer::Answer::Approval(wire as i32)),
-                        }
-                    }
-                };
-                store.answer_request(&request_id, wire_answer).await
-            })
+            .block_on(self.store.answer_request(&request_id, answer))
             .map_err(MobileError::from)?;
         project_receipt(&receipt)
     }

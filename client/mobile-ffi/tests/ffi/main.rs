@@ -7,4 +7,5 @@ mod outbox;
 mod recovery;
 mod session;
 mod support;
+mod typed_answers;
 mod wave4_ffi;
