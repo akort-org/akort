@@ -184,8 +184,7 @@ async fn a_reply_that_cannot_be_written_fails_the_turn() {
 async fn ended(rig: &mut Rig, why: Ended) {
     let end = Seen::Settled(TurnOutcome::Ended(why));
     rig.log.until(|seen| *seen == end).await;
-    let kind = akort_shim::SignalKind::Term;
-    assert_eq!(rig.shim.next().await, ClientFrame::Signal { kind });
+    assert_eq!(rig.shim.next().await, ClientFrame::AdminShutdown);
 }
 
 #[tokio::test]

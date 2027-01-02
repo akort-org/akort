@@ -1189,6 +1189,81 @@ exec sleep 300
     );
 }
 
+async fn eventually<T>(what: &str, probe: impl Fn() -> Option<T>) -> T {
+    let found = async {
+        loop {
+            match probe() {
+                Some(found) => return found,
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let found = tokio::time::timeout(Duration::from_secs(20), found).await;
+    found.unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+/// The running `sleep <seconds>` and its parent, each by pid and start time.
+fn sleeper_and_parent(seconds: &str) -> Option<[(u32, String); 2]> {
+    let line = format!("sleep\0{seconds}\0");
+    let pids = std::fs::read_dir("/proc").ok()?.flatten();
+    let pid = pids
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|read| read == line.as_bytes())
+        })?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let parent = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+    let known = |pid| Some((pid, ProcfsHost::start_identity(pid)?));
+    Some([known(pid)?, known(parent.parse().ok()?)?])
+}
+
+/// Without the sandbox, which would end everything with the program. Both ignore SIGTERM, as a shell's `trap` passes on.
+#[tokio::test]
+async fn a_claude_that_ignores_term_ends_with_its_command_before_the_next_one_starts() {
+    let mut rig = Rig::new().await;
+    rig.policy.bwrap_binary = "/nonexistent/bwrap".into();
+    rig.policy.allow_uncontained_local_workers = true;
+    let seconds = format!("7{}", std::process::id());
+    rig.install_script(&format!(
+        r#"#!/bin/sh
+trap '' TERM
+read -r line
+sleep {seconds} &
+while [ ! -e "$FAKE_CLAUDE_LOG.go" ]; do sleep 0.05; done
+printf '%s\n' '{{"type":"system","subtype":"init","claude_code_version":"2.1.263"}}'
+while :; do sleep 0.1; done
+"#
+    ));
+    let claude = rig.shim_adapter(rig.recorder.clone());
+    let prepared = claude.prepare(&key(), &rig.spec).await.unwrap();
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude.spawn(&key(), &rig.spec, &binding).await.unwrap();
+    let old = turn("intent-old", "turn-old", "hello");
+    claude.deliver_turn(&launch, &old).await.unwrap();
+    let processes = eventually("claude and its command", || sleeper_and_parent(&seconds)).await;
+    std::fs::write(rig.worktree.join("claude.log.go"), "").unwrap();
+    rig.recorder.settled("turn-old").await;
+    eventually("the end of both", || {
+        let gone =
+            |(pid, start): &(u32, String)| ProcfsHost.inspect(*pid, start) == Liveness::Exited;
+        processes.iter().all(gone).then_some(())
+    })
+    .await;
+
+    let next = turn("intent-next", "turn-next", "hello");
+    let over = claude.deliver_turn(&launch, &next).await;
+    assert!(matches!(over, Err(PoolError::NeverRan(_))), "{over:?}");
+    let ended = claude.terminate(&launch).await;
+    assert_eq!(ended, Ok(TerminateOutcome::NotRunning));
+    rig.install_script(FAKE_CLAUDE);
+    let prepared = claude.prepare(&key(), &rig.spec).await.unwrap();
+    let binding = SessionBinding::fresh(prepared);
+    let launch = claude.spawn(&key(), &rig.spec, &binding).await.unwrap();
+    claude.deliver_turn(&launch, &next).await.unwrap();
+    rig.recorder.settled("turn-next").await;
+    claude.terminate(&launch).await.unwrap();
+}
+
 const MODEL_USAGE: &str = r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"user_message_uuids":["MESSAGE"],"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}}"#;
 
 #[tokio::test]

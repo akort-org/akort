@@ -157,6 +157,7 @@ pub(super) async fn handle_event(
             let version = str_at(event, "claude_code_version").unwrap_or("(version unknown)");
             let needed = lowest_version::CLAUDE_CODE;
             if !lowest_version::reached(version, needed) {
+                let version: String = version.chars().take(64).collect();
                 tracing::error!(code = "claude_too_old", session = %session.external_session_id, version, needed, "ending claude: it does not always say which message it answers");
                 let program = PROGRAM;
                 return end_program(session, Ended::TooOld { program, needed }).await;

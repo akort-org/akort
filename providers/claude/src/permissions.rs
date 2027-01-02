@@ -386,9 +386,9 @@ pub(super) async fn end_program(session: &Session, why: Ended) {
         }
         #[cfg(unix)]
         SessionTransport::Shim(shim) => {
-            let kind = akort_shim::SignalKind::Term;
+            // Without a Term first: once claude itself is gone, the shim no longer looks for what it left running.
             if let Err(error) = shim
-                .send_frame(&akort_shim::ClientFrame::Signal { kind })
+                .send_frame(&akort_shim::ClientFrame::AdminShutdown)
                 .await
             {
                 tracing::warn!(code = "claude_stop_signal_failed", session = %session.external_session_id, %error, "could not stop claude");

@@ -436,7 +436,7 @@ impl Session {
         };
         let unsettled: Vec<_> = {
             let mut book = self.book.lock();
-            book.closed = Some(reason);
+            book.closed.get_or_insert(reason);
             book.queue.drain(..).collect()
         };
         self.permissions.retire();
