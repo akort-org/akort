@@ -29,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{Kind, Meta, check_name, listing, refused};
+use super::{FileId, Kind, Meta, Stamp, check_name, listing, refused};
 use crate::time;
 
 /// Other programs may go on writing, renaming and deleting what is open here.
@@ -124,6 +124,21 @@ impl Handle {
         Ok(meta_of(&entry.metadata()?))
     }
 
+    /// Needs a short handle, which shares everything, so nobody is kept from the file.
+    pub(super) fn stamp(&self, name: &str) -> io::Result<Stamp> {
+        let entry = self.open_at(name, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0)?;
+        let metadata = entry.metadata()?;
+        if meta_of(&metadata).kind != Kind::File {
+            return Err(refused("not a regular file"));
+        }
+        Ok(Stamp {
+            folder: id_of(&self.0)?,
+            file: id_of(&entry)?,
+            size: metadata.len(),
+            modified: metadata.last_write_time().into(),
+        })
+    }
+
     pub(super) fn child(&self, name: &str) -> io::Result<Self> {
         let folder = self.open_at(name, FOLDER, 0)?;
         match meta_of(&folder.metadata()?).kind {
@@ -190,6 +205,11 @@ impl Handle {
         // SAFETY: the call succeeded, so the handle is open and nothing else owns it.
         Ok(unsafe { File::from_raw_handle(handle) })
     }
+}
+
+fn id_of(file: &File) -> io::Result<FileId> {
+    let info = winapi_util::file::information(file)?;
+    Ok([info.volume_serial_number().into(), info.file_index().into()])
 }
 
 /// From the open handle, not from a path.

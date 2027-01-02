@@ -33,7 +33,7 @@ fn git_folders_one_level_below_the_usual_places_are_found() {
     let index = File::options().write(true).open(index).expect("index");
     index.set_modified(used).expect("time");
 
-    let [local] = readers(Some(tmp.path()), PREFIXES);
+    let [local, ..] = readers(Some(tmp.path()), PREFIXES);
     assert_eq!(local.id(), SourceId::Local);
     assert_eq!(local.detect(), Detected::Found);
     let found = local.folders().expect("folders");
@@ -89,7 +89,7 @@ fn no_more_than_4096_entries_are_looked_at() {
     for number in 1..4_096 {
         tmp.write(&format!("projects/{number}"), "");
     }
-    let [local] = readers(Some(tmp.path()), PREFIXES);
+    let [local, ..] = readers(Some(tmp.path()), PREFIXES);
     let found = local.folders().expect("folders");
     assert_eq!((found.items.len(), found.skipped), (1, vec![]), "4,096");
 
@@ -115,7 +115,7 @@ fn a_git_that_is_a_pipe_makes_no_repository() {
 #[test]
 fn a_git_folder_has_no_chats() {
     let tmp = TempDir::new("chats");
-    let [local] = readers(Some(tmp.path()), PREFIXES);
+    let [local, ..] = readers(Some(tmp.path()), PREFIXES);
     let folders = [tmp.path().to_path_buf()];
     assert_eq!(local.threads(&folders), Ok(Found::default()));
     let key = ThreadKey::new(SourceId::Local, "place", "id", PREFIXES).expect("key");
@@ -239,7 +239,7 @@ mod links {
         let tmp = TempDir::new("local-login");
         tmp.write("secrets/app/.git/HEAD", "");
         link("secrets", &tmp, "projects");
-        let [local] = readers(Some(tmp.path()), PREFIXES);
+        let [local, ..] = readers(Some(tmp.path()), PREFIXES);
         let reason = "a folder that holds a login";
         assert_eq!(local.detect(), Detected::Unreadable(reason));
         let counted = [(reason, Some(1))];

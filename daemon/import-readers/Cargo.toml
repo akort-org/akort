@@ -17,9 +17,14 @@ workspace = true
 doctest = false
 
 [dependencies]
+akort-accounts.workspace = true
 akort-import-format.workspace = true
+akort-proto.workspace = true
 akort-redact.workspace = true
 chrono.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
+serde_json.workspace = true
+tracing.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
@@ -31,3 +36,7 @@ windows-sys = { workspace = true, features = [
     "Wdk_Storage_FileSystem",
     "Win32_System_IO",
 ] }
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["trace"] }
+tracing-subscriber.workspace = true

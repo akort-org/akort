@@ -36,12 +36,26 @@ pub struct Entry {
     pub meta: Meta,
 }
 
+/// A volume and a file on it.
+pub type FileId = [i128; 2];
+
+/// Which file a name leads to and in which folder, with its size and its time as the file system keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    pub folder: FileId,
+    pub file: FileId,
+    pub size: u64,
+    pub modified: i128,
+}
+
 /// What a folder holds, by name, and what could not be told about it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Listing {
     pub entries: Vec<Entry>,
     /// Entries whose name is no Unicode or that could not be looked at.
     pub unreadable: u32,
+    /// Entries left out because their name says that they hold a login.
+    pub protected: u32,
     /// The budget ran out before the end of the folder.
     pub is_cut: bool,
 }
@@ -81,6 +95,7 @@ impl Dir {
                 continue;
             };
             if holds_login(&name) {
+                listing.protected += 1;
                 continue;
             }
             match self.handle.meta(&name) {
@@ -103,6 +118,16 @@ impl Dir {
         }
     }
 
+    /// Looks at a regular file by its name; `None` if there is none. On Unix it is not opened, because closing it would drop every lock this process has on it, also those of SQLite.
+    pub fn stamp(&self, name: &str) -> io::Result<Option<Stamp>> {
+        check(name)?;
+        match self.handle.stamp(name) {
+            Ok(stamp) => Ok(Some(stamp)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn child(&self, name: &str) -> io::Result<Self> {
         check(name)?;
         Ok(Self {
@@ -115,7 +140,10 @@ impl Dir {
     pub fn file(&self, path: &str) -> io::Result<File> {
         let Some((folders, name)) = path.rsplit_once('/') else {
             check(path)?;
-            return self.handle.file(path);
+            let file = self.handle.file(path)?;
+            #[cfg(test)]
+            opened::record();
+            return Ok(file);
         };
         let mut parts = folders.split('/');
         let mut dir = self.child(parts.next().unwrap_or_default())?;
@@ -274,6 +302,25 @@ pub(crate) mod listing {
     }
 }
 
+/// How many files this thread opened through a [`Dir`].
+#[cfg(test)]
+pub(crate) mod opened {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        COUNT.set(COUNT.get() + 1);
+    }
+
+    /// Since the last call.
+    pub(crate) fn take() -> usize {
+        COUNT.take()
+    }
+}
+
 #[cfg(unix)]
 mod platform {
     #[cfg(target_vendor = "apple")]
@@ -288,9 +335,9 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, UNIX_EPOCH};
 
-    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, Stat};
 
-    use super::{Kind, Meta, refused};
+    use super::{FileId, Kind, Meta, Stamp, refused};
     use crate::time;
 
     pub(super) struct Handle(OwnedFd);
@@ -361,6 +408,21 @@ mod platform {
                 modified: since
                     .and_then(|since| UNIX_EPOCH.checked_add(since))
                     .and_then(time::of_file),
+            })
+        }
+
+        pub(super) fn stamp(&self, name: &str) -> io::Result<Stamp> {
+            let id = |stat: &Stat| -> FileId { [stat.st_dev.into(), stat.st_ino.into()] };
+            let stat = rustix::fs::statat(&self.0, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(refused("not a regular file"));
+            }
+            let (seconds, nanos) = (i128::from(stat.st_mtime), i128::from(stat.st_mtime_nsec));
+            Ok(Stamp {
+                folder: id(&rustix::fs::fstat(&self.0)?),
+                file: id(&stat),
+                size: u64::try_from(stat.st_size).unwrap_or(0),
+                modified: seconds * 1_000_000_000 + nanos,
             })
         }
 

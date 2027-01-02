@@ -42,6 +42,51 @@ fn a_folder_lists_its_entries_by_name_and_reads_files_below_it() {
     assert!(dir.child("b.jsonl").is_err(), "a file is no folder");
 }
 
+#[test]
+fn a_stamp_names_the_file_and_its_folder_without_opening_it() {
+    let tmp = TempDir::new("stamp");
+    let old = tmp.write("db", "four");
+    tmp.write("other/db", "four");
+    let dir = open(&tmp);
+    let stamp = |dir: &Dir| dir.stamp("db").expect("stamp").expect("there");
+    let before = stamp(&dir);
+    assert_eq!(before.size, 4);
+    assert_eq!(stamp(&open(&tmp)), before, "another handle, the same place");
+    let elsewhere = stamp(&dir.child("other").expect("other"));
+    assert_ne!(elsewhere.folder, before.folder);
+    assert_ne!(elsewhere.file, before.file);
+
+    // One nanosecond step that milliseconds would not show; Windows keeps steps of 100.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .expect("open");
+    let moment = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 1_000);
+    for (nanos, later) in [(0, 0), (100, 100)] {
+        let time = moment + std::time::Duration::from_nanos(nanos);
+        file.set_modified(time).expect("time");
+        let base = stamp(&dir).modified;
+        file.set_modified(moment).expect("time");
+        let step = if cfg!(windows) { later / 100 } else { later };
+        assert_eq!(base - stamp(&dir).modified, step);
+    }
+    crate::dir::opened::take();
+    stamp(&dir);
+    assert_eq!(crate::dir::opened::take(), 0, "nothing was opened");
+
+    assert_eq!(dir.stamp("gone").expect("stamp"), None);
+    assert!(dir.stamp("other").is_err(), "a folder is no file");
+    assert_eq!(
+        error_of(dir.stamp("auth.json")),
+        Some(ErrorKind::PermissionDenied)
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&old, tmp.path().join("link")).expect("link");
+        assert!(dir.stamp("link").is_err(), "a link is not followed");
+    }
+}
+
 /// One entry of a Windows listing, `next` bytes before the next one.
 fn windows_entry(next: u32, name: &[u16]) -> Vec<u8> {
     let mut entry = vec![0; listing::NAME];
@@ -154,6 +199,7 @@ fn a_login_is_neither_listed_nor_opened() {
     let listing = dir.entries(&mut 20).expect("entries");
     let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["keys.jsonl"]);
+    assert_eq!(listing.protected, 7);
     for name in logins {
         let kind = error_of(dir.file(name));
         assert_eq!(kind, Some(ErrorKind::PermissionDenied), "{name}");

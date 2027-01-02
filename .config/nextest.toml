@@ -93,3 +93,7 @@ priority = 80
 platform = 'cfg(windows)'
 filter = 'package(akort-daemon) & test(platform_compat::)'
 test-group = 'owner-pipe'
+
+[[profile.default.overrides]]
+filter = 'package(akort-import-readers) & test(/::budget::/)'
+test-group = 'budget'
