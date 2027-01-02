@@ -393,6 +393,26 @@ async fn a_conflict_after_a_restart_is_looked_up_and_not_refused() {
     assert!(rig.storage.state(rig.store.scope()).intents.is_empty());
 }
 
+/// Its row goes with the record as soon as the result shows, but the start still waits until the device is clean.
+#[tokio::test(start_paused = true)]
+async fn a_command_whose_receipt_came_before_the_restore_still_leaves_the_device() {
+    let completed = receipt(v1::ReceiptPhase::Completed, None);
+    let rig = Rig::new(vec![], vec![]);
+    let mut batch = LocalBatch::new(rig.store.scope().clone());
+    batch.put_intents.push(PendingIntent {
+        client_request_id: "r1".into(),
+        method: "send".into(),
+        payload: queued("one").encode(),
+    });
+    rig.storage.commit(batch).await.unwrap();
+    arrive(
+        &mut rig.store.inner.state.lock(),
+        Change::Receipt(completed.clone()),
+    );
+    assert_eq!(rig.store.restore_outbox().await, Ok(vec![completed]));
+    assert!(rig.storage.state(rig.store.scope()).intents.is_empty());
+}
+
 /// What is settled is answered here, and never sent again on a guess.
 #[tokio::test(start_paused = true)]
 async fn a_settled_id_is_answered_without_the_host() {

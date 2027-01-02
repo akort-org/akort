@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::client::Rpc;
@@ -117,18 +118,22 @@ impl AkortStore {
 
     /// Reconciles every intent whose outcome is unknown; one that stays unknown does not hold up the others, and the first error is returned.
     pub fn reconcile_pending(&self) -> Rpc<Vec<v1::Receipt>> {
+        self.reconcile(BTreeSet::new())
+    }
+
+    /// `also`: intents to wait for although no tentative row names them any more, because their result is shown already.
+    fn reconcile(&self, also: BTreeSet<String>) -> Rpc<Vec<v1::Receipt>> {
         let inner = self.inner.clone();
         Box::pin(async move {
-            let ids: Vec<String> = {
+            let mut ids = also;
+            ids.extend({
                 let state = inner.state.lock();
-                state
-                    .view
-                    .pending
-                    .values()
-                    .filter(|p| p.phase == PendingPhase::Unknown)
+                let rows = state.view.pending.values();
+                let unknown = rows.filter(|p| p.phase == PendingPhase::Unknown);
+                unknown
                     .map(|p| p.client_request_id.clone())
-                    .collect()
-            };
+                    .collect::<Vec<_>>()
+            });
             // All are asked now; waiting for one of them does not hold up the others.
             let answers = ids.into_iter().filter_map(|id| {
                 let answer = inner.ask(&id, Wish::Outcome)?;
@@ -160,6 +165,7 @@ impl AkortStore {
             inner
                 .marks
                 .fill(local.activity_marks, local.activity_marks_refused);
+            let mut adopted = BTreeSet::new();
             {
                 let mut state = inner.state.lock();
                 for intent in local.intents.values() {
@@ -174,10 +180,11 @@ impl AkortStore {
                     let id = &intent.client_request_id;
                     let message = local.handed_over.get(id).cloned().map(Arc::new);
                     inner.adopt(&mut state, id, command, message);
+                    adopted.insert(id.clone());
                 }
                 inner.publish(&mut state);
             }
-            store.reconcile_pending().await
+            store.reconcile(adopted).await
         })
     }
 
