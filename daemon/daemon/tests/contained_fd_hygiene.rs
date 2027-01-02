@@ -49,7 +49,9 @@ async fn only_the_allowlisted_fd_reaches_the_program_at_slot_9() {
 
     let policy = ContainmentPolicy::new();
     if let Err(error) = probe_containment_available(&policy) {
-        eprintln!("SKIP contained_fd_hygiene: bwrap containment unavailable: {error}");
+        akort_daemon_kernel::test_support::without_rig(format!(
+            "bwrap containment unavailable: {error}"
+        ));
         return;
     }
     let id = uuid::Uuid::now_v7().simple().to_string();

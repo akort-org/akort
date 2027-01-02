@@ -137,3 +137,75 @@ pub fn two_made_up_providers() -> Arc<ProviderCatalog> {
     };
     Arc::new(ProviderCatalog::new(vec![quill, sable]).expect("the made-up keys differ"))
 }
+
+/// For a test whose rig isn't on this computer. It fails where rigs are required, as in every gate.
+pub fn without_rig(why: impl std::fmt::Display) {
+    assert!(
+        std::env::var_os("AKORT_REQUIRE_RIGS").is_none(),
+        "AKORT_REQUIRE_RIGS: {why}"
+    );
+    eprintln!("SKIPPED: {why}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_rig;
+
+    const CHILD: &str = "AKORT_MISSING_RIG_CHILD";
+
+    #[test]
+    #[ignore = "only started by a_missing_rig_fails_only_where_rigs_are_required"]
+    fn missing_rig_child() {
+        // A run of all ignored tests starts it too, and there nothing is missing.
+        if std::env::var_os(CHILD).is_some() {
+            without_rig("missing test rig");
+        }
+    }
+
+    #[test]
+    fn a_missing_rig_fails_only_where_rigs_are_required() {
+        let exe = std::env::current_exe().expect("current test binary");
+        let run = |require: bool| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "--nocapture",
+                "test_support::tests::missing_rig_child",
+            ]);
+            cmd.env(CHILD, "1");
+            if require {
+                cmd.env("AKORT_REQUIRE_RIGS", "1");
+            } else {
+                cmd.env_remove("AKORT_REQUIRE_RIGS");
+            }
+            let out = cmd.output().expect("run missing_rig_child");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            (out.status.success(), combined)
+        };
+
+        let (ok_with, out_with) = run(true);
+        assert!(
+            !ok_with,
+            "expected failure with AKORT_REQUIRE_RIGS:\n{out_with}"
+        );
+        assert!(
+            out_with.contains("AKORT_REQUIRE_RIGS: missing test rig"),
+            "missing rig reason in output:\n{out_with}"
+        );
+
+        let (ok_without, out_without) = run(false);
+        assert!(
+            ok_without,
+            "expected pass without AKORT_REQUIRE_RIGS:\n{out_without}"
+        );
+        assert!(
+            out_without.contains("SKIPPED: missing test rig"),
+            "missing SKIPPED line in output:\n{out_without}"
+        );
+    }
+}

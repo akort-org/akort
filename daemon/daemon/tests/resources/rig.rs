@@ -28,19 +28,15 @@ pub fn mib(value: u64) -> u64 {
     value * MIB
 }
 
-pub fn required() -> bool {
-    std::env::var_os("AKORT_REQUIRE_CGROUPS").is_some_and(|value| value == "1")
-}
-
 pub fn skip(why: &dyn std::fmt::Display) {
-    assert!(!required(), "AKORT_REQUIRE_CGROUPS=1: {why}");
-    eprintln!("SKIPPED: {why}");
+    akort_daemon_kernel::test_support::without_rig(why);
 }
 
 /// With swap the kernel can move a worker's memory out of the way of a limit, so "in use" means nothing.
+/// Also true if nobody can say: a test that needs no swap must not take that for granted.
 pub fn has_swap() -> bool {
-    let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
-    swaps.lines().count() > 1
+    let swaps = std::fs::read_to_string("/proc/swaps");
+    !swaps.is_ok_and(|swaps| swaps.lines().count() <= 1)
 }
 
 /// Dead, or dead and not collected by its parent yet.

@@ -29,6 +29,9 @@ The tests get their own temp folder, in memory where that is possible. It is del
   AKORT_TEST_MEMORY_MAX  Linux with systemd: memory cap of the whole run in MB, or `none`
                          (default: half of the machine, at most 16384). Without a working systemd the
                          default only prints a warning, but a number given here stops the script.
+  AKORT_REQUIRE_RIGS     when set, a test whose host rig (sandbox, memory group, delegated group,
+                         message bus, python3, zip, strict sh) is missing fails instead of skipping.
+                         Gates set this on Linux and unset AKORT_JOBS_NO_SYSTEMD.
 
 Inside an akort-run job the memory cap is the job's own, which must not be higher than the cap above.
 

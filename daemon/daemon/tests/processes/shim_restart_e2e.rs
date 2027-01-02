@@ -617,9 +617,9 @@ async fn akortd_sigkill_mid_turn_child_survives_and_streams_final_output() {
                 true
             }
             Err(reason) => {
-                eprintln!(
-                    "shim_restart_e2e: bwrap unavailable ({reason}); falling back to --allow-uncontained-local-workers"
-                );
+                akort_daemon_kernel::test_support::without_rig(format!(
+                    "bwrap unavailable ({reason}); falling back to --allow-uncontained-local-workers"
+                ));
                 false
             }
         };

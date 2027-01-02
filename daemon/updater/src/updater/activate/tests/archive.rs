@@ -299,15 +299,20 @@ fn a_deflated_release_zip_extracts_through_the_unzipper() {
     let dir = TempDir::new("zip-deflate");
     staged_release(&dir, 4096);
     let archive = dir.0.join("release.zip");
-    let Ok(status) = std::process::Command::new("zip")
+    let status = match std::process::Command::new("zip")
         .current_dir(&dir.0)
         .arg("-qr")
         .arg(&archive)
         .arg("akort-2.0.0-x86_64")
         .status()
-    else {
-        eprintln!("zip is not installed; covered by the stored-zip test");
-        return;
+    {
+        Ok(status) => status,
+        Err(error) => {
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "zip is not installed: {error}"
+            ));
+            return;
+        }
     };
     assert!(status.success());
     let bytes = std::fs::read(&archive).expect("archive");

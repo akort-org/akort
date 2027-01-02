@@ -751,7 +751,11 @@ async fn contained_worker_reads_128_folder_manifest_and_blocks_state_dir() {
         );
     }
 
-    if probe_containment_available(&policy).is_ok() {
+    let contained = probe_containment_available(&policy);
+    if let Err(error) = &contained {
+        akort_daemon_kernel::test_support::without_rig(format!("bwrap containment: {error}"));
+    }
+    if contained.is_ok() {
         let sandbox = sandbox.with_extra_env("AKORT_TEST_LEDGER", ledger.to_string_lossy());
         let script = r#"if [ -e "$AKORT_TEST_LEDGER" ] || [ -r "$AKORT_TEST_LEDGER" ]; then exit 42; fi; exec /bin/cat "$AKORT_FOLDERS_MANIFEST""#;
         let launched = spawn_contained(

@@ -147,6 +147,10 @@ fn a_first_start_has_a_state_folder_before_the_probe() {
     assert!(dir.is_dir());
     if let Err(unavailable) = resources.capability() {
         assert_ne!(unavailable.step, "state_dir", "{unavailable}");
+        // Only these steps come after the look at the folder; any other failure says nothing about it.
+        if !["limits", "scope", "job_group", "cleanup"].contains(&unavailable.step) {
+            akort_daemon_kernel::test_support::without_rig(unavailable);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

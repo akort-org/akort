@@ -274,7 +274,11 @@ fn jail_or_skip(test: &str) -> Option<Jail> {
     match jail.available() {
         Ok(()) => Some(jail),
         Err(reason) if !Path::new(DEFAULT_BWRAP_BINARY).exists() => {
-            eprintln!("SKIP {test}: bwrap is absent on this host: {reason}");
+            assert!(
+                std::env::var_os("AKORT_REQUIRE_RIGS").is_none(),
+                "AKORT_REQUIRE_RIGS: {test}: bwrap is absent on this host: {reason}"
+            );
+            eprintln!("SKIPPED: {test}: bwrap is absent on this host: {reason}");
             None
         }
         Err(reason) => panic!("{test}: bwrap is installed but containment is unusable: {reason}"),

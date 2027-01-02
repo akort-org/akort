@@ -428,7 +428,9 @@ async fn git_works_in_a_linked_worktree_inside_the_real_sandbox() {
     let policy = ContainmentPolicy::new();
     if let Err(reason) = akort_daemon_containment::containment::probe_containment_available(&policy)
     {
-        println!("skipped: no sandbox on this host: {reason}");
+        akort_daemon_kernel::test_support::without_rig(format!(
+            "no sandbox on this host: {reason}"
+        ));
         return;
     }
     let mut rig = Rig::new();

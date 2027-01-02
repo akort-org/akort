@@ -160,7 +160,9 @@ fn real_sandbox() -> Option<ContainmentPolicy> {
     match probe_containment_available(&policy) {
         Ok(_) => Some(policy),
         Err(error) => {
-            eprintln!("SKIP: no working sandbox on this host: {error}");
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "no working sandbox on this host: {error}"
+            ));
             None
         }
     }

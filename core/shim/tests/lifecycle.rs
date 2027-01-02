@@ -846,20 +846,36 @@ async fn die_with_parent_binds_to_shim() {
     #[cfg(target_os = "linux")]
     timeout(TEST_TIMEOUT, async {
         let bwrap_probe = Command::new("bwrap")
-            .args(["--ro-bind", "/", "/", "--die-with-parent", "--", "/bin/true"])
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--die-with-parent",
+                "--",
+                "/bin/true",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await;
-        let Ok(probe_status) = bwrap_probe else {
-            eprintln!("SKIP die_with_parent_binds_to_shim: bwrap not installed");
-            return;
+        let probe_status = match bwrap_probe {
+            Ok(status) => status,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("AKORT_REQUIRE_RIGS").is_none(),
+                    "AKORT_REQUIRE_RIGS: bwrap not installed: {error}"
+                );
+                eprintln!("SKIPPED: bwrap not installed: {error}");
+                return;
+            }
         };
         if !probe_status.success() {
-            eprintln!(
-                "SKIP die_with_parent_binds_to_shim: bwrap unusable in this environment ({probe_status})"
+            assert!(
+                std::env::var_os("AKORT_REQUIRE_RIGS").is_none(),
+                "AKORT_REQUIRE_RIGS: bwrap unusable in this environment ({probe_status})"
             );
+            eprintln!("SKIPPED: bwrap unusable in this environment ({probe_status})");
             return;
         }
 

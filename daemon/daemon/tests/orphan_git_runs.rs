@@ -153,7 +153,7 @@ async fn a_same_process_boot_reaps_a_cancelled_unledgered_git_cgroup_it_created(
                 message.contains("cgroup v2 delegation unavailable"),
                 "unexpected cgroup setup failure: {message}"
             );
-            eprintln!("SKIP orphan_git_runs F162: {message}");
+            akort_daemon_kernel::test_support::without_rig(message);
             return;
         }
     };

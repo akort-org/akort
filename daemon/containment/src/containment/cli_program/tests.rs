@@ -90,7 +90,7 @@ impl Drop for Fixture {
 async fn run(spec: &WorkerSandboxSpec, program: &Path) -> Option<Output> {
     let policy = ContainmentPolicy::new();
     if let Err(error) = probe_containment_available(&policy) {
-        eprintln!("SKIP: {error}");
+        akort_daemon_kernel::test_support::without_rig(format!("bwrap sandbox: {error}"));
         return None;
     }
     assert_eq!(hidden_program(&policy, spec, program).unwrap(), None);
@@ -245,7 +245,7 @@ fn rerun_with_opt(test: &str, opt: &Path) {
     };
     let possible = outer(OsStr::new("/bin/true")).status();
     if !Path::new("/opt").is_dir() || !possible.is_ok_and(|status| status.success()) {
-        eprintln!("SKIP: cannot replace /opt here");
+        akort_daemon_kernel::test_support::without_rig("bwrap sandbox: cannot replace /opt here");
         return;
     }
     let output = outer(std::env::current_exe().unwrap().as_os_str())

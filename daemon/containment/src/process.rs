@@ -744,12 +744,17 @@ mod liveness_tests {
         let script = "import threading, time, ctypes\n\
                       threading.Thread(target=time.sleep, args=(30,)).start()\n\
                       ctypes.CDLL(None).pthread_exit(None)";
-        let Ok(mut child) = std::process::Command::new("python3")
+        let mut child = match std::process::Command::new("python3")
             .args(["-c", script])
             .spawn()
-        else {
-            eprintln!("python3 unavailable; skipped");
-            return;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                akort_daemon_kernel::test_support::without_rig(format!(
+                    "python3 unavailable: {error}"
+                ));
+                return;
+            }
         };
         let pid = child.id();
         let identity = ProcfsHost::start_identity(pid).expect("identity");

@@ -670,7 +670,11 @@ async fn contained_host_is_supervised_by_shim() {
     use std::sync::OnceLock;
 
     let policy = ContainmentPolicy::new();
-    if akort_daemon_containment::containment::probe_containment_available(&policy).is_err() {
+    if let Err(reason) = akort_daemon_containment::containment::probe_containment_available(&policy)
+    {
+        akort_daemon_kernel::test_support::without_rig(format!(
+            "bubblewrap sandbox unavailable: {reason}"
+        ));
         return;
     }
     static SHIM: OnceLock<PathBuf> = OnceLock::new();

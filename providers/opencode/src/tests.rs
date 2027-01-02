@@ -584,7 +584,10 @@ async fn contained_host_is_supervised_by_shim() {
     use std::sync::OnceLock;
 
     let policy = ContainmentPolicy::new();
-    if probe_containment_available(&policy).is_err() {
+    if let Err(reason) = probe_containment_available(&policy) {
+        akort_daemon_kernel::test_support::without_rig(format!(
+            "bubblewrap sandbox unavailable: {reason}"
+        ));
         return;
     }
     fn build_bin(pkg: &str, env_var: &str) -> PathBuf {

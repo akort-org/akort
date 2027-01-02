@@ -85,7 +85,9 @@ pub(super) fn containment_or_skip(test: &str) -> Option<ContainmentPolicy> {
     match probe_containment_available(&policy) {
         Ok(_) => Some(policy),
         Err(error) => {
-            eprintln!("SKIP akort_design_mcp {test}: bwrap containment unavailable: {error}");
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "akort_design_mcp {test}: bwrap containment unavailable: {error}"
+            ));
             None
         }
     }

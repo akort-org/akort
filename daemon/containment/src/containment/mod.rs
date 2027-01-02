@@ -2377,8 +2377,8 @@ mod tests {
             .chain(busybox)
             .collect();
         if shells.is_empty() {
-            eprintln!(
-                "SKIPPED trampoline_runs_under_a_strict_posix_sh: no dash, posh or busybox on this host"
+            akort_daemon_kernel::test_support::without_rig(
+                "strict POSIX sh: no dash, posh or busybox on this host",
             );
             return;
         }
@@ -2513,8 +2513,8 @@ mod tests {
     async fn supervisor_prefixes_bwrap_and_allows_scope_join() {
         use std::os::unix::fs::PermissionsExt;
         let policy = ContainmentPolicy::new();
-        if probe_containment_available(&policy).is_err() {
-            eprintln!("SKIPPED supervisor_prefixes_bwrap_and_allows_scope_join: bwrap unavailable");
+        if let Err(error) = probe_containment_available(&policy) {
+            akort_daemon_kernel::test_support::without_rig(format!("bwrap unavailable: {error}"));
             return;
         }
         let fx = Fixture::new();
@@ -2618,8 +2618,8 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let policy = ContainmentPolicy::new();
-        if probe_containment_available(&policy).is_err() {
-            eprintln!("SKIPPED contained_worker_resolves_a_rebound_mcp_socket: bwrap unavailable");
+        if let Err(error) = probe_containment_available(&policy) {
+            akort_daemon_kernel::test_support::without_rig(format!("bwrap unavailable: {error}"));
             return;
         }
         let fx = Fixture::new();

@@ -2287,7 +2287,9 @@ mod scopes {
         use std::io::BufRead;
 
         let Some(root) = cgroup::self_delegated_root() else {
-            eprintln!("no writable delegated cgroup v2 subtree; skipped");
+            akort_daemon_kernel::test_support::without_rig(
+                "no writable delegated cgroup v2 subtree",
+            );
             return;
         };
         let scratch = root.join(format!("akort-lg-{}", std::process::id()));
@@ -3099,7 +3101,9 @@ mod scopes {
             match probe_containment_available(&ContainmentPolicy::new()) {
                 Ok(_) => true,
                 Err(error) => {
-                    eprintln!("SKIP {name}: bubblewrap unavailable: {error}");
+                    akort_daemon_kernel::test_support::without_rig(format!(
+                        "{name}: bubblewrap unavailable: {error}"
+                    ));
                     false
                 }
             }
@@ -3710,7 +3714,9 @@ mod scopes {
                 return None;
             }
             let Some(root) = cgroup::self_delegated_root() else {
-                eprintln!("SKIP {name}: no writable delegated cgroup v2 subtree");
+                akort_daemon_kernel::test_support::without_rig(format!(
+                    "{name}: no writable delegated cgroup v2 subtree"
+                ));
                 return None;
             };
             let scratch = root.join(format!("akort-{name}-{}", std::process::id()));

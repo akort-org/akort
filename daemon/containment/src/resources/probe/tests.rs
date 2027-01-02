@@ -77,8 +77,7 @@ mod with_systemd {
     use super::super::host;
     use super::*;
 
-    /// The tools and the user manager's group, or `None` with a skip line where limits cannot work.
-    /// `AKORT_REQUIRE_CGROUPS=1` turns the skip into a failure.
+    /// The tools and the user manager's group, or `None` without a rig where limits cannot work.
     pub(in super::super::super) fn real_host() -> Option<(Arc<Tools>, PathBuf)> {
         match run(&std::env::temp_dir(), false) {
             Ok(support) => {
@@ -86,9 +85,7 @@ mod with_systemd {
                 Some((support.tools, manager))
             }
             Err(unavailable) => {
-                let required = std::env::var_os("AKORT_REQUIRE_CGROUPS").is_some_and(|v| v == "1");
-                assert!(!required, "AKORT_REQUIRE_CGROUPS=1: {unavailable}");
-                eprintln!("skipped: {unavailable}");
+                akort_daemon_kernel::test_support::without_rig(unavailable);
                 None
             }
         }

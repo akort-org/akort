@@ -113,7 +113,7 @@ mod sandbox {
             command
         };
         if !bwrap("true").status().is_ok_and(|status| status.success()) {
-            eprintln!("bubblewrap unavailable; skipped");
+            akort_daemon_kernel::test_support::without_rig("bubblewrap unavailable");
             return None;
         }
         let script = "setsid sleep 300 & exec sleep 300";

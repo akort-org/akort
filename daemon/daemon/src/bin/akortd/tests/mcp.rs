@@ -80,6 +80,8 @@ fn the_delegated_cgroup_subtree_is_probed_at_startup() {
             followed.is_err(),
             "the operational open refuses a symlinked root"
         );
+    } else {
+        akort_daemon_kernel::test_support::without_rig("no writable delegated cgroup v2 subtree");
     }
 }
 

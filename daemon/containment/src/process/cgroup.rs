@@ -687,7 +687,9 @@ mod tests {
     /// `None` (logged skip) only without a delegated subtree; with one, failing to make scratch fails the test.
     fn scratch(name: &str) -> Option<Scratch> {
         let Some(root) = self_delegated_root() else {
-            eprintln!("no writable delegated cgroup v2 subtree; skipped");
+            akort_daemon_kernel::test_support::without_rig(
+                "no writable delegated cgroup v2 subtree",
+            );
             return None;
         };
         let dir = root.join(format!("akort-test-{name}-{}", std::process::id()));

@@ -89,7 +89,9 @@ fn bwrap_policy() -> Option<ContainmentPolicy> {
     match probe_containment_available(&policy) {
         Ok(_) => Some(policy),
         Err(error) => {
-            eprintln!("SKIP sandbox_bwrap_e2e: bwrap containment unavailable: {error}");
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "bwrap containment unavailable: {error}"
+            ));
             None
         }
     }

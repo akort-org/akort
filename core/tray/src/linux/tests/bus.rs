@@ -40,8 +40,12 @@ impl PrivateBus {
         let daemon = match spawned {
             Ok(daemon) => daemon,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("SKIPPED: this test needs dbus-daemon: {error}");
                 std::fs::remove_dir(&folder).unwrap();
+                assert!(
+                    std::env::var_os("AKORT_REQUIRE_RIGS").is_none(),
+                    "AKORT_REQUIRE_RIGS: this test needs dbus-daemon: {error}"
+                );
+                eprintln!("SKIPPED: this test needs dbus-daemon: {error}");
                 return None;
             }
             Err(error) => panic!("dbus-daemon did not start: {error}"),

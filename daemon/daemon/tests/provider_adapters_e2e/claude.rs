@@ -371,9 +371,9 @@ impl Rig {
         let (policy, mode) = match probe_containment_available(&contained) {
             Ok(_) => (contained, ContainmentMode::Contained),
             Err(reason) => {
-                println!(
-                    "claude e2e: bwrap containment unavailable ({reason}); using the explicit allow-uncontained test policy"
-                );
+                akort_daemon_kernel::test_support::without_rig(format!(
+                    "bwrap containment unavailable ({reason}); using the explicit allow-uncontained test policy"
+                ));
                 (
                     contained.with_allow_uncontained_local_workers(true),
                     ContainmentMode::UncontainedOverride,

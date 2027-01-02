@@ -287,7 +287,9 @@ pub(crate) fn has_bwrap() -> bool {
     match KeyringIsolation::detect(&ContainmentPolicy::new()) {
         KeyringIsolation::Bwrap(_) => true,
         KeyringIsolation::Unavailable(reason) => {
-            eprintln!("SKIPPED: this test needs a working bubblewrap: {reason}");
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "this test needs a working bubblewrap: {reason}"
+            ));
             false
         }
     }

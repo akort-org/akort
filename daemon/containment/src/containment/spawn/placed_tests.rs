@@ -199,10 +199,8 @@ async fn local_trust_keeps_the_pid_and_its_own_stderr() {
 #[tokio::test]
 async fn a_sandboxed_launch_puts_the_group_around_supervisor_and_bubblewrap() {
     let policy = ContainmentPolicy::new();
-    if probe_containment_available(&policy).is_err() {
-        eprintln!(
-            "SKIPPED a_sandboxed_launch_puts_the_group_around_supervisor_and_bubblewrap: bwrap unavailable"
-        );
+    if let Err(error) = probe_containment_available(&policy) {
+        akort_daemon_kernel::test_support::without_rig(format!("bwrap unavailable: {error}"));
         return;
     }
     for supervised in [false, true] {
@@ -238,7 +236,11 @@ async fn what_systemd_run_complains_about_reaches_the_error() {
     let sandboxed = ContainmentPolicy::new().with_placements(placements.clone());
     match probe_containment_available(&sandboxed) {
         Ok(_) => policies.push(sandboxed),
-        Err(error) => eprintln!("SKIPPED the sandboxed half: {error}"),
+        Err(error) => {
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "bwrap sandbox (the sandboxed half): {error}"
+            ));
+        }
     }
     let ran = world.root.join("worktree/ran");
     for policy in policies {

@@ -68,8 +68,8 @@ fn a_program_is_visible_only_when_its_name_and_its_file_are_mounted() {
 fn a_cli_the_sandbox_will_not_mount_is_refused_with_the_reason() {
     let dir = Dir::new();
     let policy = ContainmentPolicy::new();
-    if probe_containment_available(&policy).is_err() {
-        eprintln!("SKIP: bubblewrap unavailable");
+    if let Err(error) = probe_containment_available(&policy) {
+        akort_daemon_kernel::test_support::without_rig(format!("bubblewrap unavailable: {error}"));
         return;
     }
     let hidden = dir.program("bin/claude");
@@ -91,8 +91,8 @@ fn a_cli_the_sandbox_will_not_mount_is_refused_with_the_reason() {
 fn a_hidden_program_is_refused_with_its_path_and_a_remedy() {
     let dir = Dir::new();
     let policy = ContainmentPolicy::new();
-    if probe_containment_available(&policy).is_err() {
-        eprintln!("SKIP: bubblewrap unavailable");
+    if let Err(error) = probe_containment_available(&policy) {
+        akort_daemon_kernel::test_support::without_rig(format!("bubblewrap unavailable: {error}"));
         return;
     }
     let hidden = dir.program("bin/claude");

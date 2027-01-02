@@ -115,9 +115,9 @@ fn containment() -> (ContainmentPolicy, ContainmentMode) {
     let mode = *PROBED.get_or_init(|| match probe_containment_available(&policy) {
         Ok(_) => ContainmentMode::Contained,
         Err(reason) => {
-            println!(
-                "codex e2e: bwrap containment unavailable ({reason}); using the explicit allow-uncontained test policy"
-            );
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "bwrap containment unavailable ({reason}); using the explicit allow-uncontained test policy"
+            ));
             ContainmentMode::UncontainedOverride
         }
     });

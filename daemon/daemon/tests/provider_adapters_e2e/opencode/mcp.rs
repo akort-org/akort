@@ -576,7 +576,15 @@ fn fake_log(rig: &Rig) -> Vec<Value> {
 #[tokio::test]
 async fn a_contained_host_serves_sessions_and_the_agents_mcp_over_its_control_socket() {
     let rig = Rig::new().await;
-    let contained = probe_containment_available(&ContainmentPolicy::new()).is_ok();
+    let contained = match probe_containment_available(&ContainmentPolicy::new()) {
+        Ok(_) => true,
+        Err(reason) => {
+            akort_daemon_kernel::test_support::without_rig(format!(
+                "bwrap containment unavailable ({reason}); using uncontained override"
+            ));
+            false
+        }
+    };
     eprintln!(
         "opencode containment mode: {}",
         if contained {
@@ -833,8 +841,10 @@ const SANDBOX_PROBE: &str = r#"    home = os.environ["FAKE_HOME_OC"]
 #[tokio::test]
 async fn a_sandboxed_host_sees_only_its_control_socket_and_never_its_password_file() {
     let rig = Rig::new().await;
-    if probe_containment_available(&ContainmentPolicy::new()).is_err() {
-        eprintln!("skipping: bubblewrap is unavailable");
+    if let Err(error) = probe_containment_available(&ContainmentPolicy::new()) {
+        akort_daemon_kernel::test_support::without_rig(format!(
+            "bubblewrap is unavailable: {error}"
+        ));
         return rig.finish().await;
     }
     let serve_line = "    ThreadingHTTPServer((\"127.0.0.1\", port), Handler).serve_forever()";
