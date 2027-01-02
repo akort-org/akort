@@ -68,26 +68,30 @@ read -r _ < "$FAKE/ready"
 """
 
 
-class CheckAppleTests(unittest.TestCase):
+class CheckCase(unittest.TestCase):
+    """A copy of the script under the name ENTRY, with fakes for all its tools."""
+
+    ENTRY, TARGET, OMITTED = "check-apple", "aarch64-apple-darwin", (DESKTOP, ROUTING)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         self.fake = self.root / "fake"
-        self.script = self.root / "scripts/check-apple"
+        self.script = self.root / "scripts" / self.ENTRY
         for path in (self.fake, self.script.parent, self.root / "bin"):
             path.mkdir()
         shutil.copy(SCRIPT, self.script)
         for name in ("cargo", "cargo-zigbuild"):
             self.tool(name, CARGO)
-        self.tool("rustup", "#!/bin/sh\necho aarch64-apple-darwin\n")
+        self.tool("rustup", f"#!/bin/sh\necho {self.TARGET}\n")
         self.tool("python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
         for name in ("zig", "protoc"):
             self.tool(name, "#!/bin/sh\nexit 1\n")
         for name in ("bash", "cat", "sleep"):
             (self.root / "bin" / name).symlink_to(shutil.which(name))
         os.mkfifo(self.fake / "ready")
-        for crate in (DESKTOP, ROUTING):
+        for crate in self.OMITTED:
             self.omitted(crate, MKNODAT + ABORTING + FINISHED)
 
     def tool(self, name, text):
@@ -127,7 +131,7 @@ class CheckAppleTests(unittest.TestCase):
             process.wait(timeout=BOUND)
         lines = out.read_text().splitlines()
         self.assertTrue(lines and lines[-1].startswith("OMITTED"), lines)
-        for crate in (DESKTOP, ROUTING):
+        for crate in self.OMITTED:
             self.assertIn(f"{crate}: ", lines[-1])
         return code, err.read_text()
 
@@ -135,6 +139,8 @@ class CheckAppleTests(unittest.TestCase):
         path = self.fake / "started"
         return path.read_text().split() if path.exists() else []
 
+
+class CheckAppleTests(CheckCase):
     def assert_group_is_empty(self):
         """Only looks; the number may be somebody else's by now."""
         group = int((self.fake / "group").read_text())

@@ -28,6 +28,7 @@ TIMED_OUT = "timed out"
 STOPS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 
 # By the name this program is called with. Crates in `with_c`, and the omitted ones, need zig as C compiler.
+# A full run only names a crate if the tool it `needs` is missing or if it is `leaving` the repo.
 PLATFORMS = {
     "check-apple": SimpleNamespace(
         target="aarch64-apple-darwin",
@@ -43,7 +44,26 @@ PLATFORMS = {
             "akort-desktop": "its window library needs Metal shaders compiled on an Apple host",
             "akort-daemon-routing": "only its unit tests (no mknodat on macOS); akort-daemon has its library checked",
         },
-    )
+    ),
+    # The published build uses msvc; this is the gnu variant, for which zig can compile C.
+    "check-windows": SimpleNamespace(
+        target="x86_64-pc-windows-gnu",
+        required=("akort-host-fs", "akort-daemon-containment"),
+        plain="akort-host-fs akort-tray akort-shim akort-mcp-bridge",
+        with_c="""
+            akort-daemon-containment akort-daemon-kernel akort-daemon-updater akort-daemon-workspace akort-daemon-mesh
+            akort-daemon-lanes akort-daemon-mcp akort-daemon-routing akort-daemon-plan-engine akort-daemon-harness
+            akort-daemon-runtime akort-providers akort-provider-local-v1 akort-provider-antigravity
+            akort-provider-claude akort-provider-codex akort-provider-opencode akort-client-core akort-client-grpc
+            akort-client akort-browser-host akort-design-host akort-evals akort-daemon
+        """,
+        omitted={"akort-desktop": "its window library needs windres"},
+        needs={"akort-desktop": "x86_64-w64-mingw32-windres"},
+        leaving={
+            "akort-daemon-import": "goes away in stage 3",
+            "akort-client-shadow": "goes away in stage 3",
+        },
+    ),
 }
 
 
@@ -136,14 +156,28 @@ def check_omitted(crate, command, deadline):
     return False, f"no answer for {crate} ({problem})"
 
 
+def not_tried(platform):
+    needs = getattr(platform, "needs", {})
+    return {crate: f"{tool} is not installed" for crate, tool in needs.items() if not shutil.which(tool)}
+
+
+def left_out(platform):
+    return platform.omitted | getattr(platform, "leaving", {}) | not_tried(platform)
+
+
 def check(platform, names):
     tools = dict.fromkeys(platform.plain.split(), "cargo") | dict.fromkeys(platform.with_c.split(), "cargo-zigbuild")
+    reasons = left_out(platform)
     for crate in (*platform.required, *names):
         if crate not in tools:
-            raise Failed(1, f"{crate} is not on the lists of checked crates: {platform.omitted.get(crate, 'unknown')}")
+            raise Failed(1, f"{crate} is not on the lists of checked crates: {reasons.get(crate, 'unknown')}")
     for tool in ("cargo", "cargo-zigbuild", "zig", "protoc", "rustup"):
         if not shutil.which(tool):
             raise Failed(2, f"missing tool: {tool}")
+    untried = not_tried(platform)
+    for crate in names:
+        if crate in untried:
+            raise Failed(2, f"{crate} can't be checked: {untried[crate]}")
     deadline = time.monotonic() + TOTAL_LIMIT
     problem, installed = run("rustup", ["rustup", "target", "list", "--installed"], deadline)
     if problem:
@@ -153,6 +187,9 @@ def check(platform, names):
 
     failed = False
     for crate in names or [*tools, *platform.omitted]:
+        if crate in untried:
+            say(f"{crate} was not tried: {untried[crate]}")
+            continue
         tool, check_one = tools.get(crate, "cargo-zigbuild"), check_listed if crate in tools else check_omitted
         say(f"checking {crate} ({tool})")
         command = [tool, "check", "--locked", "--target", platform.target, "-p", crate, "--all-targets"]
@@ -181,7 +218,7 @@ def main():
         say(f"the run broke: {error}")
         return 1
     finally:
-        reasons = "; ".join(f"{crate}: {reason}" for crate, reason in platform.omitted.items())
+        reasons = "; ".join(f"{crate}: {reason}" for crate, reason in left_out(platform).items())
         print(f"OMITTED for {platform.target}: {reasons}", flush=True)
 
 
