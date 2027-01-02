@@ -334,7 +334,12 @@ async fn a_host_whose_exit_is_unproven_is_reported_as_still_running() {
     let state_dir = dir.0.join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let script = dir.0.join("fake-codex.sh");
-    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    let asked = dir.0.join("asked");
+    let body = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && touch {}\nexit 0\n",
+        asked.display()
+    );
+    std::fs::write(&script, body).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let env = BTreeMap::from([("HOME".to_owned(), user.display().to_string())]);
     let app = CodexAppServer::new(
@@ -354,6 +359,10 @@ async fn a_host_whose_exit_is_unproven_is_reported_as_still_running() {
     assert!(
         matches!(&first, Err(PoolError::MayStillRun(Some(_)))),
         "{first:?}"
+    );
+    assert!(
+        !asked.exists(),
+        "no version is asked before the end is proven"
     );
     let second = app.prepare(&key, &spec).await;
     assert!(

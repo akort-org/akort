@@ -569,7 +569,8 @@ async fn a_codex_that_is_too_old_is_refused_by_name_and_any_other_early_end_name
     for (told, old) in [
         ("echo codex-cli 0.144.0", true),
         ("echo codex-cli 0.99.9", true),
-        ("echo something else", true),
+        ("echo something else", false),
+        ("echo Update 9.9.9 is here; echo codex-cli 0.144.0", true),
         ("echo codex-cli 0.145.0", false),
         ("echo codex-cli 1.0.0", false),
         ("exit 3", false),
@@ -597,7 +598,7 @@ async fn a_codex_that_is_too_old_is_refused_by_name_and_any_other_early_end_name
         }
         variants += 1;
     }
-    assert_eq!(variants, 6);
+    assert_eq!(variants, 7);
     println!("variants: {variants}");
 }
 

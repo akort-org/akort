@@ -624,27 +624,28 @@ impl CodexLauncher {
     }
 
     /// A Codex below the lowest version ends at once, because it does not know every setting of Akort's. So its version is asked only then, in a home of its own.
-    async fn ensure_new_enough(&self) -> Result<(), PoolError> {
+    async fn ensure_new_enough(&self, launched: &Path) -> Result<(), PoolError> {
         let probe = CliProbe {
             cli: CliLogin {
                 harness_key: "codex",
                 product: "Codex",
                 args: &[],
-                binary: self.config.binary.clone(),
+                binary: launched.to_owned(),
                 search_path: self.config.search_path.clone(),
             },
             args: &["--version"],
             home_env: ENV_CODEX_HOME,
             deadline: DEADLINE,
         };
-        // "codex-cli 0.180.0"
-        let last_word = |line: &[u8]| {
+        // Only "codex-cli 0.180.0"; a banner before it is passed over.
+        let version = |line: &[u8]| {
             let line = String::from_utf8_lossy(line);
-            let word = line.split_whitespace().last().map(str::to_owned);
-            word.map_or(Step::Skip, Step::Done)
+            let told = line.trim_end().strip_prefix("codex-cli ");
+            let told = told.filter(|told| lowest_version::Version::read(told).is_some());
+            told.map_or(Step::Skip, |told| Step::Done(told.to_owned()))
         };
         let (program, needed) = ("Codex", lowest_version::CODEX);
-        match probe.run(Vec::new(), last_word).await {
+        match probe.run(Vec::new(), version).await {
             Ok(version) if lowest_version::reached(&version, needed) => Ok(()),
             Ok(_) => {
                 let why = Ended::TooOld { program, needed };
@@ -661,6 +662,7 @@ impl CodexLauncher {
         &self,
         dirs: &HostDirs,
         record: &HostRecord,
+        launched: Option<&Path>,
     ) -> Result<Arc<Conn>, PoolError> {
         let deadline = Instant::now() + self.config.startup_timeout;
         let mut delay = Duration::from_millis(10);
@@ -676,7 +678,10 @@ impl CodexLauncher {
                 Err(error) => error,
             };
             if self.host.inspect(record.pid, &record.start_identity) != Liveness::Alive {
-                self.ensure_new_enough().await?;
+                // An end that is not proven says nothing about the version.
+                if let (true, Some(launched)) = (self.host_exited(record), launched) {
+                    self.ensure_new_enough(launched).await?;
+                }
                 return Err(PoolError::NeverRan(NotRun::ExitedUnready {
                     adapter: "codex",
                     log: dirs.meta.join(LOG_FILE),

@@ -152,6 +152,8 @@ impl CodexLauncher {
             &context.start,
             self.config.egress_proxy && context.mcp_sock.is_some(),
         )?;
+        // Looked up before the start, so that a later question goes to the same file.
+        let program = resolve_program(&binary);
         let launched = spawn_contained(&self.config.containment, &sandbox, &binary, &args, io)
             .map_err(launch_error)?
             .ready_async()
@@ -212,7 +214,7 @@ impl CodexLauncher {
         });
         let ready = match serde_json::to_vec(&record) {
             Ok(bytes) => match write_durably(&dirs.meta, HOST_FILE, &bytes) {
-                Ok(()) => self.await_ready(&dirs, &record).await,
+                Ok(()) => self.await_ready(&dirs, &record, program.as_deref()).await,
                 Err(error) => Err(error),
             },
             Err(error) => Err(PoolError::Launch(format!("codex: host record: {error}"))),
