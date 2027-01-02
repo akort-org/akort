@@ -1,5 +1,6 @@
 //! What each session was started with: a file beside its shim's socket, or memory for a session that ends with the daemon.
 
+use akort_daemon_containment::containment::LAUNCH_CONTEXT_DIR;
 use akort_providers::pool::AccountStamp;
 
 use super::*;
@@ -20,6 +21,15 @@ const MAX_RECORD_BYTES: u64 = 256 * 1024;
 /// Far above the time a starting shim needs to create its socket.
 #[cfg(unix)]
 const LEFTOVER_AGE: Duration = Duration::from_secs(600);
+
+const SETTINGS_PREFIX: &str = "claude-settings-";
+
+/// The folder and name of a launch's own settings, outside all that an agent in the sandbox can write; named after the shim in `host` or, without one, the session there.
+pub(super) fn settings_place(state_dir: &Path, host: &str) -> (PathBuf, String) {
+    let id = host.rsplit(':').next().unwrap_or(host);
+    let folder = state_dir.join(LAUNCH_CONTEXT_DIR);
+    (folder, format!("{SETTINGS_PREFIX}{id}.json"))
+}
 
 /// The part of a launch record the runner asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,13 +96,15 @@ impl Drop for RecordFile {
     fn drop(&mut self) {
         if !self.kept {
             remove(&self.shims_dir, &self.name);
+            let settings = self.shims_dir.with_file_name(LAUNCH_CONTEXT_DIR);
+            remove(&settings, &format!("{SETTINGS_PREFIX}{}", self.name));
         }
     }
 }
 
-/// A record left behind only costs disk space until [`sweep_leftovers`], so a failure is logged.
+/// What is left behind stays private until [`sweep_leftovers`], so a failure is logged.
 #[cfg(unix)]
-fn remove(shims_dir: &Path, name: &str) {
+pub(super) fn remove(shims_dir: &Path, name: &str) {
     let removed = open_pinned_private_dir(shims_dir, &[], false).and_then(|dir| match dir {
         Some(dir) => remove_file_at(dir.as_fd(), name),
         None => Ok(()),
@@ -102,29 +114,34 @@ fn remove(shims_dir: &Path, name: &str) {
     }
 }
 
-/// Removes records whose shim is gone: a session that ended by itself is never terminated.
+/// Removes the records and settings whose shim is gone: a session that ended by itself is never terminated.
 #[cfg(unix)]
 pub(super) fn sweep_leftovers(shims_dir: &Path) {
-    if let Err(error) = try_sweep(shims_dir) {
+    let settings = shims_dir.with_file_name(LAUNCH_CONTEXT_DIR);
+    let swept = try_sweep(shims_dir, shims_dir, "");
+    if let Err(error) = swept.and(try_sweep(shims_dir, &settings, SETTINGS_PREFIX)) {
         tracing::warn!(code = "claude_launch_record_sweep_failed", %error, "could not look for leftover launch records");
     }
 }
 
 #[cfg(unix)]
-fn try_sweep(shims_dir: &Path) -> Result<(), PoolError> {
-    let Some(dir) = open_pinned_private_dir(shims_dir, &[], false)? else {
+fn try_sweep(shims_dir: &Path, folder: &Path, prefix: &str) -> Result<(), PoolError> {
+    let Some(dir) = open_pinned_private_dir(folder, &[], false)? else {
         return Ok(());
     };
     for name in list_names_at(dir.as_fd())? {
-        let Some(name) = name.to_str().filter(|name| name.ends_with(".json")) else {
+        let Some(name) = name.to_str() else { continue };
+        // An unfinished write leaves the name with a dot before it and more behind it.
+        let id = name.trim_start_matches('.').strip_prefix(prefix);
+        let Some((id, _)) = id.and_then(|id| id.split_once(".json")) else {
             continue;
         };
-        let path = shims_dir.join(name);
         // A socket that cannot be looked up counts as live.
-        if path.with_extension("sock").try_exists().unwrap_or(true) {
+        let socket = shims_dir.join(format!("{id}.sock"));
+        if socket.try_exists().unwrap_or(true) {
             continue;
         }
-        let old = std::fs::symlink_metadata(&path)
+        let old = std::fs::symlink_metadata(folder.join(name))
             .and_then(|found| found.modified())
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFTOVER_AGE));
         if old {
@@ -184,9 +201,16 @@ impl ClaudeCli {
         }
     }
 
-    /// Drops the record of a session that is proven gone.
+    /// Drops the record and the settings of a session that is proven gone.
     pub(super) fn forget_launch(&self, launch: &SessionLaunch) {
         self.direct.lock().remove(&launch.session_bind_token);
+        #[cfg(unix)]
+        if let Some(state_dir) = self.config.state_dir.as_deref() {
+            let uri = launch.control_channel_uri.as_ref();
+            let host = uri.unwrap_or(&launch.external_session_id);
+            let (folder, name) = settings_place(state_dir, host);
+            remove(&folder, &name);
+        }
         #[cfg(unix)]
         if let Some((shims_dir, name)) = launch
             .control_channel_uri

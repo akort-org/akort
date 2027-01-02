@@ -7,10 +7,6 @@ use akort_daemon_routing::routing::accounts::launch_source_kind;
 use akort_proto::v1::AccountSourceKind;
 use akort_providers::pool::{PoolError, UpstreamGrant};
 
-/// Holds the proxy's client key, so its path may be shown but never its content.
-#[cfg(unix)]
-const SETTINGS_FILE: &str = "akort-upstream.json";
-
 fn refused(reason: impl std::fmt::Display) -> PoolError {
     PoolError::LaunchRefused(format!("claude: {reason}"))
 }
@@ -69,32 +65,23 @@ pub(crate) fn check_account(
     }
 }
 
-/// Writes the grant into `claude_home`, which the sandbox mounts, and returns the file for `--settings`.
+/// Writes the grant into `file` and returns its real path for `--settings`. It holds the proxy's client key, so the path may be shown but never the content. The sandbox mounts it read-only; an agent without a sandbox can still write it, as all that its owner can.
 #[cfg(unix)]
-pub(crate) fn write_settings(
-    claude_home: &Path,
-    grant: &UpstreamGrant,
-) -> Result<PathBuf, PoolError> {
-    use akort_providers::private_dir::{open_pinned_private_dir, write_private_file_at};
-    use std::os::fd::AsFd;
-
+pub(crate) fn write_settings(file: &Path, grant: &UpstreamGrant) -> Result<PathBuf, PoolError> {
     let settings = serde_json::json!({
         "env": {
             "ANTHROPIC_BASE_URL": base_url(&grant.base_url)?,
             "ANTHROPIC_AUTH_TOKEN": grant.client_key.as_str(),
         }
     });
-    let home = open_pinned_private_dir(claude_home, &[], false)?
-        .ok_or_else(|| refused(format!("{} does not exist", claude_home.display())))?;
-    write_private_file_at(home.as_fd(), SETTINGS_FILE, settings.to_string().as_bytes())?;
-    Ok(claude_home.join(SETTINGS_FILE))
+    let settings = settings.to_string();
+    akort_daemon_kernel::fsutil::atomic_write_secure_file(file, settings.as_bytes())
+        .map_err(|error| refused(format!("{}: {error}", file.display())))?;
+    file.canonicalize().map_err(refused)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn write_settings(
-    _claude_home: &Path,
-    _grant: &UpstreamGrant,
-) -> Result<PathBuf, PoolError> {
+pub(crate) fn write_settings(_file: &Path, _grant: &UpstreamGrant) -> Result<PathBuf, PoolError> {
     Err(refused(
         "a CLIProxy client key can only be stored privately on Unix",
     ))

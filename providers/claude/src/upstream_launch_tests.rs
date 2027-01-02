@@ -3,7 +3,8 @@
 use std::process::Command;
 
 use akort_daemon_containment::containment::{
-    ContainmentMode, ContainmentPolicy, ensure_agent_socket_dir,
+    ContainmentMode, ContainmentPolicy, ensure_agent_home_dir, ensure_agent_socket_dir,
+    probe_containment_available,
 };
 use akort_daemon_kernel::mesh::SecretVault;
 use akort_daemon_kernel::mesh::memory_vault::MemoryVault;
@@ -33,6 +34,18 @@ while [ $# -gt 0 ]; do
   shift
 done
 printf ready >claude.ready
+cat >/dev/null
+"#;
+
+/// Tries to change and to remove its settings, then says whether they are as before and what lies beside them.
+const CHANGING_CLAUDE: &str = r#"#!/bin/sh
+cd "$AKORT_WORKTREE" || exit 1
+while [ "$1" != --settings ]; do shift || exit 1; done
+file=$2
+before=$(cat "$file")
+{ echo changed >"$file"; rm -f "$file"; } 2>/dev/null
+{ if [ "$(cat "$file")" = "$before" ]; then echo kept; fi; ls -A "${file%/*}"; } >out 2>&1
+mv out result
 cat >/dev/null
 "#;
 
@@ -101,12 +114,12 @@ async fn stored_keys(state: &Path, sql: &Connection) -> (UpstreamGrant, String) 
 }
 
 /// Written by a shell: a file open for writing here could leak into a concurrent fork and fail with `ETXTBSY`.
-fn write_fake_claude(path: &Path) {
+fn write_fake_claude(path: &Path, script: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let written = Command::new("/bin/sh")
         .args(["-c", r#"printf '%s' "$2" >"$1" && chmod 755 "$1""#, "sh"])
         .arg(path)
-        .arg(FAKE_CLAUDE)
+        .arg(script)
         .status()
         .unwrap();
     assert!(written.success());
@@ -121,7 +134,7 @@ async fn a_whole_proxy_launch_shows_neither_key_outside_its_private_settings_fil
     let (dir, state, sql) = proxied_state();
     let worktree = dir.0.join("w");
     let binary = worktree.join("bin/claude");
-    write_fake_claude(&binary);
+    write_fake_claude(&binary, FAKE_CLAUDE);
     let sockets = ensure_agent_socket_dir(&state, AGENT).unwrap();
     let _mcp = std::os::unix::net::UnixListener::bind(sockets.join(MCP_SOCKET_FILE)).unwrap();
     let ready = worktree.join("claude.ready");
@@ -162,6 +175,10 @@ async fn a_whole_proxy_launch_shows_neither_key_outside_its_private_settings_fil
             ..ClaudeConfig::default()
         },
     );
+    let left_by_an_earlier_build = ensure_agent_home_dir(&state, AGENT)
+        .unwrap()
+        .join("akort-upstream.json");
+    std::fs::write(&left_by_an_earlier_build, "{}").unwrap();
     let key = ts::key(AGENT, "claude", PROXIED);
     let prepared = in_time("prepare", cli.prepare(&key, &spec)).await.unwrap();
     let binding = SessionBinding::fresh(prepared);
@@ -174,16 +191,19 @@ async fn a_whole_proxy_launch_shows_neither_key_outside_its_private_settings_fil
     assert_eq!(said, READY);
     let mode = cli.containment_mode(&launch);
     assert_eq!(mode, Some(ContainmentMode::Contained));
-    in_time("terminate", cli.terminate(&launch)).await.unwrap();
 
-    let home = state.canonicalize().unwrap().join("agent-home").join(AGENT);
-    let settings = home.join("akort-upstream.json");
+    assert!(!left_by_an_earlier_build.exists());
+    let name = format!("claude-settings-{}.json", launch.external_session_id);
+    let folder = state.canonicalize().unwrap().join("launch_context");
+    let settings = folder.join(name);
     let found = std::fs::symlink_metadata(&settings).unwrap();
     assert!(found.is_file());
     assert_eq!(found.permissions().mode() & 0o777, 0o600);
     let recorded = |name: &str| std::fs::read_to_string(worktree.join(name)).unwrap();
     let read_by_claude = recorded("claude.settings");
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), read_by_claude);
+    in_time("terminate", cli.terminate(&launch)).await.unwrap();
+    assert!(!settings.exists());
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&read_by_claude).unwrap(),
         serde_json::json!({"env": {
@@ -222,4 +242,63 @@ async fn a_whole_proxy_launch_shows_neither_key_outside_its_private_settings_fil
             assert!(!text.contains(key), "{place} shows {key}");
         }
     }
+}
+
+#[tokio::test]
+async fn each_launch_on_one_account_has_its_own_settings_that_its_sandbox_cannot_write() {
+    let policy = ContainmentPolicy::new();
+    if let Err(error) = probe_containment_available(&policy) {
+        eprintln!("SKIP: no working sandbox on this host: {error}");
+        return;
+    }
+    let (dir, state, sql) = proxied_state();
+    let binary = dir.0.join("bin/claude");
+    write_fake_claude(&binary, CHANGING_CLAUDE);
+    let grant = Arc::new(stored_keys(&state, &sql).await.0);
+    let cli = ClaudeCli::new(
+        Arc::new(ProcfsHost),
+        ClaudeConfig {
+            containment: policy.with_extra_ro_path(dir.0.join("bin")),
+            binary,
+            state_dir: Some(state.clone()),
+            mcp_bridge: Some(McpBridge {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+            }),
+            ..ClaudeConfig::default()
+        },
+    );
+    let folder = state.join("launch_context");
+    let mut running = Vec::new();
+    for agent in ["a1", "a2"] {
+        let spec = LaunchSpec {
+            cwd: dir.0.join(agent),
+            upstream: Some(grant.clone()),
+            ..LaunchSpec::default()
+        };
+        std::fs::create_dir_all(&spec.cwd).unwrap();
+        let sockets = ensure_agent_socket_dir(&state, agent).unwrap();
+        let _mcp = std::os::unix::net::UnixListener::bind(sockets.join(MCP_SOCKET_FILE)).unwrap();
+        let key = ts::key(agent, "claude", PROXIED);
+        let binding = SessionBinding::fresh(Prepared::default());
+        let launch = in_time("spawn", cli.spawn(&key, &spec, &binding))
+            .await
+            .unwrap();
+        let result = spec.cwd.join("result");
+        in_time("the script inside the sandbox", async {
+            while !result.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let own = format!("claude-settings-{}.json", launch.external_session_id);
+        let said = std::fs::read_to_string(result).unwrap();
+        assert_eq!(said, format!("kept\n{own}\n"));
+        running.push(launch);
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    for launch in &running {
+        in_time("terminate", cli.terminate(launch)).await.unwrap();
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
 }

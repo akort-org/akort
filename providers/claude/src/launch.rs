@@ -2,9 +2,9 @@ use super::*;
 
 use akort_providers::launch_env::checkout_rw_dirs;
 
-use crate::launched::Launched;
+use crate::launched::{Launched, settings_place};
 #[cfg(unix)]
-use crate::launched::{RecordFile, sweep_leftovers};
+use crate::launched::{RecordFile, remove, sweep_leftovers};
 use crate::models::EFFORT_LEVELS;
 use crate::upstream::{check_account, write_settings};
 
@@ -76,13 +76,18 @@ impl ClaudeCli {
                     home
                 }
             };
+        // An earlier build wrote the settings there, where every agent of the account can.
+        #[cfg(unix)]
+        remove(&claude_home, "akort-upstream.json");
+        let external_session_id =
+            resume.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
+        let uri = binding.control_channel_uri.as_ref();
+        let (folder, name) = settings_place(state_dir, uri.unwrap_or(&external_session_id));
         let settings = spec
             .upstream
             .as_deref()
-            .map(|grant| write_settings(&claude_home, grant))
+            .map(|grant| write_settings(&folder.join(name), grant))
             .transpose()?;
-        let external_session_id =
-            resume.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
         let args = launch_args(
             config,
             bridge,
@@ -120,6 +125,9 @@ impl ClaudeCli {
             }
         }
 
+        sandbox = settings
+            .into_iter()
+            .fold(sandbox, |sandbox, file| sandbox.with_ro_state_file(file));
         for dir in rw_dirs {
             sandbox = sandbox.with_allowed_rw_path(dir);
         }
@@ -433,12 +441,14 @@ fn all_inside(project: &Path, texts: &[&str]) -> bool {
         let fits = |found: std::fs::Metadata| {
             found.is_dir() || found.len() <= MAX_TEXT_BYTES && found.is_file()
         };
-        if !(inside && real.metadata().is_ok_and(fits) && seen + left.len() <= MAX_TEXTS) {
-            tracing::warn!(code = "claude_project_text_refused", path = %text.display(), "the project's instructions are not handed in: not a file or folder inside the project, too large, or too many");
+        let list = |all: std::fs::ReadDir| all.take(MAX_TEXTS).collect::<Result<Vec<_>, _>>();
+        let entries = text.read_dir().and_then(list);
+        let whole = entries.is_ok() || real.is_file();
+        if !(inside && whole && real.metadata().is_ok_and(fits) && seen + left.len() <= MAX_TEXTS) {
+            tracing::warn!(code = "claude_project_text_refused", path = %text.display(), "the project's instructions are not handed in: not a readable file or folder inside the project, too large, or too many");
             return false;
         }
-        let entries = text.read_dir().into_iter().flatten().flatten();
-        left.extend(entries.take(MAX_TEXTS).map(|entry| entry.path()));
+        left.extend(entries.into_iter().flatten().map(|entry| entry.path()));
     }
     true
 }

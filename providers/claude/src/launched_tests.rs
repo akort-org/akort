@@ -43,6 +43,14 @@ impl Rig {
     fn path(&self, shim_id: &akort_shim::ShimId) -> PathBuf {
         self.shims.join(record_name(shim_id))
     }
+
+    /// Writes the settings of a launch as the launch does.
+    fn settings(&self, shim_id: &akort_shim::ShimId) -> PathBuf {
+        let (folder, name) = settings_place(&self.dir.0, &akort_shim::shim_uri(shim_id));
+        let file = folder.join(name);
+        akort_daemon_kernel::fsutil::atomic_write_secure_file(&file, b"{}").unwrap();
+        file
+    }
 }
 
 fn launch(uri: Option<String>) -> SessionLaunch {
@@ -67,6 +75,7 @@ fn a_kept_record_answers_after_a_restart_until_the_session_is_gone() {
     );
     assert_eq!(rig.adapter().launched_account(&session), None);
 
+    let settings = rig.settings(&shim_id);
     RecordFile::write(&rig.shims, &shim_id, rig.record(true))
         .unwrap()
         .keep();
@@ -75,8 +84,10 @@ fn a_kept_record_answers_after_a_restart_until_the_session_is_gone() {
     let restarted = rig.adapter();
     assert_eq!(restarted.attachments_readable(&session), Ok(()));
     assert_eq!(restarted.launched_account(&session), Some(STAMP));
+    assert!(settings.exists());
 
     restarted.forget_launch(&session);
+    assert!(!settings.exists());
     assert!(!rig.path(&shim_id).exists());
     assert_eq!(restarted.launched_account(&session), None);
 }
@@ -86,7 +97,9 @@ fn a_failed_launch_leaves_no_record_and_a_hidden_folder_is_not_readable() {
     let rig = Rig::new();
     let shim_id = akort_shim::ShimId::new();
     let session = launch(Some(akort_shim::shim_uri(&shim_id)));
+    let settings = rig.settings(&shim_id);
     drop(RecordFile::write(&rig.shims, &shim_id, rig.record(true)).unwrap());
+    assert!(!settings.exists());
     assert!(!rig.path(&shim_id).exists());
 
     let mut record = RecordFile::write(&rig.shims, &shim_id, rig.record(true)).unwrap();
@@ -104,7 +117,7 @@ fn a_failed_launch_leaves_no_record_and_a_hidden_folder_is_not_readable() {
 }
 
 #[test]
-fn the_sweep_removes_only_old_records_without_a_socket() {
+fn the_sweep_removes_only_old_records_and_settings_without_a_socket() {
     let rig = Rig::new();
     let [dead, live, fresh] = std::array::from_fn(|_| akort_shim::ShimId::new());
     for shim_id in [&dead, &live, &fresh] {
@@ -112,18 +125,22 @@ fn the_sweep_removes_only_old_records_without_a_socket() {
             .unwrap()
             .keep();
     }
+    let settings = [&dead, &live, &fresh].map(|shim_id| rig.settings(shim_id));
+    let name = settings[0].file_name().unwrap().to_str().unwrap();
+    let unfinished = settings[0].with_file_name(format!(".{name}.tmp.x"));
+    std::fs::write(&unfinished, "{}").unwrap();
     let old = std::time::SystemTime::now() - LEFTOVER_AGE - Duration::from_secs(60);
-    for shim_id in [&dead, &live] {
-        let file = std::fs::File::options()
-            .write(true)
-            .open(rig.path(shim_id))
-            .unwrap();
+    let records = [&dead, &live].map(|shim_id| rig.path(shim_id));
+    for path in records.iter().chain(&settings[..2]).chain([&unfinished]) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_modified(old).unwrap();
     }
     std::fs::write(rig.path(&live).with_extension("sock"), "").unwrap();
     sweep_leftovers(&rig.shims);
     let left = [&dead, &live, &fresh].map(|shim_id| rig.path(shim_id).exists());
     assert_eq!(left, [false, true, true]);
+    assert_eq!(settings.map(|file| file.exists()), [false, true, true]);
+    assert!(!unfinished.exists());
 }
 
 #[test]

@@ -369,3 +369,21 @@ fn only_files_inside_the_project_are_handed_in() {
     assert_eq!(variants, 17);
     println!("variants: {variants}");
 }
+
+#[test]
+fn a_folder_of_rules_that_cannot_be_listed_is_not_handed_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = TempDir::new("claude-unlisted");
+    let rules = project.0.join(".claude/rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    let mode = |mode| std::fs::set_permissions(&rules, PermissionsExt::from_mode(mode)).unwrap();
+    assert_eq!(project_texts(&project.0).len(), 2);
+    mode(0o300);
+    let (listed, texts) = (rules.read_dir().is_ok(), project_texts(&project.0));
+    mode(0o700);
+    if listed {
+        eprintln!("SKIP: this user can list every folder");
+        return;
+    }
+    assert_eq!(texts, Vec::<String>::new());
+}

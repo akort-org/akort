@@ -107,18 +107,20 @@ fn an_unreadable_database_refuses_and_a_grant_needs_a_database() {
 }
 
 #[test]
-fn the_settings_file_is_private_replaced_whole_and_the_key_stays_out_of_argv_and_debug() {
+fn the_settings_file_is_private_follows_no_link_and_the_key_stays_out_of_argv_and_debug() {
     let home = TempDir::new("claude-upstream-home");
-    std::fs::create_dir_all(&home.0).unwrap();
-    std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let place = home.0.join("launch_context/own.json");
+    std::fs::create_dir_all(place.parent().unwrap()).unwrap();
     let outside = home.0.join("outside");
     std::fs::write(&outside, "untouched").unwrap();
-    // The agent can write its own home, so it can leave a link there.
-    std::os::unix::fs::symlink(&outside, home.0.join(SETTINGS_FILE)).unwrap();
+    std::os::unix::fs::symlink(&outside, &place).unwrap();
 
     let grant = grant(1);
-    let file = write_settings(&home.0, &grant).unwrap();
-    assert_eq!(file, home.0.join(SETTINGS_FILE));
+    let link = refusal(write_settings(&place, &grant).map(drop));
+    assert!(!link.contains(CLIENT_KEY), "{link}");
+    std::fs::remove_file(&place).unwrap();
+    let file = write_settings(&place, &grant).unwrap();
+    assert_eq!(file, place.canonicalize().unwrap());
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
     let found = std::fs::symlink_metadata(&file).unwrap();
     assert!(found.is_file());
