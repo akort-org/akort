@@ -169,11 +169,6 @@ impl State {
                         row.phase = PendingPhase::Unknown;
                     }
                 }
-                Some(SentPhase::Accepted) => {
-                    if let Some(row) = row {
-                        row.phase = PendingPhase::Accepted;
-                    }
-                }
                 _ => {}
             }
         })
