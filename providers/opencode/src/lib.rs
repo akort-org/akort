@@ -42,10 +42,10 @@ mod tests;
 #[cfg(test)]
 mod tool_result_tests;
 
-pub use adapter::opencode_disabled_tools;
+pub use adapter::opencode_rules;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) use adapter::{OPENCODE_COMPETING_ORCHESTRATION_TOOLS, OPENCODE_WRITE_TOOLS};
-pub(crate) use adapter::{launch_directory, pump_events};
+pub(crate) use adapter::{OPENCODE_TOOLS, OPENCODE_WRITE_TOOLS};
+pub(crate) use adapter::{SESSION_AGENT, launch_directory, pump_events};
 pub use host::OpenCodeHost;
 pub(crate) use host::{
     ADOPTION_PROBES, Endpoint, HostRecord, PromptState, StoredBinding, akort_tag, authorization,
@@ -126,7 +126,8 @@ const PASSWORD_FILE: &str = "password";
 const BINDINGS_FILE: &str = "bindings.json";
 /// Who a host was started for and where it answers, so a reconnect can prove both.
 const HOST_FILE: &str = "host.json";
-pub(crate) const HOST_ISOLATION_VERSION: u32 = 3;
+/// Raised with every change of what a host is started with, so that none with older rules is taken up again.
+pub(crate) const HOST_ISOLATION_VERSION: u32 = 4;
 const SERVE_LOG_FILE: &str = "serve.log";
 const CONTROL_SOCKET_FILE: &str = "control.sock";
 const ENV_SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
@@ -226,7 +227,7 @@ fn bridge_command(bridge: &McpBridge, endpoint: &str) -> Vec<String> {
         .collect()
 }
 
-/// `base` (a JSON object, or empty) with optional `mcp.akort` and suppressed `tools` entries forced to `false`.
+/// `base` (a JSON object, or empty) with optional `mcp.akort` and the rules of the one agent, which overrule the home's and the repository's.
 fn config_content_with_policy(
     base: Option<&str>,
     mcp: Option<(&McpBridge, &str)>,
@@ -255,15 +256,9 @@ fn config_content_with_policy(
             json!({ "type": "local", "command": bridge_command(bridge, endpoint), "enabled": true }),
         );
     }
-    let tools = root.entry("tools").or_insert_with(|| json!({}));
-    let Some(tools) = tools.as_object_mut() else {
-        return Err(PoolError::LaunchRefused(format!(
-            "opencode: {ENV_CONFIG_CONTENT} tools is not an object"
-        )));
-    };
-    for tool in opencode_disabled_tools(role) {
-        tools.insert(tool.into(), json!(false));
-    }
+    root.insert("default_agent".into(), json!(SESSION_AGENT));
+    let agent = json!({ "permissions": opencode_rules(role) });
+    root.insert("agents".into(), json!({ SESSION_AGENT: agent }));
     Ok(content.to_string())
 }
 
@@ -416,7 +411,6 @@ pub trait ServeBackend: Send + Sync + 'static {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support {
-    pub const OPENCODE_COMPETING_ORCHESTRATION_TOOLS: &[&str] =
-        super::OPENCODE_COMPETING_ORCHESTRATION_TOOLS;
+    pub const OPENCODE_TOOLS: &[&str] = super::OPENCODE_TOOLS;
     pub const OPENCODE_WRITE_TOOLS: &[&str] = super::OPENCODE_WRITE_TOOLS;
 }

@@ -268,8 +268,8 @@ impl OpenCodeServe {
         Ok(())
     }
 
-    /// Refuses a reattach whose record cannot be read, or whose session runs with another effort than it says.
-    pub(super) async fn verify_effort(
+    /// Refuses a reattach whose record cannot be read, or whose session runs with another effort than it says or past our rules.
+    pub(super) async fn verify_session(
         &self,
         host: &OpenCodeHost,
         binding: &SessionBinding,
@@ -298,7 +298,11 @@ impl OpenCodeServe {
             );
             return Err(ReattachRefused::Mismatch);
         }
-        Ok(())
+        let taken = host.take_up(external_session_id, session).await;
+        taken.map(drop).map_err(|error| {
+            tracing::warn!(code = "opencode_reattach_past_rules", session = external_session_id, error = %error.shown("opencode"), "a session that may work past the allowed tools is not reattached");
+            ReattachRefused::Mismatch
+        })
     }
 
     pub(super) fn register(

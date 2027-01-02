@@ -1,13 +1,76 @@
 use super::*;
 
 #[tokio::test]
+async fn an_opencode_that_does_not_run_under_akorts_rules_starts_no_agent() {
+    fn allow(action: &str) -> Value {
+        json!({ "action": action, "resource": "*", "effect": "allow" })
+    }
+    type Change = fn(&mut Vec<Value>);
+    let cases: [(&str, Change, bool); 8] = [
+        ("as given", |_| {}, true),
+        (
+            "a build agent of the project, overruled",
+            |rules| rules.insert(0, allow("*")),
+            true,
+        ),
+        (
+            "one more tool is forbidden behind ours",
+            |rules| rules.push(json!({ "action": "x", "resource": "*", "effect": "deny" })),
+            true,
+        ),
+        ("another order", |rules| rules.swap(1, 2), false),
+        ("the settings have no effect", |rules| rules.clear(), false),
+        ("one rule is missing", |rules| drop(rules.pop()), false),
+        (
+            "a tool is allowed behind ours",
+            |rules| rules.push(allow("question")),
+            false,
+        ),
+        (
+            "everything is allowed behind ours",
+            |rules| rules.push(allow("*")),
+            false,
+        ),
+    ];
+    for (name, change, starts) in cases {
+        let fixture = Fixture::new();
+        let adapter = fixture.adapter(&Arc::default());
+        let (k, spec) = (key("agent-a"), fixture.spec("ws-a"));
+        let binding = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
+        let host = fixture.world.only_host();
+        change(&mut host.rules.lock());
+        match (adapter.spawn(&k, &spec, &binding).await, starts) {
+            (Ok(_), true) => {
+                let asked = host.state.lock().asked_rules.clone();
+                assert_eq!(asked, [spec.cwd.display().to_string()], "{name}");
+            }
+            (Err(PoolError::LaunchRefused(words)), false) => {
+                let refusal = "OpenCode 2.6.7 does not keep to the tools that Akort allows";
+                assert!(words.starts_with(refusal), "{name}: {words}");
+                assert!(!words.contains("question"), "{name}: {words}");
+                let again = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
+                let resumed = adapter.resume(&k, &spec, "ses_any", &again).await;
+                assert_eq!(resumed, Err(PoolError::LaunchRefused(words)), "{name}");
+                assert!(
+                    host.state.lock().sessions.is_empty(),
+                    "{name}: a session was made"
+                );
+            }
+            (launched, _) => panic!("{name}: {launched:?}"),
+        }
+    }
+    println!("variants: 8");
+}
+
+#[tokio::test]
 async fn an_opencode_below_the_lowest_version_is_refused_by_name_at_once() {
     // The start of what the real programs answer; after it the stand-in answers like 2.6.7, so waiting on would pass.
     let old = [
         ("1.19.6", 200, "<!doctype html>\n<html lang=\"en\""),
         ("2.0.5", 404, ""),
+        ("2.2.7", 200, r#"{"version":"2.2.7","pid":3}"#),
     ];
-    assert_eq!(old.len(), 2);
+    assert_eq!(old.len(), 3);
     for (version, status, body) in old {
         let fixture = Fixture::new();
         let adapter = fixture.adapter(&Arc::default());
@@ -23,13 +86,13 @@ async fn an_opencode_below_the_lowest_version_is_refused_by_name_at_once() {
             panic!("{version}: {refused:?}");
         };
         assert!(
-            words.starts_with("Akort needs OpenCode 2.0.6 or newer"),
+            words.starts_with("Akort needs OpenCode 2.3.0 or newer"),
             "{version}: {words}"
         );
         assert!(words.contains("@opencode/cli"), "{version}: {words}");
         assert!(!words.contains("doctype"), "{version}: {words}");
     }
-    println!("variants: 2");
+    println!("variants: 3");
 }
 
 #[tokio::test]

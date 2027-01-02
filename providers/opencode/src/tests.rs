@@ -233,6 +233,16 @@ fn a_launch_refusal_names_the_status_and_never_the_body() {
             "create session: HTTP 400 Bad Request".into()
         ))
     );
+    let reply = HttpReply {
+        status: StatusCode::BAD_GATEWAY,
+        body: Bytes::from_static(b"bad key sk-secret"),
+    };
+    assert_eq!(
+        reply.launch_ok("list agents"),
+        Err(PoolError::Launch(
+            "list agents: HTTP 502 Bad Gateway".into()
+        ))
+    );
 }
 
 #[tokio::test]
@@ -720,45 +730,41 @@ fn config_content_with_policy_suppresses_competing_and_read_only_tools() {
         command: "/opt/akort-mcp-bridge".into(),
         args: vec!["stdio".into()],
     };
-    let base = r#"{"model":"sonnet","tools":{"task":true,"bash":true,"write":true}}"#;
-    let impl_cfg: Value = serde_json::from_str(
-        &config_content_with_policy(
-            Some(base),
-            Some((&bridge, "/tmp/mcp.sock")),
-            Some(CanonicalRole::Implementer),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(impl_cfg["model"], "sonnet");
-    assert_eq!(impl_cfg["mcp"]["akort"]["enabled"], true);
-    assert_eq!(impl_cfg["tools"]["task"], false);
-    assert_eq!(impl_cfg["tools"]["todowrite"], false);
-    assert_eq!(impl_cfg["tools"]["todoread"], false);
-    assert_eq!(impl_cfg["tools"]["bash"], true);
-    assert_eq!(impl_cfg["tools"]["write"], true);
-    assert!(impl_cfg["tools"].get("edit").is_none());
-    assert!(impl_cfg["tools"].get("patch").is_none());
-
-    for role in [
-        CanonicalRole::Researcher,
-        CanonicalRole::Reviewer,
-        CanonicalRole::SpecReviewer,
-        CanonicalRole::Watcher,
-    ] {
-        let ro_cfg: Value = serde_json::from_str(
-            &config_content_with_policy(Some(base), None, Some(role)).unwrap(),
-        )
-        .unwrap();
-        assert!(ro_cfg.get("mcp").is_none());
-        assert_eq!(ro_cfg["tools"]["task"], false);
-        assert_eq!(ro_cfg["tools"]["todowrite"], false);
-        assert_eq!(ro_cfg["tools"]["todoread"], false);
-        assert_eq!(ro_cfg["tools"]["write"], false);
-        assert_eq!(ro_cfg["tools"]["edit"], false);
-        assert_eq!(ro_cfg["tools"]["patch"], false);
-        assert_eq!(ro_cfg["tools"]["bash"], true);
+    let base = r#"{"model":"sonnet","default_agent":"other","agents":{"other":{}}}"#;
+    for role in CanonicalRole::ALL {
+        let mcp = Some((&bridge, "/tmp/mcp.sock"));
+        let content = config_content_with_policy(Some(base), mcp, Some(role)).unwrap();
+        let content: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(content["model"], "sonnet");
+        assert_eq!(content["mcp"]["akort"]["enabled"], true);
+        assert_eq!(content["default_agent"], "build");
+        let rules = json!({ "permissions": opencode_rules(Some(role)) });
+        assert_eq!(content["agents"], json!({ "build": rules }));
     }
+    let bare = config_content_with_policy(None, None, None).unwrap();
+    assert!(!bare.contains("mcp"), "{bare}");
+}
+
+#[test]
+fn a_changed_list_of_tools_needs_a_new_isolation_version() {
+    let lists = [None, Some(CanonicalRole::Reviewer)].map(opencode_rules);
+    let text = |rule: &Value, part: &str| rule[part].as_str().unwrap().to_owned();
+    let lines: Vec<String> = lists
+        .iter()
+        .flatten()
+        .map(|rule| {
+            ["action", "resource", "effect"]
+                .map(|part| text(rule, part))
+                .join("|")
+        })
+        .collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    assert_eq!(
+        (HOST_ISOLATION_VERSION, digest_hex(&lines).as_str()),
+        (4, "f351aa744d75b5ea5fe559df9ecab0d1"),
+        "the tools of an OpenCode agent changed: raise HOST_ISOLATION_VERSION in lib.rs, or a running server keeps the old \
+         list, and then write the new number and the new digest here, together"
+    );
 }
 
 #[cfg(unix)]

@@ -2,6 +2,27 @@
   "_about": "Recorded from the real `opencode serve` 2.6.7 in an empty home without network. pid, urls and hostname are examples.",
   "starting": {"status": 503, "body": {"version": "2.6.7", "pid": 3, "urls": ["http://127.0.0.1:48747"], "paths": {"tmp": "/tmp/opencode"}}},
   "info": {"status": 200, "body": {"version": "2.6.7", "pid": 3, "hostname": "test", "urls": ["http://127.0.0.1:48747"], "paths": {"tmp": "/tmp/opencode"}, "capabilities": {"persistentPty": true}}},
+  "question": {
+    "on": [
+      {"type": "session.tool.input.started", "data": {"sessionID": "{session}", "assistantMessageID": "msg_2d55c3f80001s3T5E0SsWC7gPw", "id": "call_1", "name": "question"}},
+      {"type": "session.tool.called", "data": {"sessionID": "{session}", "assistantMessageID": "msg_2d55c3f80001s3T5E0SsWC7gPw", "id": "call_1", "input": {"questions": [{"question": "Which colour?", "header": "Colour", "options": [{"label": "red", "description": "warm"}, {"label": "blue", "description": "cold"}]}]}, "executed": false}},
+      {"type": "form.created", "data": {"form": {"id": "frm_2d55c3fb10011sIflQ8F0GjKyS", "sessionID": "{session}", "title": "Questions", "metadata": {"kind": "question", "tool": {"messageID": "msg_2d55c3f80001s3T5E0SsWC7gPw", "id": "call_1"}}, "fields": [{"key": "q0", "title": "Colour", "description": "Which colour?", "type": "string", "options": [{"value": "red", "label": "red", "description": "warm"}, {"value": "blue", "label": "blue", "description": "cold"}], "custom": true}]}}}
+    ],
+    "off": [
+      {"type": "session.tool.input.started", "data": {"sessionID": "{session}", "assistantMessageID": "msg_2d55c656b001CRyiOAkg6MFOXm", "id": "call_1", "name": "question"}},
+      {"type": "session.tool.called", "data": {"sessionID": "{session}", "assistantMessageID": "msg_2d55c656b001CRyiOAkg6MFOXm", "id": "call_1", "input": {"questions": [{"question": "Which colour?", "header": "Colour", "options": [{"label": "red", "description": "warm"}, {"label": "blue", "description": "cold"}]}]}, "executed": false}},
+      {"type": "session.tool.failed", "data": {"sessionID": "{session}", "assistantMessageID": "msg_2d55c656b001CRyiOAkg6MFOXm", "id": "call_1", "error": {"type": "tool.execution", "message": "No tool named \"question\" is currently available. Please use a tool from the available tool list."}, "executed": false}}
+    ]
+  },
+  "agent_build": {
+    "before": [{"action": "*", "resource": "*", "effect": "allow"}, {"action": "read", "resource": "*.env", "effect": "ask"}, {"action": "read", "resource": "*.env.*", "effect": "ask"}, {"action": "read", "resource": "*.env.example", "effect": "allow"}, {"action": "question", "resource": "*", "effect": "allow"}],
+    "after": [{"action": "browser", "resource": "*", "effect": "deny"}, {"action": "skill", "resource": "browser", "effect": "deny"}]
+  },
+  "session_agent": {
+    "_about": "POST /api/session/{id}/agent, and PATCH /api/session/{id} with `permissions`; the same in 2.3.0 and 2.6.7. The first takes any name, also of an agent that isn't there. A conversation has the fields `agent` and `permissions` only once they were given, at its making or here.",
+    "set": {"status": 204, "body": null},
+    "no_session": {"status": 404, "body": {"_tag": "SessionNotFoundError", "sessionID": "{session}", "message": "Session not found: {session}"}}
+  },
   "register": {
     "taken": {"query": "location%5Bdirectory%5D=%2Ftmp", "config": true, "status": 204, "body": null},
     "other_key_is_ignored": {"query": "location%5Bother%5D=x", "config": true, "status": 204, "body": null},

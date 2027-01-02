@@ -436,6 +436,10 @@ impl FakeHost {
         let parts: Vec<&str> = route.trim_start_matches('/').split('/').collect();
         match (method, &parts[1..]) {
             ("GET", ["info"]) => (200, json!({ "version": "2.6.7", "pid": HOST_PID })),
+            ("GET", ["agent"]) => {
+                let build = json!({ "id": "build", "permissions": opencode_rules(None) });
+                (200, json!({ "data": [build] }))
+            }
             ("POST", ["session"]) => {
                 self.set(|state| {
                     state.created.push(body.clone());
@@ -448,8 +452,12 @@ impl FakeHost {
                 (200, json!({ "data": [session] }))
             }
             ("GET", ["session", "active"]) => {
-                let id = self.state.borrow().session["id"].clone();
-                (200, json!({ "data": { (id.as_str().unwrap()): {} } }))
+                let state = self.state.borrow();
+                let id = state.session["id"].as_str().unwrap();
+                match state.delivered.is_empty() {
+                    true => (200, json!({ "data": {} })),
+                    false => (200, json!({ "data": { (id): {} } })),
+                }
             }
             ("GET", ["session", sid]) => {
                 self.set(|state| state.session_gets.push((*sid).to_owned()));
@@ -471,6 +479,10 @@ impl FakeHost {
             }
             ("PATCH", ["session", _]) => {
                 self.set(|state| state.session["metadata"] = body["metadata"].clone());
+                (204, Value::Null)
+            }
+            ("POST", ["session", _, "agent"]) => {
+                self.set(|state| state.session["agent"] = body["agent"].clone());
                 (204, Value::Null)
             }
             ("POST", ["session", _, "model"]) => {

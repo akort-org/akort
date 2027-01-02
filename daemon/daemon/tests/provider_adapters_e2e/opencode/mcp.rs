@@ -361,6 +361,11 @@ async fn a_host_that_refuses_the_tools_ends_the_launch_in_words_with_its_version
     {
         let binding = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
         let host = world.hosts.lock().values().next_back().unwrap().clone();
+        if resumes {
+            let location = json!({ "directory": rig.workspace().display().to_string() });
+            let known = json!({ "id": "ses_any", "location": location });
+            host.state.lock().sessions.insert("ses_any".into(), known);
+        }
         host.refuse_with.store(status, Ordering::SeqCst);
         let refused = match resumes {
             true => adapter.resume(&k, &spec, "ses_any", &binding).await,
@@ -391,7 +396,8 @@ async fn a_host_that_refuses_the_tools_ends_the_launch_in_words_with_its_version
         let held = bindings_of(&rig, &binding);
         assert_eq!(held.len(), 1);
         assert_eq!(held[0]["unbound"], permanent, "{held:?}");
-        let state = host.state.lock();
+        let mut state = host.state.lock();
+        assert_eq!(state.sessions.remove("ses_any").is_some(), resumes);
         assert!(state.mcp.is_empty() && state.sessions.is_empty());
     }
     assert_eq!(cases.len() * 2, 6);
@@ -737,6 +743,45 @@ async fn an_uncontained_host_reattaches_only_for_its_own_agent_and_account() {
     let slot = format!("acct\u{0}{AGENT}");
     assert_eq!(fresh.supervisor().remove(&slot).await, Ok(true));
     assert!(files_under(&rig.state().join("opencode")).is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn an_agent_that_calls_opencodes_question_tool_is_told_no_and_goes_on() {
+    let rig = Rig::new().await;
+    let recorder = Arc::new(Recorder::default());
+    let inner = OpenCodeServe::new(Arc::new(ProcfsHost), uncontained(&rig, rig.fake_opencode()))
+        .with_observer(recorder.clone());
+    let adapter = WithAgentSockets::new(Arc::new(inner), rig.sockets.clone());
+    let (k, spec) = (key(AGENT), rig.spec(Some(&rig.bearer)));
+    let binding = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
+    let launch = adapter.spawn(&k, &spec, &binding).await.unwrap();
+    adapter
+        .deliver_turn(&launch, &turn("ask", "ask", "ASK_QUESTION"))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled("ask").await, TurnOutcome::Completed);
+    let seen: Vec<Seen> = recorder
+        .seen
+        .lock()
+        .iter()
+        .map(|(_, seen)| seen.clone())
+        .collect();
+    let [
+        Seen::Tool(_, call),
+        Seen::Result(_, result),
+        Seen::Text(_, after),
+        Seen::Settled(_, TurnOutcome::Completed),
+    ] = seen.as_slice()
+    else {
+        panic!("not a call, its refusal, then more words and the end: {seen:?}");
+    };
+    assert_eq!((call.name.as_str(), &call.id), ("question", &result.id));
+    assert!(!result.succeeded);
+    let refusal = recorded()["question"]["off"][2]["data"]["error"]["message"].clone();
+    assert_eq!(refusal, result.output);
+    assert_eq!(after, "done");
+    adapter.terminate(&launch).await.unwrap();
     rig.finish().await;
 }
 

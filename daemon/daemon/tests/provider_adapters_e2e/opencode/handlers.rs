@@ -51,13 +51,36 @@ pub(super) async fn info(State(host): State<Host>, headers: HeaderMap) -> Respon
     ok(info)
 }
 
+/// The rules of the one agent that matters, as the real program lists them: its own, the host's, and two more.
+pub(super) async fn agents(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    // Under any other key the real program answers for its own folder, which no test asks for.
+    let Some(folder) = query.get("location[directory]") else {
+        return ok(json!({ "data": [] }));
+    };
+    host.state.lock().asked_rules.push(folder.clone());
+    let recorded = recorded();
+    let own = |part: &str| recorded["agent_build"][part].as_array().unwrap().clone();
+    let rules = [own("before"), host.rules.lock().clone(), own("after")].concat();
+    ok(json!({ "data": [{ "id": "build", "mode": "primary", "permissions": rules }] }))
+}
+
 /// What the real program answered, by name.
 pub(super) fn recorded() -> Value {
     serde_json::from_str(ANSWERS).unwrap()
 }
 
 fn recorded_registration(name: &str) -> Response {
-    let answer = &recorded()["register"][name];
+    recorded_answer(&recorded()["register"][name])
+}
+
+fn recorded_answer(answer: &Value) -> Response {
     let status = StatusCode::from_u16(answer["status"].as_u64().unwrap() as u16).unwrap();
     match &answer["body"] {
         Value::Null => status.into_response(),
@@ -79,12 +102,14 @@ pub(super) async fn create_session(
         .sessions
         .entry(id.clone())
         .or_insert_with(|| {
-            json!({
+            let mut session = json!({
                 "id": id,
                 "title": body["title"],
                 "metadata": body["metadata"],
                 "location": body["location"],
-            })
+            });
+            host.take_rules(&mut session, &body);
+            session
         })
         .clone();
     ok(json!({ "data": session }))
@@ -133,6 +158,28 @@ pub(super) async fn get_session(
     }
 }
 
+/// Takes any name, as the real program does.
+pub(super) async fn set_agent(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let recorded = recorded()["session_agent"]
+        .to_string()
+        .replace("{session}", &id);
+    let recorded: Value = serde_json::from_str(&recorded).unwrap();
+    let mut state = host.state.lock();
+    let Some(session) = state.sessions.get_mut(&id) else {
+        return recorded_answer(&recorded["no_session"]);
+    };
+    host.take_rules(session, &body);
+    recorded_answer(&recorded["set"])
+}
+
 pub(super) async fn patch_session(
     State(host): State<Host>,
     headers: HeaderMap,
@@ -151,6 +198,7 @@ pub(super) async fn patch_session(
             session[field] = body[field].clone();
         }
     }
+    host.take_rules(session, &body);
     StatusCode::NO_CONTENT.into_response()
 }
 

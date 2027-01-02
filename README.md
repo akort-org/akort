@@ -58,7 +58,7 @@ Download prebuilt `0.1.0` binaries from [akort.dev/#install](https://akort.dev/#
 
 Akort works with the agent programs on your computer: Claude Code, Codex, OpenCode. Install the ones you want to use and sign in to them as usual.
 
-**OpenCode must be 2.0.6 or newer.** Install it with `npm i -g @opencode/cli@latest`. The older npm package `opencode-ai` stays at 1.x, which Akort can't use, and updating it doesn't lead to 2.x. `opencode --version` shows which one you have.
+**OpenCode must be 2.3.0 or newer.** Install it with `npm i -g @opencode/cli@latest`. The older npm package `opencode-ai` stays at 1.x, which Akort can't use, and updating it doesn't lead to 2.x. `opencode --version` shows which one you have.
 
 Free Windows code signing provided by [SignPath.io](https://signpath.io/?utm_source=foundation&utm_medium=github&utm_campaign=akort), certificate by [SignPath Foundation](https://signpath.org/?utm_source=foundation&utm_medium=github&utm_campaign=akort).
 

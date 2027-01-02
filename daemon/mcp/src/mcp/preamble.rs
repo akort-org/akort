@@ -318,6 +318,18 @@ fn push_bounded_sections(
     }
 }
 
+/// True for every program, whether its own question tool is switched off or not.
+fn asking_rule(role: CanonicalRole) -> &'static str {
+    match tool_access(role, McpTool::AskParent) {
+        Some(_) => {
+            "Ask with akort.ask_parent only; a question through your program's own tool reaches nobody."
+        }
+        None => {
+            "Ask the owner in your reply; a question through your program's own tool reaches nobody."
+        }
+    }
+}
+
 fn shared_protocol_rules(role: CanonicalRole) -> &'static str {
     match role {
         CanonicalRole::Lead => {
@@ -429,7 +441,7 @@ pub fn build_role_instructions(role: CanonicalRole) -> RoleInstructions {
         &mut sections,
         "shared_protocol",
         "Akort Shared Protocol",
-        shared_protocol_rules(role),
+        &format!("{}\n{}", shared_protocol_rules(role), asking_rule(role)),
         true,
     );
 

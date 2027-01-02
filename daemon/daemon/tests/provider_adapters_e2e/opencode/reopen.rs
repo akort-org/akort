@@ -519,7 +519,7 @@ async fn a_stream_lost_at_any_point_of_adoption_discards_the_turn_silently() {
         );
         let heard_of_a = recorder.seen.lock().iter().any(|(_, seen)| match seen {
             Seen::Text(id, _) | Seen::Error(id, _) | Seen::Settled(id, _) => id == "turn-a",
-            Seen::Tool(id, _) => id == "turn-a",
+            Seen::Tool(id, _) | Seen::Result(id, _) => id == "turn-a",
         });
         assert!(!heard_of_a, "{kind} {skip}: {:?}", recorder.seen.lock());
         assert!(recorder.attempt_usage.lock().is_empty());

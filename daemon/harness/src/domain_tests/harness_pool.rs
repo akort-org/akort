@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 use akort_proto::v1::CapabilitySupport::{Supported, Unavailable};
+use serde_json::Value;
 
 use crate::adapters::claude::test_support::{
     CLAUDE_COMPETING_ORCHESTRATION_TOOLS, CLAUDE_WRITE_TOOLS,
@@ -9,10 +10,8 @@ use crate::adapters::claude::test_support::{
 use crate::adapters::claude::{claude_disallowed_tools, claude_disallowed_tools_arg};
 use crate::adapters::codex::codex_disabled_features;
 use crate::adapters::local_v1::StaticEndpoints;
-use crate::adapters::opencode::opencode_disabled_tools;
-use crate::adapters::opencode::test_support::{
-    OPENCODE_COMPETING_ORCHESTRATION_TOOLS, OPENCODE_WRITE_TOOLS,
-};
+use crate::adapters::opencode::opencode_rules;
+use crate::adapters::opencode::test_support::{OPENCODE_TOOLS, OPENCODE_WRITE_TOOLS};
 use crate::authz::CanonicalRole;
 use crate::daemon::AkortDaemon;
 use crate::mcp::advisories::AdvisoryTracker;
@@ -254,12 +253,54 @@ fn tool_suppression_policy_covers_all_canonical_roles() {
         }
         assert_eq!(claude_disallowed_tools_arg(Some(role)), claude.join(","));
 
-        let opencode = opencode_disabled_tools(Some(role));
-        for tool in OPENCODE_COMPETING_ORCHESTRATION_TOOLS {
-            assert!(opencode.contains(tool), "{role:?} missing {tool}");
+        let rules = opencode_rules(Some(role));
+        // As OpenCode reads them: the last one that fits decides.
+        let effect = |tool: &str, resource: &str| {
+            let fits = |pattern: &Value, text: &str| {
+                let parts: Vec<&str> = pattern.as_str().unwrap().split('*').collect();
+                match parts.as_slice() {
+                    [whole] => *whole == text,
+                    [start, between @ .., end] => {
+                        text.starts_with(start)
+                            && text.ends_with(end)
+                            && between.iter().all(|part| text.contains(part))
+                    }
+                    [] => false,
+                }
+            };
+            let last = rules
+                .iter()
+                .rfind(|rule| fits(&rule["action"], tool) && fits(&rule["resource"], resource));
+            last.unwrap()["effect"].as_str().unwrap().to_owned()
+        };
+        for tool in OPENCODE_TOOLS
+            .iter()
+            .chain(&["akort_akort_ask_parent", "external_directory"])
+        {
+            assert_eq!(effect(tool, "src/lib.rs"), "allow", "{role:?} {tool}");
         }
         for tool in OPENCODE_WRITE_TOOLS {
-            assert_eq!(opencode.contains(tool), expected_ro, "{role:?} {tool}");
+            let expected = if expected_ro { "deny" } else { "allow" };
+            assert_eq!(effect(tool, "src/lib.rs"), expected, "{role:?} {tool}");
+        }
+        for tool in [
+            "question",
+            "execute",
+            "subagent",
+            "task",
+            "todowrite",
+            "opencode_session_create",
+            "automation_create",
+            "a_tool_of_tomorrow",
+        ] {
+            assert_eq!(effect(tool, "x"), "deny", "{role:?} {tool}");
+        }
+        for (file, expected) in [
+            (".env", "ask"),
+            ("a/.env.local", "ask"),
+            (".env.example", "allow"),
+        ] {
+            assert_eq!(effect("read", file), expected, "{role:?} {file}");
         }
 
         let codex = codex_disabled_features(Some(role));
@@ -276,8 +317,8 @@ fn tool_suppression_policy_covers_all_canonical_roles() {
         CLAUDE_COMPETING_ORCHESTRATION_TOOLS
     );
     assert_eq!(
-        opencode_disabled_tools(None),
-        OPENCODE_COMPETING_ORCHESTRATION_TOOLS
+        opencode_rules(None),
+        opencode_rules(Some(CanonicalRole::Implementer))
     );
     assert_eq!(codex_disabled_features(None), vec!["features.multi_agent"]);
 }

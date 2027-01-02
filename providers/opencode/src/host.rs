@@ -219,26 +219,38 @@ pub(super) enum PromptState {
 
 const IDLE_MARKER_PAGES: usize = 64;
 
-/// The first OpenCode with every address the adapter asks; `/api/info` was the last of them to come.
-const LOWEST_VERSION: &str = "2.0.6";
+/// The first OpenCode that offers Akort's tools when tools are allowed by name.
+const LOWEST_VERSION: Version = Version([2, 3, 0]);
+
+/// The `2.6.7` that a host's version starts with. Nothing else of it is ever shown, as a host could send its password there.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Version([u32; 3]);
+
+impl Version {
+    fn read(text: &str) -> Option<Self> {
+        let (major, rest) = text.split_once('.')?;
+        let (minor, rest) = rest.split_once('.')?;
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        let number = |group: &str| {
+            let plain = (1..=5).contains(&group.len()) && group.bytes().all(|b| b.is_ascii_digit());
+            group.parse::<u32>().ok().filter(|_| plain)
+        };
+        let patch = &rest[..end.unwrap_or(rest.len())];
+        Some(Self([number(major)?, number(minor)?, number(patch)?]))
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self([major, minor, patch]) = self;
+        write!(f, "{major}.{minor}.{patch}")
+    }
+}
 
 /// What a host says about itself.
 pub(super) struct HostInfo {
     pub(super) pid: u32,
-    /// Fit to be shown; `None` when the host's version does not start with such a number.
-    version: Option<String>,
-}
-
-/// The `2.6.7` that `version` starts with. Nothing else of it is ever shown, as a host could send its password there.
-fn version_number(version: &str) -> Option<String> {
-    let (major, rest) = version.split_once('.')?;
-    let (minor, rest) = rest.split_once('.')?;
-    let end = rest.find(|c: char| !c.is_ascii_digit());
-    let groups = [major, minor, &rest[..end.unwrap_or(rest.len())]];
-    let number = |group: &&str| {
-        (1..=5).contains(&group.len()) && group.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    groups.iter().all(number).then(|| groups.join("."))
+    version: Version,
 }
 
 /// Reads of a reattached prompt's state taken, all while it is still speculative, before it is promoted.
@@ -249,6 +261,22 @@ fn millis(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_f64().filter(|ms| *ms >= 0.0).map(|ms| ms as u64))
+}
+
+/// Whether the last rule for everything begins exactly `wanted`, with only more that forbid behind it: the last rule that fits decides.
+fn keeps_to(rules: &Value, wanted: &[Value]) -> bool {
+    let rules = rules.as_array().map(Vec::as_slice).unwrap_or_default();
+    let everything = |rule: &Value| rule["action"] == "*" && rule["resource"] == "*";
+    let last = rules.iter().rposition(everything).unwrap_or(0);
+    let more = rules[last..].strip_prefix(wanted);
+    more.is_some_and(|more| more.iter().all(|rule| rule["effect"] == "deny"))
+}
+
+/// Whether a conversation runs as [`SESSION_AGENT`] and has no rules of its own, which OpenCode would put behind the agent's.
+fn runs_as_ours(session: &Value) -> bool {
+    let own = &session["permissions"];
+    let none = own.is_null() || own.as_array().is_some_and(Vec::is_empty);
+    session["agent"] == SESSION_AGENT && none
 }
 
 /// Percent-encodes everything but RFC 3986 unreserved characters.
@@ -286,12 +314,13 @@ impl HttpReply {
         self.classified(what, PoolError::Launch)
     }
 
-    /// Like [`Self::ok`] for session launch RPCs, where a 4xx is a permanent launch refusal the thread quotes, so without its body.
+    /// Like [`Self::ok`] for session launch RPCs, where a 4xx is a permanent launch refusal the thread quotes; no error holds the body.
     pub(super) fn launch_ok(self, what: &str) -> Result<Value, PoolError> {
         let answered = format!("{what}: HTTP {}", self.status);
         self.classified(what, PoolError::LaunchRefused)
             .map_err(|error| match error {
                 PoolError::LaunchRefused(_) => PoolError::LaunchRefused(answered),
+                PoolError::Launch(_) => PoolError::Launch(answered),
                 error => error,
             })
     }
@@ -435,30 +464,105 @@ impl OpenCodeHost {
         match reply.launch_ok("register akort MCP server") {
             Ok(_) => return Ok(()),
             Err(PoolError::LaunchRefused(_)) => {}
-            Err(_) => {
-                return Err(PoolError::Launch(format!(
-                    "register akort MCP server: HTTP {status}"
-                )));
-            }
+            Err(error) => return Err(error),
         }
-        let version = match self.info().await {
-            Ok(info) => info
-                .version
-                .ok_or_else(|| "its version is no plain number".to_owned()),
-            Err(error) => Err(error.shown("opencode")),
-        };
-        let host = match version {
-            Ok(version) => format!("OpenCode {version}"),
-            Err(reason) => {
-                tracing::warn!(code = "opencode_version_unknown", %reason, "the host that refused Akort's tools does not tell its version");
-                "OpenCode (version unknown)".to_owned()
-            }
-        };
         Err(PoolError::LaunchRefused(format!(
-            "{host} did not take Akort's tools (HTTP {}), so the agent was not started. \
+            "{} did not take Akort's tools (HTTP {}), so the agent was not started. \
              The two may not fit each other: look for an update of Akort and of OpenCode.",
+            self.named().await,
             status.as_u16()
         )))
+    }
+
+    /// The host's name and version for a refusal.
+    async fn named(&self) -> String {
+        match self.info().await {
+            Ok(info) => format!("OpenCode {}", info.version),
+            Err(error) => {
+                tracing::warn!(code = "opencode_version_unknown", error = %error.shown("opencode"), "a host whose launch is refused does not tell its version");
+                "OpenCode (version unknown)".to_owned()
+            }
+        }
+    }
+
+    /// Refuses a launch unless the host itself says that its agent runs under our rules in `directory`; no error quotes a rule.
+    pub(super) async fn ensure_rules(
+        &self,
+        directory: &str,
+        role: Option<CanonicalRole>,
+    ) -> Result<(), PoolError> {
+        let folder = query_escape(directory);
+        let path = format!("/api/agent?location%5Bdirectory%5D={folder}");
+        let reply = self.call(Method::GET, &path, None).await?;
+        let agents = match reply.launch_ok("list agents") {
+            Ok(agents) => agents,
+            Err(PoolError::LaunchRefused(_)) => Value::Null,
+            Err(error) => return Err(error),
+        };
+        let wanted = opencode_rules(role);
+        let agents = agents["data"].as_array().into_iter().flatten();
+        let mut ours = agents
+            .filter(|agent| agent["id"] == SESSION_AGENT)
+            .peekable();
+        if ours.peek().is_some() && ours.all(|agent| keeps_to(&agent["permissions"], &wanted)) {
+            return Ok(());
+        }
+        Err(self.works_past_us().await)
+    }
+
+    async fn works_past_us(&self) -> PoolError {
+        PoolError::LaunchRefused(format!(
+            "{} does not keep to the tools that Akort allows and could work past it, so the agent was not started. \
+             Look for an update of Akort.",
+            self.named().await
+        ))
+    }
+
+    /// Refuses a conversation that was just made, unless the host says that it runs under our rules alone.
+    pub(super) async fn ensure_ours(&self, session: &Value) -> Result<(), PoolError> {
+        match runs_as_ours(session) {
+            true => Ok(()),
+            false => Err(self.works_past_us().await),
+        }
+    }
+
+    /// The one step before a conversation is used again: one that left our rules is set back while it rests, and read once more.
+    pub(super) async fn take_up(&self, id: &str, session: Value) -> Result<Value, PoolError> {
+        if runs_as_ours(&session) {
+            return Ok(session);
+        }
+        self.ensure_resting(id).await?;
+        let path = format!("/api/session/{id}");
+        // A 204 proves nothing: OpenCode takes any name, so only the reading back does.
+        for (method, path, change) in [
+            (
+                Method::POST,
+                format!("{path}/agent"),
+                json!({ "agent": SESSION_AGENT }),
+            ),
+            (Method::PATCH, path, json!({ "permissions": [] })),
+        ] {
+            let reply = self.call(method, &path, Some(&change)).await?;
+            match reply.launch_ok("set back a session") {
+                Ok(_) => {}
+                Err(PoolError::LaunchRefused(_)) => return Err(self.works_past_us().await),
+                Err(error) => return Err(error),
+            }
+        }
+        let session = self.session(id).await?.unwrap_or_default();
+        self.ensure_ours(&session).await?;
+        Ok(session)
+    }
+
+    /// Nothing is changed in a conversation whose turn still runs.
+    pub(super) async fn ensure_resting(&self, id: &str) -> Result<(), PoolError> {
+        match self.session_active(id).await? {
+            false => Ok(()),
+            true => Err(PoolError::LaunchRefused(
+                "OpenCode is still working in this conversation, so it was not taken up again. Send the message again."
+                    .into(),
+            )),
+        }
     }
 
     /// Refuses a session directory a contained host cannot see.
@@ -486,11 +590,8 @@ impl OpenCodeHost {
             status if status.is_success() => reply.json(),
             status => return Err(PoolError::Launch(format!("info: HTTP {status}"))),
         };
-        let plain = |version: &&str| {
-            let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
-            (1..=64).contains(&version.len()) && version.chars().all(allowed)
-        };
-        let version = info["version"].as_str().filter(plain);
+        let version = info["version"].as_str().and_then(Version::read);
+        let version = version.filter(|version| *version >= LOWEST_VERSION);
         let pid = info["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
         let (Some(version), Some(pid)) = (version, pid) else {
             return Err(PoolError::LaunchRefused(format!(
@@ -499,10 +600,7 @@ impl OpenCodeHost {
                  send again."
             )));
         };
-        Ok(HostInfo {
-            pid,
-            version: version_number(version),
-        })
+        Ok(HostInfo { pid, version })
     }
 
     pub(super) async fn session(&self, session_id: &str) -> Result<Option<Value>, PoolError> {

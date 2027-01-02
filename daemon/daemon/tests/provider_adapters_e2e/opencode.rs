@@ -20,7 +20,7 @@ use akort_daemon_kernel::usage::{CommandSample, UsageSample};
 use akort_daemon_mission::harness::classify;
 use akort_providers::pool::{
     CancelOutcome, LaunchSpec, ReattachRefused, RuntimeAdapter, TerminateOutcome, ToolCallEvent,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    ToolResultEvent, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
 };
 use axum::Router;
 use axum::body::Body;
@@ -87,6 +87,8 @@ struct HostState {
     gate: Option<Gate>,
     /// Every MCP server registration: server name, `location` directory and config.
     mcp: Vec<(String, String, Value)>,
+    /// The folders whose agents were listed.
+    asked_rules: Vec<String>,
     /// What each `CALL_MCP:` turn's exchange with the registered `akort` server returned.
     mcp_results: Vec<Value>,
 }
@@ -158,6 +160,10 @@ struct MockHost {
     refuse_with: AtomicU16,
     /// Replaces the 200 body of the session listing.
     list_reply: Mutex<Option<Value>>,
+    /// The rules of the agent `build` in the settings the host was started with.
+    rules: Mutex<Vec<Value>>,
+    /// Answers as ever, but leaves the agent and the rules of every conversation as they are.
+    stubborn: AtomicBool,
     /// What `/api/info` answers first, one per request.
     first_info: Mutex<VecDeque<(u16, String)>>,
     state: Mutex<HostState>,
@@ -173,6 +179,17 @@ impl MockHost {
         let event =
             json!({ "id": format!("evt_{}", uuid::Uuid::now_v7()), "type": kind, "data": data });
         let _ = self.events.send(event.to_string());
+    }
+
+    /// Takes over the agent and the rules that `body` names.
+    fn take_rules(&self, session: &mut Value, body: &Value) {
+        for field in ["agent", "permissions"] {
+            if let Some(given) = body.get(field)
+                && !self.stubborn.load(Ordering::SeqCst)
+            {
+                session[field] = given.clone();
+            }
+        }
     }
 
     fn cut_streams(&self) {
@@ -268,7 +285,7 @@ impl ServeBackend for MockBackend {
         _workdir: &'a Path,
         port: u16,
         password: &'a str,
-        _env: &'a BTreeMap<String, String>,
+        env: &'a BTreeMap<String, String>,
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -277,6 +294,10 @@ impl ServeBackend for MockBackend {
             let pid = 900_000 + self.0.next_pid.fetch_add(1, Ordering::SeqCst);
             let credentials =
                 base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+            let settings: Value = env
+                .get("OPENCODE_CONFIG_CONTENT")
+                .map_or(Value::Null, |text| serde_json::from_str(text).unwrap());
+            let rules = settings["agents"]["build"]["permissions"].as_array();
             let host = Arc::new(MockHost {
                 pid,
                 authorization: format!("Basic {credentials}"),
@@ -284,6 +305,8 @@ impl ServeBackend for MockBackend {
                 auto_deliver: AtomicBool::new(true),
                 refuse_with: AtomicU16::new(0),
                 list_reply: Mutex::new(None),
+                stubborn: AtomicBool::new(false),
+                rules: Mutex::new(rules.cloned().unwrap_or_default()),
                 first_info: Mutex::new(std::mem::take(&mut *self.0.first_info.lock())),
                 state: Mutex::default(),
                 events: broadcast::channel(1024).0,
@@ -293,9 +316,11 @@ impl ServeBackend for MockBackend {
             });
             let app = Router::new()
                 .route("/api/info", get(info))
+                .route("/api/agent", get(agents))
                 .route("/api/session", post(create_session).get(list_sessions))
                 .route("/api/session/active", get(active))
                 .route("/api/session/{id}", get(get_session).patch(patch_session))
+                .route("/api/session/{id}/agent", post(set_agent))
                 .route("/api/session/{id}/prompt", post(prompt))
                 .route("/api/session/{id}/interrupt", post(interrupt))
                 .route("/api/session/{id}/inbox", get(get_inbox))
@@ -356,6 +381,7 @@ impl ServeBackend for MockBackend {
 enum Seen {
     Text(String, String),
     Tool(String, ToolCallEvent),
+    Result(String, ToolResultEvent),
     Error(String, ProviderSignal),
     Settled(String, TurnOutcome),
 }
@@ -490,6 +516,15 @@ impl TurnObserver for Recorder {
         call: ToolCallEvent,
     ) -> Io<'a, ()> {
         Box::pin(async move { self.push(agent_id, Seen::Tool(attempt.turn_id.clone(), call)) })
+    }
+
+    fn on_tool_result<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        result: ToolResultEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(async move { self.push(agent_id, Seen::Result(attempt.turn_id.clone(), result)) })
     }
 
     fn on_turn_settled<'a>(

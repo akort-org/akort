@@ -104,6 +104,30 @@ fn f183_dag_shape_rules_are_in_coordinator_speccer_and_spec_reviewer_preambles()
 }
 
 #[test]
+fn every_role_is_told_whom_to_ask_and_with_what() {
+    for role in CanonicalRole::ALL {
+        let protocol: String = build_role_instructions(role)
+            .sections
+            .into_iter()
+            .filter(|section| section.id.starts_with("shared_protocol"))
+            .map(|section| section.body)
+            .collect();
+        let way = match role {
+            CanonicalRole::Root => "Ask the owner in your reply;",
+            _ => "Ask with akort.ask_parent only;",
+        };
+        assert!(protocol.contains(way), "{role:?}: {protocol}");
+        assert_eq!(
+            protocol
+                .matches("a question through your program's own tool reaches nobody.")
+                .count(),
+            1,
+            "{role:?}: {protocol}"
+        );
+    }
+}
+
+#[test]
 fn f183_every_role_section_stays_under_4000_bytes_and_lead_contract_under_1400() {
     for role in CanonicalRole::ALL {
         let instructions = build_role_instructions(role);

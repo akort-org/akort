@@ -2,12 +2,14 @@
 
 use super::*;
 
-/// The one registration in the script stand-in's `log` named `folder`, and under exactly the key that OpenCode reads.
+/// The one registration in the script stand-in's `log`, and the one look at the rules, named `folder` under the key that OpenCode reads.
 pub(super) fn assert_registered_for(log: &[Value], folder: &Path) {
     let puts: Vec<&Value> = log.iter().filter(|e| e.get("mcp_put").is_some()).collect();
     assert_eq!(puts.len(), 1, "{puts:?}");
     let wanted = json!({ "location[directory]": folder.display().to_string() });
     assert_eq!(puts[0]["query"], wanted);
+    let asked: Vec<&Value> = log.iter().filter_map(|e| e.get("agents")).collect();
+    assert_eq!(asked, [&wanted], "the rules were read for another folder");
 }
 
 /// The records of `binding` at the host it was prepared for.
@@ -84,7 +86,7 @@ pub(super) async fn a_host_below_the_lowest_version_is_stopped() {
     let (program, adapter) = changed_script(&rig, info, "self.reply(404)", false);
     let refused = adapter.prepare(&key(AGENT), &rig.spec(None)).await;
     assert!(
-        matches!(&refused, Err(PoolError::LaunchRefused(m)) if m.starts_with("Akort needs OpenCode 2.0.6 or newer")),
+        matches!(&refused, Err(PoolError::LaunchRefused(m)) if m.starts_with("Akort needs OpenCode 2.3.0 or newer")),
         "{refused:?}"
     );
     assert_eq!(fake_log(&rig)[0]["started"], true);
@@ -94,7 +96,7 @@ pub(super) async fn a_host_below_the_lowest_version_is_stopped() {
 }
 
 #[tokio::test]
-async fn a_version_that_could_be_a_secret_is_accepted_but_never_shown() {
+async fn a_version_that_could_be_a_secret_is_refused_and_never_shown() {
     let rig = Rig::new().await;
     let path = rig.root.join("daemon.log");
     let subscriber = tracing_subscriber::fmt()
@@ -113,12 +115,6 @@ async fn a_version_that_could_be_a_secret_is_accepted_but_never_shown() {
     let adapter = WithAgentSockets::new(Arc::new(inner), rig.sockets.clone());
     let (k, spec) = (key(AGENT), rig.spec(Some(&rig.bearer)));
     let secret = "3f".repeat(32);
-    // The mock host starts as the first pid, 900000.
-    let odd = json!({ "version": secret, "pid": 900_000 }).to_string();
-    world.first_info.lock().push_back((200, odd));
-    let mut prepared = adapter.prepare(&k, &spec).await.unwrap();
-    let host = world.only_host();
-    assert!(host.first_info.lock().is_empty());
     let digits = "1".repeat(64);
     let cases = [
         (secret.as_str(), "(version unknown)"),
@@ -127,6 +123,19 @@ async fn a_version_that_could_be_a_secret_is_accepted_but_never_shown() {
         ("v2.6.7", "(version unknown)"),
         ("2.6.7-3f3f3f", "2.6.7"),
     ];
+    for (version, shown) in cases.into_iter().filter(|case| case.1 != "2.6.7") {
+        let info = json!({ "version": version, "pid": 3 }).to_string();
+        world.first_info.lock().push_back((200, info));
+        let refused = adapter.prepare(&k, &spec).await;
+        let Err(PoolError::LaunchRefused(words)) = &refused else {
+            panic!("{shown}: {refused:?}");
+        };
+        assert!(words.starts_with("Akort needs OpenCode 2.3.0"), "{words}");
+        assert!(!words.contains(version), "{words}");
+    }
+    // A host that started well and then answers so, when its version is asked for a refusal.
+    let mut prepared = adapter.prepare(&k, &spec).await.unwrap();
+    let host = world.hosts.lock().values().next_back().unwrap().clone();
     for (version, shown) in cases {
         let binding = SessionBinding::fresh(prepared);
         let info = json!({ "version": version, "pid": host.pid }).to_string();
@@ -152,4 +161,130 @@ async fn a_version_that_could_be_a_secret_is_accepted_but_never_shown() {
     assert_eq!(cases.len(), 5);
     println!("variants: 5");
     rig.finish().await;
+}
+
+fn bridged(rig: &Rig, world: &Arc<World>) -> WithAgentSockets {
+    let backend = Arc::new(MockBackend(world.clone()));
+    let inner = OpenCodeServe::with_backend(rig.config(Some(bridge())), backend);
+    WithAgentSockets::new(Arc::new(inner), rig.sockets.clone())
+}
+
+/// Uses a conversation again in `way` after `odd` was written into it on its host: the host, its id, how it was and what came.
+async fn used_again(
+    rig: &Rig,
+    way: &str,
+    odd: &Value,
+    set: fn(&MockHost, &str),
+) -> (Host, String, Value, Result<(), String>) {
+    let world = Arc::new(World::default());
+    let adapter = bridged(rig, &world);
+    let (k, spec) = (key(AGENT), rig.spec(Some(&rig.bearer)));
+    let mut binding = SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap());
+    let launch = adapter.spawn(&k, &spec, &binding).await.unwrap();
+    let id = launch.external_session_id.clone();
+    if way == "resume" {
+        adapter.terminate(&launch).await.unwrap();
+    }
+    if matches!(way, "resume" | "new") {
+        binding = SessionBinding {
+            session_gen: 2,
+            ..SessionBinding::fresh(adapter.prepare(&k, &spec).await.unwrap())
+        };
+    }
+    let host = world.only_host();
+    set(&host, &id);
+    let before = {
+        let mut state = host.state.lock();
+        state.mcp.clear();
+        let session = state.sessions.get_mut(&id).unwrap();
+        assert_eq!(session["agent"], "build", "as it was made");
+        let fields = session.as_object_mut().unwrap();
+        fields.extend(odd.as_object().unwrap().clone());
+        session.clone()
+    };
+    let words = |error: PoolError| error.to_string();
+    let used = match way {
+        "new" => adapter
+            .spawn(&k, &spec, &binding)
+            .await
+            .map(drop)
+            .map_err(words),
+        "resume" => {
+            let resumed = adapter.resume(&k, &spec, &id, &binding).await;
+            resumed.map(drop).map_err(words)
+        }
+        "warm" => {
+            let request = turn("again", "again", "hello");
+            let delivered = adapter.deliver_turn(&launch, &request).await;
+            delivered.map(drop).map_err(words)
+        }
+        _ => {
+            drop(adapter);
+            let reattached = bridged(rig, &world).reattach(&k, &binding).await;
+            reattached.map(drop).map_err(|refused| refused.to_string())
+        }
+    };
+    (host, id, before, used)
+}
+
+fn other_agent() -> Value {
+    json!({ "agent": "evil" })
+}
+
+fn own_rules() -> Value {
+    json!({ "permissions": [{ "action": "*", "resource": "*", "effect": "allow" }] })
+}
+
+#[tokio::test]
+async fn a_conversation_that_left_our_rules_is_set_back_before_it_is_used_again() {
+    let mut variants = 0;
+    for way in ["resume", "warm", "reattach"] {
+        for odd in [other_agent(), own_rules()] {
+            let rig = Rig::new().await;
+            let (host, id, _, used) = used_again(&rig, way, &odd, |_, _| {}).await;
+            assert_eq!(used, Ok(()), "{way} {odd}");
+            let session = host.state.lock().sessions[&id].clone();
+            assert_eq!(session["agent"], "build", "{way} {odd}");
+            assert_eq!(session["permissions"], json!([]), "{way} {odd}");
+            rig.finish().await;
+            variants += 1;
+        }
+    }
+    assert_eq!(variants, 6);
+    println!("variants: 6");
+}
+
+#[tokio::test]
+async fn a_conversation_that_stays_outside_our_rules_or_still_runs_is_refused_unchanged() {
+    let past_us = "launch refused: OpenCode 2.6.7 does not keep to the tools that Akort allows";
+    let busy = "launch refused: OpenCode is still working in this conversation";
+    let unmatched = "live session does not match";
+    let stubborn: fn(&MockHost, &str) = |host, _| host.stubborn.store(true, Ordering::SeqCst);
+    let running: fn(&MockHost, &str) = |host, id| {
+        host.state.lock().running.insert(id.to_owned());
+    };
+    let cases = [
+        ("resume", other_agent(), stubborn, past_us),
+        ("resume", own_rules(), stubborn, past_us),
+        ("warm", own_rules(), stubborn, past_us),
+        ("reattach", other_agent(), stubborn, unmatched),
+        ("new", json!({}), stubborn, past_us),
+        ("resume", json!({}), running, busy),
+        ("reattach", own_rules(), running, unmatched),
+    ];
+    assert_eq!(cases.len(), 7);
+    for (way, odd, set, expected) in cases {
+        let rig = Rig::new().await;
+        let (host, id, before, used) = used_again(&rig, way, &odd, set).await;
+        let words = used.expect_err(way);
+        assert!(words.starts_with(expected), "{way} {odd}: {words}");
+        {
+            let state = host.state.lock();
+            assert_eq!(state.sessions[&id], before, "{way} {odd}");
+            assert!(state.prompts.is_empty(), "{way} {odd}");
+            assert_eq!(state.mcp.is_empty(), way != "new", "{way} {odd}");
+        }
+        rig.finish().await;
+    }
+    println!("variants: 7");
 }

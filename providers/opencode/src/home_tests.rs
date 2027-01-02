@@ -26,7 +26,8 @@ use crate::home::{
 use crate::oauth_lease::OAuthLeaseTable;
 use crate::{
     AgentServe, HOST_ISOLATION_VERSION, HostPid, HostRecord, HostStart, OpenCodeConfig,
-    OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, write_record,
+    OpenCodeServe, ProcessServe, ServeBackend, ServeListener, create_private_dir, opencode_rules,
+    write_record,
 };
 
 type CapturedLaunch = (Option<PathBuf>, BTreeMap<String, String>);
@@ -209,7 +210,7 @@ impl ServeBackend for LiveMockBackend {
                             ("POST", "/api/session") => {
                                 let req: Value =
                                     serde_json::from_slice(&body).unwrap_or(Value::Null);
-                                let ses = json!({ "id": req["id"], "metadata": req["metadata"] });
+                                let ses = json!({ "id": req["id"], "agent": req["agent"], "metadata": req["metadata"] });
                                 sessions.lock().push(ses.clone());
                                 json!({ "data": ses }).to_string()
                             }
@@ -217,7 +218,16 @@ impl ServeBackend for LiveMockBackend {
                                 json!({ "data": [] }).to_string()
                             }
                             ("GET", p) if p.starts_with("/api/session") => {
-                                json!({ "data": *sessions.lock() }).to_string()
+                                let all = sessions.lock();
+                                let id = p.strip_prefix("/api/session/");
+                                let one = all.iter().find(|ses| ses["id"].as_str() == id);
+                                let data = one.cloned().unwrap_or_else(|| json!(*all));
+                                json!({ "data": data }).to_string()
+                            }
+                            ("GET", p) if p.starts_with("/api/agent?") => {
+                                let build =
+                                    json!({ "id": "build", "permissions": opencode_rules(None) });
+                                json!({ "data": [build] }).to_string()
                             }
                             _ => "{}".into(),
                         };
@@ -865,7 +875,7 @@ async fn incomplete_or_old_host_record_is_refused_and_its_host_left_running() {
         ("worktree", without("worktree")),
         ("launcher", without("launcher")),
         ("start", without("start")),
-        ("isolation version 2", old_version),
+        ("isolation version 3", old_version),
         ("names no worktree", unscoped),
     ] {
         let bytes = serde_json::to_vec(&bad).unwrap();
@@ -967,6 +977,9 @@ async fn no_settings_of_a_project_count_and_its_instructions_and_skills_are_name
         let launch_env = &captured[0].1;
         assert_eq!(launch_env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
         let settings: Value = serde_json::from_str(&launch_env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+        assert_eq!(settings["default_agent"], "build");
+        let rules = json!({ "build": { "permissions": opencode_rules(None) } });
+        assert_eq!(settings["agents"], rules, "beside the project's texts");
         let project = std::fs::canonicalize(&env.wt).unwrap();
         assert_eq!(settings["instructions"], json!([project.join(named)]));
         let folders = [

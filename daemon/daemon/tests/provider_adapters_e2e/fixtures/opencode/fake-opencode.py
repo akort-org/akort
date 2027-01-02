@@ -18,6 +18,10 @@ LOCK = threading.Lock()
 SESSIONS = {}
 MESSAGES = {}
 MCP = {}
+CONFIG = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}")
+# As the real one lists them: its own, those of the settings, and two more.
+RULES = [*ANSWERS["agent_build"]["before"], *CONFIG.get("agents", {}).get("build", {}).get("permissions", []),
+         *ANSWERS["agent_build"]["after"]]
 SUBSCRIBERS = []
 
 
@@ -71,6 +75,11 @@ def mcp_exchange(entry, directory, tool, arguments):
             proc.kill()
 
 
+def allowed(tool):
+    """The last rule that fits decides."""
+    return [rule["effect"] for rule in RULES if rule["action"] in ("*", tool) and rule["resource"] == "*"][-1] != "deny"
+
+
 def run_turn(sid, mid, text):
     emit("session.inbox.delivered", {"sessionID": sid, "inboxID": mid})
     if text.startswith("CALL_MCP:"):
@@ -79,6 +88,11 @@ def run_turn(sid, mid, text):
         entry = MCP.get(directory)
         result = mcp_exchange(entry, directory, tool, json.loads(arguments)) if entry else {"error": "no akort server"}
         log({"mcp_result": result, "sid": sid})
+    if text == "ASK_QUESTION":
+        for event in json.loads(json.dumps(ANSWERS["question"]["on" if allowed("question") else "off"]).replace("{session}", sid)):
+            emit(event["type"], event["data"])
+        if allowed("question"):
+            return  # The real one waits for its form.
     emit("session.text.delta", {"sessionID": sid, "delta": "done"})
     emit("session.execution.succeeded", {"sessionID": sid})
 
@@ -115,6 +129,10 @@ class Handler(BaseHTTPRequestHandler):
         query = {k: v[-1] for k, v in parse_qs(url.query).items()}
         if parts == ["api", "info"]:
             return self.reply(200, {**ANSWERS["info"]["body"], "pid": os.getpid()})
+        if parts == ["api", "agent"]:
+            log({"agents": query})
+            named = os.path.isdir(query.get("location[directory]", ""))
+            return self.reply(200, {"data": [{"id": "build", "mode": "primary", "permissions": RULES}] if named else []})
         if parts == ["api", "event"]:
             return self.stream()
         if parts[:3] == ["api", "experimental", "mcp"] and method == "PUT":
@@ -129,6 +147,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "session"] and method == "POST":
             body = self.body()
             session = SESSIONS.setdefault(body["id"], {k: body.get(k) for k in ("id", "title", "metadata", "location")})
+            session.update({k: body[k] for k in ("agent", "permissions") if k in body})
             return self.reply(200, {"data": session})
         if parts == ["api", "session"] and method == "GET":
             return self.reply(200, {"data": list(SESSIONS.values())})
@@ -140,12 +159,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"_tag": "NotFound"})
             if method == "PATCH":
                 body = self.body()
-                for field in ("title", "metadata"):
+                for field in ("title", "metadata", "permissions"):
                     if body.get(field) is not None:
                         session[field] = body[field]
+                return self.reply(204)
             return self.reply(200, {"data": session})
         if len(parts) >= 4 and parts[:2] == ["api", "session"]:
             sid, rest = parts[2], parts[3:]
+            if rest == ["agent"]:
+                answer = ANSWERS["session_agent"]["set" if sid in SESSIONS else "no_session"]
+                if sid in SESSIONS:
+                    SESSIONS[sid]["agent"] = self.body()["agent"]
+                return self.reply(answer["status"], json.loads(json.dumps(answer["body"]).replace("{session}", sid)))
             if rest == ["prompt"]:
                 body = self.body()
                 MESSAGES.setdefault(sid, {})[body["id"]] = now_ms()
@@ -208,11 +233,10 @@ def main():
     args = sys.argv[1:]
     assert args[:1] == ["serve"], args
     port = int(args[args.index("--port") + 1])
-    config = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}")
     probe = os.environ.get("FAKE_PROBE_PATH")
     log({
         "started": True,
-        "config": config,
+        "config": CONFIG,
         "env_has_agent_token": "AKORT_AGENT_TOKEN" in os.environ,
         "password_in_env": bool(PASSWORD),
         "probe_visible": bool(probe) and os.path.exists(probe),

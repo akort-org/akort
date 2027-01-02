@@ -96,11 +96,14 @@ impl RuntimeAdapter for OpenCodeServe {
                 self.launcher()
                     .record_effort(&instance.handle, binding, spec.effort.as_deref())?;
                 self.ensure_stream(&instance).await?;
+                let host = &instance.handle;
+                host.ensure_rules(&directory, spec.role()).await?;
                 if let Some(server) = &mcp {
-                    instance.handle.register_mcp(&directory, server).await?;
+                    host.register_mcp(&directory, server).await?;
                 }
                 let mut body = json!({
                     "id": session_id_for(binding),
+                    "agent": SESSION_AGENT,
                     "title": session_title(&key.agent_id, binding),
                     "metadata": { "akort": akort_tag(&key.agent_id, binding) },
                     "location": { "directory": directory },
@@ -119,6 +122,7 @@ impl RuntimeAdapter for OpenCodeServe {
                         "host returned a session not tagged with this binding".into(),
                     ));
                 }
+                instance.handle.ensure_ours(session).await?;
                 let external_session_id = session["id"]
                     .as_str()
                     .ok_or_else(|| PoolError::Launch("created session has no id".into()))?;
@@ -152,10 +156,8 @@ impl RuntimeAdapter for OpenCodeServe {
                 instance.handle.admits(&directory)?;
                 self.ensure_stream(&instance).await?;
                 let host = &instance.handle;
-                if let Some(server) = &mcp {
-                    host.register_mcp(&directory, server).await?;
-                }
-                let mut session = host.session(external_session_id).await?.ok_or_else(|| {
+                host.ensure_rules(&directory, spec.role()).await?;
+                let session = host.session(external_session_id).await?.ok_or_else(|| {
                     PoolError::LaunchRefused(format!("host has no session {external_session_id}"))
                 })?;
                 if session["location"]["directory"] != directory.as_str() {
@@ -163,6 +165,11 @@ impl RuntimeAdapter for OpenCodeServe {
                         "session {external_session_id} lives in {} not {directory}",
                         session["location"]["directory"]
                     )));
+                }
+                host.ensure_resting(external_session_id).await?;
+                let mut session = host.take_up(external_session_id, session).await?;
+                if let Some(server) = &mcp {
+                    host.register_mcp(&directory, server).await?;
                 }
                 let model = session_model(spec, &session["model"])?;
                 self.launcher()
@@ -239,7 +246,7 @@ impl RuntimeAdapter for OpenCodeServe {
             }
             let target = self.supervisor.reattach(&slot, binding).await?;
             let session_id = &target.external_session_id;
-            self.verify_effort(&target.instance.handle, binding, session_id)
+            self.verify_session(&target.instance.handle, binding, session_id)
                 .await?;
             self.ensure_stream(&target.instance)
                 .await
@@ -364,6 +371,9 @@ impl RuntimeAdapter for OpenCodeServe {
             }
             let delivered = async {
                 self.ensure_stream(&slot.host).await?;
+                if let Some(session) = host.session(session_id).await? {
+                    host.take_up(session_id, session).await?;
+                }
                 if slot.permissions.decide() {
                     self.shared.reconcile(session_id, &slot);
                 }
@@ -667,14 +677,39 @@ impl RuntimeAdapter for OpenCodeServe {
     }
 }
 
-pub(crate) const OPENCODE_COMPETING_ORCHESTRATION_TOOLS: &[&str] =
-    &["task", "todowrite", "todoread"];
-pub(crate) const OPENCODE_WRITE_TOOLS: &[&str] = &["write", "edit", "patch"];
+/// The agent of OpenCode that every session of ours runs as.
+pub(crate) const SESSION_AGENT: &str = "build";
 
-pub fn opencode_disabled_tools(role: Option<CanonicalRole>) -> Vec<&'static str> {
-    let mut tools = OPENCODE_COMPETING_ORCHESTRATION_TOOLS.to_vec();
-    if role.is_some_and(role_is_read_only) {
-        tools.extend_from_slice(OPENCODE_WRITE_TOOLS);
+/// What an agent may use. A tool that is not named here is off, also one that a later OpenCode brings.
+pub(crate) const OPENCODE_TOOLS: &[&str] = &[
+    "read",
+    "glob",
+    "grep",
+    "shell",
+    "webfetch",
+    "websearch",
+    "skill",
+];
+/// OpenCode has one rule for `edit`, `write` and `patch`.
+pub(crate) const OPENCODE_WRITE_TOOLS: &[&str] = &["edit"];
+
+/// The rules [`SESSION_AGENT`] runs under, in order: the last one that fits decides. A change needs a new [`HOST_ISOLATION_VERSION`].
+pub fn opencode_rules(role: Option<CanonicalRole>) -> Vec<Value> {
+    let rule = |action: &str, resource: &str, effect: &str| json!({ "action": action, "resource": resource, "effect": effect });
+    let read_only = role.is_some_and(role_is_read_only);
+    let writes = OPENCODE_WRITE_TOOLS.iter().filter(|_| !read_only);
+    let mut rules = vec![rule("*", "*", "deny")];
+    for tool in OPENCODE_TOOLS.iter().chain(writes) {
+        rules.push(rule(tool, "*", "allow"));
     }
-    tools
+    rules.extend([
+        // By name, not origin: another server's `akort_…` tool passes too, but a repository's plugins run inside OpenCode anyway, and there the sandbox is the border.
+        rule(&format!("{MCP_SERVER_NAME}_*"), "*", "allow"),
+        // The sandbox decides on paths outside the worktree. The rest is OpenCode's own, which the first rule takes away.
+        rule("external_directory", "*", "allow"),
+        rule("read", "*.env", "ask"),
+        rule("read", "*.env.*", "ask"),
+        rule("read", "*.env.example", "allow"),
+    ]);
+    rules
 }
