@@ -56,11 +56,12 @@ done
 while IFS= read -r line; do
   case "$line" in
   *'"type":"user"'*)
-    echo "$session $start" >>"$AKORT_WORKTREE/starts"
+    [ -s "$AKORT_WORKTREE/starts" ] && start=again
+    echo "$session" >>"$AKORT_WORKTREE/starts"
     printf '%s\n' "$line" >>"$AKORT_WORKTREE/messages"
     uuid=$(printf '%s' "$line" | sed -nE 's/.*"uuid":"([^"]*)".*/\1/p')
     case "$start" in
-      resumed) text="fake claude reply"; names="\"user_message_uuids\":[\"$uuid\"]," ;;
+      again) text="fake claude reply"; names="\"user_message_uuids\":[\"$uuid\"]," ;;
       *) text="half of the work"; names= ;;
     esac
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.358","session_id":"%s","model":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session" "$model"
@@ -207,14 +208,20 @@ async fn an_answer_for_no_message_is_explained_and_the_conversation_goes_on_in_a
     assert_eq!(rows.last().map(String::as_str), Some(REPLY), "{rows:?}");
     let starts = fs::read_to_string(work.join("starts")).expect("starts");
     let (first, second) = starts.trim_end().split_once('\n').expect("two programs");
-    assert_eq!(
-        first.replace(" new", " resumed"),
-        second,
-        "one conversation"
-    );
+    assert_ne!(first, second, "a new program begins anew");
     let messages = fs::read_to_string(work.join("messages")).expect("messages");
-    for words in ["words-of-the-first", "words-of-the-second"] {
-        assert_eq!(messages.matches(words).count(), 1, "{words}");
+    let messages: Vec<&str> = messages.lines().collect();
+    let [first, second] = messages[..] else {
+        panic!("a message went out twice: {messages:?}");
+    };
+    assert!(first.contains("words-of-the-first"), "{first}");
+    // The second carries what was said before, because the new program does not know it.
+    for words in [
+        "words-of-the-first",
+        "half of the work",
+        "words-of-the-second",
+    ] {
+        assert!(second.contains(words), "{words}: {second}");
     }
     let rows = api.transcript(&thread.thread).await;
     assert_eq!(rows.iter().filter(|row| row.contains(why)).count(), 1);

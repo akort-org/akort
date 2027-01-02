@@ -47,7 +47,11 @@ fn changed_script(rig: &Rig, from: &str, to: &str, bridged: bool) -> (PathBuf, O
     assert_eq!(FAKE_OPENCODE.matches(from).count(), 1, "{from}");
     let program = rig.root.join("changed-opencode.py");
     common::write_program(&program, FAKE_OPENCODE.replace(from, to));
-    let contained = probe_containment_available(&ContainmentPolicy::new()).is_ok();
+    let sandbox = probe_containment_available(&ContainmentPolicy::new());
+    let contained = sandbox.is_ok();
+    if let Err(error) = sandbox {
+        akort_daemon_kernel::test_support::without_rig(format!("no working sandbox: {error}"));
+    }
     let config = OpenCodeConfig {
         binary: program.clone(),
         containment: ContainmentPolicy::new().with_allow_uncontained_local_workers(!contained),

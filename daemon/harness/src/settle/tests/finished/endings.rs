@@ -193,7 +193,13 @@ async fn a_turn_that_failed_after_some_words_says_so_unless_something_better_doe
             Some(sentence),
         ),
         ("an outage", Outage, failed(), Settled::OutageClosed, None),
-        ("failed by a stop", Stop, failed(), Settled::Dropped, None),
+        (
+            "failed by a stop",
+            Stop,
+            failed(),
+            Settled::Dropped,
+            Some("The agent was stopped.".to_owned()),
+        ),
         (
             "cancelled",
             Nothing,

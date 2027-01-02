@@ -14,7 +14,9 @@ use crate::outbox::{
     PendingIntent,
 };
 use crate::store::sent::is_conflict;
-use crate::store::{AkortStore, SentCommand, SentPhase, State};
+use crate::store::{
+    AkortStore, PendingCommand, PendingPhase, PendingPreview, SentCommand, SentPhase, State,
+};
 use crate::sync::{Collection, InterestSpec, SyncAction};
 use crate::v1::event::Change;
 use crate::{ClientError, v1};
@@ -149,8 +151,21 @@ fn a_command_is_visible_by_its_result_or_by_the_cursor_of_its_receipt() {
             ..Default::default()
         }),
     );
+    state.view.change_sent("r1", |row, _| {
+        *row = Some(PendingCommand {
+            client_request_id: "r1".into(),
+            method: "Hold",
+            target: None,
+            phase: PendingPhase::Accepted,
+            preview: PendingPreview::None,
+        });
+    });
     state.retire_visible();
     assert_eq!(phase(&state), None);
+    assert!(
+        !state.view.pending.contains_key("r1"),
+        "its tentative row would hide every later change"
+    );
 }
 
 #[test]

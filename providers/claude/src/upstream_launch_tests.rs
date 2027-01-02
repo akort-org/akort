@@ -248,7 +248,7 @@ async fn a_whole_proxy_launch_shows_neither_key_outside_its_private_settings_fil
 async fn each_launch_on_one_account_has_its_own_settings_that_its_sandbox_cannot_write() {
     let policy = ContainmentPolicy::new();
     if let Err(error) = probe_containment_available(&policy) {
-        eprintln!("SKIP: no working sandbox on this host: {error}");
+        akort_daemon_kernel::test_support::without_rig(format!("no working sandbox: {error}"));
         return;
     }
     let (dir, state, sql) = proxied_state();

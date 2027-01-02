@@ -169,16 +169,24 @@ impl State {
                         row.phase = PendingPhase::Unknown;
                     }
                 }
+                Some(SentPhase::Accepted) => {
+                    if let Some(row) = row {
+                        row.phase = PendingPhase::Accepted;
+                    }
+                }
                 _ => {}
             }
         })
     }
 
-    /// Lets the records go whose result is published now.
+    /// Lets the records go whose result is published now, and their tentative rows, which would hide later changes.
     pub(super) fn retire_visible(&mut self) {
         let visible: Vec<String> = self.visible_requests().cloned().collect();
         for id in visible {
-            self.view.change_sent(&id, |_, record| *record = None);
+            self.view.change_sent(&id, |row, record| {
+                *row = None;
+                *record = None;
+            });
         }
     }
 
