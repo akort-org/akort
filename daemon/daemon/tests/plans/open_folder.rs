@@ -596,17 +596,22 @@ async fn scratch_and_daemon_folders_are_refused() {
     shutdown(rig.daemon);
 }
 
-/// The kernel reports every listing of a watched folder and every read of a file in it.
+/// The kernel reports every listing of a watched folder and every read of a file in it, by any process.
+/// So the repository lies where the test script does not look.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_repository_of_20000_entries_is_not_walked() {
     use rustix::fs::inotify;
 
     let rig = Rig::new("open-large");
-    let repo = rig.folder("repo");
-    let (git, src) = (rig.folder("repo/.git"), rig.folder("repo/src"));
+    let dir = TestDir::unmeasured("open-large-repo");
+    let repo = canonical(dir.path());
+    let (git, src) = (repo.join(".git"), repo.join("src"));
+    for folder in [&git, &src] {
+        std::fs::create_dir(folder).expect("folder");
+    }
     for n in 0..20_000 {
-        std::fs::File::create(src.join(n.to_string())).expect("entry");
+        std::fs::write(src.join(n.to_string()), "x").expect("entry");
     }
     let watcher = inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC)
         .expect("inotify");
@@ -626,6 +631,7 @@ async fn a_repository_of_20000_entries_is_not_walked() {
         }
     };
     rig.opened(&repo).await;
+    shutdown(rig.daemon);
     assert_eq!(
         reads(),
         0,
@@ -633,7 +639,6 @@ async fn a_repository_of_20000_entries_is_not_walked() {
     );
     assert_eq!(std::fs::read_dir(&src).expect("list").count(), 20_000);
     assert!(reads() > 0, "the watch reports a walk");
-    shutdown(rig.daemon);
 }
 
 async fn agent(daemon: &AkortDaemon) -> Actor {

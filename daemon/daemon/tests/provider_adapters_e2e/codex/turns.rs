@@ -515,9 +515,16 @@ async fn a_burst_past_the_spill_bound_drops_the_connection_not_events() {
         .unwrap();
     recorder.first_text("turn-flood").await;
     let steered = adapter.steer_turn(&launch, &running, "redirect").await;
+    // A timeout would be an error too, with the connection still open.
+    let dropped = format!(
+        "{:?}",
+        steered.expect_err("the flood comes before the reply")
+    );
+    // The second one if the drop came before the steer was written.
+    let reasons = ["ingress exceeded its bound", "connection writer stopped"];
     assert!(
-        steered.is_err(),
-        "the reply cannot outrun a flood past the spill bound: {steered:?}"
+        reasons.iter().any(|reason| dropped.contains(reason)),
+        "{dropped}"
     );
     recorder.gate.send_replace(true);
     let _ = adapter.terminate(&launch).await;

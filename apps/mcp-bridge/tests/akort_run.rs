@@ -679,7 +679,9 @@ fn lines_and_the_commands_own_output_keep_their_order() {
     let script = "echo from the command >&2; exit 75";
     let output = finish(&mut place.akort_run(&SMALL, &["sh", "-c", script]));
     let says = text(&output.stderr);
-    let says: Vec<&str> = says.lines().collect();
+    // The computer's real memory counts here, so the job may have to wait first.
+    let waits = |line: &&str| line.starts_with("akort-run: waiting for memory");
+    let says: Vec<&str> = says.lines().skip_while(waits).collect();
     assert_eq!(says.len(), 3, "{says:?}");
     assert!(says[0].starts_with("akort-run: running sh"), "{says:?}");
     assert_eq!(says[1], "from the command");

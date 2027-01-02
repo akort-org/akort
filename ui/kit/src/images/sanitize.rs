@@ -133,6 +133,8 @@ fn decode_entities_once(input: &str) -> std::borrow::Cow<'_, str> {
         let mut semi = None;
         let mut j = i + 1;
         while j < limit {
+            #[cfg(test)]
+            tests::record_entity_scan_step();
             if bytes[j] == b';' {
                 semi = Some(j);
                 break;
@@ -1143,6 +1145,15 @@ pub fn sanitize_mermaid_source(source: &str) -> Result<(), SanitizeViolation> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENTITY_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_entity_scan_step() {
+        ENTITY_SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
+    }
 
     #[test]
     fn normalize_decodes_entities_strips_controls_and_lowercases() {
@@ -1395,11 +1406,25 @@ mod tests {
 
     #[test]
     fn entity_decode_is_linear_for_many_ampersands() {
-        let input = "&".repeat(200_000);
-        let start = std::time::Instant::now();
-        let normalized = normalize_for_scheme_check(&input);
-        assert_eq!(normalized.len(), 200_000);
-        assert!(start.elapsed() < std::time::Duration::from_millis(20));
+        let measure = |n: usize| {
+            let mut input = "&".repeat(n);
+            input.push(';');
+            ENTITY_SCAN_STEPS.with(|steps| steps.set(0));
+            let normalized = normalize_for_scheme_check(&input);
+            assert_eq!(normalized.len(), n + 1);
+            ENTITY_SCAN_STEPS.with(Cell::get)
+        };
+        let (small_n, large_n) = (500, 2_000);
+        let (small_steps, large_steps) = (measure(small_n), measure(large_n));
+        assert!(small_steps > 0, "input must reach the entity scan loop");
+        assert!(
+            large_steps <= large_n * 18,
+            "entity scan exceeded linear bound: {large_steps} steps for {large_n} ampersands"
+        );
+        assert!(
+            large_steps <= small_steps * 5,
+            "entity scan grew superlinearly: {small_steps} ({small_n}) -> {large_steps} ({large_n})"
+        );
     }
 
     #[test]

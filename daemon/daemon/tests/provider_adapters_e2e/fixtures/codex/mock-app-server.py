@@ -7,8 +7,8 @@ command item; `edit` applies a file change; `reject` fails turn/start as invalid
 refuses turn/interrupt as an invalid request; `replay` repeats the previous turn's usage snapshot under
 the new turn id first; `fail:KIND` ends the turn failed with a codex error (usage, rate, net, auth,
 overload); `reject:KIND` refuses turn/start with that error as structured data; `burst` first streams
-16 x 8 KiB deltas without pauses; `status:X` ends the turn with status X. A resumed thread replays its
-latest usage snapshot unless MOCK_RESUME_REPLAY=0;
+16 x 8 KiB deltas without pauses and holds `turn/steer` replies until the burst finishes; `status:X`
+ends the turn with status X. A resumed thread replays its latest usage snapshot unless MOCK_RESUME_REPLAY=0;
 `status:X` turns finish within one step. turn/steer echoes
 `steer<text>` into the running turn. `hangup` closes the client socket without replying while the
 host keeps running; MOCK_IGNORE_SIGTERM ignores SIGTERM. `CALL_MCP:TOOL:JSON` starts the thread's
@@ -53,6 +53,7 @@ SOCKET, CLI_CONFIG = parse_args()
 # A contained host starts in its worktree; its own state stays beside the socket.
 os.chdir(os.path.dirname(SOCKET))
 threads = {}
+background_tasks = set()
 
 
 class Thread:
@@ -183,7 +184,7 @@ async def call_mcp(thread, turn_id, words):
                 log.write(json.dumps({"threadId": thread.id, "turnId": turn_id, "result": result}) + "\n")
 
 
-async def run_turn(thread, turn_id, text):
+async def run_turn(thread, turn_id, text, burst_done=None):
     started = time.monotonic()
     words = text.split() or ["empty"]
     await call_mcp(thread, turn_id, words)
@@ -215,10 +216,14 @@ async def run_turn(thread, turn_id, text):
             item = {"type": "fileChange", "id": f"edit-{turn_id}", "changes": [change], "status": "completed"}
             notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": item, "completedAtMs": 0})
         if "burst" in words:
-            for i in range(16):
-                notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id, "itemId": item_id,
-                                                           "delta": f"burst#{i} " + "x" * 8192 + " "})
-                await asyncio.sleep(0)
+            try:
+                for i in range(16):
+                    notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id, "itemId": item_id,
+                                                               "delta": f"burst#{i} " + "x" * 8192 + " "})
+                    await asyncio.sleep(0)
+            finally:
+                if burst_done is not None:
+                    burst_done.set()
         count = 400 if slow else len(words)
         for i in range(count):
             delta = f"{words[i % len(words)]}#{i} "
@@ -239,6 +244,8 @@ async def run_turn(thread, turn_id, text):
             notify(thread, "thread/tokenUsage/updated", usage)
     except asyncio.CancelledError:
         status = "interrupted"
+    if burst_done is not None:
+        burst_done.set()
     thread.turns.pop(turn_id, None)
     thread.status[turn_id] = status
     turn = {"id": turn_id, "status": status, "items": [], "error": error,
@@ -324,18 +331,42 @@ def handle(conn, message):
         if "hangup" in text.split():
             raise ConnectionError("hangup")
         reply({"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
-        task = asyncio.get_running_loop().create_task(run_turn(thread, turn_id, text))
-        task.pinned = "pinned" in text.split()
+        words = text.split()
+        burst_done = asyncio.Event() if "burst" in words else None
+        task = asyncio.get_running_loop().create_task(run_turn(thread, turn_id, text, burst_done))
+        task.pinned = "pinned" in words
+        task.burst_done = burst_done
+        if burst_done is not None:
+            # Also for a turn that is cancelled before its flood begins.
+            task.add_done_callback(lambda _: burst_done.set())
         thread.turns[turn_id] = task
         return
     if method == "turn/steer":
         turn_id = params.get("expectedTurnId")
-        if turn_id not in thread.turns:
+        task = thread.turns.get(turn_id)
+        if task is None:
             return error(-32600, "expected turn is not the active turn")
         text = " ".join(part.get("text", "") for part in params.get("input", []))
-        notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id,
-                                                   "itemId": f"msg-{turn_id}", "delta": f"steer<{text}> "})
-        return reply({"turnId": turn_id})
+
+        def finish_steer():
+            if not conn.open:
+                return
+            if turn_id not in thread.turns:
+                return error(-32600, "expected turn is not the active turn")
+            notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id,
+                                                       "itemId": f"msg-{turn_id}", "delta": f"steer<{text}> "})
+            return reply({"turnId": turn_id})
+
+        if task.burst_done is not None and not task.burst_done.is_set():
+            async def wait_then_steer():
+                await task.burst_done.wait()
+                finish_steer()
+
+            waiter = asyncio.get_running_loop().create_task(wait_then_steer())
+            background_tasks.add(waiter)
+            waiter.add_done_callback(background_tasks.discard)
+            return
+        return finish_steer()
     if method == "turn/interrupt":
         task = thread.turns.get(params.get("turnId"))
         if task is None:

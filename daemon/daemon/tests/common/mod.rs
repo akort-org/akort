@@ -21,7 +21,17 @@ pub struct TestDir(PathBuf);
 
 impl TestDir {
     pub fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("akortd-{name}-{}", uuid::Uuid::now_v7()));
+        Self::within(&std::env::temp_dir(), name)
+    }
+
+    /// Beside the test program, outside the temp folder that `scripts/test.sh` measures with `du` during a run.
+    pub fn unmeasured(name: &str) -> Self {
+        let program = std::env::current_exe().expect("path of the test program");
+        Self::within(program.parent().expect("folder of the test program"), name)
+    }
+
+    fn within(parent: &Path, name: &str) -> Self {
+        let path = parent.join(format!("akortd-{name}-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&path).expect("create test dir");
         Self(path)
     }
