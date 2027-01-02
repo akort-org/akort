@@ -4,10 +4,8 @@ use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::{OptionalExtension, params};
 
-use super::fingerprint::adopt_fence_fingerprint;
 use super::git_dirs::resolve_validated_git_dirs;
 use crate::error::{gate_blocked, invalid, issue, not_found, revision_conflict, unsupported};
-use crate::fsutil::canonical_path;
 use crate::ledger::canonical_scope;
 use crate::mission::mission_of_agent;
 use crate::plan_engine::nodes::{live_node, put_node, set_node_owner};
@@ -22,26 +20,20 @@ pub struct AdoptRequest<'a> {
     pub mission_id: &'a str,
 }
 
+/// What a folder without uncommitted files stood at; a later commit is on top of `head_sha` and judged by verify.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptEvidence {
     pub head_sha: String,
-    pub dirty_paths: Vec<String>,
     /// Canonical `workspace_ref.id` from which git evidence was read; verified in the adopt writer tx.
     pub workspace_id: Option<String>,
     /// Canonical worktree directory read before the tx; rechecked against `project_repo_bindings` when bound.
     pub workspace_path: Option<std::path::PathBuf>,
-    /// Exact canonical `.git` directory of the worktree (no parent-repo discovery).
+    /// Exact canonical `.git` directory of the worktree (no parent-repo discovery); validated again in the writer tx.
     pub git_dir: Option<std::path::PathBuf>,
-    /// O(1) non-blocking fingerprint of the worktree root + git HEAD/ref/index; rechecked in writer tx.
-    pub snapshot_fingerprint: Option<String>,
-    /// Full off-lock `O_NOFOLLOW` recursive worktree fingerprint; verified off-lock under `AdoptWorkspaceFenceGuard`.
-    pub tree_fingerprint: Option<String>,
     /// Target `PlanNode.revision` observed before git collection; catches concurrent node edits.
     pub observed_node_revision: Option<u64>,
     /// Agent revision + turn stamp observed before git collection; catches concurrent turn advancement in writer tx.
     pub observed_agent_stamp: Option<String>,
-    /// True when produced by `collect_adopt_evidence` and therefore requires a live `&dyn EditFence` in the writer tx.
-    pub fence_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,11 +41,8 @@ pub struct Adoption {
     pub node_id: String,
     pub agent_id: String,
     pub adopted_at_sha: String,
-    pub dirty_snapshot: Vec<String>,
 }
 
-/// Cap on dirty paths one adoption snapshots; a larger dirty tree fails closed.
-pub const MAX_ADOPT_DIRTY_PATHS: usize = 4096;
 const ADOPT_OWNER_EPOCH_META_PREFIX: &str = "adopt.owner_epoch.";
 #[doc(hidden)]
 pub const ADOPT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -211,7 +200,6 @@ pub fn replay_adoption(
         node_id: node.id,
         agent_id: node.owner,
         adopted_at_sha: record.adopted_at_sha.clone().unwrap_or_default(),
-        dirty_snapshot: record.dirty_snapshot.clone(),
     }))
 }
 
@@ -236,7 +224,6 @@ fn verify_adopt_workspace_in_tx(
     request: &AdoptRequest<'_>,
     node: &v1::PlanNode,
     evidence: &AdoptEvidence,
-    fence: Option<&dyn crate::mesh::bundle::EditFence>,
 ) -> Result<(), crate::error::Rejection> {
     if tx
         .internal_ref()
@@ -279,33 +266,18 @@ fn verify_adopt_workspace_in_tx(
             .as_ref()
             .is_some_and(|ws| ws.kind == crate::docs::REPO_BINDING_KIND)
         && (bound_root.is_none()
-            || (evidence.snapshot_fingerprint.is_none()
+            || (evidence.git_dir.is_none()
                 && evidence.workspace_path.as_deref() != bound_root.as_deref()))
     {
         return Err(revision_conflict(node.revision));
     }
-    if let Some(edit_fence) = fence {
-        edit_fence
-            .still_held()
-            .map_err(|_| revision_conflict(node.revision))?;
-    } else if evidence.fence_required {
-        return Err(revision_conflict(node.revision));
-    }
-    if let Some(expected_fp) = evidence.snapshot_fingerprint.as_deref() {
-        let (Some(wt), Some(gd)) = (
-            evidence.workspace_path.as_deref(),
-            evidence.git_dir.as_deref(),
-        ) else {
+    if let Some(git_dir) = evidence.git_dir.as_deref() {
+        let Some(worktree) = evidence.workspace_path.as_deref() else {
             return Err(revision_conflict(node.revision));
         };
-        let live = resolve_validated_git_dirs(wt, bound_root.as_deref())
+        let live = resolve_validated_git_dirs(worktree, bound_root.as_deref())
             .map_err(|_| revision_conflict(node.revision))?;
-        if live.git_dir != gd {
-            return Err(revision_conflict(node.revision));
-        }
-        let current_fp = adopt_fence_fingerprint(wt, &live.git_dir, &live.common_dir)
-            .map_err(|_| revision_conflict(node.revision))?;
-        if current_fp != expected_fp {
+        if live.git_dir != git_dir {
             return Err(revision_conflict(node.revision));
         }
     }
@@ -318,20 +290,6 @@ pub fn adopt_agent(
     actor: &crate::daemon::Actor,
     request: &AdoptRequest<'_>,
     evidence: &AdoptEvidence,
-) -> Result<Adoption, crate::error::Rejection> {
-    adopt_agent_fenced(tx, actor, request, evidence, None)
-}
-
-/// `AdoptAgent` with an active [`crate::mesh::bundle::EditFence`] checked directly inside the writer tx
-/// (zero global registry mutex lookup, O(1) non-blocking inotify event drain).
-/// `inotify` + `AdoptWorkspaceFenceGuard` held strictly through `COMMIT` covers the entire capture-to-commit window;
-/// post-commit edits are bounded by the lane's granted `FileLock`s and verified by `verify/worker.rs` at completion.
-pub fn adopt_agent_fenced(
-    tx: &mut Tx,
-    actor: &crate::daemon::Actor,
-    request: &AdoptRequest<'_>,
-    evidence: &AdoptEvidence,
-    fence: Option<&dyn crate::mesh::bundle::EditFence>,
 ) -> Result<Adoption, crate::error::Rejection> {
     if let Some(adoption) = replay_adoption(tx, actor, request)? {
         return Ok(adoption);
@@ -348,7 +306,7 @@ pub fn adopt_agent_fenced(
         return Err(blocked(tx));
     }
     adoptable_agent(tx.state(), request)?;
-    verify_adopt_workspace_in_tx(tx, request, &node, evidence, fence)?;
+    verify_adopt_workspace_in_tx(tx, request, &node, evidence)?;
     let owner_busy = !node.owner.is_empty()
         && node.owner != request.agent_id
         && tx
@@ -357,8 +315,8 @@ pub fn adopt_agent_fenced(
     if owner_busy {
         return Err(revision_conflict(node.revision));
     }
-    let dirty = adopt_dirty_paths(evidence)?;
-    let scope = adopter_scope(tx.state(), request.agent_id, &dirty)?;
+    akort_proto::validate_git_sha("head_sha", &evidence.head_sha).map_err(|_| invalid())?;
+    let scope = adopter_scope(tx.state(), request.agent_id)?;
     if let Some(conflict) = adopt_lock_conflicts(tx, &node.id, &node_meta.repo_id, &scope) {
         return Err(conflict.with_guardrail(
             crate::error::GuardrailKind::FileLockConflictPrevented,
@@ -367,13 +325,7 @@ pub fn adopt_agent_fenced(
         ));
     }
     crate::design::gate::check_design_gate_for_adopt(tx, &node, request.agent_id, &scope)?;
-    let dirty_snapshot = if workspace_shared(tx.state(), request.agent_id) {
-        dirty
-    } else {
-        Vec::new()
-    };
     let owner_stamp = mission_owner_stamp(tx.state(), request.mission_id);
-    let node_rev = node.revision;
     let owner_changes = node.owner != request.agent_id;
     set_node_owner(tx, &mut node, request.agent_id.to_owned());
     let node_id = node.id.clone();
@@ -389,7 +341,7 @@ pub fn adopt_agent_fenced(
         .or_default();
     record.adopted_at_sha = Some(evidence.head_sha.clone());
     record.adopted_by = Some(request.agent_id.to_owned());
-    record.dirty_snapshot = dirty_snapshot.clone();
+    record.dirty_snapshot.clear();
     tx.sql
         .execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
@@ -397,27 +349,17 @@ pub fn adopt_agent_fenced(
         )
         .map_err(|_| unsupported())?;
     pipelining::hooks::on_adopted(tx, &node_id)?;
-    // Final O(1) non-blocking inotify re-check right before COMMIT so no mutation during the tx callback can slip in.
-    if let Some(edit_fence) = fence {
-        edit_fence
-            .still_held()
-            .map_err(|_| revision_conflict(node_rev))?;
-    } else if evidence.fence_required {
-        return Err(revision_conflict(node_rev));
-    }
     Ok(Adoption {
         node_id,
         agent_id: request.agent_id.to_owned(),
         adopted_at_sha: evidence.head_sha.clone(),
-        dirty_snapshot,
     })
 }
 
-/// The adopter's write scope: dirty paths plus its declared `owned_files`, clean or not.
+/// The adopter's write scope: its declared `owned_files`.
 fn adopter_scope(
     state: &DaemonState,
     agent_id: &str,
-    dirty: &[String],
 ) -> Result<Vec<String>, crate::error::Rejection> {
     let declared = state
         .internal
@@ -425,10 +367,10 @@ fn adopter_scope(
         .get(agent_id)
         .map(|meta| meta.owned_files.as_slice())
         .unwrap_or_default();
-    let mut scope: BTreeSet<String> = dirty.iter().cloned().collect();
-    for path in declared {
-        scope.insert(canonical_scope(path).ok_or_else(invalid)?);
-    }
+    let scope: BTreeSet<String> = declared
+        .iter()
+        .map(|path| canonical_scope(path).ok_or_else(invalid))
+        .collect::<Result<_, _>>()?;
     Ok(scope.into_iter().collect())
 }
 
@@ -492,19 +434,6 @@ fn adoptable_agent(
     Ok(())
 }
 
-fn adopt_dirty_paths(evidence: &AdoptEvidence) -> Result<Vec<String>, crate::error::Rejection> {
-    let sha_ok = akort_proto::validate_git_sha("head_sha", &evidence.head_sha).is_ok();
-    if !sha_ok || evidence.dirty_paths.len() > MAX_ADOPT_DIRTY_PATHS {
-        return Err(invalid());
-    }
-    let paths: BTreeSet<String> = evidence
-        .dirty_paths
-        .iter()
-        .map(|path| canonical_path(path).ok_or_else(invalid))
-        .collect::<Result<_, _>>()?;
-    Ok(paths.into_iter().collect())
-}
-
 /// A lock held by another lane over the node's own paths or the adopter's scope.
 fn adopt_lock_conflicts(
     tx: &Tx,
@@ -534,35 +463,6 @@ fn adopt_lock_conflicts(
             .with_winner(first.r#ref.clone().unwrap_or_default())
             .with_count(conflicts.len() as u64),
     )
-}
-
-fn is_live_agent(agent: &v1::Agent) -> bool {
-    !matches!(
-        agent_state(agent),
-        Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
-    )
-}
-
-/// Shared unless the agent's checkout or workspace is exclusive to it among live agents.
-fn workspace_shared(state: &DaemonState, agent_id: &str) -> bool {
-    use akort_daemon_mission::mission::checkout::folder_owner;
-
-    use crate::harness::workspace::agent_workspace_id;
-
-    if let Some(owner) = folder_owner(state, agent_id) {
-        return state.rows::<v1::Agent>().iter().any(|(id, agent)| {
-            id != agent_id && is_live_agent(agent) && folder_owner(state, id) == Some(owner)
-        });
-    }
-    let Some(workspace) = agent_workspace_id(state, agent_id) else {
-        return true;
-    };
-    state.rows::<v1::Agent>().iter().any(|(id, agent)| {
-        id != agent_id
-            && is_live_agent(agent)
-            && folder_owner(state, id).is_none()
-            && agent_workspace_id(state, id).as_deref() == Some(workspace.as_str())
-    })
 }
 
 #[cfg(test)]

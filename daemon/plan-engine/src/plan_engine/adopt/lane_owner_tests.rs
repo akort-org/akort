@@ -63,15 +63,11 @@ fn moved_after_adoption(owner: &str) -> bool {
         };
         let evidence = AdoptEvidence {
             head_sha: "a".repeat(40),
-            dirty_paths: Vec::new(),
             workspace_id: Some("ws".into()),
             workspace_path: None,
             git_dir: None,
-            snapshot_fingerprint: None,
-            tree_fingerprint: None,
             observed_node_revision: None,
             observed_agent_stamp: None,
-            fence_required: false,
         };
         adopt_agent(tx, &Actor::owner(), &request, &evidence)?;
         assert_eq!(tx.get::<v1::PlanNode>("n").expect("node").owner, "lead");

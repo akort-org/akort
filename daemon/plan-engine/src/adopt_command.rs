@@ -11,17 +11,6 @@ pub struct AdmittedAdopt {
     pub actor: Actor,
     #[doc(hidden)]
     pub evidence: Option<Result<crate::plan_engine::AdoptEvidence, Rejection>>,
-    #[doc(hidden)]
-    pub fence: Option<std::sync::Arc<crate::plan_engine::AdoptWorkspaceFenceGuard>>,
-}
-
-impl AdmittedAdopt {
-    #[doc(hidden)]
-    pub fn commit_fence(&self) -> Option<std::sync::Arc<dyn Send + Sync>> {
-        self.fence
-            .as_ref()
-            .map(|fence| std::sync::Arc::clone(fence) as std::sync::Arc<dyn Send + Sync>)
-    }
 }
 
 #[doc(hidden)]
@@ -49,17 +38,7 @@ pub fn adopt_agent_command(
     let evidence = admitted
         .evidence
         .ok_or_else(|| revision_conflict(current_rev))??;
-    let fence = admitted
-        .fence
-        .as_ref()
-        .ok_or_else(|| revision_conflict(current_rev))?;
-    let adoption = crate::plan_engine::adopt_agent_fenced(
-        tx,
-        &admitted.actor,
-        &adopt_req,
-        &evidence,
-        Some(fence.as_ref()),
-    )?;
+    let adoption = crate::plan_engine::adopt_agent(tx, &admitted.actor, &adopt_req, &evidence)?;
     let rev = tx
         .get::<v1::PlanNode>(&adoption.node_id)
         .map_or(0, |n| n.revision);

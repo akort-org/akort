@@ -225,15 +225,11 @@ impl World {
             });
             let evidence = AdoptEvidence {
                 head_sha: head,
-                dirty_paths: Vec::new(),
                 workspace_id: Some("workspace".to_owned()),
                 workspace_path: None,
                 git_dir: None,
-                snapshot_fingerprint: None,
-                tree_fingerprint: None,
                 observed_node_revision: None,
                 observed_agent_stamp: None,
-                fence_required: false,
             };
             let request = AdoptRequest {
                 agent_id: &adopter,

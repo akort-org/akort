@@ -46,11 +46,6 @@ use labels::{
 use parse::{parse_follow_up_kind, parse_severity, parse_verdict};
 use schema::tool_definition;
 
-/// The refusal of a tool whose backing service this daemon runs without.
-fn not_served() -> McpError {
-    McpError::from_issue(crate::error::issue(v1::IssueCode::Unsupported).issue())
-}
-
 pub const SPILL_THRESHOLD_BYTES: usize = 32 * 1024;
 pub const SPILL_PREVIEW_BYTES: usize = 2 * 1024;
 pub const SPILL_CHUNK_BYTES: usize = 64 * 1024;

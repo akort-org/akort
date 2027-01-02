@@ -1,7 +1,7 @@
 use akort_proto::v1::{self, AgentState, PlanNodeKind};
 use chrono::{TimeZone, Utc};
 
-use super::{AdoptEvidence, AdoptRequest, adopt_agent, workspace_shared};
+use super::{AdoptEvidence, AdoptRequest, adopt_agent};
 use crate::daemon::Actor;
 use crate::state::{AgentCheckout, AgentMeta, CheckoutState, DaemonState};
 use crate::storage::{Tx, run_detached};
@@ -138,15 +138,11 @@ fn run_adopt_case(
         };
         let evidence = AdoptEvidence {
             head_sha: "a".repeat(40),
-            dirty_paths: Vec::new(),
             workspace_id: Some("ws".into()),
             workspace_path: None,
             git_dir: None,
-            snapshot_fingerprint: None,
-            tree_fingerprint: None,
             observed_node_revision: None,
             observed_agent_stamp: None,
-            fence_required: false,
         };
         adopt_agent(tx, &Actor::owner(), &request, &evidence)?;
         let node = tx.get::<v1::PlanNode>("n1").expect("node");
@@ -184,116 +180,4 @@ fn adopt_updates_worktree_ref_without_bumping_structural_revision() {
     let (wt, rev) = run_adopt_case("old-owner", None, "ready-lead");
     assert_eq!(wt.as_deref(), Some("/wt/ready-lead"));
     assert_eq!(rev, 3);
-}
-
-#[test]
-fn workspace_shared_tracks_own_checkout_sharers_and_project_folder() {
-    let now = Utc.timestamp_opt(0, 0).unwrap();
-    run_detached(&mut DaemonState::default(), "env", now, |tx| {
-        seed_mission(tx, "p1", Some("ws"), "m1");
-        seed_agent(
-            tx,
-            "own-alone",
-            None,
-            "lead",
-            AgentState::Running,
-            Some(checkout("/wt/own-alone", CheckoutState::Ready, false)),
-            None,
-        );
-        seed_agent(
-            tx,
-            "done-sharer",
-            Some("own-alone"),
-            "reviewer",
-            AgentState::Done,
-            None,
-            Some("own-alone"),
-        );
-        seed_agent(
-            tx,
-            "own-shared",
-            None,
-            "lead",
-            AgentState::Running,
-            Some(checkout("/wt/own-shared", CheckoutState::Ready, false)),
-            None,
-        );
-        seed_agent(
-            tx,
-            "live-sharer",
-            Some("own-shared"),
-            "reviewer",
-            AgentState::Running,
-            None,
-            Some("own-shared"),
-        );
-        seed_agent(
-            tx,
-            "project-solo",
-            None,
-            "lead",
-            AgentState::Running,
-            None,
-            None,
-        );
-
-        assert!(
-            !workspace_shared(tx.state(), "own-alone"),
-            "own checkout with only a Done sharer is not shared"
-        );
-        assert!(
-            workspace_shared(tx.state(), "own-shared"),
-            "own checkout with a live sharer is shared"
-        );
-        assert!(
-            workspace_shared(tx.state(), "live-sharer"),
-            "sharer with a live owner is shared"
-        );
-        assert!(
-            !workspace_shared(tx.state(), "project-solo"),
-            "agents with their own worktrees do not count as sharing the project folder"
-        );
-
-        seed_agent(
-            tx,
-            "project-peer",
-            None,
-            "lead",
-            AgentState::Waiting,
-            None,
-            None,
-        );
-        assert!(
-            workspace_shared(tx.state(), "project-solo"),
-            "two live agents without checkouts share the project folder"
-        );
-        assert!(
-            !workspace_shared(tx.state(), "own-alone"),
-            "extra project-folder agents do not make an isolated checkout shared"
-        );
-        Ok(())
-    })
-    .expect("ledger")
-    .expect("check");
-}
-
-#[test]
-fn workspace_shared_returns_true_when_unisolated_agent_has_no_workspace() {
-    let now = Utc.timestamp_opt(0, 0).unwrap();
-    run_detached(&mut DaemonState::default(), "env", now, |tx| {
-        seed_mission(tx, "p1", None, "m1");
-        seed_agent(
-            tx,
-            "unresolvable",
-            None,
-            "lead",
-            AgentState::Running,
-            None,
-            None,
-        );
-        assert!(workspace_shared(tx.state(), "unresolvable"));
-        Ok(())
-    })
-    .expect("ledger")
-    .expect("check");
 }

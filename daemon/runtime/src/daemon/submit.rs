@@ -11,7 +11,7 @@ use super::{
 };
 use crate::error::DaemonError;
 use crate::mesh;
-use crate::storage::{self, CommandEnvelope, Tx};
+use crate::storage::{self, CommandEnvelope};
 
 impl AkortDaemon {
     pub async fn submit<C: Command>(
@@ -179,30 +179,58 @@ impl AkortDaemon {
             .await??;
         Ok(Some(admit.await))
     }
-
-    /// Runs a host transaction while retaining `commit_fence` inside the writer job strictly past SQLite COMMIT,
-    /// even if the caller's outer async future is cancelled after enqueueing.
-    pub async fn host_with_fence<R: Send + 'static>(
-        &self,
-        commit_fence: Arc<dyn Send + Sync>,
-        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
-    ) -> Result<Result<R, crate::error::Rejection>, Status> {
-        Ok(self
-            .store
-            .run(move |writer| {
-                let result = writer.internal(decide);
-                drop(commit_fence);
-                result
-            })
-            .await??)
-    }
 }
 
 /// What an admission holds strictly past the COMMIT of its command.
 fn commit_fence(admission: &Admission) -> Option<Arc<dyn Send + Sync>> {
-    if let Some(adopt) = admission.downcast_ref::<crate::design::gate::AdmittedAdopt>() {
-        return adopt.commit_fence();
-    }
     let commit = admission.downcast_ref::<crate::bound::import::AdmittedCommit>()?;
     Some(commit.turn())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    use super::super::RequestKey;
+    use super::super::test_support::{TempDir, live_target, open_seeded};
+    use super::*;
+
+    #[tokio::test]
+    async fn an_import_commit_still_holds_its_turn_past_commit() {
+        let dir = TempDir::new("import-turn-past-commit");
+        let daemon = open_seeded(&dir);
+        let actor = Actor::owner();
+        let request = v1::CommitImportRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: akort_proto::new_request_id(),
+                target: Some(live_target()),
+                expected_revision: 0,
+                device_id: actor.device.clone(),
+            }),
+            manifest_ref: None,
+        };
+        let key = RequestKey {
+            principal: actor.principal.clone(),
+            device: actor.device.clone(),
+            request_id: request
+                .meta
+                .as_ref()
+                .expect("meta")
+                .client_request_id
+                .clone(),
+        };
+        let admission: Admission =
+            Box::new(crate::bound::import::admit_commit(&daemon, &actor, &request).await);
+        let held = commit_fence(&admission).expect("an import holds its turn");
+        let mut next = Box::pin(daemon.import_turns.take(key));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // The decision consumes the admission inside the transaction, before COMMIT.
+        drop(admission);
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+        assert!(next.as_mut().poll(&mut cx).is_ready());
+        daemon.shutdown();
+    }
 }

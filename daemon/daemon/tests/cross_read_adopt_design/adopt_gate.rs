@@ -21,18 +21,14 @@ fn sha() -> String {
     "a".repeat(40)
 }
 
-fn evidence(dirty: &[&str]) -> AdoptEvidence {
+fn evidence() -> AdoptEvidence {
     AdoptEvidence {
         head_sha: sha(),
-        dirty_paths: dirty.iter().map(|p| (*p).to_owned()).collect(),
         workspace_id: Some("atlas-app+atlas-api".into()),
         workspace_path: None,
         git_dir: None,
-        snapshot_fingerprint: None,
-        tree_fingerprint: None,
         observed_node_revision: None,
         observed_agent_stamp: None,
-        fence_required: false,
     }
 }
 
@@ -191,13 +187,8 @@ pub(super) async fn host<R: Send + 'static>(
     daemon.host(decide).await.expect("host tx")
 }
 
-async fn adopt(
-    daemon: &AkortDaemon,
-    agent_id: &str,
-    node_id: &str,
-    dirty: &[&str],
-) -> Result<Adoption, Rejection> {
-    adopt_as(daemon, owner(), agent_id, node_id, dirty).await
+async fn adopt(daemon: &AkortDaemon, agent_id: &str, node_id: &str) -> Result<Adoption, Rejection> {
+    adopt_as(daemon, owner(), agent_id, node_id).await
 }
 
 async fn adopt_as(
@@ -205,10 +196,9 @@ async fn adopt_as(
     caller: Actor,
     agent_id: &str,
     node_id: &str,
-    dirty: &[&str],
 ) -> Result<Adoption, Rejection> {
     let (agent_id, node_id) = (agent_id.to_owned(), node_id.to_owned());
-    let evidence = evidence(dirty);
+    let evidence = evidence();
     host(daemon, move |tx| {
         plan_engine::adopt_agent(
             tx,
@@ -329,20 +319,61 @@ pub(super) fn snapshot(
 }
 
 #[tokio::test]
-async fn adopt_binds_owner_running_sha_and_dirty_snapshot_atomically() {
+async fn adopt_binds_owner_running_and_sha_atomically() {
     let dir = TestDir::new("adopt-binds");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "adopt-a", v1::PlanNodeKind::Lane).await;
-    let adopted = adopt(&daemon, ids::AGENT_QUALITY, "adopt-a", &["README.md"])
+    host(&daemon, |tx| {
+        let left_over = akort_daemon_kernel::state::NodeDesignAdoption {
+            dirty_snapshot: vec!["old.txt".into()],
+            ..Default::default()
+        };
+        tx.internal()
+            .node_design_adoption
+            .insert("adopt-a".into(), left_over);
+        Ok(())
+    })
+    .await
+    .expect("leave an old snapshot");
+    let adopted = adopt(&daemon, ids::AGENT_QUALITY, "adopt-a")
         .await
         .expect("adopt");
     assert_eq!(adopted.agent_id, ids::AGENT_QUALITY);
     assert_eq!(adopted.adopted_at_sha, sha());
-    assert_eq!(adopted.dirty_snapshot, vec!["README.md".to_owned()]);
     let (node, running, adopted_sha) = snapshot(&daemon, "adopt-a");
     assert_eq!(node.owner, ids::AGENT_QUALITY);
     assert!(running, "adopted node is RUNNING");
     assert_eq!(adopted_sha, Some(sha()));
+    let recorded = daemon.read(|s| s.internal.node_design_adoption["adopt-a"].clone());
+    assert!(
+        recorded.dirty_snapshot.is_empty(),
+        "an adopted folder is clean"
+    );
+
+    let target = v1::Target {
+        node_id: Some("adopt-a".into()),
+        ..local()
+    };
+    let request = v1::PlanVerifyLaneRequest {
+        meta: meta(target, 0),
+        head_sha: "b".repeat(40),
+        baseline_ref: Some(v1::Ref {
+            kind: "baselines".into(),
+            id: sha(),
+            ..Default::default()
+        }),
+    };
+    let verify = daemon.submit(&owner(), request).await.expect("verify lane");
+    assert_accepted(&verify);
+    let attempt = verify.result.expect("attempt").id;
+    let binding = host(&daemon, move |tx| {
+        let row = plan_engine::verify::attempt_row(tx, &attempt)?;
+        Ok(row.expect("stored attempt").binding)
+    })
+    .await
+    .expect("read attempt");
+    assert_eq!(binding.adopted_at_sha, Some(sha()));
+    assert!(binding.adopted_dirty.is_empty(), "{binding:?}");
     daemon.shutdown();
 }
 
@@ -351,11 +382,11 @@ async fn adopt_retry_is_idempotent_and_a_second_agent_is_rejected() {
     let dir = TestDir::new("adopt-retry");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "adopt-b", v1::PlanNodeKind::Lane).await;
-    let first = adopt(&daemon, ids::AGENT_QUALITY, "adopt-b", &[])
+    let first = adopt(&daemon, ids::AGENT_QUALITY, "adopt-b")
         .await
         .expect("adopt");
     let revision = node_revision(&daemon, "adopt-b");
-    let retry = adopt(&daemon, ids::AGENT_QUALITY, "adopt-b", &["late.txt"])
+    let retry = adopt(&daemon, ids::AGENT_QUALITY, "adopt-b")
         .await
         .expect("retry");
     assert_eq!(first, retry, "a retry returns the original adoption");
@@ -366,7 +397,7 @@ async fn adopt_retry_is_idempotent_and_a_second_agent_is_rejected() {
     );
 
     run_client_lead(&daemon).await;
-    let other = adopt(&daemon, ids::AGENT_CLIENT, "adopt-b", &[])
+    let other = adopt(&daemon, ids::AGENT_CLIENT, "adopt-b")
         .await
         .expect_err("second agent");
     assert_eq!(code(&other), Some(IssueCode::RevisionConflict));
@@ -385,9 +416,7 @@ async fn adopt_rejects_ineligible_agents_and_nodes_without_partial_state() {
         (ids::AGENT_EVENTS, "running lead at depth 2"),
         ("agent-ghost", "unknown agent"),
     ] {
-        adopt(&daemon, agent_id, "adopt-c", &[])
-            .await
-            .expect_err(why);
+        adopt(&daemon, agent_id, "adopt-c").await.expect_err(why);
         assert_eq!(snapshot(&daemon, "adopt-c"), before, "{why}");
     }
     add_node(&daemon, "adopt-done", v1::PlanNodeKind::Lane).await;
@@ -402,7 +431,7 @@ async fn adopt_rejects_ineligible_agents_and_nodes_without_partial_state() {
         .await
         .expect("mark done");
     assert_accepted(&receipt);
-    let done = adopt(&daemon, ids::AGENT_QUALITY, "adopt-done", &[])
+    let done = adopt(&daemon, ids::AGENT_QUALITY, "adopt-done")
         .await
         .expect_err("done node");
     assert_eq!(code(&done), Some(IssueCode::GateBlocked));
@@ -417,14 +446,10 @@ async fn adopt_fails_closed_on_a_conflicting_file_lock_with_state_unchanged() {
     grant(&daemon, "holder", &["server/src/held.rs"]).await;
     add_node(&daemon, "adopt-d", v1::PlanNodeKind::Lane).await;
     let before = snapshot(&daemon, "adopt-d");
-    let conflict = adopt(
-        &daemon,
-        ids::AGENT_QUALITY,
-        "adopt-d",
-        &["server/src/held.rs"],
-    )
-    .await
-    .expect_err("lock conflict");
+    set_declared_files(&daemon, ids::AGENT_QUALITY, &["server/src/held.rs"]).await;
+    let conflict = adopt(&daemon, ids::AGENT_QUALITY, "adopt-d")
+        .await
+        .expect_err("lock conflict");
     assert_eq!(code(&conflict), Some(IssueCode::GateBlocked));
     assert_eq!(snapshot(&daemon, "adopt-d"), before);
     daemon.shutdown();
@@ -440,7 +465,7 @@ async fn unmet_design_gate_blocks_adopt_and_run_ready_until_owner_approval() {
         "no artifact: RunReady blocked"
     );
     let before = snapshot(&daemon, "ui-a");
-    let blocked = adopt(&daemon, ids::AGENT_QUALITY, "ui-a", &[])
+    let blocked = adopt(&daemon, ids::AGENT_QUALITY, "ui-a")
         .await
         .expect_err("gate");
     assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
@@ -459,21 +484,9 @@ async fn unmet_design_gate_blocks_adopt_and_run_ready_until_owner_approval() {
         .expect("approve");
     assert!(launchable(&daemon, "ui-a"), "approved: RunReady passes");
     gate_check(&daemon, "ui-a").await.expect("approved gate");
-    adopt(&daemon, ids::AGENT_QUALITY, "ui-a", &[])
+    adopt(&daemon, ids::AGENT_QUALITY, "ui-a")
         .await
         .expect("approved adopt");
-    daemon.shutdown();
-}
-
-#[tokio::test]
-async fn adopt_gates_on_dirty_ui_paths_the_agent_brings() {
-    let dir = TestDir::new("gate-dirty");
-    let daemon = open_seeded(&dir, clock());
-    add_node(&daemon, "plain", v1::PlanNodeKind::Lane).await;
-    let blocked = adopt(&daemon, ids::AGENT_QUALITY, "plain", &["web/src/App.tsx"])
-        .await
-        .expect_err("dirty UI path");
-    assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
     daemon.shutdown();
 }
 
@@ -596,7 +609,7 @@ async fn a_coordinator_stage_waiver_does_not_bypass_the_gate() {
     .expect("stage waiver");
     assert!(!launchable(&daemon, "ui-c"));
     assert!(gate_check(&daemon, "ui-c").await.is_err());
-    let blocked = adopt(&daemon, ids::AGENT_QUALITY, "ui-c", &[])
+    let blocked = adopt(&daemon, ids::AGENT_QUALITY, "ui-c")
         .await
         .expect_err("gate");
     assert_eq!(code(&blocked), Some(IssueCode::GateBlocked));
@@ -613,14 +626,10 @@ async fn hotfix_nodes_bypass_the_gate() {
     gate_check(&daemon, "hotfix-ui")
         .await
         .expect("hotfix bypass");
-    adopt(
-        &daemon,
-        ids::AGENT_QUALITY,
-        "hotfix-ui",
-        &["web/src/Hot.tsx"],
-    )
-    .await
-    .expect("hotfix adopt");
+    set_declared_files(&daemon, ids::AGENT_QUALITY, &["web/src/Hot.tsx"]).await;
+    adopt(&daemon, ids::AGENT_QUALITY, "hotfix-ui")
+        .await
+        .expect("hotfix adopt");
     daemon.shutdown();
 }
 
@@ -732,18 +741,15 @@ async fn a_directory_lock_conflicts_with_files_beneath_it() {
 }
 
 #[tokio::test]
-async fn adopt_matches_dirty_files_exactly_against_the_ui_globs() {
-    let dir = TestDir::new("adopt-dirty-exact");
+async fn adopt_matches_declared_files_exactly_against_the_ui_globs() {
+    let dir = TestDir::new("adopt-declared-exact");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "docker", v1::PlanNodeKind::Lane).await;
-    adopt(
-        &daemon,
-        ids::AGENT_QUALITY,
-        "docker",
-        &["Dockerfile", "web/client.v2"],
-    )
-    .await
-    .expect("dirty non-UI files");
+    let declared = ["Dockerfile", "web/client.v2"];
+    set_declared_files(&daemon, ids::AGENT_QUALITY, &declared).await;
+    adopt(&daemon, ids::AGENT_QUALITY, "docker")
+        .await
+        .expect("declared non-UI files");
     daemon.shutdown();
 }
 
@@ -753,7 +759,7 @@ async fn a_ui_grant_to_a_running_lane_needs_an_approval_of_the_new_revision() {
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "late", v1::PlanNodeKind::Lane).await;
     grant(&daemon, "late", &["server/src/late.rs"]).await;
-    adopt(&daemon, ids::AGENT_QUALITY, "late", &[])
+    adopt(&daemon, ids::AGENT_QUALITY, "late")
         .await
         .expect("non-UI adopt");
     grant(&daemon, "late", &["server/src/more.rs"]).await;
@@ -770,7 +776,7 @@ async fn a_ui_grant_to_a_running_lane_needs_an_approval_of_the_new_revision() {
         .await
         .expect("approve");
     run_client_lead(&daemon).await;
-    adopt(&daemon, ids::AGENT_CLIENT, "late-ui", &[])
+    adopt(&daemon, ids::AGENT_CLIENT, "late-ui")
         .await
         .expect("approved adopt");
     let before = structural_revision(&daemon, "late-ui");
@@ -794,7 +800,7 @@ async fn a_waiver_does_not_carry_into_a_ui_grant_but_a_hotfix_lane_takes_one() {
     waive(&daemon, owner(), "waived", "copy-only change")
         .await
         .expect("waive");
-    adopt(&daemon, ids::AGENT_QUALITY, "waived", &[])
+    adopt(&daemon, ids::AGENT_QUALITY, "waived")
         .await
         .expect("adopt");
     let before = structural_revision(&daemon, "waived");
@@ -805,7 +811,7 @@ async fn a_waiver_does_not_carry_into_a_ui_grant_but_a_hotfix_lane_takes_one() {
     assert_eq!(structural_revision(&daemon, "waived"), before);
     add_node(&daemon, "hot", v1::PlanNodeKind::Hotfix).await;
     run_client_lead(&daemon).await;
-    adopt(&daemon, ids::AGENT_CLIENT, "hot", &[])
+    adopt(&daemon, ids::AGENT_CLIENT, "hot")
         .await
         .expect("adopt hotfix");
     grant(&daemon, "hot", &["web/src/Hot.tsx", "web/hot/"]).await;
@@ -893,7 +899,7 @@ async fn an_agent_caller_cannot_adopt_outside_its_mission_or_scope() {
     add_node(&daemon, "adopt-x", v1::PlanNodeKind::Lane).await;
     let before = snapshot(&daemon, "adopt-x");
     let client = agent_actor(&daemon, "tok-client", ids::AGENT_CLIENT, "lead").await;
-    let unscoped = adopt_as(&daemon, client, ids::AGENT_QUALITY, "adopt-x", &[])
+    let unscoped = adopt_as(&daemon, client, ids::AGENT_QUALITY, "adopt-x")
         .await
         .expect_err("caller does not coordinate the node");
     assert_eq!(code(&unscoped), Some(IssueCode::PermissionDenied));
@@ -902,12 +908,12 @@ async fn an_agent_caller_cannot_adopt_outside_its_mission_or_scope() {
     if let ActorKind::Agent { mission_id, .. } = &mut foreign.kind {
         *mission_id = "mission-other".into();
     }
-    let denied = adopt_as(&daemon, foreign, ids::AGENT_QUALITY, "adopt-x", &[])
+    let denied = adopt_as(&daemon, foreign, ids::AGENT_QUALITY, "adopt-x")
         .await
         .expect_err("cross-mission caller");
     assert_eq!(code(&denied), Some(IssueCode::PermissionDenied));
     assert_eq!(snapshot(&daemon, "adopt-x"), before);
-    adopt_as(&daemon, root, ids::AGENT_QUALITY, "adopt-x", &[])
+    adopt_as(&daemon, root, ids::AGENT_QUALITY, "adopt-x")
         .await
         .expect("the mission root may adopt");
     daemon.shutdown();
@@ -921,12 +927,12 @@ async fn declared_files_count_toward_lock_and_gate_checks_even_when_clean() {
     grant(&daemon, "holder", &["server/src/held.rs"]).await;
     add_node(&daemon, "adopt-y", v1::PlanNodeKind::Lane).await;
     set_declared_files(&daemon, ids::AGENT_QUALITY, &["server/src/held.rs"]).await;
-    let conflict = adopt(&daemon, ids::AGENT_QUALITY, "adopt-y", &[])
+    let conflict = adopt(&daemon, ids::AGENT_QUALITY, "adopt-y")
         .await
         .expect_err("declared file is locked elsewhere");
     assert_eq!(code(&conflict), Some(IssueCode::GateBlocked));
     set_declared_files(&daemon, ids::AGENT_QUALITY, &["web/src/App.tsx"]).await;
-    let gated = adopt(&daemon, ids::AGENT_QUALITY, "adopt-y", &[])
+    let gated = adopt(&daemon, ids::AGENT_QUALITY, "adopt-y")
         .await
         .expect_err("declared UI file");
     assert_eq!(code(&gated), Some(IssueCode::GateBlocked));
@@ -939,7 +945,7 @@ async fn a_reassigned_owner_does_not_inherit_the_adoption_sha() {
     let dir = TestDir::new("adopt-reassign");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "adopt-z", v1::PlanNodeKind::Lane).await;
-    adopt(&daemon, ids::AGENT_QUALITY, "adopt-z", &[])
+    adopt(&daemon, ids::AGENT_QUALITY, "adopt-z")
         .await
         .expect("adopt");
     run_client_lead(&daemon).await;
@@ -951,7 +957,7 @@ async fn a_reassigned_owner_does_not_inherit_the_adoption_sha() {
     })
     .await
     .expect("reassign");
-    let inherited = adopt(&daemon, ids::AGENT_CLIENT, "adopt-z", &[]).await;
+    let inherited = adopt(&daemon, ids::AGENT_CLIENT, "adopt-z").await;
     assert!(inherited.is_err(), "{inherited:?}");
     assert!(daemon.read(|s| plan_engine::current_adoption(s, "adopt-z").is_none()));
     daemon.shutdown();
@@ -1011,6 +1017,85 @@ fn init_git_repo(dir: &std::path::Path) -> String {
     run(&["add", "-A"]);
     run(&["commit", "-q", "-m", "init"]);
     run(&["rev-parse", "HEAD"])
+}
+
+fn commit_all(repo: &std::path::Path) -> String {
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "commit all"][..],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git rev-parse");
+    String::from_utf8(out.stdout)
+        .expect("utf8")
+        .trim()
+        .to_owned()
+}
+
+async fn collect(daemon: &AkortDaemon, node_id: &str) -> Result<AdoptEvidence, Rejection> {
+    bound::adopt_evidence::collect_adopt_evidence(daemon, ids::AGENT_QUALITY, Some(node_id)).await
+}
+
+async fn adopt_with(
+    daemon: &AkortDaemon,
+    node_id: &str,
+    evidence: AdoptEvidence,
+) -> Result<Adoption, Rejection> {
+    let node_id = node_id.to_owned();
+    host(daemon, move |tx| {
+        plan_engine::adopt_agent(
+            tx,
+            &owner(),
+            &AdoptRequest {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: &node_id,
+                mission_id: ids::MISSION_LIVE,
+            },
+            &evidence,
+        )
+    })
+    .await
+}
+
+async fn submit_adopt(daemon: &AkortDaemon, node_id: &str) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::AdoptAgentRequest {
+                meta: meta(node(node_id), 0),
+                agent_id: ids::AGENT_QUALITY.into(),
+            },
+        )
+        .await
+        .expect("submit adopt")
+}
+
+/// Rejected for its uncommitted files; returns their names.
+fn refused_files(receipt: &v1::Receipt) -> Vec<String> {
+    assert_rejected(receipt, IssueCode::GateBlocked);
+    let issue = receipt.issue.as_ref().expect("issue");
+    let uncommitted = plan_engine::uncommitted_paths(issue)
+        .expect("names the files")
+        .expect("readable list");
+    assert!(uncommitted.is_complete());
+    uncommitted.listed
+}
+
+fn blocker_kind(receipt: &v1::Receipt) -> Option<&str> {
+    let blockers = receipt.issue.as_ref()?.blockers.as_ref()?;
+    Some(&blockers.kind)
 }
 
 const MINIMAL_DESIGN: &str = "frame \"Map\" id=\"home\" w=400 h=800 {\n}\n";
@@ -1107,9 +1192,10 @@ async fn seed_running_agent(
 async fn design_gate_enforced_across_run_ready_adopt_agent_and_mcp_implement() {
     let dir = TestDir::new("gate-trifecta");
     let repo = dir.path().join("repo");
-    let head = init_git_repo(&repo);
+    init_git_repo(&repo);
     std::fs::create_dir_all(repo.join("design")).expect("design dir");
     std::fs::write(repo.join("design/map.akd"), MINIMAL_DESIGN).expect("design");
+    let head = commit_all(&repo);
     let digest = design_digest("design/map.akd", MINIMAL_DESIGN);
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
@@ -1148,6 +1234,7 @@ async fn design_gate_enforced_across_run_ready_adopt_agent_and_mcp_implement() {
         .await
         .expect("adopt");
     assert_rejected(&adopt_before, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&adopt_before), Some("design_gate"));
 
     let impl_explicit = daemon
         .submit(
@@ -1584,7 +1671,7 @@ async fn run_ready_and_adopt_survive_restart_and_concurrent_races() {
                 }),
             },
         ),
-        adopt(&daemon, ids::AGENT_QUALITY, "race-rr", &["README.md"]),
+        adopt(&daemon, ids::AGENT_QUALITY, "race-rr"),
     );
     let rr_receipt = rr_res.expect("run_ready");
     assert_accepted(&rr_receipt);
@@ -1611,8 +1698,8 @@ async fn run_ready_and_adopt_survive_restart_and_concurrent_races() {
     add_node(&daemon, "race-same-a", v1::PlanNodeKind::Lane).await;
     add_node(&daemon, "race-same-b", v1::PlanNodeKind::Lane).await;
     let (a_res, b_res) = tokio::join!(
-        adopt(&daemon, ids::AGENT_CLIENT, "race-same-a", &[]),
-        adopt(&daemon, ids::AGENT_CLIENT, "race-same-b", &[]),
+        adopt(&daemon, ids::AGENT_CLIENT, "race-same-a"),
+        adopt(&daemon, ids::AGENT_CLIENT, "race-same-b"),
     );
     assert_eq!(
         usize::from(a_res.is_ok()) + usize::from(b_res.is_ok()),
@@ -1687,7 +1774,6 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
     let dir = TestDir::new("f242-workspace-id");
     let repo = dir.path().join("repo");
     let head = init_git_repo(&repo);
-    std::fs::write(repo.join("dirty.rs"), "fn x() {}\n").expect("dirty");
 
     let daemon = open_seeded_with_workspace(&dir, &repo);
     add_node(&daemon, "ws-ok", v1::PlanNodeKind::Lane).await;
@@ -1720,7 +1806,7 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
     })
     .await
     .expect("clear workspace");
-    let err = adopt(&daemon, ids::AGENT_CLIENT, "ws-missing", &[])
+    let err = adopt(&daemon, ids::AGENT_CLIENT, "ws-missing")
         .await
         .expect_err("missing workspace identity must fail closed");
     assert_eq!(code(&err), Some(IssueCode::RevisionConflict));
@@ -1740,15 +1826,11 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
     .expect("restore workspace");
     let stale_evidence = AdoptEvidence {
         head_sha: head.clone(),
-        dirty_paths: Vec::new(),
         workspace_id: Some("other-workspace".into()),
         workspace_path: Some(repo.clone()),
         git_dir: None,
-        snapshot_fingerprint: None,
-        tree_fingerprint: None,
         observed_node_revision: None,
         observed_agent_stamp: None,
-        fence_required: false,
     };
     let mismatch = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -1789,15 +1871,11 @@ async fn adopt_checks_workspace_identity_in_writer_tx() {
     .expect("bind repo_binding");
     let stale_path = AdoptEvidence {
         head_sha: head,
-        dirty_paths: Vec::new(),
         workspace_id: Some(canonical_repo.display().to_string()),
         workspace_path: Some(dir.path().join("moved-repo")),
         git_dir: None,
-        snapshot_fingerprint: None,
-        tree_fingerprint: None,
         observed_node_revision: None,
         observed_agent_stamp: None,
-        fence_required: false,
     };
     let path_mismatch = host(&daemon, move |tx| {
         plan_engine::adopt_agent(
@@ -1833,7 +1911,7 @@ async fn non_lead_adoption_requires_ad_hoc_eligibility() {
     )
     .await;
     add_node(&daemon, "f243-ok", v1::PlanNodeKind::Lane).await;
-    adopt(&daemon, "adhoc-impl", "f243-ok", &[])
+    adopt(&daemon, "adhoc-impl", "f243-ok")
         .await
         .expect("ad-hoc implementer is adoptable");
 
@@ -1845,7 +1923,7 @@ async fn non_lead_adoption_requires_ad_hoc_eligibility() {
         ("agent-srev", "spec_reviewer"),
     ] {
         seed_running_agent(&daemon, id, ids::AGENT_COORDINATOR, role, None).await;
-        let err = adopt(&daemon, id, "f243-bad", &[]).await.expect_err(role);
+        let err = adopt(&daemon, id, "f243-bad").await.expect_err(role);
         assert_eq!(code(&err), Some(IssueCode::PermissionDenied), "{role}");
     }
 
@@ -1858,7 +1936,7 @@ async fn non_lead_adoption_requires_ad_hoc_eligibility() {
         Some("wave-1"),
     )
     .await;
-    let err = adopt(&daemon, "wave-impl", "f243-bad", &[])
+    let err = adopt(&daemon, "wave-impl", "f243-bad")
         .await
         .expect_err("wave_id member");
     assert_eq!(code(&err), Some(IssueCode::PermissionDenied));
@@ -1892,13 +1970,13 @@ async fn non_lead_adoption_requires_ad_hoc_eligibility() {
     })
     .await
     .expect("set review binding");
-    let err = adopt(&daemon, "bound-rev", "f243-bad", &[])
+    let err = adopt(&daemon, "bound-rev", "f243-bad")
         .await
         .expect_err("review-bound agent");
     assert_eq!(code(&err), Some(IssueCode::PermissionDenied));
 
     // 5. Non-lead agent already owning another live plan node -> not ad-hoc, rejected.
-    let err = adopt(&daemon, "adhoc-impl", "f243-bad", &[])
+    let err = adopt(&daemon, "adhoc-impl", "f243-bad")
         .await
         .expect_err("already owns f243-ok");
     assert!(err.code().is_some());
@@ -1926,7 +2004,7 @@ async fn adopt_rechecks_plan_edit_capability_inside_writer_tx() {
     .await
     .expect("narrow");
 
-    let denied = adopt_as(&daemon, root.clone(), ids::AGENT_QUALITY, "f296-node", &[])
+    let denied = adopt_as(&daemon, root.clone(), ids::AGENT_QUALITY, "f296-node")
         .await
         .expect_err("plan_edit narrowed away");
     assert_eq!(code(&denied), Some(IssueCode::PermissionDenied));
@@ -1941,7 +2019,7 @@ async fn adopt_rechecks_plan_edit_capability_inside_writer_tx() {
     })
     .await
     .expect("restore");
-    adopt_as(&daemon, root.clone(), ids::AGENT_QUALITY, "f296-node", &[])
+    adopt_as(&daemon, root.clone(), ids::AGENT_QUALITY, "f296-node")
         .await
         .expect("adopt with plan_edit");
 
@@ -1957,7 +2035,7 @@ async fn adopt_rechecks_plan_edit_capability_inside_writer_tx() {
     })
     .await
     .expect("narrow again");
-    let replay_denied = adopt_as(&daemon, root, ids::AGENT_QUALITY, "f296-node", &[])
+    let replay_denied = adopt_as(&daemon, root, ids::AGENT_QUALITY, "f296-node")
         .await
         .expect_err("replay without plan_edit");
     assert_eq!(code(&replay_denied), Some(IssueCode::PermissionDenied));
@@ -1969,7 +2047,7 @@ async fn owner_handoff_invalidates_adoption_baseline() {
     let dir = TestDir::new("f297-handoff");
     let daemon = open_seeded(&dir, clock());
     add_node(&daemon, "f297-node", v1::PlanNodeKind::Lane).await;
-    adopt(&daemon, ids::AGENT_QUALITY, "f297-node", &["README.md"])
+    adopt(&daemon, ids::AGENT_QUALITY, "f297-node")
         .await
         .expect("adopt");
     assert!(daemon.read(|s| plan_engine::current_adoption(s, "f297-node").is_some()));
@@ -2019,7 +2097,7 @@ async fn owner_handoff_invalidates_adoption_baseline() {
     // 2. Mission owner_epoch handoff invalidates recorded adoption baseline on replay.
     run_client_lead(&daemon).await;
     add_node(&daemon, "f297-epoch", v1::PlanNodeKind::Lane).await;
-    adopt(&daemon, ids::AGENT_CLIENT, "f297-epoch", &[])
+    adopt(&daemon, ids::AGENT_CLIENT, "f297-epoch")
         .await
         .expect("adopt epoch node");
     host(&daemon, |tx| {
@@ -2129,8 +2207,8 @@ async fn implement_requires_exact_or_folder_coverage_and_authorized_node() {
 }
 
 #[tokio::test]
-async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
-    let dir = TestDir::new("p1-4-git-root-fence");
+async fn adopt_rejects_parent_repo_discovery_and_stale_evidence() {
+    let dir = TestDir::new("p1-4-git-root");
     let outer = dir.path().join("outer");
     let _head = init_git_repo(&outer);
     let subdir = outer.join("subdir");
@@ -2153,189 +2231,40 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     assert!(!snapshot(&daemon_sub, "sub-node").1);
     daemon_sub.shutdown();
 
-    // 2. Real collector evidence + post-collection edit to a previously clean nested file fails closed.
-    let dir2 = TestDir::new("p1-4-toctou-real");
+    // 2. Evidence is stale once the agent's turn or the node moved on.
+    let dir2 = TestDir::new("p1-4-stale-evidence");
     let repo = dir2.path().join("repo");
-    let _head = init_git_repo(&repo);
-    std::fs::create_dir_all(repo.join("web/src/nested")).expect("nested dir");
-    std::fs::write(
-        repo.join("web/src/nested/Clean.tsx"),
-        "export const clean = 1;\n",
-    )
-    .expect("write clean nested");
-    for args in [
-        &["add", "-A"][..],
-        &["commit", "-q", "-m", "add clean nested tsx"][..],
-    ] {
-        let out = std::process::Command::new("git")
-            .current_dir(&repo)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@akort.local"])
-            .args(args)
-            .output()
-            .expect("commit clean nested");
-        assert!(out.status.success());
-    }
+    init_git_repo(&repo);
     let daemon = open_seeded_with_workspace(&dir2, &repo);
-    add_node(&daemon, "toctou-node", v1::PlanNodeKind::Lane).await;
-
-    let (real_ev, real_fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon,
-        ids::AGENT_QUALITY,
-        Some("toctou-node"),
-    )
-    .await
-    .expect("real collector evidence");
-    assert!(real_ev.snapshot_fingerprint.is_some());
-    assert!(real_ev.tree_fingerprint.is_some());
-    assert!(real_ev.observed_agent_stamp.is_some());
-    assert!(real_ev.fence_required);
-    assert!(real_ev.git_dir.is_some());
-
-    // First prove off-lock precheck passes on unmodified repo while fence is held, THEN edit the previously clean
-    // nested file in place (no top-level dir creation) AFTER `verify_adopt_evidence_off_lock` passed:
-    // the writer tx MUST catch it in O(1) via live `inotify` on `fence.still_held()` (zero directory walk in tx)!
-    plan_engine::verify_adopt_evidence_off_lock(&real_ev, &real_fence)
+    add_node(&daemon, "stale-node", v1::PlanNodeKind::Lane).await;
+    let turn_err = {
+        let evidence = collect(&daemon, "stale-node").await.expect("evidence");
+        assert!(evidence.observed_agent_stamp.is_some());
+        assert!(evidence.git_dir.is_some());
+        host(&daemon, |tx| {
+            let agent_meta = tx
+                .internal()
+                .agents
+                .entry(ids::AGENT_QUALITY.into())
+                .or_default();
+            agent_meta.turn_generation += 1;
+            agent_meta.turn_id = "turn-advanced".into();
+            Ok(())
+        })
         .await
-        .expect("off-lock passes before mutation");
-    std::fs::write(
-        repo.join("web/src/nested/Clean.tsx"),
-        "export const clean = 999;\n",
-    )
-    .expect("edit nested clean");
-    let writer_ev = real_ev.clone();
-    let writer_fence = std::sync::Arc::clone(&real_fence);
-    let writer_nested_err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent_fenced(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_QUALITY,
-                node_id: "toctou-node",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &writer_ev,
-            Some(writer_fence.as_ref()),
-        )
-    })
-    .await
-    .expect_err(
-        "writer tx must reject post-off-lock nested clean-file edit via live inotify fence",
-    );
-    assert_eq!(code(&writer_nested_err), Some(IssueCode::RevisionConflict));
-
-    // Subsequent off-lock verification on the tripped fence stays tripped (`RevisionConflict`).
-    let off_lock_err = plan_engine::verify_adopt_evidence_off_lock(&real_ev, &real_fence)
-        .await
-        .expect_err("tripped fence must stay tripped on subsequent checks");
-    assert_eq!(code(&off_lock_err), Some(IssueCode::RevisionConflict));
-
-    // Dropping the workspace fence before writer commit MUST also fail closed (`None` fence when `fence_required`).
-    drop(real_fence);
-    let dropped_fence_ev = real_ev.clone();
-    let dropped_fence_err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_QUALITY,
-                node_id: "toctou-node",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &dropped_fence_ev,
-        )
-    })
-    .await
-    .expect_err("writer tx must reject evidence without an active workspace fence");
-    assert_eq!(code(&dropped_fence_err), Some(IssueCode::RevisionConflict));
-
-    // And submitting AdoptAgentRequest on the newly dirty nested UI file fails closed with GateBlocked.
-    let adopt_dirty_nested = daemon
-        .submit(
-            &owner(),
-            v1::AdoptAgentRequest {
-                meta: meta(node("toctou-node"), 0),
-                agent_id: ids::AGENT_QUALITY.into(),
-            },
-        )
-        .await
-        .expect("adopt after nested ui edit");
-    assert_rejected(&adopt_dirty_nested, IssueCode::GateBlocked);
-
-    // Revert the nested UI file, then prove advancing the agent's turn after collection is rejected in writer tx
-    // WITH a live clean fence held (so rejection proves the turn-stamp check, not missing-fence rejection).
-    use akort_daemon_lanes::mesh::bundle::EditFence;
-    std::fs::write(
-        repo.join("web/src/nested/Clean.tsx"),
-        "export const clean = 1;\n",
-    )
-    .expect("revert nested clean");
-    let (clean_ev, clean_fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon,
-        ids::AGENT_QUALITY,
-        Some("toctou-node"),
-    )
-    .await
-    .expect("clean evidence");
-    host(&daemon, |tx| {
-        let agent_meta = tx
-            .internal()
-            .agents
-            .entry(ids::AGENT_QUALITY.into())
-            .or_default();
-        agent_meta.turn_generation += 1;
-        agent_meta.turn_id = "turn-advanced".into();
-        Ok(())
-    })
-    .await
-    .expect("advance agent turn");
-    assert!(clean_fence.still_held().is_ok());
-    let turn_fence = std::sync::Arc::clone(&clean_fence);
-    let turn_err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent_fenced(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_QUALITY,
-                node_id: "toctou-node",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &clean_ev,
-            Some(turn_fence.as_ref()),
-        )
-    })
-    .await
-    .expect_err("agent turn advancement after collection must be rejected");
+        .expect("advance agent turn");
+        adopt_with(&daemon, "stale-node", evidence)
+            .await
+            .expect_err("the agent's turn moved on")
+    };
     assert_eq!(code(&turn_err), Some(IssueCode::RevisionConflict));
-    drop(clean_fence);
 
-    // Stale observed_node_revision on real evidence also fails closed inside writer tx with a live clean fence.
-    let (mut stale_rev, stale_fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon,
-        ids::AGENT_QUALITY,
-        Some("toctou-node"),
-    )
-    .await
-    .expect("real evidence after turn");
+    let mut stale_rev = collect(&daemon, "stale-node").await.expect("evidence");
     stale_rev.observed_node_revision = Some(999);
-    assert!(stale_fence.still_held().is_ok());
-    let rev_fence = std::sync::Arc::clone(&stale_fence);
-    let rev_err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent_fenced(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_QUALITY,
-                node_id: "toctou-node",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &stale_rev,
-            Some(rev_fence.as_ref()),
-        )
-    })
-    .await
-    .expect_err("stale node revision must be rejected");
+    let rev_err = adopt_with(&daemon, "stale-node", stale_rev)
+        .await
+        .expect_err("stale node revision must be rejected");
     assert_eq!(code(&rev_err), Some(IssueCode::RevisionConflict));
-    drop(stale_fence);
     daemon.shutdown();
 
     // 3. Linked git worktree: rewriting `.git` pointer file in place after real collection is caught in writer tx.
@@ -2379,44 +2308,20 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     );
     add_node(&daemon_wt, "linked-node", v1::PlanNodeKind::Lane).await;
     let orig_dot_git = std::fs::read(linked_wt.join(".git")).expect("read orig .git");
-    let (linked_ev, linked_fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon_wt,
-        ids::AGENT_QUALITY,
-        Some("linked-node"),
-    )
-    .await
-    .expect("real linked worktree evidence");
-    // Swap the linked worktree's `.git` pointer file in place to another repo's gitdir, then acquire a fresh
-    // clean fence AFTER the rewrite so we prove writer Git-directory validation itself rejects the rewritten pointer.
+    let linked_ev = collect(&daemon_wt, "linked-node")
+        .await
+        .expect("real linked worktree evidence");
+    // The writer validates the git folders again, so it sees a `.git` pointer that was swapped after the read.
     std::fs::write(
         linked_wt.join(".git"),
         format!("gitdir: {}\n", other_git.display()),
     )
     .expect("rewrite .git pointer");
-    drop(linked_fence);
-    let post_rewrite_fence = plan_engine::acquire_adopt_workspace_fence(&linked_wt)
+    let swap_err = adopt_with(&daemon_wt, "linked-node", linked_ev)
         .await
-        .expect("fresh clean fence after rewrite");
-    assert!(post_rewrite_fence.still_held().is_ok());
-    let swap_fence = std::sync::Arc::clone(&post_rewrite_fence);
-    let swap_err = host(&daemon_wt, move |tx| {
-        plan_engine::adopt_agent_fenced(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_QUALITY,
-                node_id: "linked-node",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &linked_ev,
-            Some(swap_fence.as_ref()),
-        )
-    })
-    .await
-    .expect_err("writer Git-directory validation must reject rewritten .git pointer");
+        .expect_err("writer Git-directory validation must reject rewritten .git pointer");
     assert_eq!(code(&swap_err), Some(IssueCode::RevisionConflict));
     assert!(!snapshot(&daemon_wt, "linked-node").1);
-    drop(post_rewrite_fence);
 
     // While `.git` points to `other-repo`, EVEN a fresh collection + AdoptAgent MUST be rejected.
     let fresh_repointed_err = bound::adopt_evidence::collect_adopt_evidence(
@@ -2464,35 +2369,14 @@ async fn adopt_rejects_parent_repo_discovery_and_post_collection_edits() {
     .expect_err("forged external worktree must fail closed against project repo binding");
     assert_eq!(code(&forged_err), Some(IssueCode::Unsupported));
 
-    // Only after restoring the legitimate `.git` pointer does fresh collection + adoption succeed while holding fence.
+    // Only after restoring the legitimate `.git` pointer does fresh collection + adoption succeed.
     std::fs::write(linked_wt.join(".git"), &orig_dot_git).expect("restore orig .git");
-    let (fresh_ev, fresh_fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon_wt,
-        ids::AGENT_QUALITY,
-        Some("linked-node"),
-    )
-    .await
-    .expect("fresh linked evidence after restore");
-    let commit_fence = std::sync::Arc::clone(&fresh_fence);
-    let fence_for_tx = std::sync::Arc::clone(&fresh_fence);
-    host(&daemon_wt, move |tx| {
-        plan_engine::adopt_agent_fenced(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_QUALITY,
-                node_id: "linked-node",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &fresh_ev,
-            Some(fence_for_tx.as_ref()),
-        )
-        .map(|_| ())
-    })
-    .await
-    .expect("fresh restored evidence succeeds");
-    drop(commit_fence);
-    drop(fresh_fence);
+    let fresh_ev = collect(&daemon_wt, "linked-node")
+        .await
+        .expect("fresh linked evidence after restore");
+    adopt_with(&daemon_wt, "linked-node", fresh_ev)
+        .await
+        .expect("fresh restored evidence succeeds");
     assert!(snapshot(&daemon_wt, "linked-node").1);
     daemon_wt.shutdown();
 }
@@ -2547,6 +2431,7 @@ async fn mutated_native_design_file_invalidates_approval_on_all_transitions_and_
     // Mutate the native design file on disk after approval!
     let mutated = format!("{MINIMAL_DESIGN}\n");
     std::fs::write(&design_path, &mutated).expect("mutate design");
+    commit_all(&repo);
 
     // GetDesignGate must no longer report Approved.
     let after = daemon
@@ -2590,6 +2475,7 @@ async fn mutated_native_design_file_invalidates_approval_on_all_transitions_and_
         .await
         .expect("adopt");
     assert_rejected(&adopt_res, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&adopt_res), Some("design_gate"));
 
     let impl_res = daemon
         .submit(
@@ -2822,7 +2708,7 @@ async fn run_ready_does_not_double_launch_persisted_running_owner_when_agent_wai
     add_node(&daemon, "f451-b", v1::PlanNodeKind::Lane).await;
 
     // Adopt lane A with AGENT_QUALITY -> A is running = true, done = false.
-    adopt(&daemon, ids::AGENT_QUALITY, "f451-a", &[])
+    adopt(&daemon, ids::AGENT_QUALITY, "f451-a")
         .await
         .expect("adopt A");
 
@@ -2873,7 +2759,7 @@ async fn missing_adoption_stamp_fails_closed_and_assigned_non_lead_is_not_ad_hoc
 
     // F452: deleting the adoption owner-epoch stamp fails replay closed (requires fresh evidence).
     add_node(&daemon, "f452-node", v1::PlanNodeKind::Lane).await;
-    adopt(&daemon, ids::AGENT_QUALITY, "f452-node", &[])
+    adopt(&daemon, ids::AGENT_QUALITY, "f452-node")
         .await
         .expect("adopt");
     host(&daemon, |tx| {
@@ -2931,7 +2817,7 @@ async fn missing_adoption_stamp_fails_closed_and_assigned_non_lead_is_not_ad_hoc
             .await
             .expect("assign non-lead"),
     );
-    let err = adopt(&daemon, "assigned-impl", "f454-node", &[])
+    let err = adopt(&daemon, "assigned-impl", "f454-node")
         .await
         .expect_err("already-assigned non-lead is not ad-hoc");
     assert_eq!(code(&err), Some(IssueCode::PermissionDenied));
@@ -2995,7 +2881,7 @@ async fn adopt_contained_git_blocks_malicious_repo_config_helpers() {
         )
         .await
         .expect("adopt with dirty filtered tsx");
-    assert_rejected(&blocked, IssueCode::GateBlocked);
+    assert_eq!(refused_files(&blocked), ["web/src/App.tsx"]);
     assert!(!snapshot(&daemon, "contained-adopt").1);
     assert!(
         !canary.exists(),
@@ -3049,6 +2935,7 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
     for repo in [&repo1, &repo2] {
         std::fs::create_dir_all(repo.join("design")).expect("design dir");
         std::fs::write(repo.join("design/rebind.akd"), MINIMAL_DESIGN).expect("write design");
+        commit_all(repo);
     }
 
     let daemon = open_seeded_with_workspace(&dir, &repo1);
@@ -3208,6 +3095,7 @@ async fn native_approval_invalidated_on_set_project_repo_rebind() {
         .await
         .expect("adopt after rebind on repo2");
     assert_rejected(&adopt_res, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&adopt_res), Some("design_gate"));
     reopened.shutdown();
 }
 
@@ -3376,21 +3264,14 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
 
     let dir = TestDir::new("p1-3-fifo-nonblocking");
     let repo = dir.path().join("repo");
-    let _head = init_git_repo(&repo);
+    let head = init_git_repo(&repo);
     let daemon = open_seeded_with_workspace(&dir, &repo);
     add_node(&daemon, "fifo-node", v1::PlanNodeKind::Lane).await;
 
-    // Collect valid baseline evidence before replacing HEAD with a FIFO; clear fence_required and drop fence
-    // so writer tx actually exercises non-blocking HEAD/ref validation against the FIFOs.
-    let (mut valid_ev, valid_fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon,
-        ids::AGENT_QUALITY,
-        Some("fifo-node"),
-    )
-    .await
-    .expect("baseline evidence");
-    valid_ev.fence_required = false;
-    drop(valid_fence);
+    // Read before HEAD becomes a FIFO, so that the writer checks the FIFO itself.
+    let valid_ev = collect(&daemon, "fifo-node")
+        .await
+        .expect("baseline evidence");
     let head_path = repo.join(".git/HEAD");
     let orig_head = std::fs::read(&head_path).expect("orig HEAD");
 
@@ -3479,25 +3360,13 @@ async fn adopt_fails_fast_on_fifo_and_symlink_git_metadata() {
     .expect_err("FIFO ref rejected");
     assert_eq!(code(&ref_fifo_err), Some(IssueCode::Unsupported));
 
+    // The commit is known already, so the writer does not open the ref again.
     let d5 = daemon.clone();
-    let writer_ref_res = wait_os_thread("writer FIFO ref", move || {
-        rt.block_on(host(&d5, move |tx| {
-            plan_engine::adopt_agent(
-                tx,
-                &owner(),
-                &AdoptRequest {
-                    agent_id: ids::AGENT_QUALITY,
-                    node_id: "fifo-node",
-                    mission_id: ids::MISSION_LIVE,
-                },
-                &valid_ev,
-            )
-        }))
-    });
-    assert_eq!(
-        code(&writer_ref_res.expect_err("writer rejects FIFO ref")),
-        Some(IssueCode::RevisionConflict)
-    );
+    let adopted = wait_os_thread("writer FIFO ref", move || {
+        rt.block_on(adopt_with(&d5, "fifo-node", valid_ev))
+    })
+    .expect("the ref is not read again");
+    assert_eq!(adopted.adopted_at_sha, head);
     daemon.shutdown();
 }
 
@@ -3743,88 +3612,161 @@ async fn adopt_rejects_symlinked_binding_anchors() {
 }
 
 #[tokio::test]
-async fn adopt_workspace_fence_serializes_concurrent_adoptions_and_rejects_dropped_fence() {
-    use akort_daemon_lanes::mesh::bundle::EditFence;
-    use std::time::Duration;
-
-    let dir = TestDir::new("f493-workspace-fence");
+async fn a_dirty_folder_is_refused_with_its_file_names() {
+    let dir = TestDir::new("adopt-uncommitted");
     let repo = dir.path().join("repo");
-    let _head = init_git_repo(&repo);
+    init_git_repo(&repo);
+    std::fs::write(repo.join("moved.txt"), "one\ntwo\nthree\n").expect("write");
+    std::fs::write(repo.join("staged.txt"), "a\n").expect("write");
+    commit_all(&repo);
     let daemon = open_seeded_with_workspace(&dir, &repo);
-    add_node(&daemon, "fence-lane", v1::PlanNodeKind::Lane).await;
+    add_node(&daemon, "dirty-lane", v1::PlanNodeKind::Lane).await;
+    let before = snapshot(&daemon, "dirty-lane");
 
-    // 1. Holding `AdoptWorkspaceFenceGuard` externally serializes a concurrent `AdoptAgentRequest` until released.
-    let held_fence = plan_engine::acquire_adopt_workspace_fence(&repo)
-        .await
-        .expect("acquire external fence");
-    assert!(held_fence.still_held().is_ok());
+    std::fs::write(repo.join("README.md"), "changed\n").expect("modify");
+    std::fs::rename(repo.join("moved.txt"), repo.join("renamed.txt")).expect("rename");
+    std::fs::write(repo.join("staged.txt"), "b\n").expect("modify");
+    let staged = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "staged.txt"])
+        .status()
+        .expect("git add");
+    assert!(staged.success());
+    std::fs::create_dir_all(repo.join("new dir")).expect("dir");
+    std::fs::write(repo.join("new dir/a file.txt"), "x\n").expect("untracked");
 
-    let daemon_bg = daemon.clone();
-    let pending_adopt = tokio::spawn(async move {
-        daemon_bg
-            .submit(
-                &owner(),
-                v1::AdoptAgentRequest {
-                    meta: meta(node("fence-lane"), 0),
-                    agent_id: ids::AGENT_QUALITY.into(),
-                },
-            )
-            .await
-    });
-
-    // Deterministically wait until `pending_adopt` is queued behind `held_fence` (zero sleep flakiness).
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        plan_engine::wait_for_adopt_fence_waiter(&repo),
-    )
-    .await
-    .expect("waiter must enter fence queue")
-    .expect("fence slot active");
-    assert!(
-        !pending_adopt.is_finished(),
-        "concurrent AdoptAgentRequest must stay blocked while AdoptWorkspaceFenceGuard is held"
+    let mut names = refused_files(&submit_adopt(&daemon, "dirty-lane").await);
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "README.md",
+            "moved.txt",
+            "new dir/a file.txt",
+            "renamed.txt",
+            "staged.txt"
+        ]
     );
-    assert!(!snapshot(&daemon, "fence-lane").1);
+    assert_eq!(snapshot(&daemon, "dirty-lane"), before, "nothing written");
 
-    // Releasing `held_fence` unblocks the serialized adoption cleanly; after commit returns, the slot is cleaned up.
-    drop(held_fence);
-    let receipt = tokio::time::timeout(Duration::from_secs(10), pending_adopt)
+    let head = commit_all(&repo);
+    assert_accepted(&submit_adopt(&daemon, "dirty-lane").await);
+    assert_eq!(snapshot(&daemon, "dirty-lane").2, Some(head));
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn a_commit_made_after_the_read_does_not_change_what_was_adopted() {
+    let dir = TestDir::new("adopt-later-commit");
+    let repo = dir.path().join("repo");
+    let read = init_git_repo(&repo);
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    add_node(&daemon, "later-commit", v1::PlanNodeKind::Lane).await;
+    let evidence = collect(&daemon, "later-commit").await.expect("evidence");
+
+    std::fs::write(repo.join("later.txt"), "later\n").expect("write");
+    assert_ne!(commit_all(&repo), read);
+    std::fs::write(repo.join("unfinished.txt"), "x\n").expect("write");
+    let adopted = adopt_with(&daemon, "later-commit", evidence)
         .await
-        .expect("adoption finishes after fence drop")
-        .expect("join adopt task")
-        .expect("submit adopt");
-    assert_accepted(&receipt);
-    assert!(snapshot(&daemon, "fence-lane").1);
-    assert!(
-        !plan_engine::adopt_fence_slot_present(&repo),
-        "weak worktree fence slot must be cleaned up with zero leak after commit"
-    );
+        .expect("work after the read is on top of the adopted commit");
+    assert_eq!(adopted.adopted_at_sha, read);
+    assert_eq!(snapshot(&daemon, "later-commit").2, Some(read));
+    daemon.shutdown();
+}
 
-    // 2. Evidence whose `AdoptWorkspaceFenceGuard` was dropped before commit is rejected in writer tx (`RevisionConflict`).
-    add_node(&daemon, "fence-lane-2", v1::PlanNodeKind::Lane).await;
-    run_client_lead(&daemon).await;
-    let (ev, fence) = bound::adopt_evidence::collect_adopt_evidence(
-        &daemon,
-        ids::AGENT_CLIENT,
-        Some("fence-lane-2"),
-    )
-    .await
-    .expect("collect fenced evidence");
-    drop(fence);
-    let err = host(&daemon, move |tx| {
-        plan_engine::adopt_agent(
-            tx,
-            &owner(),
-            &AdoptRequest {
-                agent_id: ids::AGENT_CLIENT,
-                node_id: "fence-lane-2",
-                mission_id: ids::MISSION_LIVE,
-            },
-            &ev,
-        )
-    })
-    .await
-    .expect_err("dropped workspace fence must fail closed in writer tx");
-    assert_eq!(code(&err), Some(IssueCode::RevisionConflict));
+#[tokio::test]
+async fn a_new_request_id_replays_without_git() {
+    let dir = TestDir::new("adopt-replay-no-git");
+    let repo = dir.path().join("repo");
+    let head = init_git_repo(&repo);
+    let daemon = open_seeded_with_workspace(&dir, &repo);
+    add_node(&daemon, "replayed", v1::PlanNodeKind::Lane).await;
+    assert_accepted(&submit_adopt(&daemon, "replayed").await);
+    let revision = node_revision(&daemon, "replayed");
+
+    std::fs::remove_dir_all(repo.join(".git")).expect("remove .git");
+    assert_accepted(&submit_adopt(&daemon, "replayed").await);
+    assert_eq!(snapshot(&daemon, "replayed").2, Some(head));
+    assert_eq!(node_revision(&daemon, "replayed"), revision);
+    daemon.shutdown();
+}
+
+/// Names the repository to the child process of the test below.
+#[cfg(target_os = "linux")]
+const PIN_CHILD: &str = "AKORT_TEST_ADOPT_PIN_REPO";
+
+/// Runs itself again with a `git` in front on `PATH` that lets every command of the sealed folder after
+/// `rev-parse` through only if the sealed `HEAD` holds the expected commit.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn later_git_commands_see_the_read_commit_as_the_sealed_head() {
+    if let Some(repo) = std::env::var_os(PIN_CHILD) {
+        return collect_through_the_checking_git(std::path::Path::new(&repo)).await;
+    }
+    let dir = TestDir::new("adopt-pin-parent");
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    let path = std::env::var_os("PATH").expect("PATH");
+    let real = std::env::split_paths(&path)
+        .map(|folder| folder.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    // Inside `.git`, which the sandbox shows and `git status` does not list.
+    let front = repo.join(".git/front");
+    std::fs::create_dir(&front).expect("front dir");
+    let script = format!(
+        r#"#!/bin/sh
+case "$GIT_DIR: $* " in
+  *" rev-parse "*) ;;
+  */sealed.git:*) [ "$(cat "$GIT_DIR/HEAD")" = "$(cat "{}/expected")" ] || exit 3 ;;
+esac
+exec "{}" "$@"
+"#,
+        front.display(),
+        real.display()
+    );
+    std::fs::write(front.join("git"), script).expect("script");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(front.join("git"), mode).expect("chmod");
+
+    let (_, module) = module_path!().split_once("::").expect("module path");
+    let name = format!("{module}::later_git_commands_see_the_read_commit_as_the_sealed_head");
+    let folders = std::iter::once(front).chain(std::env::split_paths(&path));
+    let child = tokio::process::Command::new(std::env::current_exe().expect("test exe"))
+        .args(["--exact", &name, "--nocapture"])
+        .env(PIN_CHILD, &repo)
+        .env("PATH", std::env::join_paths(folders).expect("PATH"))
+        .kill_on_drop(true)
+        .output();
+    let child = tokio::time::timeout(std::time::Duration::from_secs(90), child)
+        .await
+        .expect("the child ends")
+        .expect("run the child");
+    let said = String::from_utf8_lossy(&child.stdout);
+    let complained = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{said}\n{complained}");
+    assert!(said.contains("1 passed"), "the child ran the test: {said}");
+}
+
+#[cfg(target_os = "linux")]
+async fn collect_through_the_checking_git(repo: &std::path::Path) {
+    let dir = TestDir::new("adopt-pin-child");
+    let expected = repo.join(".git/front/expected");
+    std::fs::write(&expected, "0".repeat(40)).expect("another commit");
+    let daemon = open_seeded_with_workspace(&dir, repo);
+    add_node(&daemon, "pinned", v1::PlanNodeKind::Lane).await;
+    let refused = collect(&daemon, "pinned")
+        .await
+        .expect_err("the checking git is in use and compares");
+    assert_eq!(code(&refused), Some(IssueCode::Unsupported));
+
+    let head = std::fs::read_to_string(repo.join(".git/refs/heads/main")).expect("branch");
+    std::fs::write(&expected, &head).expect("the commit of the branch");
+    let evidence = collect(&daemon, "pinned")
+        .await
+        .expect("the sealed HEAD holds the commit itself, not the name of the branch");
+    assert_eq!(evidence.head_sha, head.trim());
     daemon.shutdown();
 }

@@ -37,15 +37,11 @@ mod lane_inspect_adoption {
     async fn adopt(daemon: &AkortDaemon) {
         let evidence = AdoptEvidence {
             head_sha: sha(),
-            dirty_paths: vec!["README.md".into()],
             workspace_id: Some("atlas-app+atlas-api".into()),
             workspace_path: None,
             git_dir: None,
-            snapshot_fingerprint: None,
-            tree_fingerprint: None,
             observed_node_revision: None,
             observed_agent_stamp: None,
-            fence_required: false,
         };
         daemon
             .host(move |tx| {

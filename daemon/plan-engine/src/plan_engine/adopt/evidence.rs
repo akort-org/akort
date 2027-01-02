@@ -1,160 +1,23 @@
 use std::collections::BTreeSet;
 
-use super::command::{
-    ADOPT_GIT_TIMEOUT, AdoptEvidence, MAX_ADOPT_DIRTY_PATHS, MAX_ADOPT_GIT_STDOUT_BYTES,
-};
-use super::fence::{
-    AdoptWorkspaceFenceGuard, MAX_GIT_INDEX_BYTES, MAX_GIT_META_BYTES, MAX_GIT_PACKED_REFS_BYTES,
-};
-use super::fingerprint::{adopt_fence_fingerprint, worktree_tree_fingerprint};
+use akort_proto::v1;
+use akort_proto::v1::IssueCode;
+
 use super::git_dirs::{
-    SEALED_GIT_CONFIG, read_optional_regular_under_dir, read_regular_file_bounded,
-    read_regular_file_bounded_with_mtime, reject_gitlinks_in_listing, reject_submodules_root,
-    require_real_dir, resolve_validated_git_dirs, validate_symref_rel_path,
+    MAX_GIT_INDEX_BYTES, MAX_GIT_META_BYTES, MAX_GIT_PACKED_REFS_BYTES, SEALED_GIT_CONFIG,
+    read_optional_regular_under_dir, read_regular_file_bounded,
+    read_regular_file_bounded_with_mtime, require_real_dir, validate_symref_rel_path,
 };
-use crate::error::{invalid, revision_conflict, unsupported};
+use crate::error::{Rejection, invalid, issue, unsupported};
 
-/// Reads HEAD and every dirty path of `worktree` through contained git (timeout, capped output, no fsmonitor); never inside a tx.
-pub async fn read_adopt_evidence(
-    sandbox: &crate::mesh::git::GitSandbox,
-    worktree: &std::path::Path,
-    scratch: &std::path::Path,
-    ro_dir: &std::path::Path,
-) -> Result<AdoptEvidence, crate::error::Rejection> {
-    let worktree = std::fs::canonicalize(worktree).map_err(|_| unsupported())?;
-    let dirs = resolve_validated_git_dirs(&worktree, None)?;
-    reject_submodules_root(&worktree)?;
-    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
-    let wt_for_tree_before = worktree.clone();
-    let tree_before =
-        tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_before))
-            .await
-            .map_err(|_| unsupported())??;
-    let sealed_dir = ro_dir.join("sealed.git");
-    build_sealed_git_dir(&sealed_dir, &dirs.git_dir, &dirs.common_dir)?;
-    let mut git = crate::mesh::git::ContainedGit::user_read(sandbox, &sealed_dir, scratch, ro_dir)
-        .with_work_tree(&worktree);
-    for ro_sub in [
-        dirs.common_dir.join("objects"),
-        dirs.common_dir.join("refs"),
-    ] {
-        if !ro_sub.starts_with(&worktree) {
-            git = git.with_ro(&ro_sub);
-        }
-    }
-    let limits = crate::mesh::git::GitLimits {
-        command_timeout: ADOPT_GIT_TIMEOUT,
-        ..crate::mesh::git::GitLimits::default()
-    };
-    let git = git.with_limits(limits);
-    let run = |args: &'static [&'static str]| {
-        let git = &git;
-        async move {
-            let mut full_args = vec![
-                "--no-replace-objects",
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "core.autocrlf=false",
-                "-c",
-                "status.submoduleSummary=false",
-                "-c",
-                "extensions.worktreeConfig=false",
-            ];
-            full_args.extend_from_slice(args);
-            match git.run(&full_args).await {
-                Ok(output) if output.success() => {
-                    if output.stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
-                        Err(invalid())
-                    } else {
-                        Ok(output.stdout)
-                    }
-                }
-                _ => Err(unsupported()),
-            }
-        }
-    };
-    let head = run(&["rev-parse", "--verify", "HEAD"]).await?;
-    let staged = run(&["ls-files", "--stage", "-z"]).await?;
-    reject_gitlinks_in_listing(&staged)?;
-    let head_tree = run(&["ls-tree", "-r", "-z", "HEAD"]).await?;
-    reject_gitlinks_in_listing(&head_tree)?;
-    let status = run(&[
-        "--no-optional-locks",
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-    ])
-    .await?;
-    let head = std::str::from_utf8(&head)
-        .map_err(|_| unsupported())?
-        .trim();
-    let dirty_paths = parse_adopt_status(&status)?;
-    let wt_for_tree_after = worktree.clone();
-    let tree_after =
-        tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_after))
-            .await
-            .map_err(|_| unsupported())??;
-    let fence_after = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
-    if fence_before != fence_after || tree_before != tree_after {
-        return Err(revision_conflict(0));
-    }
-    Ok(AdoptEvidence {
-        head_sha: head.to_owned(),
-        dirty_paths,
-        workspace_id: None,
-        workspace_path: Some(worktree),
-        git_dir: Some(dirs.git_dir),
-        snapshot_fingerprint: Some(fence_after),
-        tree_fingerprint: Some(tree_after),
-        observed_node_revision: None,
-        observed_agent_stamp: None,
-        fence_required: false,
-    })
-}
+/// Cap on the paths one [`parse_adopt_status`] call returns.
+const MAX_ADOPT_DIRTY_PATHS: usize = 4096;
 
-/// Off-lock verification of `AdoptEvidence` under a live [`AdoptWorkspaceFenceGuard`] before entering
-/// the SQLite writer tx: verifies `tree_fingerprint` first, then `snapshot_fingerprint`, and confirms the fence is held.
-pub async fn verify_adopt_evidence_off_lock(
-    evidence: &AdoptEvidence,
-    fence: &AdoptWorkspaceFenceGuard,
-) -> Result<(), crate::error::Rejection> {
-    use crate::mesh::bundle::EditFence;
-    let rev = evidence.observed_node_revision.unwrap_or(0);
-    fence.still_held().map_err(|_| revision_conflict(rev))?;
-    let Some(expected_tree) = evidence.tree_fingerprint.clone() else {
-        return Ok(());
-    };
-    let (Some(worktree), Some(git_dir)) =
-        (evidence.workspace_path.clone(), evidence.git_dir.clone())
-    else {
-        return Err(revision_conflict(rev));
-    };
-    let wt_for_tree = worktree.clone();
-    let current_tree = tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree))
-        .await
-        .map_err(|_| revision_conflict(rev))?
-        .map_err(|_| revision_conflict(rev))?;
-    if current_tree != expected_tree {
-        return Err(revision_conflict(rev));
-    }
-    if let Some(expected_fp) = evidence.snapshot_fingerprint.as_deref() {
-        let live =
-            resolve_validated_git_dirs(&worktree, None).map_err(|_| revision_conflict(rev))?;
-        if live.git_dir != git_dir {
-            return Err(revision_conflict(rev));
-        }
-        let current_fp = adopt_fence_fingerprint(&worktree, &live.git_dir, &live.common_dir)
-            .map_err(|_| revision_conflict(rev))?;
-        if current_fp != expected_fp {
-            return Err(revision_conflict(rev));
-        }
-    }
-    fence.still_held().map_err(|_| revision_conflict(rev))?;
-    Ok(())
-}
+/// Blocker kind of an adoption refused for uncommitted files; [`uncommitted_paths`] reads it back.
+pub const UNCOMMITTED_PATHS: &str = "uncommitted_paths";
+/// How many paths one refusal names, and how many bytes their encoded list may take.
+pub const MAX_UNCOMMITTED_LISTED: usize = 200;
+pub const MAX_UNCOMMITTED_LISTED_BYTES: usize = 16 * 1024;
 
 /// Builds a sealed scratch `GIT_DIR` with a static trusted `config` (zero repo config bytes read),
 /// bounded non-blocking copies of `HEAD`/`index`/`packed-refs`, empty `info/`, and read-only links to `objects`/`refs`.
@@ -188,9 +51,8 @@ pub fn build_sealed_git_dir(
             let target = sealed_dir.join("index");
             let mut file = std::fs::File::create(&target).map_err(|_| unsupported())?;
             std::io::Write::write_all(&mut file, &index_bytes).map_err(|_| unsupported())?;
-            if let Some(modified) = mtime {
-                let _ = file.set_modified(modified);
-            }
+            // Git trusts the index's cached file times only when they are older than the index itself.
+            file.set_modified(mtime).map_err(|_| unsupported())?;
         }
         Ok(_) => return Err(unsupported()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -216,6 +78,84 @@ pub fn build_sealed_git_dir(
     require_real_dir(&refs)?;
     link_sealed_git_dir(&objects, &sealed_dir.join("objects"))?;
     link_sealed_git_dir(&refs, &sealed_dir.join("refs"))
+}
+
+/// Points the sealed `HEAD` at `sha`, so that later commands do not follow the live branch.
+#[doc(hidden)]
+pub fn pin_sealed_head(sealed_dir: &std::path::Path, sha: &str) -> Result<(), Rejection> {
+    akort_proto::validate_git_sha("head_sha", sha).map_err(|_| unsupported())?;
+    std::fs::write(sealed_dir.join("HEAD"), format!("{sha}\n")).map_err(|_| unsupported())
+}
+
+/// The uncommitted files named by a refused adoption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UncommittedPaths {
+    pub listed: Vec<String>,
+    /// How many there are; `None` when git reported more than Akort reads.
+    pub total: Option<u64>,
+}
+
+impl UncommittedPaths {
+    /// False when the refusal could not name every file.
+    pub fn is_complete(&self) -> bool {
+        self.total == Some(self.listed.len() as u64)
+    }
+}
+
+/// Refuses on any record of `git status --porcelain=v1 -z --no-renames`; `is_cut` says that git had more to report.
+/// Each file counts once. A path that is not UTF-8, or is over the caps, is counted but not named.
+#[doc(hidden)]
+pub fn refuse_uncommitted(status: &[u8], is_cut: bool) -> Result<(), Rejection> {
+    // Every record ends with NUL: what follows the last one is empty, or half a record.
+    let records = status.rsplitn(2, |byte| *byte == 0).nth(1);
+    let mut paths = BTreeSet::new();
+    for record in records
+        .into_iter()
+        .flat_map(|all| all.split(|byte| *byte == 0))
+    {
+        let path = record.get(3..).filter(|path| !path.is_empty());
+        // A file removed from the index but not from disk has two records.
+        paths.insert(path.ok_or_else(unsupported)?);
+    }
+    if paths.is_empty() && !is_cut {
+        return Ok(());
+    }
+    let total = paths.len() as u64;
+    let (mut listed, mut encoded_bytes) = (Vec::new(), "[]".len());
+    for path in paths
+        .iter()
+        .filter_map(|path| std::str::from_utf8(path).ok())
+    {
+        if listed.len() == MAX_UNCOMMITTED_LISTED {
+            break;
+        }
+        let bytes = serde_json::json!(path).to_string().len() + ",".len();
+        if encoded_bytes + bytes <= MAX_UNCOMMITTED_LISTED_BYTES {
+            encoded_bytes += bytes;
+            listed.push(path);
+        }
+    }
+    let refused = issue(IssueCode::GateBlocked).with_blockers(v1::Ref {
+        kind: UNCOMMITTED_PATHS.to_owned(),
+        id: serde_json::json!(listed).to_string(),
+        ..Default::default()
+    });
+    Err(if is_cut {
+        refused
+    } else {
+        refused.with_count(total)
+    })
+}
+
+/// The files an adoption was refused for; `None` for every other issue.
+pub fn uncommitted_paths(issue: &v1::Issue) -> Option<serde_json::Result<UncommittedPaths>> {
+    let blockers = issue.blockers.as_ref()?;
+    (blockers.kind == UNCOMMITTED_PATHS).then(|| {
+        Ok(UncommittedPaths {
+            listed: serde_json::from_str(&blockers.id)?,
+            total: issue.blocker_count,
+        })
+    })
 }
 
 #[cfg(unix)]

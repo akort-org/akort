@@ -42,16 +42,15 @@ pub use crate::selection::MAX_COMPACT_SELECTION;
 #[doc(hidden)]
 pub use adopt::{
     ADOPT_GIT_TIMEOUT, AdoptSandboxDir, MAX_ADOPT_GIT_STDOUT_BYTES, ProcessGroupGuard,
-    ValidatedGitDirs, acquire_adopt_workspace_fence_with_git, adopt_fence_fingerprint,
-    adopt_git_argv, adoption_stamp_valid, agent_adopt_stamp, build_sealed_git_dir,
-    has_live_adoption_with_stamp, read_adoption_stamp, reject_gitlinks_in_listing,
-    reject_submodules_root, resolve_validated_git_dirs, worktree_tree_fingerprint,
+    ValidatedGitDirs, adopt_git_argv, adoption_stamp_valid, agent_adopt_stamp,
+    build_sealed_git_dir, has_live_adoption_with_stamp, pin_sealed_head, read_adoption_stamp,
+    refuse_uncommitted, reject_gitlinks_in_listing, reject_submodules_root,
+    resolve_validated_git_dirs,
 };
 pub use adopt::{
-    AdoptEvidence, AdoptRequest, AdoptWorkspaceFenceGuard, Adoption, MAX_ADOPT_DIRTY_PATHS,
-    MAX_ADOPT_TREE_ENTRIES, acquire_adopt_workspace_fence, adopt_agent, adopt_agent_fenced,
-    adopt_fence_slot_present, current_adoption, parse_adopt_status, read_adopt_evidence,
-    replay_adoption, verify_adopt_evidence_off_lock, wait_for_adopt_fence_waiter,
+    AdoptEvidence, AdoptRequest, Adoption, MAX_UNCOMMITTED_LISTED, MAX_UNCOMMITTED_LISTED_BYTES,
+    UNCOMMITTED_PATHS, UncommittedPaths, adopt_agent, current_adoption, parse_adopt_status,
+    replay_adoption, uncommitted_paths,
 };
 #[cfg(any(test, feature = "test-support"))]
 use adopt::{adopt_epoch_key, clear_adoption_baseline, mission_owner_stamp};

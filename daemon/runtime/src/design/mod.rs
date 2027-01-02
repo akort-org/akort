@@ -4,7 +4,7 @@
 pub mod preview;
 
 pub(crate) mod gate {
-    pub(crate) use crate::adopt_command::{AdmittedAdopt, adopt_agent_command};
+    pub(crate) use crate::adopt_command::adopt_agent_command;
     pub(crate) use crate::bound::design_gate::{admit_adopt_agent, admit_attach_design};
     pub(crate) use akort_daemon_workspace::design::gate::*;
 }

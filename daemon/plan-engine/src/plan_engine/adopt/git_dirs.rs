@@ -1,5 +1,8 @@
-use super::fence::MAX_GIT_META_BYTES;
 use crate::error::unsupported;
+
+pub(super) const MAX_GIT_META_BYTES: usize = 64 * 1024;
+pub(super) const MAX_GIT_INDEX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_GIT_PACKED_REFS_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) const SEALED_GIT_CONFIG: &str = "\
 [core]
@@ -30,14 +33,14 @@ pub struct ValidatedGitDirs {
 pub(super) fn read_regular_file_bounded_with_mtime(
     path: &std::path::Path,
     max_bytes: usize,
-) -> Result<(Vec<u8>, Option<std::time::SystemTime>), crate::error::Rejection> {
+) -> Result<(Vec<u8>, std::time::SystemTime), crate::error::Rejection> {
     use std::io::Read;
     let file = open_regular_nonblocking(path)?;
     let meta = file.metadata().map_err(|_| unsupported())?;
     if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return Err(unsupported());
     }
-    let mtime = meta.modified().ok();
+    let mtime = meta.modified().map_err(|_| unsupported())?;
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(max_bytes));
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
@@ -227,7 +230,7 @@ fn normalize_lexical(
 }
 
 #[cfg(unix)]
-pub(super) fn open_dir_nofollow_from_root(
+fn open_dir_nofollow_from_root(
     path: &std::path::Path,
 ) -> Result<std::os::fd::OwnedFd, crate::error::Rejection> {
     use rustix::fs::{CWD, Mode, OFlags, openat};

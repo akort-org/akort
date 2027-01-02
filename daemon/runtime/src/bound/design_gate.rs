@@ -30,7 +30,6 @@ pub(crate) async fn admit_adopt_agent(
             return AdmittedAdopt {
                 actor: actor.clone(),
                 evidence: Some(Err(rejection)),
-                fence: None,
             };
         }
     };
@@ -56,7 +55,6 @@ pub(crate) async fn admit_adopt_agent(
             return AdmittedAdopt {
                 actor: actor.clone(),
                 evidence: Some(Err(rejection)),
-                fence: None,
             };
         }
     };
@@ -75,36 +73,17 @@ pub(crate) async fn admit_adopt_agent(
             recorded_stamp.as_deref(),
         )
     });
-    if live_replay {
-        AdmittedAdopt {
-            actor: actor.clone(),
-            evidence: None,
-            fence: None,
-        }
+    let evidence = if live_replay {
+        None
     } else {
-        match crate::plan_engine::collect_adopt_evidence(daemon, &request.agent_id, Some(&node_id))
-            .await
-        {
-            Ok((ev, fence)) => {
-                match crate::plan_engine::verify_adopt_evidence_off_lock(&ev, &fence).await {
-                    Ok(()) => AdmittedAdopt {
-                        actor: actor.clone(),
-                        evidence: Some(Ok(ev)),
-                        fence: Some(fence),
-                    },
-                    Err(rejection) => AdmittedAdopt {
-                        actor: actor.clone(),
-                        evidence: Some(Err(rejection)),
-                        fence: None,
-                    },
-                }
-            }
-            Err(rejection) => AdmittedAdopt {
-                actor: actor.clone(),
-                evidence: Some(Err(rejection)),
-                fence: None,
-            },
-        }
+        Some(
+            crate::plan_engine::collect_adopt_evidence(daemon, &request.agent_id, Some(&node_id))
+                .await,
+        )
+    };
+    AdmittedAdopt {
+        actor: actor.clone(),
+        evidence,
     }
 }
 
@@ -317,6 +296,70 @@ fn refused(error: &DesignHostError) -> Rejection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::test_support::{TempDir, open_seeded};
+    use crate::fixture::ids;
+
+    /// The daemon has no workspaces, so an admission that goes on to read the folder ends as `Unsupported`.
+    #[tokio::test]
+    async fn adoption_reads_the_folder_neither_for_a_live_replay_nor_for_another_mission() {
+        let dir = TempDir::new("adopt-admission");
+        let daemon = open_seeded(&dir);
+        let node = v1::PlanNode {
+            id: "admitted".into(),
+            kind: Some(v1::PlanNodeKind::Lane as i32),
+            requires_pr: Some(false),
+            ..Default::default()
+        };
+        let added = daemon.plan_add_node(ids::MISSION_LIVE, "atlas-app", node);
+        added.await.expect("add node");
+        let admit = async |mission_id: &str| {
+            let request = v1::AdoptAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: akort_proto::new_request_id(),
+                    target: Some(v1::Target {
+                        environment_id: daemon.environment_id().to_owned(),
+                        mission_id: Some(mission_id.to_owned()),
+                        node_id: Some("admitted".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                agent_id: ids::AGENT_QUALITY.into(),
+            };
+            let admitted = admit_adopt_agent(&daemon, &Actor::owner(), &request).await;
+            let refused = |read: Result<_, Rejection>| read.expect_err("no workspaces").code();
+            admitted.evidence.map(refused)
+        };
+
+        let (unsupported, not_found) = (v1::IssueCode::Unsupported, v1::IssueCode::NotFound);
+        assert_eq!(admit(ids::MISSION_LIVE).await, Some(Some(unsupported)));
+        assert_eq!(admit("mission-other").await, Some(Some(not_found)));
+
+        let recorded = daemon.host(|tx| {
+            let request = crate::plan_engine::AdoptRequest {
+                agent_id: ids::AGENT_QUALITY,
+                node_id: "admitted",
+                mission_id: ids::MISSION_LIVE,
+            };
+            let evidence = crate::plan_engine::AdoptEvidence {
+                head_sha: "b".repeat(40),
+                workspace_id: Some("atlas-app+atlas-api".into()),
+                workspace_path: None,
+                git_dir: None,
+                observed_node_revision: None,
+                observed_agent_stamp: None,
+            };
+            crate::plan_engine::adopt_agent(tx, &Actor::owner(), &request, &evidence)
+        });
+        recorded.await.expect("host").expect("adopt");
+        assert_eq!(
+            admit(ids::MISSION_LIVE).await,
+            None,
+            "a replay reads nothing"
+        );
+        assert_eq!(admit("mission-other").await, Some(Some(not_found)));
+        daemon.shutdown();
+    }
 
     #[test]
     fn host_failures_are_blocked_with_their_code_and_bad_designs_are_not() {

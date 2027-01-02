@@ -1,13 +1,39 @@
 use akort_proto::v1;
 
-use crate::error::{invalid, revision_conflict, unsupported};
+use crate::error::{Rejection, invalid, unsupported};
 use crate::plan_engine::{
-    ADOPT_GIT_TIMEOUT, AdoptEvidence, AdoptSandboxDir, AdoptWorkspaceFenceGuard,
-    MAX_ADOPT_GIT_STDOUT_BYTES, ProcessGroupGuard, acquire_adopt_workspace_fence_with_git,
-    adopt_fence_fingerprint, adopt_git_argv, agent_adopt_stamp, build_sealed_git_dir,
-    parse_adopt_status, reject_gitlinks_in_listing, reject_submodules_root,
-    resolve_validated_git_dirs, worktree_tree_fingerprint,
+    ADOPT_GIT_TIMEOUT, AdoptEvidence, AdoptSandboxDir, MAX_ADOPT_GIT_STDOUT_BYTES,
+    ProcessGroupGuard, adopt_git_argv, agent_adopt_stamp, build_sealed_git_dir, pin_sealed_head,
+    refuse_uncommitted, reject_gitlinks_in_listing, reject_submodules_root,
+    resolve_validated_git_dirs,
 };
+
+/// What git printed, up to [`MAX_ADOPT_GIT_STDOUT_BYTES`]; `is_cut` says that it had more.
+struct GitStdout {
+    bytes: Vec<u8>,
+    is_cut: bool,
+}
+
+impl GitStdout {
+    async fn read(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<Self, Rejection> {
+        use tokio::io::AsyncReadExt;
+        let mut bytes = Vec::new();
+        pipe.take((MAX_ADOPT_GIT_STDOUT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| unsupported())?;
+        let is_cut = bytes.len() > MAX_ADOPT_GIT_STDOUT_BYTES;
+        bytes.truncate(MAX_ADOPT_GIT_STDOUT_BYTES);
+        Ok(Self { bytes, is_cut })
+    }
+
+    fn whole(self) -> Result<Vec<u8>, Rejection> {
+        if self.is_cut {
+            return Err(invalid());
+        }
+        Ok(self.bytes)
+    }
+}
 
 /// Runs a read-only git command against the sealed scratch `GIT_DIR` inside Akort containment
 /// (`GitSandbox` cgroup+bwrap when a delegated cgroup is active, otherwise `containment::launch_contained` bwrap sandbox)
@@ -18,12 +44,11 @@ async fn run_contained_adopt_git(
     common_dir: &std::path::Path,
     sandbox_dir: &AdoptSandboxDir,
     args: &[&str],
-) -> Result<Vec<u8>, crate::error::Rejection> {
+) -> Result<GitStdout, Rejection> {
     use crate::containment::{
         ContainmentPolicy, SpawnIo, WorkerSandboxSpec, ensure_agent_socket_dir, launch_contained,
     };
     use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
 
     let policy = ContainmentPolicy::new()
         .with_allow_uncontained_local_workers(daemon.allow_uncontained_local_workers());
@@ -32,6 +57,12 @@ async fn run_contained_adopt_git(
     let sealed_dir = sandbox_dir.sealed_git_dir();
     let objects_dir = common_dir.join("objects");
     let refs_dir = common_dir.join("refs");
+
+    let io = SpawnIo {
+        stdin: Stdio::null(),
+        stdout: Stdio::piped(),
+        stderr: Stdio::null(),
+    };
 
     // Require full cgroup + bwrap containment via `mesh::git::GitSandbox` whenever a delegated cgroup is active.
     if crate::mesh::lane_process::CgroupRoot::get().is_ok() {
@@ -68,18 +99,21 @@ async fn run_contained_adopt_git(
             "extensions.worktreeConfig=false",
         ];
         full_args.extend_from_slice(args);
-        let output = git
+        let mut process = git
             .with_limits(limits)
-            .run(&full_args)
+            .spawn(&full_args, io)
             .await
             .map_err(|_| unsupported())?;
-        if !output.success() {
+        let pipe = process.child().stdout.take().ok_or_else(unsupported)?;
+        let stdout = GitStdout::read(pipe).await?;
+        if stdout.is_cut {
+            process.kill();
+        }
+        let status = process.wait().await.map_err(|_| unsupported())?;
+        if status != 0 && !stdout.is_cut {
             return Err(unsupported());
         }
-        if output.stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
-            return Err(invalid());
-        }
-        return Ok(output.stdout);
+        return Ok(stdout);
     }
 
     let socket_dir =
@@ -115,11 +149,6 @@ async fn run_contained_adopt_git(
     }
 
     let argv = adopt_git_argv(args);
-    let io = SpawnIo {
-        stdin: Stdio::null(),
-        stdout: Stdio::piped(),
-        stderr: Stdio::null(),
-    };
     let contained =
         launch_contained(&policy, &spec, "git", &argv, io).map_err(|_| unsupported())?;
     let mut guard = ProcessGroupGuard {
@@ -134,17 +163,12 @@ async fn run_contained_adopt_git(
         .ok_or_else(unsupported)?;
 
     let read_and_wait = async {
-        let mut stdout = Vec::new();
-        let mut limited = stdout_pipe.take((MAX_ADOPT_GIT_STDOUT_BYTES + 1) as u64);
-        limited
-            .read_to_end(&mut stdout)
-            .await
-            .map_err(|_| unsupported())?;
-        if stdout.len() > MAX_ADOPT_GIT_STDOUT_BYTES {
+        let stdout = GitStdout::read(stdout_pipe).await?;
+        if stdout.is_cut {
             guard.contained.kill_process_group();
             let _ = guard.contained.child.wait().await;
             guard.exited = true;
-            return Err(invalid());
+            return Ok(stdout);
         }
         let status = guard
             .contained
@@ -169,14 +193,35 @@ async fn run_contained_adopt_git(
     }
 }
 
-/// Resolves `agent_id`'s workspace off the writer lock, acquires an exclusive per-worktree [`AdoptWorkspaceFenceGuard`],
-/// and reads contained, sealed, deadline-bounded git evidence while holding that fence.
+/// The sealed `GIT_DIR` of one read, with the folder it belongs to.
+struct SealedGit<'a> {
+    daemon: &'a crate::daemon::AkortDaemon,
+    worktree: &'a std::path::Path,
+    common_dir: &'a std::path::Path,
+    sandbox_dir: &'a AdoptSandboxDir,
+}
+
+impl SealedGit<'_> {
+    async fn run(&self, args: &[&str]) -> Result<GitStdout, Rejection> {
+        run_contained_adopt_git(
+            self.daemon,
+            self.worktree,
+            self.common_dir,
+            self.sandbox_dir,
+            args,
+        )
+        .await
+    }
+}
+
+/// Reads once, off the writer, the commit that `agent_id`'s folder stands at, through contained, sealed, deadline-bounded git.
+/// A folder with uncommitted or untracked files is refused with their names.
+/// Only the commit is fixed: what the folder holds besides it is judged by verify, even if it changed during this read.
 pub async fn collect_adopt_evidence(
     daemon: &crate::daemon::AkortDaemon,
     agent_id: &str,
     node_id: Option<&str>,
-) -> Result<(AdoptEvidence, std::sync::Arc<AdoptWorkspaceFenceGuard>), crate::error::Rejection> {
-    use crate::mesh::bundle::EditFence;
+) -> Result<AdoptEvidence, Rejection> {
     let Some(workspaces) = daemon.workspaces().cloned() else {
         return Err(unsupported());
     };
@@ -217,22 +262,6 @@ pub async fn collect_adopt_evidence(
     let worktree = std::fs::canonicalize(&worktree).map_err(|_| unsupported())?;
     let dirs = resolve_validated_git_dirs(&worktree, bound_root.as_deref())?;
     reject_submodules_root(&worktree)?;
-    let fence = acquire_adopt_workspace_fence_with_git(
-        &worktree,
-        Some(&dirs.git_dir),
-        Some(&dirs.common_dir),
-    )
-    .await?;
-    fence
-        .still_held()
-        .map_err(|_| revision_conflict(observed_node_revision.unwrap_or(0)))?;
-    let fence_before = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
-    let wt_for_tree_before = worktree.clone();
-    let tree_before =
-        tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_before))
-            .await
-            .map_err(|_| unsupported())??;
-
     let sandbox_dir = AdoptSandboxDir::new().map_err(|_| unsupported())?;
     build_sealed_git_dir(
         &sandbox_dir.sealed_git_dir(),
@@ -240,82 +269,144 @@ pub async fn collect_adopt_evidence(
         &dirs.common_dir,
     )?;
 
-    let head = run_contained_adopt_git(
+    let git = SealedGit {
         daemon,
-        &worktree,
-        &dirs.common_dir,
-        &sandbox_dir,
-        &["rev-parse", "--verify", "HEAD"],
-    )
-    .await?;
-    let head = std::str::from_utf8(&head)
+        worktree: &worktree,
+        common_dir: &dirs.common_dir,
+        sandbox_dir: &sandbox_dir,
+    };
+    let head = git.run(&["rev-parse", "--verify", "HEAD"]).await?.whole()?;
+    let head_sha = std::str::from_utf8(&head)
         .map_err(|_| unsupported())?
         .trim()
         .to_owned();
-    if akort_proto::validate_git_sha("head_sha", &head).is_err() {
-        return Err(unsupported());
-    }
+    pin_sealed_head(&sandbox_dir.sealed_git_dir(), &head_sha)?;
 
-    let staged = run_contained_adopt_git(
-        daemon,
-        &worktree,
-        &dirs.common_dir,
-        &sandbox_dir,
-        &["ls-files", "--stage", "-z"],
-    )
-    .await?;
+    let staged = git.run(&["ls-files", "--stage", "-z"]).await?.whole()?;
     reject_gitlinks_in_listing(&staged)?;
-
-    let head_tree = run_contained_adopt_git(
-        daemon,
-        &worktree,
-        &dirs.common_dir,
-        &sandbox_dir,
-        &["ls-tree", "-r", "-z", "HEAD"],
-    )
-    .await?;
+    let head_tree = git
+        .run(&["ls-tree", "-r", "-z", &head_sha])
+        .await?
+        .whole()?;
     reject_gitlinks_in_listing(&head_tree)?;
-
-    let status = run_contained_adopt_git(
-        daemon,
-        &worktree,
-        &dirs.common_dir,
-        &sandbox_dir,
-        &[
+    let status = git
+        .run(&[
             "--no-optional-locks",
             "status",
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            "--no-renames",
             "--ignore-submodules=dirty",
-        ],
-    )
-    .await?;
-    let dirty_paths = parse_adopt_status(&status)?;
+        ])
+        .await?;
+    refuse_uncommitted(&status.bytes, status.is_cut)?;
 
-    let wt_for_tree_after = worktree.clone();
-    let tree_after =
-        tokio::task::spawn_blocking(move || worktree_tree_fingerprint(&wt_for_tree_after))
-            .await
-            .map_err(|_| unsupported())??;
-    let fence_after = adopt_fence_fingerprint(&worktree, &dirs.git_dir, &dirs.common_dir)?;
-    fence
-        .still_held()
-        .map_err(|_| revision_conflict(observed_node_revision.unwrap_or(0)))?;
-    if fence_before != fence_after || tree_before != tree_after {
-        return Err(revision_conflict(observed_node_revision.unwrap_or(0)));
-    }
-    let evidence = AdoptEvidence {
-        head_sha: head,
-        dirty_paths,
+    Ok(AdoptEvidence {
+        head_sha,
         workspace_id: Some(workspace_id),
         workspace_path: Some(worktree),
         git_dir: Some(dirs.git_dir),
-        snapshot_fingerprint: Some(fence_after),
-        tree_fingerprint: Some(tree_after),
         observed_node_revision,
         observed_agent_stamp,
-        fence_required: true,
-    };
-    Ok((evidence, fence))
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::daemon::test_support::{TempDir, open_seeded};
+    use crate::mesh::lane_process::{CgroupRoot, set_test_shim};
+
+    const LIMIT: usize = 4_194_304;
+
+    fn git(repo: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    }
+
+    /// Prints one file of exactly the limit and one of a byte more through the runner that this process selects.
+    async fn cuts_after_the_limit() {
+        let (state, dir) = (TempDir::new("adopt-cut-state"), TempDir::new("adopt-cut"));
+        let daemon = open_seeded(&state);
+        let root = std::fs::canonicalize(&dir.0).expect("canonical");
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).expect("repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        // Counted lines: no two parts are alike, so a lost or moved byte shows.
+        let mut printed = Vec::new();
+        for line in 0u32.. {
+            if printed.len() > LIMIT {
+                break;
+            }
+            printed.extend(format!("{line}\n").into_bytes());
+        }
+        printed.truncate(LIMIT + 1);
+        let blob = |bytes: &[u8]| {
+            let file = root.join("blob");
+            std::fs::write(&file, bytes).expect("write");
+            let file = file.to_str().expect("utf8");
+            git(&repo, &["hash-object", "-w", "--no-filters", file])
+        };
+        let (exact, over) = (blob(&printed[..LIMIT]), blob(&printed));
+
+        let sandbox_dir = AdoptSandboxDir::new().expect("sandbox dir");
+        let git_dir = repo.join(".git");
+        build_sealed_git_dir(&sandbox_dir.sealed_git_dir(), &git_dir, &git_dir).expect("sealed");
+        let git = SealedGit {
+            daemon: &daemon,
+            worktree: &repo,
+            common_dir: &git_dir,
+            sandbox_dir: &sandbox_dir,
+        };
+        let whole = git.run(&["cat-file", "blob", &exact]).await.expect("exact");
+        assert!(!whole.is_cut);
+        assert!(whole.bytes == printed[..LIMIT], "every byte arrives");
+        let cut = git.run(&["cat-file", "blob", &over]).await.expect("over");
+        assert!(cut.is_cut);
+        assert!(cut.bytes == printed[..LIMIT], "the kept start is unchanged");
+        assert!(cut.whole().is_err());
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn git_output_over_the_limit_is_cut_and_keeps_its_start() {
+        cuts_after_the_limit().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
+    async fn git_output_over_the_limit_is_cut_the_same_in_a_memory_group() {
+        // As `lane_process::test_launcher` does it: libtest prints to /dev/null, the shim to the parked stdout.
+        const PARK_STDOUT: &str = r#"for fd in 9 8 7 6 5 4 3; do if [ ! -e /proc/self/fd/$fd ]; then eval "exec $fd>&1"; export AKORT_TEST_STDOUT_FD=$fd; break; fi; done; exec >/dev/null; exec "$@""#;
+        CgroupRoot::ensure().expect("delegated cgroup v2");
+        let exe = std::env::current_exe().expect("test exe");
+        let shim = [
+            "/bin/sh".as_ref(),
+            "-c".as_ref(),
+            PARK_STDOUT.as_ref(),
+            "sh".as_ref(),
+            exe.as_os_str(),
+            "--exact".as_ref(),
+            crate::SHIM_ENTRY.as_ref(),
+            "--nocapture".as_ref(),
+            "--test-threads=1".as_ref(),
+            "--".as_ref(),
+            "__lane-shim".as_ref(),
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        set_test_shim(shim);
+        assert!(CgroupRoot::get().is_ok(), "selects the memory group runner");
+        cuts_after_the_limit().await;
+    }
 }

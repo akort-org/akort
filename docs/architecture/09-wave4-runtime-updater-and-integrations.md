@@ -143,7 +143,9 @@ The P2s: unreadable MCP drain rows have an explicit close path (`daemon/mcp/src/
 
 1. **`AdoptAgent` (`akort.plan_manage(action="adopt")`, 0 extra MCP tools):**
    - The Coordinator binds an already-running ad-hoc `Agent`, or a depth-1 `Lead`, onto a `PENDING` or `READY` `PlanNode`: `node.owner = agent_id` and `node.state = RUNNING`. Work started outside the plan joins it without a restart or a duplicate worker.
-   - Adoption records `adopted_at_sha` and, when the worktree is shared, a snapshot of the pre-existing dirty state, so later diffs and verification can tell earlier work from work done for the node.
+   - Adoption binds the node to one commit, `adopted_at_sha`: the daemon reads the agent's folder once, outside the writer, and resolves `HEAD` before it compares the files with that commit. A commit or an edit made after that read is work on top of it, which verification judges, so the folder needs no lock or watch.
+   - A folder with uncommitted or untracked files is refused, because no commit describes it. The refusal is `GATE_BLOCKED` with the blocker kind `uncommitted_paths`: its `id` is a JSON list of at most 200 paths and 16 KiB, and `blocker_count` is the number of all such files. A count above the length of the list, or no count, means that the list is not complete.
+   - The MCP action submits the same `AdoptAgent` command as every other client and answers with the commit that the ledger holds.
    - It fails closed on any conflicting `FileLock`, because adoption must never give a node's writer a path another lane holds.
 2. **Lightweight pure-Rust design engine (no JS/WASM sidecar):**
    - Akort bundles no Node or Skia-WASM runtime and no external design binary. The `akort-design` crate runs inside `akortd` and `akort-desktop`. A native design is a repo-relative `.akd`, `.akdesign` or `.fig` file.
