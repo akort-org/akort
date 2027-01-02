@@ -44,6 +44,52 @@ mod turns;
 const ACCOUNT: &str = "acct-codex";
 const MOCK_APP_SERVER: &str = include_str!("fixtures/codex/mock-app-server.py");
 
+#[tokio::test]
+async fn a_codex_that_could_work_past_akort_is_not_started() {
+    let all = ["agents.enabled", "features.goals"];
+    let cases = [
+        ("MOCK_KEEPS_ON", "", &all[..0]),
+        ("MOCK_KEEPS_ON", "agents.enabled", &all[..1]),
+        ("MOCK_KEEPS_ON", "features.goals", &all[1..]),
+        ("MOCK_KEEPS_ON", "agents.enabled,features.goals", &all[..]),
+        ("MOCK_NO_CONFIG_READ", "1", &all[..]),
+    ];
+    for (name, value, on) in cases {
+        let scratch = Scratch::new("own");
+        let adapter = scratch.adapter_with(&Arc::default(), |config| {
+            config.env.insert(name.into(), value.into());
+        });
+        let prepared = adapter.prepare(&key("agent-own"), &scratch.spec()).await;
+        if on.is_empty() {
+            let uri = prepared.unwrap().control_channel_uri.unwrap();
+            let cli = std::fs::read(socket_dir(&uri).join("cli.json")).unwrap();
+            let cli: Value = serde_json::from_slice(&cli).unwrap();
+            assert!(
+                all.iter().all(|setting| cli["overrides"][setting] == false),
+                "{cli}"
+            );
+            continue;
+        }
+        let Err(PoolError::LaunchRefused(words)) = &prepared else {
+            panic!("{name}={value}: {prepared:?}");
+        };
+        assert!(words.starts_with("Codex 0.200.0 does not keep "), "{words}");
+        for setting in all {
+            assert_eq!(words.contains(setting), on.contains(&setting), "{words}");
+        }
+        let hosts: Vec<u32> = scratch
+            .host_dirs()
+            .iter()
+            .filter_map(|dir| host_pid_in(dir))
+            .collect();
+        assert!(
+            hosts.len() == 1 && !mock_alive(hosts[0]),
+            "the refused host still runs: {hosts:?}"
+        );
+    }
+    println!("variants: 5");
+}
+
 #[test]
 fn registered_in_production() {
     let registry = production_runtimes(Arc::new(ProcfsHost));

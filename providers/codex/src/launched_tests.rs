@@ -73,6 +73,19 @@ impl Rig {
         started.control_channel_uri.clone()
     }
 
+    /// Makes `uri`'s record that of a host which an older akortd started: it kept off only `names`, or had no such field.
+    fn rewrite_as_older(&self, uri: &str, names: Option<&[&str]>) {
+        let meta = self.app.supervisor.launcher().locate(uri).unwrap().meta;
+        let bytes = std::fs::read(meta.join(HOST_FILE)).unwrap();
+        let mut record: Value = serde_json::from_slice(&bytes).unwrap();
+        let started = record.as_object_mut().unwrap().remove("kept_off");
+        assert_eq!(started, Some(json!(["agents.enabled", "features.goals"])));
+        if let Some(names) = names {
+            record["kept_off"] = json!(names);
+        }
+        write_durably(&meta, HOST_FILE, record.to_string().as_bytes()).unwrap();
+    }
+
     async fn prepared(&self, spec: &LaunchSpec) -> Result<String, PoolError> {
         let key = key("a1", "codex", "acct");
         let prepared = bounded(self.app.prepare(&key, spec)).await?;
@@ -235,6 +248,32 @@ async fn an_idle_host_started_on_other_folders_is_replaced_and_a_busy_one_refuse
     bounded(rig.app.terminate(&launch)).await.unwrap();
     let fenced = rig.prepared(&rig.spec(Some("a1:2"))).await.unwrap();
     assert_ne!(fenced, new);
+}
+
+#[tokio::test]
+async fn a_host_started_with_other_settings_takes_no_further_turn_and_is_replaced() {
+    for names in [None, Some(&["agents.enabled"][..])] {
+        let rig = Rig::new();
+        let spec = rig.spec(None);
+        let (_, launch) = rig.open(&spec).await;
+        let uri = launch.control_channel_uri.clone().unwrap();
+        assert_eq!(rig.restarted().launched_account(&launch), Some(STAMP));
+        rig.rewrite_as_older(&uri, names);
+        assert_eq!(
+            rig.restarted().launched_account(&launch),
+            None,
+            "without an account the next message relaunches the session: {names:?}"
+        );
+        bounded(rig.app.terminate(&launch)).await.unwrap();
+        assert!(rig.gone(&uri).await);
+
+        let old = rig.leftover(&spec).await;
+        rig.rewrite_as_older(&old, names);
+        let new = rig.prepared(&spec).await.unwrap();
+        assert_ne!(new, old, "{names:?}");
+        assert!(rig.gone(&old).await);
+    }
+    println!("variants: 2");
 }
 
 #[tokio::test]

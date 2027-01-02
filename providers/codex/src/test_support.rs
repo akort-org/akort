@@ -89,6 +89,7 @@ pub(super) fn write_host_record(dirs: &HostDirs, pid: u32, codex_home: &Path, ag
         agent_id: agent_id.to_owned(),
         contained: false,
         worktree: "/".into(),
+        kept_off: super::launcher::kept_off(),
         launch: LaunchRecord {
             attachments_readable: false,
             checkout_fence: None,

@@ -12,6 +12,54 @@ pub struct CodexLauncher {
     pub(super) contexts: Mutex<HashMap<String, HostContext>>,
 }
 
+/// What lets Codex work past Akort, and where `config/read` shows it; only the command line outranks home and repository.
+const KEPT_OFF: [(&str, &str); 2] = [
+    ("agents.enabled", "/config/agents/enabled"),
+    ("features.goals", "/config/features/goals"),
+];
+
+/// The names of [`KEPT_OFF`], for the record of a host that was started with them.
+pub(super) fn kept_off() -> Vec<String> {
+    KEPT_OFF
+        .iter()
+        .map(|(setting, _)| (*setting).to_owned())
+        .collect()
+}
+
+/// The settings of [`KEPT_OFF`] that the host does not confirm as off; nothing else of its answer leaves here.
+async fn not_kept_off(conn: &Conn) -> Result<Vec<&'static str>, RpcError> {
+    let config = match conn.request("config/read", json!({})).await {
+        Ok(config) => config,
+        // It cannot say what is in force, so nothing is.
+        Err(RpcError::Rejected(..)) => Value::Null,
+        Err(error) => return Err(error),
+    };
+    Ok(KEPT_OFF
+        .iter()
+        .filter(|(_, at)| config.pointer(at) != Some(&Value::Bool(false)))
+        .map(|(setting, _)| *setting)
+        .collect())
+}
+
+/// Refuses a new host that does not confirm [`KEPT_OFF`].
+async fn ensure_kept_off(conn: &Conn) -> Result<(), PoolError> {
+    let on = not_kept_off(conn)
+        .await
+        .map_err(|error| error.into_pool("config/read"))?;
+    if on.is_empty() {
+        return Ok(());
+    }
+    let version = match conn.version() {
+        Some((major, minor, patch)) => format!("{major}.{minor}.{patch}"),
+        None => "(version unknown)".to_owned(),
+    };
+    Err(PoolError::LaunchRefused(format!(
+        "Codex {version} does not keep {} off. It could start agents or go on by itself, past Akort, so this \
+         agent was not started. Look for an update of Akort.",
+        on.join(" and ")
+    )))
+}
+
 impl CodexLauncher {
     pub(super) fn new(config: CodexConfig, host: Arc<dyn ProcessHost>) -> Self {
         Self {
@@ -575,7 +623,7 @@ impl CodexLauncher {
             )
             .await
             {
-                Ok(conn) => return Ok(conn),
+                Ok(conn) => return ensure_kept_off(&conn).await.map(|()| conn),
                 Err(error) => error,
             };
             if self.host.inspect(record.pid, &record.start_identity) != Liveness::Alive {

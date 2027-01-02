@@ -16,6 +16,9 @@ pub(super) struct HostRecord {
     pub(super) agent_id: String,
     pub(super) contained: bool,
     pub(super) worktree: PathBuf,
+    /// The names of `KEPT_OFF` when it was started; none in an older record.
+    #[serde(default)]
+    pub(super) kept_off: Vec<String>,
     /// Read before the process started.
     #[cfg(unix)]
     pub(super) launch: akort_providers::launch_record::LaunchRecord,

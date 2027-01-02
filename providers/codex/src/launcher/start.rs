@@ -97,6 +97,9 @@ impl CodexLauncher {
             "--listen".to_owned(),
             socket_uri(&socket),
         ];
+        for (setting, _) in KEPT_OFF {
+            args.extend(["-c".to_owned(), format!("{setting}=false")]);
+        }
         if let (Some(bridge), Some(endpoint)) = (&self.config.mcp_bridge, &context.mcp_sock) {
             args.extend([
                 "-c".to_owned(),
@@ -177,6 +180,7 @@ impl CodexLauncher {
             agent_id: context.agent_id.clone(),
             contained: launched.mode == ContainmentMode::Contained,
             worktree,
+            kept_off: kept_off(),
             #[cfg(unix)]
             launch: started,
         };

@@ -58,7 +58,11 @@ impl CodexLauncher {
         meta: &Path,
         spec: &LaunchSpec,
     ) -> Result<Option<String>, PoolError> {
-        let started = Self::record_of(meta)?.launch;
+        let record = Self::record_of(meta)?;
+        if record.kept_off != launcher::kept_off() {
+            return Ok(Some("it was started with other settings of Akort's".into()));
+        }
+        let started = record.launch;
         let now = LaunchRecord::capture(&host_start(spec), started.attachments_readable)?;
         Ok(started.stale_mounts(&now))
     }
@@ -88,7 +92,11 @@ impl CodexLauncher {
     fn launch_record(&self, launch: &SessionLaunch) -> Option<LaunchRecord> {
         let uri = launch.control_channel_uri.as_deref()?;
         match self.recorded_host(uri) {
-            Ok(record) => Some(record.launch),
+            Ok(record) if record.kept_off == launcher::kept_off() => Some(record.launch),
+            Ok(record) => {
+                tracing::warn!(code = "codex_host_settings_outdated", %uri, kept_off = ?record.kept_off, "a host was started with other settings of Akort's; its session must be relaunched");
+                None
+            }
             Err(error) => {
                 tracing::warn!(
                     code = "codex_launch_record_unreadable",

@@ -279,6 +279,16 @@ def handle(conn, message):
                "cwd": thread.cwd, "approvalPolicy": params.get("approvalPolicy"), "approvalsReviewer": "user",
                "sandbox": {"type": "workspaceWrite"}})
         return notify(thread, "thread/started", {"thread": thread.json()})
+    if method == "config/read" and not os.environ.get("MOCK_NO_CONFIG_READ"):
+        # As 0.180.0 answers: what nobody set is null or missing. MOCK_KEEPS_ON names settings that have no effect.
+        config = {k: v for k, v in CLI_CONFIG.items() if k not in os.environ.get("MOCK_KEEPS_ON", "").split(",")}
+        agents = config.get("agents.enabled")
+        goals = config.get("features.goals")
+        return reply({"config": {
+            "model": None,
+            "agents": None if agents is None else {"enabled": agents, "max_concurrent_threads_per_session": None},
+            "features": {"memories": False} if goals is None else {"goals": goals, "memories": False},
+        }, "origins": {}})
     thread = threads.get(params.get("threadId"))
     if method == "thread/loaded/list":
         return reply({"data": [] if os.path.exists("omit-thread-list") else list(threads), "nextCursor": None})

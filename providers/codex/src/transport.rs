@@ -444,7 +444,7 @@ impl Conn {
 
     async fn dispatch(&self, text: &str) {
         let Ok(message) = serde_json::from_str::<Value>(text) else {
-            tracing::debug!(%text, "unparsed codex message");
+            tracing::debug!(bytes = text.len(), "unparsed codex message");
             return;
         };
         match (message.get("id"), message.get("method")) {

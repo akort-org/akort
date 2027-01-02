@@ -318,6 +318,8 @@ impl McpRig {
         assert_eq!(
             cli["overrides"],
             json!({
+                "agents.enabled": false,
+                "features.goals": false,
                 "mcp_servers.akort.command": self.bridge.display().to_string(),
                 "mcp_servers.akort.args": ["stdio", self.endpoint()],
             })
