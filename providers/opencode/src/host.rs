@@ -1,4 +1,5 @@
 use super::*;
+use akort_providers::lowest_version::{self, OPENCODE, Version};
 
 /// Where akortd reaches one host.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,34 +219,6 @@ pub(super) enum PromptState {
 }
 
 const IDLE_MARKER_PAGES: usize = 64;
-
-/// The first OpenCode that offers Akort's tools when tools are allowed by name.
-const LOWEST_VERSION: Version = Version([2, 3, 0]);
-
-/// The `2.6.7` that a host's version starts with. Nothing else of it is ever shown, as a host could send its password there.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Version([u32; 3]);
-
-impl Version {
-    fn read(text: &str) -> Option<Self> {
-        let (major, rest) = text.split_once('.')?;
-        let (minor, rest) = rest.split_once('.')?;
-        let end = rest.find(|c: char| !c.is_ascii_digit());
-        let number = |group: &str| {
-            let plain = (1..=5).contains(&group.len()) && group.bytes().all(|b| b.is_ascii_digit());
-            group.parse::<u32>().ok().filter(|_| plain)
-        };
-        let patch = &rest[..end.unwrap_or(rest.len())];
-        Some(Self([number(major)?, number(minor)?, number(patch)?]))
-    }
-}
-
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self([major, minor, patch]) = self;
-        write!(f, "{major}.{minor}.{patch}")
-    }
-}
 
 /// What a host says about itself.
 pub(super) struct HostInfo {
@@ -582,7 +555,7 @@ impl OpenCodeHost {
         }
     }
 
-    /// Refuses an OpenCode older than [`LOWEST_VERSION`]: 2.0.0 to 2.0.5 answer 404, and 1.x sends its web page for any address.
+    /// Refuses an OpenCode older than [`OPENCODE`]: 2.0.0 to 2.0.5 answer 404, and 1.x sends its web page for any address.
     pub(super) async fn info(&self) -> Result<HostInfo, PoolError> {
         let reply = self.call(Method::GET, "/api/info", None).await?;
         let info = match reply.status {
@@ -590,12 +563,13 @@ impl OpenCodeHost {
             status if status.is_success() => reply.json(),
             status => return Err(PoolError::Launch(format!("info: HTTP {status}"))),
         };
-        let version = info["version"].as_str().and_then(Version::read);
-        let version = version.filter(|version| *version >= LOWEST_VERSION);
+        let version = info["version"].as_str();
+        let version = version.filter(|version| lowest_version::reached(version, OPENCODE));
+        let version = version.and_then(Version::read);
         let pid = info["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
         let (Some(version), Some(pid)) = (version, pid) else {
             return Err(PoolError::LaunchRefused(format!(
-                "Akort needs OpenCode {LOWEST_VERSION} or newer. The installed program is older, or it is not OpenCode. Install \
+                "Akort needs OpenCode {OPENCODE} or newer. The installed program is older, or it is not OpenCode. Install \
                  OpenCode 2, for example with `npm i -g @opencode/cli@latest` (the package opencode-ai stays at 1.x), then \
                  send again."
             )));

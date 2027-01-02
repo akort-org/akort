@@ -562,6 +562,45 @@ async fn spawn_session(
     (binding, launch)
 }
 
+/// As the real 0.144.0: it ends at the first setting that it does not know, and tells its version when asked.
+#[tokio::test]
+async fn a_codex_that_is_too_old_is_refused_by_name_and_any_other_early_end_names_the_log() {
+    let mut variants = 0;
+    for (told, old) in [
+        ("echo codex-cli 0.144.0", true),
+        ("echo codex-cli 0.99.9", true),
+        ("echo something else", true),
+        ("echo codex-cli 0.145.0", false),
+        ("echo codex-cli 1.0.0", false),
+        ("exit 3", false),
+    ] {
+        let scratch = Scratch::new("old");
+        let program = scratch.0.join("codex");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then {told}; exit; fi\necho 'unknown configuration field' >&2\nexit 1\n"
+        );
+        common::write_program(&program, body);
+        let adapter = scratch.adapter_with(&Arc::default(), |config| config.binary = program);
+        let refused = adapter.prepare(&key("agent-old"), &scratch.spec()).await;
+        match (&refused, old) {
+            (Err(PoolError::LaunchRefused(words)), true) => {
+                assert!(
+                    words.starts_with("Akort needs Codex 0.145.0 or newer."),
+                    "{words}"
+                );
+            }
+            (Err(PoolError::NeverRan(why)), false) => {
+                let why = why.to_string();
+                assert!(why.contains("exited before it was ready"), "{why}");
+            }
+            _ => panic!("{told}: {refused:?}"),
+        }
+        variants += 1;
+    }
+    assert_eq!(variants, 6);
+    println!("variants: {variants}");
+}
+
 fn expected_echo(text: &str) -> String {
     text.split_whitespace()
         .enumerate()

@@ -1,3 +1,8 @@
+use akort_providers::cli_login::CliLogin;
+use akort_providers::cli_probe::{CliProbe, DEADLINE, Step};
+use akort_providers::lowest_version;
+use akort_providers::pool::Ended;
+
 use super::*;
 
 mod start;
@@ -618,6 +623,40 @@ impl CodexLauncher {
         terminate_verified(self.host.as_ref(), &leader)
     }
 
+    /// A Codex below the lowest version ends at once, because it does not know every setting of Akort's. So its version is asked only then, in a home of its own.
+    async fn ensure_new_enough(&self) -> Result<(), PoolError> {
+        let probe = CliProbe {
+            cli: CliLogin {
+                harness_key: "codex",
+                product: "Codex",
+                args: &[],
+                binary: self.config.binary.clone(),
+                search_path: self.config.search_path.clone(),
+            },
+            args: &["--version"],
+            home_env: ENV_CODEX_HOME,
+            deadline: DEADLINE,
+        };
+        // "codex-cli 0.180.0"
+        let last_word = |line: &[u8]| {
+            let line = String::from_utf8_lossy(line);
+            let word = line.split_whitespace().last().map(str::to_owned);
+            word.map_or(Step::Skip, Step::Done)
+        };
+        let (program, needed) = ("Codex", lowest_version::CODEX);
+        match probe.run(Vec::new(), last_word).await {
+            Ok(version) if lowest_version::reached(&version, needed) => Ok(()),
+            Ok(_) => {
+                let why = Ended::TooOld { program, needed };
+                Err(PoolError::LaunchRefused(why.to_string()))
+            }
+            Err(error) => {
+                tracing::warn!(code = "codex_version_unknown", %error, "a codex that did not start does not tell its version");
+                Ok(())
+            }
+        }
+    }
+
     async fn await_ready(
         &self,
         dirs: &HostDirs,
@@ -637,6 +676,7 @@ impl CodexLauncher {
                 Err(error) => error,
             };
             if self.host.inspect(record.pid, &record.start_identity) != Liveness::Alive {
+                self.ensure_new_enough().await?;
                 return Err(PoolError::NeverRan(NotRun::ExitedUnready {
                     adapter: "codex",
                     log: dirs.meta.join(LOG_FILE),
